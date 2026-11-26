@@ -1,0 +1,634 @@
+[call|import]
+_module_loader = "../../../module-loader"
+_unicode = "../../../unicode"
+_support = "../../../support"
+_syntax = "../../../syntax"
+
+; 调用：先认被调方形状（枚举项、名字、成员），再按函数、内建、类型构造三条路分派。
+
+; 实参表：逐项求值并记下标签；标签节点只取它的唯一子节点。
+evalArgList|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, kids: Array<I32>, envIndex: I32,) -> (Machine,):
+    var out = m
+    var values: Array<Value> = []
+    var labels: Array<String> = []
+    var i = 1
+    while i < len(kids) && !out.err:
+        let kid = kids[i]
+        let kidNode = units[unitIndex].ast.exprAt(kid)
+        var label = ""
+        if units[unitIndex].ast.isLabeledArgument(kid):
+            label = exprName(unit = units[unitIndex], node = kidNode)
+        let got = evalPrimaryArg(m = out, units = units, unitIndex = unitIndex, exprId = kid, envIndex = envIndex)
+        out = got
+        if !out.err:
+            values = values.append(got.temp)
+            labels = labels.append(label)
+        i = i + 1
+    var done = out
+    done.tempArgs = values
+    done.tempLabels = labels
+    return done
+
+; 调用分派：成员调用、枚举构造、名字调用各走各的入口。
+evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, envIndex: I32,) -> (Machine,):
+    let calleeId = node.kids[0]
+    let callee = units[unitIndex].ast.exprAt(calleeId)
+    if callee.kind == exprKindTag(.exprCase):
+        let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+        if argsGot.err:
+            let stopped = argsGot
+            var done = stopped
+            done.temp = unitValue()
+            return done
+        return constructEnum(m = argsGot, caseName = exprName(unit = units[unitIndex], node = callee), args = argsGot.tempArgs)
+    if callee.kind == exprKindTag(.exprMember):
+        return evalMethodCall(m = m, units = units, unitIndex = unitIndex, node = node, callee = callee, envIndex = envIndex)
+    if callee.kind == exprKindTag(.exprIdentifier):
+        let name = exprName(unit = units[unitIndex], node = callee)
+        let looked = lookupVar(m = m, env = envIndex, name = name)
+        if looked.found && looked.value.kind == valueKindTag(.valueFunction):
+            let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+            if argsGot.err:
+                var done = argsGot
+                done.temp = unitValue()
+                return done
+            return callValue(m = argsGot, units = units, value = looked.value, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = unitValue(), hasSelf = false)
+        let found = lookupFunction(units = units, name = name)
+        if found.decl >= 0:
+            let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+            if argsGot.err:
+                var done = argsGot
+                done.temp = unitValue()
+                return done
+            return callDecl(m = argsGot, units = units, unitIndex = found.unit, declId = found.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)
+        if isNativeName(name = name):
+            let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+            if argsGot.err:
+                var done = argsGot
+                done.temp = unitValue()
+                return done
+            return callNative(m = argsGot, name = name, args = argsGot.tempArgs, offset = node.start)
+        let ty = findType(units = units, name = name)
+        if ty.decl >= 0:
+            let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+            if argsGot.err:
+                var done = argsGot
+                done.temp = unitValue()
+                return done
+            return constructType(m = argsGot, units = units, unitIndex = ty.unit, declId = ty.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, envIndex = envIndex, offset = node.start)
+        var done = fail(m = m, code = "E5-008", message = "值不可调用：`" + name + "` 既不是函数也不是类型", offset = node.start)
+        done.temp = unitValue()
+        return done
+    var done = fail(m = m, code = "E5-008", message = "值不可调用", offset = node.start)
+    done.temp = unitValue()
+    return done
+
+; 成员调用：先求基对象，再按「用户方法 → 内建方法」的次序找实现。
+evalMethodCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, callee: ExprNode, envIndex: I32,) -> (Machine,):
+    let baseGot = evalExpr(m = m, units = units, unitIndex = unitIndex, exprId = callee.kids[0], envIndex = envIndex)
+    var out = baseGot
+    let base = baseGot.temp
+    if out.err:
+        var done = out
+        done.temp = unitValue()
+        return done
+    let name = exprName(unit = units[unitIndex], node = callee)
+    let argsGot = evalArgList(m = out, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+    out = argsGot
+    if out.err:
+        var done = out
+        done.temp = unitValue()
+        return done
+    if base.kind == valueKindTag(.valueStruct) || base.kind == valueKindTag(.valueEnum):
+        let found = findMethod(units = units, typeName = base.text, methodName = name)
+        if found.decl >= 0:
+            return callDecl(m = out, units = units, unitIndex = found.unit, declId = found.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = base, hasSelf = true, closureEnv = -1)
+    return callBuiltinMethod(m = out, base = base, name = name, args = argsGot.tempArgs, offset = node.start)
+
+; 函数值调用：声明值直接调声明，闭包值按语法树里的形参与体重开一层。
+callValue|func(m: Machine, units: Array<CompilationUnit>, value: Value, args: Array<Value>, labels: Array<String>, selfValue: Value, hasSelf: Bool,) -> (Machine,):
+    if value.caseName == "decl":
+        return callDecl(m = m, units = units, unitIndex = value.unitIndex, declId = value.declIndex, args = args, labels = labels, selfValue = selfValue, hasSelf = hasSelf, closureEnv = -1)
+    let node = units[value.unitIndex].ast.exprAt(value.declIndex)
+    var out = m
+    if out.depth >= out.depthCap:
+        var done = fail(m = out, code = "E5-011", message = "调用层次过深", offset = node.start)
+        done.temp = unitValue()
+        return done
+    out.depth = out.depth + 1
+    let made = newEnv(m = out, parent = value.envIndex)
+    out = made
+    var env = made.tempId
+    var i = 0
+    while i < len(node.kids) - 1 && !out.err:
+        let paramId = node.kids[i]
+        let param = units[value.unitIndex].ast.declAt(paramId)
+        let name = declText(unit = units[value.unitIndex], decl = param)
+        var slot = unitValue()
+        if i < len(args):
+            slot = args[i]
+        out = defineVar(m = out, env = env, name = name, value = slot, mutable = true)
+        i = i + 1
+    if !out.err && len(node.kids) > 0:
+        out = evalBlock(m = out, units = units, unitIndex = value.unitIndex, blockId = node.kids[len(node.kids) - 1], envIndex = env)
+    out.depth = out.depth - 1
+    var result = unitValue()
+    if out.returning:
+        result = out.ret
+        out.returning = false
+    var done = out
+    done.temp = result
+    return done
+
+; 声明调用：绑定形参后跑体；`self` 形参吃接收者，`using` 形参缺省时物化给定块。
+callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId: I32, args: Array<Value>, labels: Array<String>, selfValue: Value, hasSelf: Bool, closureEnv: I32,) -> (Machine,):
+    let unit = units[unitIndex]
+    let decl = unit.ast.declAt(declId)
+    if decl.isForeign:
+        var done = fail(m = m, code = "E5-017", message = "外部符号 '" + declText(unit = unit, decl = decl) + "' 在解释器里没有绑定", offset = decl.start)
+        done.temp = unitValue()
+        return done
+    var out = m
+    if out.depth >= out.depthCap:
+        var done = fail(m = out, code = "E5-011", message = "调用层次过深", offset = decl.start)
+        done.temp = unitValue()
+        return done
+    out.depth = out.depth + 1
+    let made = newEnv(m = out, parent = closureEnv)
+    out = made
+    var env = made.tempId
+    var used: Array<Bool> = []
+    var k = 0
+    while k < len(args):
+        used = used.append(false)
+        k = k + 1
+    var positional = 0
+    var i = 0
+    while i < len(decl.kids) && !out.err:
+        let param = unit.ast.declAt(decl.kids[i])
+        let name = declText(unit = unit, decl = param)
+        var slot = unitValue()
+        var bound = false
+        if param.isSelf:
+            if hasSelf:
+                slot = selfValue
+                bound = true
+        elif param.isUsing:
+            var at = -1
+            var j = 0
+            while j < len(args):
+                if labels[j] == name && !used[j]:
+                    at = j
+                j = j + 1
+            if at >= 0:
+                slot = args[at]
+                used[at] = true
+                bound = true
+            else:
+                let typeName = typeDeclName(unit = unit, typeId = param.typeId)
+                let got = materializeGiven(m = out, units = units, name = typeName)
+                out = got
+                slot = got.temp
+                bound = !out.err
+        elif len(name) > 0 && ord(name[0]) != 95:
+            var at = -1
+            var j = 0
+            while j < len(args):
+                if labels[j] == name && !used[j]:
+                    at = j
+                j = j + 1
+            if at >= 0:
+                slot = args[at]
+                used[at] = true
+                bound = true
+        else:
+            while positional < len(args) && used[positional]:
+                positional = positional + 1
+            if positional < len(args):
+                slot = args[positional]
+                used[positional] = true
+                positional = positional + 1
+                bound = true
+        if !bound && !out.err:
+            var done = fail(m = out, code = "E5-009", message = "参数数量不匹配：`" + declText(unit = unit, decl = decl) + "` 缺实参 `" + name + "`", offset = decl.start)
+            done.temp = unitValue()
+            return done
+        if !out.err:
+            out = defineVar(m = out, env = env, name = name, value = slot, mutable = true)
+        i = i + 1
+    if !out.err:
+        out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = decl.body, envIndex = env)
+    out.depth = out.depth - 1
+    var result = unitValue()
+    if out.returning:
+        result = out.ret
+        out.returning = false
+    var done = out
+    done.temp = result
+    return done
+
+; 枚举与结果构造：`ok` / `err` 出结果值，其余出枚举值，载荷按实参序。
+constructEnum|func(m: Machine, caseName: String, args: Array<Value>,) -> (Machine,):
+    if caseName == "ok" && len(args) == 1:
+        var done = m
+        done.temp = resultValue(true, args[0])
+        return done
+    if caseName == "err" && len(args) == 1:
+        var done = m
+        done.temp = resultValue(false, args[0])
+        return done
+    var one = Value()
+    one.kind = valueKindTag(.valueEnum)
+    one.caseName = caseName
+    one.items = args
+    var done = m
+    done.temp = one
+    return done
+
+; 类型构造：按声明序取字段；有标签按名配，无标签按位置配，缺省读字段初值。
+constructType|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId: I32, args: Array<Value>, labels: Array<String>, envIndex: I32, offset: I32,) -> (Machine,):
+    let unit = units[unitIndex]
+    let decl = unit.ast.declAt(declId)
+    let typeName = declText(unit = unit, decl = decl)
+    if decl.kind == declKindTag(.declEnum):
+        var done = fail(m = m, code = "E5-006", message = "无效操作：枚举要用 `.项名(...)` 构造", offset = offset)
+        done.temp = unitValue()
+        return done
+    var out = m
+    var names: Array<String> = []
+    var items: Array<Value> = []
+    var used: Array<Bool> = []
+    var k = 0
+    while k < len(args):
+        used = used.append(false)
+        k = k + 1
+    var positional = 0
+    var i = 0
+    while i < len(decl.kids) && !out.err:
+        let field = unit.ast.declAt(decl.kids[i])
+        if field.kind == declKindTag(.declField):
+            let name = declText(unit = unit, decl = field)
+            var slot = unitValue()
+            var bound = false
+            var at = -1
+            var j = 0
+            while j < len(args):
+                if labels[j] == name && !used[j]:
+                    at = j
+                j = j + 1
+            if at >= 0:
+                slot = args[at]
+                used[at] = true
+                bound = true
+            elif positional < len(args):
+                slot = args[positional]
+                used[positional] = true
+                positional = positional + 1
+                bound = true
+            if !bound && len(field.kids) > 0:
+                let got = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = field.kids[0], envIndex = envIndex)
+                out = got
+                slot = got.temp
+            names = names.append(name)
+            items = items.append(slot)
+        i = i + 1
+    var one = Value()
+    one.kind = valueKindTag(.valueStruct)
+    one.text = typeName
+    one.names = names
+    one.items = items
+    var done = out
+    done.temp = one
+    return done
+
+; 给定块物化：同名只物化一次；物化中再次进入说明字段初值成环，直接报错。
+materializeGiven|func(m: Machine, units: Array<CompilationUnit>, name: String,) -> (Machine,):
+    var out = m
+    if len(name) == 0:
+        var done = fail(m = out, code = "E5-001", message = "给定块名字缺失", offset = 0)
+        done.temp = unitValue()
+        return done
+    var slotAt = -1
+    var i = 0
+    while i < len(out.givens):
+        if out.givens[i].name == name:
+            slotAt = i
+        i = i + 1
+    if slotAt >= 0:
+        if out.givens[slotAt].ready:
+            var done = out
+            done.temp = out.givens[slotAt].value
+            return done
+        var done = fail(m = out, code = "E5-011", message = "给定块 `" + name + "` 的初值成环，无法物化", offset = 0)
+        done.temp = unitValue()
+        return done
+    let found = findGiven(units = units, name = name)
+    if found.decl < 0:
+        var done = fail(m = out, code = "E5-001", message = "未定义给定块 '" + name + "'", offset = 0)
+        done.temp = unitValue()
+        return done
+    var busy = GivenSlot()
+    busy.name = name
+    busy.busy = true
+    out.givens = out.givens.append(busy)
+    let at = len(out.givens) - 1
+    let unit = units[found.unit]
+    let decl = unit.ast.declAt(found.decl)
+    let made = newEnv(m = out, parent = -1)
+    out = made
+    var names: Array<String> = []
+    var items: Array<Value> = []
+    var i2 = 0
+    while i2 < len(decl.kids) && !out.err:
+        let field = unit.ast.declAt(decl.kids[i2])
+        if field.kind == declKindTag(.declField):
+            let fieldName = declText(unit = unit, decl = field)
+            var slot = unitValue()
+            if len(field.kids) > 0:
+                let got = evalExpr(m = out, units = units, unitIndex = found.unit, exprId = field.kids[0], envIndex = made.tempId)
+                out = got
+                slot = got.temp
+            names = names.append(fieldName)
+            items = items.append(slot)
+        i2 = i2 + 1
+    var one = Value()
+    one.kind = valueKindTag(.valueStruct)
+    one.text = name
+    one.names = names
+    one.items = items
+    if !out.err:
+        var row = out.givens[at]
+        row.value = one
+        row.ready = true
+        row.busy = false
+        out.givens[at] = row
+    var done = out
+    done.temp = one
+    return done
+
+; 内建方法：字符串、数组、字典、集合四类按名字分派；未实现的报 E5-011。
+callBuiltinMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    if base.kind == valueKindTag(.valueString):
+        return stringMethod(m = m, base = base, name = name, args = args, offset = offset)
+    if base.kind == valueKindTag(.valueArray) || base.kind == valueKindTag(.valueTuple):
+        return arrayMethod(m = m, base = base, name = name, args = args, offset = offset)
+    if base.kind == valueKindTag(.valueDict):
+        return dictMethod(m = m, base = base, name = name, args = args, offset = offset)
+    if base.kind == valueKindTag(.valueSet):
+        return setMethod(m = m, base = base, name = name, args = args, offset = offset)
+    var done = fail(m = m, code = "E5-006", message = "无效操作：" + valueTypeName(value = base) + " 上没有方法 " + name, offset = offset)
+    done.temp = unitValue()
+    return done
+
+; 字符串方法：包含、定位、截取、切片、切分与按下标取字符。
+stringMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    let pieces = chars(base.text)
+    if name == "contains" && len(args) == 1:
+        if args[0].kind != valueKindTag(.valueString):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：contains 期望 String", offset = offset)
+            done.temp = unitValue()
+            return done
+        var at = needleAt(haystack = base.text, needle = args[0].text)
+        var done = m
+        done.temp = boolValue(at >= 0)
+        return done
+    if name == "indexOf" && len(args) == 1:
+        if args[0].kind != valueKindTag(.valueString):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：indexOf 期望 String", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = intValue(needleAt(haystack = base.text, needle = args[0].text) as I64)
+        return done
+    if name == "substring" && len(args) == 2:
+        return pieceSlice(m = m, pieces = pieces, lower = args[0].num as I32, upper = args[1].num as I32, offset = offset)
+    if name == "slice" && len(args) == 2:
+        var lower = 0
+        var upper = len(pieces)
+        if args[0].kind == valueKindTag(.valueInt):
+            lower = args[0].num as I32
+        if args[1].kind == valueKindTag(.valueInt):
+            upper = args[1].num as I32
+        return pieceSlice(m = m, pieces = pieces, lower = lower, upper = upper, offset = offset)
+    if name == "split" && len(args) == 1:
+        return splitText(m = m, text = base.text, sep = args[0].text, offset = offset)
+    if name == "get" && len(args) == 1:
+        let at = args[0].num as I32
+        if at < 0 || at >= len(pieces):
+            var done = m
+            done.temp = resultValue(false, textValue("索引越界"))
+            return done
+        var done = m
+        done.temp = resultValue(true, charValue(ord(pieces[at]) as I64))
+        return done
+    if name == "getUnchecked" && len(args) == 1:
+        let at = args[0].num as I32
+        if at < 0 || at >= len(pieces):
+            var done = fail(m = m, code = "E5-005", message = "索引越界", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = charValue(ord(pieces[at]) as I64)
+        return done
+    var done = fail(m = m, code = "E5-011", message = "字符串方法 `" + name + "` 在解释器里没有实现", offset = offset)
+    done.temp = unitValue()
+    return done
+
+; 字符切片：负数从尾部算，越界夹紧；结果拼回字符串。
+pieceSlice|func(m: Machine, pieces: Array<Char>, lower: I32, upper: I32, offset: I32,) -> (Machine,):
+    var low = lower
+    var high = upper
+    if low < 0:
+        low = low + len(pieces)
+    if high < 0:
+        high = high + len(pieces)
+    if low < 0:
+        low = 0
+    if high > len(pieces):
+        high = len(pieces)
+    if low > high:
+        high = low
+    var text = ""
+    var i = low
+    while i < high:
+        text = text + "\(pieces[i])"
+        i = i + 1
+    var done = m
+    done.temp = textValue(text)
+    return done
+
+; 子串定位：按字符滑窗比，找不到答 -1。
+needleAt|func(haystack: String, needle: String,) -> (I32,):
+    let text = chars(haystack)
+    let sub = chars(needle)
+    if len(sub) == 0:
+        return 0
+    var i = 0
+    while i + len(sub) <= len(text):
+        var same = true
+        var j = 0
+        while j < len(sub):
+            if ord(text[i + j]) != ord(sub[j]):
+                same = false
+            j = j + 1
+        if same:
+            return i
+        i = i + 1
+    return -1
+
+; 切分：空分隔符按单字符切；结果不含空段。
+splitText|func(m: Machine, text: String, sep: String, offset: I32,) -> (Machine,):
+    let pieces = chars(text)
+    var parts: Array<Value> = []
+    if len(sep) == 0:
+        var i = 0
+        while i < len(pieces):
+            parts = parts.append(textValue("\(pieces[i])"))
+            i = i + 1
+        var done = m
+        done.temp = arrayValue(parts)
+        return done
+    var start = 0
+    var i = 0
+    while i + len(sep) <= len(pieces):
+        var hit = true
+        var j = 0
+        while j < len(sep):
+            if ord(pieces[i + j]) != ord(sep[j]):
+                hit = false
+            j = j + 1
+        if hit:
+            var piece = ""
+            var k = start
+            while k < i:
+                piece = piece + "\(pieces[k])"
+                k = k + 1
+            parts = parts.append(textValue(piece))
+            i = i + len(sep)
+            start = i
+        else:
+            i = i + 1
+    var tail = ""
+    var k2 = start
+    while k2 < len(pieces):
+        tail = tail + "\(pieces[k2])"
+        k2 = k2 + 1
+    parts = parts.append(textValue(tail))
+    var done = m
+    done.temp = arrayValue(parts)
+    return done
+
+; 数组方法：追加、切片、末项、按下标取与拼接。
+arrayMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    if name == "append" && len(args) == 1:
+        var one = base
+        one.items = one.items.append(args[0])
+        var done = m
+        done.temp = one
+        return done
+    if name == "slice" && len(args) == 2:
+        var lower = 0
+        var upper = len(base.items)
+        if args[0].kind == valueKindTag(.valueInt):
+            lower = args[0].num as I32
+        if args[1].kind == valueKindTag(.valueInt):
+            upper = args[1].num as I32
+        if lower < 0:
+            lower = lower + len(base.items)
+        if upper < 0:
+            upper = upper + len(base.items)
+        if lower < 0:
+            lower = 0
+        if upper > len(base.items):
+            upper = len(base.items)
+        var items: Array<Value> = []
+        var i = lower
+        while i < upper:
+            items = items.append(base.items[i])
+            i = i + 1
+        var one = base
+        one.items = items
+        var done = m
+        done.temp = one
+        return done
+    if name == "last" && len(args) == 0:
+        if len(base.items) == 0:
+            var done = fail(m = m, code = "E5-005", message = "索引越界", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = base.items[len(base.items) - 1]
+        return done
+    if name == "get" && len(args) == 1:
+        let at = args[0].num as I32
+        if at < 0 || at >= len(base.items):
+            var done = m
+            done.temp = resultValue(false, textValue("索引越界"))
+            return done
+        var done = m
+        done.temp = resultValue(true, base.items[at])
+        return done
+    if name == "getUnchecked" && len(args) == 1:
+        let at = args[0].num as I32
+        if at < 0 || at >= len(base.items):
+            var done = fail(m = m, code = "E5-005", message = "索引越界", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = base.items[at]
+        return done
+    if name == "join" && len(args) == 1:
+        var parts: Array<String> = []
+        var i = 0
+        while i < len(base.items):
+            parts = parts.append(displayValue(value = base.items[i]))
+            i = i + 1
+        var done = m
+        done.temp = textValue(joinTexts(items = parts, sep = displayValue(value = args[0])))
+        return done
+    var done = fail(m = m, code = "E5-011", message = "数组方法 `" + name + "` 在解释器里没有实现", offset = offset)
+    done.temp = unitValue()
+    return done
+
+; 字典方法：按键取，缺键时 `get` 给失败结果、`getUnchecked` 报错。
+dictMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    if (name == "get" || name == "getUnchecked") && len(args) == 1:
+        let key = displayValue(value = args[0])
+        var i = 0
+        while i < len(base.names):
+            if base.names[i] == key:
+                if name == "get":
+                    var done = m
+                    done.temp = resultValue(true, base.items[i])
+                    return done
+                var done = m
+                done.temp = base.items[i]
+                return done
+            i = i + 1
+        if name == "get":
+            var done = m
+            done.temp = resultValue(false, textValue("缺键 " + key))
+            return done
+        var done = fail(m = m, code = "E5-006", message = "无效操作：字典里没有键 " + key, offset = offset)
+        done.temp = unitValue()
+        return done
+    var done = fail(m = m, code = "E5-011", message = "字典方法 `" + name + "` 在解释器里没有实现", offset = offset)
+    done.temp = unitValue()
+    return done
+
+; 集合方法：只实现成员判定。
+setMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    if name == "contains" && len(args) == 1:
+        var i = 0
+        while i < len(base.items):
+            if valueEquals(left = base.items[i], right = args[0]):
+                var done = m
+                done.temp = boolValue(true)
+                return done
+            i = i + 1
+        var done = m
+        done.temp = boolValue(false)
+        return done
+    var done = fail(m = m, code = "E5-011", message = "集合方法 `" + name + "` 在解释器里没有实现", offset = offset)
+    done.temp = unitValue()
+    return done
