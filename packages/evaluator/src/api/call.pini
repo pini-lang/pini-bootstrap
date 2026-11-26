@@ -76,6 +76,14 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
                 done.temp = unitValue()
                 return done
             return constructType(m = argsGot, units = units, unitIndex = ty.unit, declId = ty.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, envIndex = envIndex, offset = node.start)
+        ; 枚举变体与结果构造按裸名出现：`圆(2.0)`、`err(消息)`，与类型构造同一位置。
+        if name == "ok" || name == "err" || isEnumCaseName(units = units, name = name):
+            let caseArgs = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+            if caseArgs.err:
+                var done = caseArgs
+                done.temp = unitValue()
+                return done
+            return constructEnum(m = caseArgs, caseName = name, args = caseArgs.tempArgs)
         var done = fail(m = m, code = "E5-008", message = "值不可调用：`" + name + "` 既不是函数也不是类型", offset = node.start)
         done.temp = unitValue()
         return done
@@ -85,6 +93,26 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
 
 ; 成员调用：先求基对象，再按「用户方法 → 内建方法」的次序找实现。
 evalMethodCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, callee: ExprNode, envIndex: I32,) -> (Machine,):
+    ; 限定内建名：`Optional.some(v)` 在求基对象之前分派，`Optional` 不是变量也不是声明。
+    let headNode = units[unitIndex].ast.exprAt(callee.kids[0])
+    if headNode.kind == exprKindTag(.exprIdentifier) && exprName(unit = units[unitIndex], node = headNode) == "Optional":
+        let optArgs = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+        if optArgs.err:
+            var optStop = optArgs
+            optStop.temp = unitValue()
+            return optStop
+        var optDone = optArgs
+        optDone.temp = enumValue(typeName = "Optional", caseName = exprName(unit = units[unitIndex], node = callee), args = optArgs.tempArgs)
+        return optDone
+    ; 类型名作接收者：`形状.圆(v)` 造变体、`点.取数()` 调 `|own` 方法；变量同名时仍按变量走。
+    if headNode.kind == exprKindTag(.exprIdentifier):
+        let headName = exprName(unit = units[unitIndex], node = headNode)
+        let headVar = lookupVar(m = m, env = envIndex, name = headName)
+        if !headVar.found:
+            let headTy = findType(units = units, name = headName)
+            let headGiven = findGiven(units = units, name = headName)
+            if headTy.decl >= 0 || headGiven.decl >= 0:
+                return callTypedMember(m = m, units = units, unitIndex = unitIndex, node = node, callee = callee, typeName = headName, envIndex = envIndex)
     let baseGot = evalExpr(m = m, units = units, unitIndex = unitIndex, exprId = callee.kids[0], envIndex = envIndex)
     var out = baseGot
     let base = baseGot.temp
@@ -99,11 +127,51 @@ evalMethodCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, n
         var done = out
         done.temp = unitValue()
         return done
-    if base.kind == valueKindTag(.valueStruct) || base.kind == valueKindTag(.valueEnum):
-        let found = findMethod(units = units, typeName = base.text, methodName = name)
-        if found.decl >= 0:
-            return callDecl(m = out, units = units, unitIndex = found.unit, declId = found.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = base, hasSelf = true, closureEnv = -1)
+    ; 用户方法先于内建：标准库的成员形态挂在 `((String))`、`((Array))` 一类扩展块上。
+    let typeLabel = valueTypeName(value = base)
+    let found = findMethodAlong(units = units, typeName = typeLabel, methodName = name, wantOwn = false)
+    if found.decl >= 0:
+        out.tempSelf = unitValue()
+        let called = callDecl(m = out, units = units, unitIndex = found.unit, declId = found.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = base, hasSelf = true, closureEnv = -1)
+        return writeBackSelf(m = called, units = units, unitIndex = unitIndex, baseId = callee.kids[0], envIndex = envIndex)
     return callBuiltinMethod(m = out, base = base, name = name, args = argsGot.tempArgs, offset = node.start)
+
+; 类型名作接收者：变体构造先于 `|own` 方法；两者都不成立按「没有这个方法」报。
+callTypedMember|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, callee: ExprNode, typeName: String, envIndex: I32,) -> (Machine,):
+    let memberName = exprName(unit = units[unitIndex], node = callee)
+    let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+    var out = argsGot
+    if out.err:
+        var stopped = out
+        stopped.temp = unitValue()
+        return stopped
+    let ty = findType(units = units, name = typeName)
+    if ty.decl >= 0:
+        let variant = lookupVariant(unit = units[ty.unit], typeId = ty.decl, caseName = memberName)
+        if variant >= 0:
+            var made = out
+            made.temp = enumValue(typeName = typeName, caseName = memberName, args = argsGot.tempArgs)
+            return made
+    ; 给定块的扩展块也按类型名挂方法：`配置.取数()` 与类型名同形，声明在 `[[配置]]` 里。
+    let ownFound = findMethodAlong(units = units, typeName = typeName, methodName = memberName, wantOwn = true)
+    if ownFound.decl >= 0:
+        return callDecl(m = out, units = units, unitIndex = ownFound.unit, declId = ownFound.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)
+    var done = fail(m = out, code = "E5-006", message = "无效操作：" + typeName + " 上没有方法 " + memberName, offset = node.start)
+    done.temp = unitValue()
+    return done
+
+; 接收者回填：`|self` 方法改过的字段沿原变量名写回调用方；基对象不是裸名字时不动。
+writeBackSelf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, baseId: I32, envIndex: I32,) -> (Machine,):
+    var out = m
+    if out.err || out.tempSelf.kind == valueKindTag(.valueUnit):
+        return out
+    let node = units[unitIndex].ast.exprAt(baseId)
+    if node.kind != exprKindTag(.exprIdentifier):
+        return out
+    let value = out.tempSelf
+    out = overwriteVar(m = out, env = envIndex, name = exprName(unit = units[unitIndex], node = node), value = value)
+    out.tempSelf = unitValue()
+    return out
 
 ; 函数值调用：声明值直接调声明，闭包值按语法树里的形参与体重开一层。
 callValue|func(m: Machine, units: Array<CompilationUnit>, value: Value, args: Array<Value>, labels: Array<String>, selfValue: Value, hasSelf: Bool,) -> (Machine,):
@@ -157,6 +225,9 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
     let made = newEnv(m = out, parent = closureEnv)
     out = made
     var env = made.tempId
+    ; 方法声明的 `|self` 不占形参位：接收者按固定名 `self` 落进这层环境，体内直接可见。
+    if decl.isSelf && hasSelf && !out.err:
+        out = defineVar(m = out, env = env, name = "self", value = selfValue, mutable = true)
     var used: Array<Bool> = []
     var k = 0
     while k < len(args):
@@ -191,6 +262,7 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
                 slot = got.temp
                 bound = !out.err
         elif len(name) > 0 && ord(name[0]) != 95:
+            ; 具名形参先按标签对位；没有对应标签时落到位置位，供泛型自由函数的位置调用。
             var at = -1
             var j = 0
             while j < len(args):
@@ -201,6 +273,14 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
                 slot = args[at]
                 used[at] = true
                 bound = true
+            else:
+                while positional < len(args) && used[positional]:
+                    positional = positional + 1
+                if positional < len(args):
+                    slot = args[positional]
+                    used[positional] = true
+                    positional = positional + 1
+                    bound = true
         else:
             while positional < len(args) && used[positional]:
                 positional = positional + 1
@@ -225,6 +305,11 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
         out.returning = false
     var done = out
     done.temp = result
+    ; 接收者的最终值交回调用点：`|self` 方法改了字段，调用方的变量要跟着变。
+    if decl.isSelf && hasSelf && !out.err:
+        let fin = lookupVar(m = out, env = env, name = "self")
+        if fin.found:
+            done.tempSelf = fin.value
     return done
 
 ; 枚举与结果构造：`ok` / `err` 出结果值，其余出枚举值，载荷按实参序。
@@ -266,6 +351,21 @@ constructType|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, de
     var i = 0
     while i < len(decl.kids) && !out.err:
         let field = unit.ast.declAt(decl.kids[i])
+        if field.kind == declKindTag(.declField) && field.composed:
+            ; 内嵌组合：父类型的字段整段并入本类型，方法继承另按声明链查。
+            let parentName = declText(unit = unit, decl = field)
+            let parentTy = findType(units = units, name = parentName)
+            if parentTy.decl >= 0:
+                let got = constructType(m = out, units = units, unitIndex = parentTy.unit, declId = parentTy.decl, args = [], labels = [], envIndex = envIndex, offset = offset)
+                out = got
+                if !out.err:
+                    var q = 0
+                    while q < len(got.temp.names):
+                        names = names.append(got.temp.names[q])
+                        items = items.append(got.temp.items[q])
+                        q = q + 1
+            i = i + 1
+            continue
         if field.kind == declKindTag(.declField):
             let name = declText(unit = unit, decl = field)
             var slot = unitValue()
@@ -380,9 +480,55 @@ callBuiltinMethod|func(m: Machine, base: Value, name: String, args: Array<Value>
     done.temp = unitValue()
     return done
 
+; 去单侧空格：只剥 U+0020；两侧都剥由标准库的 trim 组合这两条。
+trimEdge|func(m: Machine, text: String, left: Bool,) -> (Machine,):
+    let pieces = chars(text)
+    var lower = 0
+    var upper = len(pieces)
+    if left:
+        while lower < upper && ord(pieces[lower]) == 32:
+            lower = lower + 1
+    else:
+        while upper > lower && ord(pieces[upper - 1]) == 32:
+            upper = upper - 1
+    var out = ""
+    var i = lower
+    while i < upper:
+        out = out + "\(pieces[i])"
+        i = i + 1
+    var done = m
+    done.temp = textValue(out)
+    return done
+
+; 大小写互转：只折叠 ASCII 的 a–z 与 A–Z，其余字素原样保留。
+mapCase|func(m: Machine, text: String, up: Bool,) -> (Machine,):
+    let pieces = chars(text)
+    var out = ""
+    var i = 0
+    while i < len(pieces):
+        let code = ord(pieces[i])
+        var one = code
+        if up && code >= 97 && code <= 122:
+            one = code - 32
+        elif !up && code >= 65 && code <= 90:
+            one = code + 32
+        out = out + chr(one)
+        i = i + 1
+    var done = m
+    done.temp = textValue(out)
+    return done
+
 ; 字符串方法：包含、定位、截取、切片、切分与按下标取字符。
 stringMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
     let pieces = chars(base.text)
+    if name == "trimLeft" && len(args) == 0:
+        return trimEdge(m = m, text = base.text, left = true)
+    if name == "trimRight" && len(args) == 0:
+        return trimEdge(m = m, text = base.text, left = false)
+    if name == "upper" && len(args) == 0:
+        return mapCase(m = m, text = base.text, up = true)
+    if name == "lower" && len(args) == 0:
+        return mapCase(m = m, text = base.text, up = false)
     if name == "contains" && len(args) == 1:
         if args[0].kind != valueKindTag(.valueString):
             var done = fail(m = m, code = "E5-003", message = "类型不匹配：contains 期望 String", offset = offset)
@@ -520,6 +666,36 @@ splitText|func(m: Machine, text: String, sep: String, offset: I32,) -> (Machine,
 
 ; 数组方法：追加、切片、末项、按下标取与拼接。
 arrayMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    ; `pop` 不就地改：返回 (去掉末元素的数组, 末元素)，与宿主的元组口径一致。
+    if name == "pop" && len(args) == 0:
+        if len(base.items) == 0:
+            var done = fail(m = m, code = "E5-005", message = "索引越界", offset = offset)
+            done.temp = unitValue()
+            return done
+        var rest = base
+        var kept: Array<Value> = []
+        var i = 0
+        while i < len(base.items) - 1:
+            kept = kept.append(base.items[i])
+            i = i + 1
+        rest.items = kept
+        var pair: Array<Value> = []
+        pair = pair.append(rest)
+        pair = pair.append(base.items[len(base.items) - 1])
+        var done = m
+        done.temp = tupleValue(pair)
+        return done
+    if name == "join" && len(args) == 1:
+        var text = ""
+        var i = 0
+        while i < len(base.items):
+            if i > 0:
+                text = text + args[0].text
+            text = text + base.items[i].text
+            i = i + 1
+        var done = m
+        done.temp = textValue(text)
+        return done
     if name == "append" && len(args) == 1:
         var one = base
         one.items = one.items.append(args[0])
@@ -560,13 +736,18 @@ arrayMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offs
         done.temp = base.items[len(base.items) - 1]
         return done
     if name == "get" && len(args) == 1:
-        let at = args[0].num as I32
+        var at = args[0].num as I32
+        if at < 0:
+            at = at + len(base.items)
         if at < 0 || at >= len(base.items):
+            var empty: Array<Value> = []
             var done = m
-            done.temp = resultValue(false, textValue("索引越界"))
+            done.temp = enumValue(typeName = "Optional", caseName = "none", args = empty)
             return done
+        var payload: Array<Value> = []
+        payload = payload.append(base.items[at])
         var done = m
-        done.temp = resultValue(true, base.items[at])
+        done.temp = enumValue(typeName = "Optional", caseName = "some", args = payload)
         return done
     if name == "getUnchecked" && len(args) == 1:
         let at = args[0].num as I32
@@ -630,5 +811,39 @@ setMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset
         done.temp = boolValue(false)
         return done
     var done = fail(m = m, code = "E5-011", message = "集合方法 `" + name + "` 在解释器里没有实现", offset = offset)
+    done.temp = unitValue()
+    return done
+
+; 泛型应用：节点把被调名存在类型位，实参在 `kids` 里且不含 callee。
+; 解释器不做单态化：类型实参只影响检查阶段，运行期按名字找声明或类型。
+evalGenericCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, envIndex: I32,) -> (Machine,):
+    let calleeName = typeNodeName(unit = units[unitIndex], node = units[unitIndex].ast.typeAt(node.typeId))
+    var values: Array<Value> = []
+    var labels: Array<String> = []
+    var out = m
+    var i = 0
+    while i < len(node.kids) && !out.err:
+        let kid = node.kids[i]
+        let kidNode = units[unitIndex].ast.exprAt(kid)
+        var label = ""
+        if units[unitIndex].ast.isLabeledArgument(kid):
+            label = exprName(unit = units[unitIndex], node = kidNode)
+        let got = evalPrimaryArg(m = out, units = units, unitIndex = unitIndex, exprId = kid, envIndex = envIndex)
+        out = got
+        if !out.err:
+            values = values.append(got.temp)
+            labels = labels.append(label)
+        i = i + 1
+    if out.err:
+        var stopped = out
+        stopped.temp = unitValue()
+        return stopped
+    let found = lookupFunction(units = units, name = calleeName)
+    if found.decl >= 0:
+        return callDecl(m = out, units = units, unitIndex = found.unit, declId = found.decl, args = values, labels = labels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)
+    let ty = findType(units = units, name = calleeName)
+    if ty.decl >= 0:
+        return constructType(m = out, units = units, unitIndex = ty.unit, declId = ty.decl, args = values, labels = labels, envIndex = envIndex, offset = node.start)
+    var done = fail(m = out, code = "E5-008", message = "值不可调用：`" + calleeName + "` 既不是函数也不是类型", offset = node.start)
     done.temp = unitValue()
     return done
