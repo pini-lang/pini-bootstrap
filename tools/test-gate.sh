@@ -55,12 +55,22 @@ reset_dir() {
     return 0
 }
 
-# 跑一轮：解释通道直接执行并自打报告；报告走标准输出，陷阱走标准错误，退出码即结果。
+# 跑一轮：发射、链接、运行；报告走标准输出，诊断走标准错误，退出码即测试结果。
 run_case() {
     local name="$1"
     shift
-    "$pini" test "$fixture" "$@"
-    return $?
+    local ll="$work/$name.ll"
+    local bin="$work/$name"
+    if ! "$pini" test "$fixture" "$@" > "$ll"; then
+        echo " 行不通  [测试自检] $name 发射失败" >&2
+        return 2
+    fi
+    if ! "$clang_bin" -o "$bin" "$ll" -L"$runtime_dir" -lPiniRuntime \
+        -Wl,-rpath,"$runtime_dir" >/dev/null 2>&1; then
+        echo " 行不通  [测试自检] $name 链接失败" >&2
+        return 2
+    fi
+    ( cd "$fixture" && "$bin" )
 }
 
 fail=0
@@ -528,7 +538,7 @@ esac
 # 自举侧没有逐值退出原语，非零一律靠断言落地；断言文案不算报告正文，比正文前先摘掉这一行。
 native_report="$("$pini" "${stdlib_args[@]}" test-llvm "$fixture" 2>&1)"
 native_rc=$?
-scripted_report="$(run_case native-compare 2>&1)"
+scripted_report="$("$pini" "${stdlib_args[@]}" test "$fixture" --interpret 2>&1)"
 if [ "$native_rc" -ne 1 ]; then
     echo " 行不通  [测试自检] test-llvm 失败夹具应退出 1，实得 $native_rc" >&2
     fail=1
@@ -536,7 +546,7 @@ fi
 native_body="$(echo "$native_report" | grep -v '^测试未通过$')"
 scripted_body="$(echo "$scripted_report" | grep -v '^测试未通过$')"
 if [ "$native_body" != "$scripted_body" ]; then
-    echo " 行不通  [测试自检] test 与 test-llvm 报告应逐字相同" >&2
+    echo " 行不通  [测试自检] test --interpret 与 test-llvm 报告应逐字相同" >&2
     fail=1
 fi
 
