@@ -948,8 +948,35 @@ if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert list(d)
     fail=1
 fi
 
+# C 头通道：同一夹具两跑逐字节相同，clang 能读，函数与给定块两处声明都在册。
+croot="$root/fixtures/export-c/pkg/src/api/calc.pini"
+if ! "$pini" emit "$croot" --backend c -o "$work/calc-once.h" > "$work/c-once.log" 2>&1; then
+    echo " 行不通  [测试自检] C 头通道首次发射失败" >&2
+    fail=1
+fi
+if ! "$pini" emit "$croot" --backend c -o "$work/calc-twice.h" > "$work/c-twice.log" 2>&1; then
+    echo " 行不通  [测试自检] C 头通道二次发射失败" >&2
+    fail=1
+fi
+if ! cmp -s "$work/calc-once.h" "$work/calc-twice.h"; then
+    echo " 行不通  [测试自检] C 头通道两次发射不同" >&2
+    fail=1
+fi
+if ! "$clang_bin" -fsyntax-only -x c "$work/calc-once.h" 2>/dev/null; then
+    echo " 行不通  [测试自检] C 头通道产物过不了 clang" >&2
+    fail=1
+fi
+if ! grep -q "int32_t calc_add(int32_t, int32_t);" "$work/calc-once.h"; then
+    echo " 行不通  [测试自检] C 头通道缺函数原型" >&2
+    fail=1
+fi
+if ! grep -q "calc_cfg_t\* calc_cfg_get(void);" "$work/calc-once.h"; then
+    echo " 行不通  [测试自检] C 头通道缺给定块取址原型" >&2
+    fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，JSON 通道两跑一致且可解析"
+echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，JSON 通道两跑一致且可解析，C 头通道两跑一致且可编译"
 exit 0
