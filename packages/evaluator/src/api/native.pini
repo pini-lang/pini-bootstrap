@@ -12,6 +12,8 @@ isNativeName|func(name: String,) -> (Bool,):
         return true
     if name == "readFile" || name == "writeFile" || name == "argv" || name == "moduleRoot":
         return true
+    if name == "tempUtf8Bytes" || name == "tempByteToInt" || name == "tempIntToByte":
+        return true
     if name == "sqrt":
         return true
     return false
@@ -26,6 +28,14 @@ sqrtApprox|func(value: F64,) -> (F64,):
         x = (x + value / x) * 0.5
         i = i + 1
     return x
+
+; 路径解析：绝对路径原样；相对路径挂到程序基准上，与发射通道切包根同效。
+resolvePath|func(m: Machine, path: String,) -> (String,):
+    if len(m.programBase) == 0 || len(path) == 0:
+        return path
+    if path.slice(0, 1) == "/":
+        return path
+    return m.programBase + "/" + path
 
 ; 内建分派：名字命中后按实参求值结果算；数量不对按 E5-009 报。
 callNative|func(m: Machine, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
@@ -73,7 +83,12 @@ callNative|func(m: Machine, name: String, args: Array<Value>, offset: I32,) -> (
         var message = "断言失败"
         if len(args) > 1:
             message = displayValue(value = args[1])
-        var done = fail(m = m, code = "E5-013", message = "断言失败：" + message, offset = offset)
+        ; 测试模式另记原始消息与偏移：报告只要用户那句，不要「断言失败：」前缀。
+        var flagged = m
+        if flagged.testMode:
+            flagged.testMessage = message
+            flagged.testOffset = offset
+        var done = fail(m = flagged, code = "E5-013", message = "断言失败：" + message, offset = offset)
         done.temp = unitValue()
         return done
     if name == "ord":
@@ -136,10 +151,10 @@ callNative|func(m: Machine, name: String, args: Array<Value>, offset: I32,) -> (
         return done
     if name == "readFile" && len(args) == 1 && args[0].kind == valueKindTag(.valueString):
         var done = m
-        done.temp = textValue(readFile(args[0].text))
+        done.temp = textValue(readFile(resolvePath(m = m, path = args[0].text)))
         return done
     if name == "writeFile" && len(args) == 2 && args[0].kind == valueKindTag(.valueString) && args[1].kind == valueKindTag(.valueString):
-        writeFile(args[0].text, args[1].text)
+        writeFile(resolvePath(m = m, path = args[0].text), args[1].text)
         var done = m
         done.temp = unitValue()
         return done
@@ -149,7 +164,41 @@ callNative|func(m: Machine, name: String, args: Array<Value>, offset: I32,) -> (
         return done
     if name == "moduleRoot":
         var done = m
-        done.temp = textValue(moduleRoot())
+        if len(m.programBase) > 0:
+            done.temp = textValue(m.programBase)
+        else:
+            done.temp = textValue(moduleRoot())
+        return done
+    if name == "tempUtf8Bytes":
+        if len(args) != 1 || args[0].kind != valueKindTag(.valueString):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：tempUtf8Bytes 只收 String", offset = offset)
+            done.temp = unitValue()
+            return done
+        ; 字节视图走运行时内建：与发射通道同一个符号，CRLF 等边界不会各自解释。
+        let raw = tempUtf8Bytes(args[0].text)
+        var items: Array<Value> = []
+        var i = 0
+        while i < len(raw):
+            items = items.append(intValue(raw[i] as I64))
+            i = i + 1
+        var done = m
+        done.temp = arrayValue(items)
+        return done
+    if name == "tempByteToInt":
+        if len(args) != 1 || args[0].kind != valueKindTag(.valueInt):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：tempByteToInt 只收 U8", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = intValue(args[0].num & 255 as I64)
+        return done
+    if name == "tempIntToByte":
+        if len(args) != 1 || args[0].kind != valueKindTag(.valueInt):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：tempIntToByte 只收 I32", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = intValue(args[0].num & 255 as I64)
         return done
     var done = fail(m = m, code = "E5-011", message = "内建 `" + name + "` 在解释器里没有实现", offset = offset)
     done.temp = unitValue()

@@ -8,9 +8,10 @@ _ir = "../../../ir"
 _backend_kit = "../../../backend-kit"
 _backend_llvm = "../../../backend-llvm"
 _testkit = "../../../testkit"
+_evaluator = "../../../evaluator"
 
-; 测试入口：装配、清单、选择、发射四段；报告由发射产物自己打印。
-; 标准输出只有一份 LLVM 文本，落盘、链接与运行归脚本；错误走陷阱的 stderr 并置非零。
+; 测试入口两条通道：`test` 走解释器，`test-llvm` 走发射加链接。
+; 报告措辞共用 testkit 模板，字节序由两条通道各自复刻，对照门禁钉住。
 
 ; 测试目标：从包计划取每个 [[test]] 的源码前缀与包根；归属按前缀算。
 testTargetsOf|func(plan: BuildPlan,) -> (Array<TestTarget>,):
@@ -113,14 +114,15 @@ printTestList|func(rootLabel: String, selection: TestSelection,) -> ():
     print(testListSummaryLine(selection = selection))
     return
 
-; 测试调用参数：根、筛选、跳过与「只列清单」；test 与 test-llvm 共用一份解析。
+; 测试调用参数：根、筛选、跳过、目标包与「只列清单」；两条通道共用一份解析。
 (TestInvocation)
 root: String = ""
 filter: String = ""
 skips: Array<String> = []
+targetFilter: String = ""
 listOnly: Bool = false
 
-; 参数解析：`--filter` / `--skip` 收两种写法且可重复，`--list` 只列不跑，其余按位置参数当根。
+; 参数解析：`--filter` / `--skip` / `--target` 收两种写法且可重复，`--list` 只列不跑。
 parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocation,):
     var out = TestInvocation()
     out.root = fallbackRoot
@@ -139,6 +141,12 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
         elif arg.indexOf("--skip=") == 0:
             out.skips = out.skips.append(arg.slice(7, len(arg)))
             cursor = cursor + 1
+        elif arg == "--target" && cursor + 1 < len(args):
+            out.targetFilter = args[cursor + 1]
+            cursor = cursor + 2
+        elif arg.indexOf("--target=") == 0:
+            out.targetFilter = arg.slice(9, len(arg))
+            cursor = cursor + 1
         elif arg == "--list":
             out.listOnly = true
             cursor = cursor + 1
@@ -147,9 +155,33 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
             cursor = cursor + 1
     return out
 
+; 目标过滤：按包名留一个包的测试目标，空串表示全留；分片跑用它避开整棵工作区。
+filterTargets|func(targets: Array<TestTarget>, want: String,) -> (Array<TestTarget>,):
+    if len(want) == 0:
+        return targets
+    var out: Array<TestTarget> = []
+    var i = 0
+    while i < len(targets):
+        if targets[i].packageName == want:
+            out = out.append(targets[i])
+        i = i + 1
+    return out
+
+; 归属过滤：分片跑只留命中目标表的测试；不筛时原样返回，未归属仍由选择面报错。
+keepAttributed|func(refs: Array<TestRef>, want: String,) -> (Array<TestRef>,):
+    if len(want) == 0:
+        return refs
+    var out: Array<TestRef> = []
+    var i = 0
+    while i < len(refs):
+        if refs[i].target >= 0:
+            out = out.append(refs[i])
+        i = i + 1
+    return out
+
 ; 测试发射：装配、发现、选择、发射四段；清单错与结构错都当场报并断言。
 ; 列出清单时打印后答空串，调用方据此不再发射；成功交出整份 LLVM 文本。
-prepareTestEmit|func(root: String, filter: String, skips: Array<String>, listOnly: Bool, stdlib: StdlibOption,) -> (String,):
+prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: StdlibOption,) -> (String,):
     let plan = planEntry(root)
     if !plan.isOK():
         print("workspace-plan-failed", plan.errorCount())
@@ -163,8 +195,8 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, listOnl
         print("test-blocked", len(产物.check.errors))
         assert(false, "结构校验未通过")
         return ""
-    let targets = testTargetsOf(plan = plan)
-    let refs = discoverTests(module = 产物.module, targets = targets)
+    let targets = filterTargets(targets = testTargetsOf(plan = plan), want = targetFilter)
+    let refs = keepAttributed(refs = discoverTests(module = 产物.module, targets = targets), want = targetFilter)
     let selection = selectTests(refs = refs, targets = targets, filter = filter, skips = skips)
     if selection.failed:
         print("test-error", selection.errorText)
@@ -182,9 +214,156 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, listOnl
         return ""
     return emitted.text
 
-; 主流程：只发射，整份文本写标准输出，落盘、链接与运行归脚本或 test-llvm。
-runTest|func(root: String, filter: String, skips: Array<String>, listOnly: Bool, stdlib: StdlibOption,) -> ():
-    let text = prepareTestEmit(root = root, filter = filter, skips = skips, listOnly = listOnly, stdlib = stdlib)
-    if len(text) > 0:
-        print(text)
+; 解释通道单条结果：输出、失败位与失败位置；报告只用失败位，不再中断整轮。
+(TestRun)
+out: String = ""
+failed: Bool = false
+message: String = ""
+location: String = ""
+
+; 解释通道发现：扫单元条目里的 |test 声明，按单元序与声明序保序。
+; LLVM 通道按模块函数序发现；两序不一致时报告对照会红，不在这里兜。
+discoverTestDecls|func(units: Array<CompilationUnit>, targets: Array<TestTarget>,) -> (Array<TestRef>,):
+    var out: Array<TestRef> = []
+    var u = 0
+    while u < len(units):
+        let unit = units[u]
+        var i = 0
+        while i < unit.ast.itemCount():
+            let decl = unit.ast.declAt(unit.ast.itemAt(i))
+            if decl.isTest:
+                var row = TestRef()
+                row.name = declText(unit = unit, decl = decl)
+                row.sourceFile = unit.path
+                row.target = testTargetOf(path = unit.path, targets = targets)
+                out = out.append(row)
+            i = i + 1
+        u = u + 1
+    return out
+
+; 形参注零：与 LLVM 跑器同一规则，标量给零、串给空串、其余给单位值。
+zeroParamValue|func(unit: CompilationUnit, param: DeclNode,) -> (Value,):
+    let name = typeDeclName(unit = unit, typeId = param.typeId)
+    if name == "String":
+        return textValue("")
+    if name == "Bool":
+        return boolValue(false)
+    if name == "F64":
+        return floatValue(0.0)
+    if name == "Char":
+        return charValue(0)
+    if name == "I32" || name == "I64" || name == "I8" || name == "U8":
+        return intValue(0)
+    return unitValue()
+
+; 实参表：按声明序逐形参注零；`|self` 与 `|using` 不占位置实参。
+testZeroArgs|func(unit: CompilationUnit, decl: DeclNode,) -> (Array<Value>,):
+    var out: Array<Value> = []
+    var i = 0
+    while i < len(decl.kids):
+        let param = unit.ast.declAt(decl.kids[i])
+        if !param.isSelf && !param.isUsing:
+            out = out.append(zeroParamValue(unit = unit, param = param))
+        i = i + 1
+    return out
+
+; 失败位置：断言调用点偏移转行列，拼法与 LLVM 通道的断言位置表同形。
+testLocationOf|func(unit: CompilationUnit, offset: I32,) -> (String,):
+    let text = makeSourceText(unit.text)
+    let at = locationOf(text = text, offset = offset)
+    return unit.path + ":" + countText(at.line) + ":" + countText(at.column)
+
+; 单条测试：新建求值机跑一次；失败只记位并放行，下一条换新的求值机，错误不跨条。
+runOneTest|func(units: Array<CompilationUnit>, name: String, basePath: String,) -> (TestRun,):
+    var out = TestRun()
+    let found = lookupFunction(units = units, name = name)
+    if found.decl < 0:
+        out.failed = true
+        out.message = "E5-007 测试函数不在单元里：" + name
+        return out
+    let unit = units[found.unit]
+    let decl = unit.ast.declAt(found.decl)
+    var m = Machine()
+    m.testMode = true
+    m.programBase = basePath
+    let got = callDecl(m = m, units = units, unitIndex = found.unit, declId = found.decl, args = testZeroArgs(unit = unit, decl = decl), labels = [], selfValue = unitValue(), hasSelf = false, closureEnv = -1)
+    out.out = got.out
+    if got.err:
+        out.failed = true
+        out.location = testLocationOf(unit = unit, offset = got.offset)
+        if got.code == "E5-013":
+            out.message = got.testMessage
+        else:
+            out.message = got.code + " " + got.message
+        return out
+    return out
+
+; 报告一行：组头与失败行按 LLVM 跑器的字节序拼，通过数由组内失败数反推。
+reportGroup|func(group: TestGroup, failed: I32,) -> (String,):
+    return "包 " + group.label + "（" + countText(group.count) + " 个测试，" + countText(group.count - failed) + " 通过）"
+
+; 解释通道主流程：装载、发现、选择、逐条执行、按通道同形打印报告。
+; 不降载也不发射：解释执行只要单元与测试声明，省下的正是降载那几分钟。
+runTestInterpreted|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: StdlibOption,) -> ():
+    let entry = loadEntry(root = root, stdlib = stdlib)
+    if len(entry.plan.errors) > 0 || !entry.ok:
+        print("workspace-plan-failed", len(entry.plan.errors) + len(entry.units.errors))
+        assert(false, "工作区清单未通过")
+        return
+    let units = collectWorkspaceUnits(entry.units)
+    let targets = filterTargets(targets = testTargetsOf(plan = entry.plan), want = targetFilter)
+    let refs = keepAttributed(refs = discoverTestDecls(units = units, targets = targets), want = targetFilter)
+    let selection = selectTests(refs = refs, targets = targets, filter = filter, skips = skips)
+    if selection.failed:
+        print("test-error", selection.errorText)
+        assert(false, selection.errorText)
+        return
+    if listOnly:
+        printTestList(rootLabel = root, selection = selection)
+        return
+    var outs = ""
+    var failRows: Array<String> = []
+    var groupFails: Array<I32> = []
+    var total = 0
+    var g = 0
+    while g < len(selection.groups):
+        let group = selection.groups[g]
+        var gf = 0
+        var j = group.firstTest
+        while j < group.firstTest + group.count:
+            let one = runOneTest(units = units, name = selection.refs[j].name, basePath = group.basePath)
+            outs = outs + one.out
+            if one.failed:
+                gf = gf + 1
+                total = total + 1
+                failRows = failRows.append(" ✗ " + selection.refs[j].name + "（" + one.location + "）: " + one.message)
+            else:
+                failRows = failRows.append("")
+            j = j + 1
+        groupFails = groupFails.append(gf)
+        g = g + 1
+    if len(outs) > 0:
+        print(dropTrailingNewline(text = outs))
+    print(testHeaderLine(rootLabel = root, targetCount = len(selection.groups)))
+    g = 0
+    while g < len(selection.groups):
+        let group = selection.groups[g]
+        if group.skipped:
+            print("包 " + group.label + "（0 个测试，--skip 全数排除）")
+        else:
+            print(reportGroup(group = group, failed = groupFails[g]))
+            var j = group.firstTest
+            while j < group.firstTest + group.count:
+                if len(failRows[j]) > 0:
+                    print(failRows[j])
+                j = j + 1
+        g = g + 1
+    print("结果: " + countText(len(selection.refs) - total) + " 通过, " + countText(total) + " 失败")
+    if total > 0:
+        assert(false, "测试未通过")
+    return
+
+; 主流程：解释通道执行；发射通道由 test-llvm 走 prepareTestEmit。
+runTest|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: StdlibOption,) -> ():
+    runTestInterpreted(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = listOnly, stdlib = stdlib)
     return
