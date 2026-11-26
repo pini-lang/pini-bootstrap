@@ -1,0 +1,475 @@
+[error_codes|import]
+_support = "../../../support"
+_syntax = "../../../syntax"
+_module_loader = "../../../module-loader"
+
+; 错误码表：`|c` 导出面可达的错误类型各占一个码，三条来源同处一表，分配与查重在一处做。
+; 派生按类型序左移八位或上用例 tag；手写码来自 `码()`；自动码从 0x4000 起让开已占位。
+; 表只收导出面可达的类型：不被 `|c` 返回位用到的类型不占码，也不刷警告。
+
+; 码值边界：与宿主同表。固定码 0/1/2 不可占用，派生区容量 63 类型 × 256 用例。
+errorCodeReservedBelow|func() -> (I32,):
+    return 3
+
+errorCodeDerivedCapacity|func() -> (I32,):
+    return 63
+
+errorCodeCasesPerType|func() -> (I32,):
+    return 256
+
+errorCodeAutomaticBase|func() -> (I32,):
+    return 16384
+
+; 码表问题：载体写错、自动分配与撞码各一类，对应 E4-027、E7-004、E7-005。
+[ErrorCodeKind]
+codeCarrierInvalid
+codeAutomatic
+codeDuplicated
+
+(ErrorCodeIssue)
+kind: ErrorCodeKind = .codeCarrierInvalid
+file: String = ""
+offset: I32 = 0
+typeName: String = ""
+code: I32 = 0
+detail: String = ""
+
+(ErrorCodeCheck)
+issues: Array<ErrorCodeIssue> = []
+
+; 错误类型：名字、声明位置、文件与用例名表（非 enum 为空）。
+(ErrorTypeDecl)
+name: String = ""
+file: String = ""
+offset: I32 = 0
+cases: Array<String> = []
+
+; 已定码条目：来源分派生、手写与自动；声明位置跟着条目走，撞码时锚在写码的那一侧。
+(CodeEntry)
+typeName: String = ""
+caseName: String = ""
+code: I32 = 0
+declared: Bool = false
+file: String = ""
+offset: I32 = 0
+
+; `码()` 的读取结果：0 缺席、1 写错、2 有值；写错时 reason 即诊断正文。
+(DeclaredCode)
+state: I32 = 0
+value: I32 = 0
+reason: String = ""
+
+; 排码中间量：问题表、已定条目、已占码与自动码游标。
+(CodePlan)
+issues: Array<ErrorCodeIssue> = []
+entries: Array<CodeEntry> = []
+used: Array<I32> = []
+nextAutomatic: I32 = 16384
+
+; 类别名：诊断与测试共用一份拼写。
+errorCodeKindName|func(_kind: ErrorCodeKind,) -> (String,):
+    match _kind:
+        case codeCarrierInvalid:
+            return "载体写错"
+        case codeAutomatic:
+            return "自动分配"
+        case codeDuplicated:
+            return "码值相撞"
+    return "码表问题"
+
+; 同一类别判定：枚举相等比较不可用，按名称比。
+isErrorCodeIssue|func(issue: ErrorCodeIssue, kind: ErrorCodeKind,) -> (Bool,):
+    return errorCodeKindName(issue.kind) == errorCodeKindName(kind)
+
+; 名字查表：小表线性扫，调用点不多；重复名不追加。
+hasTextIn|func(items: Array<String>, value: String,) -> (Bool,):
+    var i = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+hasIntIn|func(items: Array<I32>, value: I32,) -> (Bool,):
+    var i = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 按名字插入排序：表小、调用少，稳定且不额外分配。
+sortErrorTypes|func(items: Array<ErrorTypeDecl>,) -> (Array<ErrorTypeDecl>,):
+    var out: Array<ErrorTypeDecl> = []
+    var i = 0
+    while i < len(items):
+        var at = len(out)
+        var j = 0
+        while j < len(out):
+            if compareText(left = items[i].name, right = out[j].name) < 0:
+                at = j
+                j = len(out)
+            else:
+                j = j + 1
+        out = insertErrorType(items = out, at = at, value = items[i])
+        i = i + 1
+    return out
+
+insertErrorType|func(items: Array<ErrorTypeDecl>, at: I32, value: ErrorTypeDecl,) -> (Array<ErrorTypeDecl>,):
+    var out: Array<ErrorTypeDecl> = []
+    var i = 0
+    while i < len(items):
+        if i == at:
+            out = out.append(value)
+        out = out.append(items[i])
+        i = i + 1
+    if at >= len(items):
+        out = out.append(value)
+    return out
+
+; 按字典序插入：撞码提示里的 others 要求有序，两跑文本才一致。
+sortTextItems|func(items: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i = 0
+    while i < len(items):
+        var at = len(out)
+        var j = 0
+        while j < len(out):
+            if compareText(left = items[i], right = out[j]) < 0:
+                at = j
+                j = len(out)
+            else:
+                j = j + 1
+        var next: Array<String> = []
+        var k = 0
+        while k < len(out):
+            if k == at:
+                next = next.append(items[i])
+            next = next.append(out[k])
+            k = k + 1
+        if at >= len(out):
+            next = next.append(items[i])
+        out = next
+        i = i + 1
+    return out
+
+; 实现特征名：`实现: 错误` 与 `实现: 稳定码` 都从声明体的实现行读。
+implementsOf|func(unit: CompilationUnit, decl: DeclNode, bytes: Array<U8>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i = 0
+    while i < len(decl.kids):
+        let kid = unit.ast.decls[decl.kids[i]]
+        if isImplementsDeclCode(kid.kind):
+            let name = declaredTypeName(unit = unit, typeId = kid.typeId)
+            if len(name) > 0:
+                out = out.append(name)
+        i = i + 1
+    return out
+
+; 返回位写明的错误类型：`^T` 视作 Result<T, Error>，`Result<T, E>` 取第二个实参。
+declaredErrorTypeOf|func(unit: CompilationUnit, decl: DeclNode,) -> (String,):
+    let ret = decl.typeId
+    if ret < 0 || ret >= len(unit.ast.types):
+        return ""
+    let node = unit.ast.types[ret]
+    if isResultTypeCode(node.kind):
+        return "Error"
+    if !isGenericTypeCode(node.kind) || len(node.kids) < 2:
+        return ""
+    let bytes = unitBytes(unit)
+    let head = decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+    if head != "Result":
+        return ""
+    let second = unit.ast.types[node.kids[1]]
+    if !isNamedTypeCode(second.kind):
+        return ""
+    return decodeSpelling(bytes = bytes, start = second.nameStart, end = second.nameEnd)
+
+; 导出条目的目标名：只收 `|c` 条目，`|pini` 条目不进 C 面。
+exportTargetNames|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i = 0
+    while i < len(decl.kids):
+        let entry = unit.ast.decls[decl.kids[i]]
+        if isExportEntryCode(entry.kind) && len(entry.kids) > 1:
+            let target = unit.ast.decls[entry.kids[1]]
+            if isExportTargetCode(target.kind):
+                let text = decodeSpelling(bytes = bytes, start = target.nameStart, end = target.nameEnd)
+                if text == "c":
+                    let expr = unit.ast.exprAt(entry.kids[0])
+                    out = out.append(decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd))
+        i = i + 1
+    return out
+
+; 可达错误类型：导出函数返回位写明的 E，按名去重；没有 C 面就没有码表。
+reachableErrorTypes|func(world: MemberWorld,) -> (Array<String>,):
+    var out: Array<String> = []
+    var u = 0
+    while u < len(world.units):
+        let unit = world.units[u]
+        let bytes = unitBytes(unit)
+        var i = 0
+        while i < len(unit.ast.items):
+            let decl = unit.ast.decls[unit.ast.items[i]]
+            if isExportBlockCode(decl.kind) && hasCSurface(unit = unit, bytes = bytes, decl = decl):
+                let names = exportTargetNames(unit = unit, bytes = bytes, decl = decl)
+                var k = 0
+                while k < len(names):
+                    let symbolAt = lookupTopByName(index = world.symbols, name = names[k])
+                    if symbolAt >= 0:
+                        let ref = symbolDecl(world = world, symbol = symbolAt)
+                        if ref.unit >= 0 && isFunctionDeclCode(world.units[ref.unit].ast.decls[ref.decl].kind):
+                            let errorName = declaredErrorTypeOf(unit = world.units[ref.unit], decl = world.units[ref.unit].ast.decls[ref.decl])
+                            if len(errorName) > 0 && !hasTextIn(items = out, value = errorName):
+                                out = out.append(errorName)
+                    k = k + 1
+            i = i + 1
+        u = u + 1
+    return out
+
+; `码()` 的体：必须恰好一条 `return <整数字面量>`；写错不当作未申报，否则作者以为码已固定。
+readCodeBody|func(unit: CompilationUnit, bytes: Array<U8>, method: DeclNode,) -> (DeclaredCode,):
+    var out = DeclaredCode()
+    out.state = 1
+    if method.body < 0:
+        out.reason = "`码()` 需要函数体：一条 `return <整数字面量>`"
+        return out
+    if !unit.ast.isBlockStmt(method.body) || len(unit.ast.stmtAt(method.body).kids) != 1:
+        out.reason = "`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码"
+        return out
+    let stmtId = unit.ast.stmtAt(method.body).kids[0]
+    if !unit.ast.isReturnStmt(stmtId) || len(unit.ast.stmtAt(stmtId).kids) != 1:
+        out.reason = "`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码"
+        return out
+    let exprId = unit.ast.stmtAt(stmtId).kids[0]
+    if !unit.ast.isIntegerExpr(exprId):
+        out.reason = "`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码"
+        return out
+    let expr = unit.ast.exprAt(exprId)
+    let spelling = decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
+    let value = intSpellingValue(text = spelling)
+    if value < errorCodeReservedBelow() as I64:
+        out.reason = "手写码 " + countText(value as I32) + " 与固定码相撞：0 是成功、1 未归类、2 取消，三者不可占用"
+        return out
+    if value > 2147483647 as I64:
+        out.reason = "手写码超出 i32 范围"
+        return out
+    out.state = 2
+    out.value = value as I32
+    return out
+
+; 手写码查找：扩展块里名为 `码` 且无参数的方法；同名扩展块的先声明者即答案。
+declaredCodeOf|func(world: MemberWorld, typeName: String,) -> (DeclaredCode,):
+    var out = DeclaredCode()
+    var u = 0
+    while u < len(world.units):
+        let unit = world.units[u]
+        let bytes = unitBytes(unit)
+        var i = 0
+        while i < len(unit.ast.items):
+            let decl = unit.ast.decls[unit.ast.items[i]]
+            if isExtensionDeclCode(decl.kind):
+                let target = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                if target == typeName:
+                    var k = 0
+                    while k < len(decl.kids):
+                        let method = unit.ast.decls[decl.kids[k]]
+                        if isFunctionDeclCode(method.kind) && len(method.kids) == 0:
+                            let name = decodeSpelling(bytes = bytes, start = method.nameStart, end = method.nameEnd)
+                            if name == "码":
+                                return readCodeBody(unit = unit, bytes = bytes, method = method)
+                        k = k + 1
+            i = i + 1
+        u = u + 1
+    return out
+
+; 造一条码表问题：位置与所属类型必填，码值只在有值时给。
+makeCodeIssue|func(kind: ErrorCodeKind, file: String, offset: I32, typeName: String, code: I32, detail: String,) -> (ErrorCodeIssue,):
+    var out = ErrorCodeIssue()
+    out.kind = kind
+    out.file = file
+    out.offset = offset
+    out.typeName = typeName
+    out.code = code
+    out.detail = detail
+    return out
+
+; 派生区排码：类型序左移八位或上用例 tag；容量越界逐条报，不中断排码。
+planDerived|func(plan: CodePlan, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+    var out = plan
+    let ordered = sortErrorTypes(items = types)
+    var index = 0
+    while index < len(ordered):
+        let entry = ordered[index]
+        if index == errorCodeDerivedCapacity():
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "派生区只容 " + countText(errorCodeDerivedCapacity()) + " 个错误类型，它起与自动区重叠：改用 `稳定码` 或手写码"))
+        if len(entry.cases) > errorCodeCasesPerType():
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "'" + entry.name + "' 有 " + countText(len(entry.cases)) + " 个用例，超出一个字节的 tag 空间（" + countText(errorCodeCasesPerType()) + "）：多出的用例码会溢到下一个类型的基址"))
+        let base = index + 1 << 8
+        var tag = 0
+        while tag < len(entry.cases):
+            var one = CodeEntry()
+            one.typeName = entry.name
+            one.caseName = entry.cases[tag]
+            one.code = base + tag
+            one.file = entry.file
+            one.offset = entry.offset
+            out.entries = out.entries.append(one)
+            out.used = out.used.append(base + tag)
+            tag = tag + 1
+        index = index + 1
+    return out
+
+; 非 enum 排码：手写码先占位，写错即报；没申报的从自动区顺序兜底并提醒。
+planNonEnums|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+    var out = plan
+    let ordered = sortErrorTypes(items = types)
+    var claimed: Array<String> = []
+    var index = 0
+    while index < len(ordered):
+        let entry = ordered[index]
+        let declared = declaredCodeOf(world = world, typeName = entry.name)
+        if declared.state == 1:
+            claimed = claimed.append(entry.name)
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = declared.reason))
+        elif declared.state == 2:
+            claimed = claimed.append(entry.name)
+            var one = CodeEntry()
+            one.typeName = entry.name
+            one.code = declared.value
+            one.declared = true
+            one.file = entry.file
+            one.offset = entry.offset
+            out.entries = out.entries.append(one)
+            out.used = out.used.append(declared.value)
+        index = index + 1
+    index = 0
+    while index < len(ordered):
+        let entry = ordered[index]
+        if !hasTextIn(items = claimed, value = entry.name):
+            while hasIntIn(items = out.used, value = out.nextAutomatic):
+                out.nextAutomatic = out.nextAutomatic + 1
+            var one = CodeEntry()
+            one.typeName = entry.name
+            one.code = out.nextAutomatic
+            one.file = entry.file
+            one.offset = entry.offset
+            out.entries = out.entries.append(one)
+            out.used = out.used.append(out.nextAutomatic)
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeAutomatic, file = entry.file, offset = entry.offset, typeName = entry.name, code = out.nextAutomatic, detail = ""))
+            out.nextAutomatic = out.nextAutomatic + 1
+        index = index + 1
+    return out
+
+; enum 上写 `码()` 不生效：用例码由类型序与 tag 派生，作者以为码已固定，必须点出来。
+checkEnumCodeCarriers|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+    var out = plan
+    var i = 0
+    while i < len(types):
+        let entry = types[i]
+        if declaredCodeOf(world = world, typeName = entry.name).state != 0:
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "`码()` 在 enum 上不生效：用例码由类型序与用例 tag 派生，要跨版本稳定请改写 `实现: 稳定码`"))
+        i = i + 1
+    return out
+
+; 撞码：同一个码落在多个条目上，且至少一方是手写码 —— 能自动避让的来源已避开。
+; 锚点取手写的那一侧；组内其余名字排序后连成一段，顺序固定才可复现。
+planDuplicates|func(plan: CodePlan,) -> (CodePlan,):
+    var out = plan
+    var seen: Array<I32> = []
+    var i = 0
+    while i < len(plan.entries):
+        let current = plan.entries[i].code
+        if !hasIntIn(items = seen, value = current):
+            seen = seen.append(current)
+            var group: Array<CodeEntry> = []
+            var g = 0
+            while g < len(plan.entries):
+                if plan.entries[g].code == current:
+                    group = group.append(plan.entries[g])
+                g = g + 1
+            if len(group) > 1:
+                var anchorName = ""
+                var anchorFile = ""
+                var anchorOffset = 0
+                var others: Array<String> = []
+                var hasDeclared = false
+                var m = 0
+                while m < len(group):
+                    var display = group[m].typeName
+                    if len(group[m].caseName) > 0:
+                        display = display + "." + group[m].caseName
+                    if group[m].declared && !hasDeclared:
+                        hasDeclared = true
+                        anchorName = display
+                        anchorFile = group[m].file
+                        anchorOffset = group[m].offset
+                    m = m + 1
+                if hasDeclared:
+                    m = 0
+                    while m < len(group):
+                        var display = group[m].typeName
+                        if len(group[m].caseName) > 0:
+                            display = display + "." + group[m].caseName
+                        if display != anchorName && !hasTextIn(items = others, value = display):
+                            others = others.append(display)
+                        m = m + 1
+                    let sorted = sortTextItems(items = others)
+                    var joined = ""
+                    m = 0
+                    while m < len(sorted):
+                        if m > 0:
+                            joined = joined + "、"
+                        joined = joined + "'" + sorted[m] + "'"
+                        m = m + 1
+                    out.issues = out.issues.append(makeCodeIssue(kind = .codeDuplicated, file = anchorFile, offset = anchorOffset, typeName = anchorName, code = current, detail = joined))
+        i = i + 1
+    return out
+
+; 入口：没有 C 面就没有码表，三条判据都不成立。
+checkErrorCodes|func(world: MemberWorld,) -> (ErrorCodeCheck,):
+    var out = ErrorCodeCheck()
+    let reachable = reachableErrorTypes(world = world)
+    if len(reachable) == 0:
+        return out
+    var derived: Array<ErrorTypeDecl> = []
+    var nonEnums: Array<ErrorTypeDecl> = []
+    var u = 0
+    while u < len(world.units):
+        let unit = world.units[u]
+        let bytes = unitBytes(unit)
+        var i = 0
+        while i < len(unit.ast.items):
+            let decl = unit.ast.decls[unit.ast.items[i]]
+            if isTypeDecl(decl):
+                let name = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                if hasTextIn(items = reachable, value = name):
+                    let traits = implementsOf(unit = unit, decl = decl, bytes = bytes)
+                    if hasTextIn(items = traits, value = "错误"):
+                        var entry = ErrorTypeDecl()
+                        entry.name = name
+                        entry.file = unit.path
+                        entry.offset = decl.start
+                        if isEnumDeclCode(decl.kind):
+                            if !hasTextIn(items = traits, value = "稳定码"):
+                                var cases: Array<String> = []
+                                var k = 0
+                                while k < len(decl.kids):
+                                    let variant = unit.ast.decls[decl.kids[k]]
+                                    if isVariantDeclCode(variant.kind):
+                                        cases = cases.append(decodeSpelling(bytes = bytes, start = variant.nameStart, end = variant.nameEnd))
+                                    k = k + 1
+                                entry.cases = cases
+                                derived = derived.append(entry)
+                        else:
+                            nonEnums = nonEnums.append(entry)
+            i = i + 1
+        u = u + 1
+    var plan = CodePlan()
+    plan.nextAutomatic = errorCodeAutomaticBase()
+    plan = checkEnumCodeCarriers(plan = plan, world = world, types = derived)
+    plan = planDerived(plan = plan, types = derived)
+    plan = planNonEnums(plan = plan, world = world, types = nonEnums)
+    plan = planDuplicates(plan = plan)
+    out.issues = plan.issues
+    return out

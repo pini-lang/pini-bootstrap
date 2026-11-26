@@ -223,6 +223,20 @@ cExportRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32, posi
         if isCExportScalar(name):
             return ""
         return "`" + name + "` 不是 C 兼容标量"
+    ; `Result<T, E>` 只在返回位成立：状态码由 T 的有无决定，E 进错误集、不走 C 类型。
+    ; E 自身写不成声明由错误码表判 E4-027，与这里分开，免得同一处报两条。
+    if isGenericTypeCode(node.kind):
+        let head = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+        if head != "Result":
+            return "`" + head + "` 是不可跨越 C 边界的泛型类型"
+        if !isCExportPosition(position = position, expected = .cExportResult):
+            return "`Result` 只能作返回类型"
+        if len(node.kids) == 0:
+            return "`Result` 缺载荷类型"
+        let payload = typeNameOf(unit = unit, bytes = bytes, typeId = node.kids[0])
+        if !isCExportScalar(payload):
+            return "`Result` 的载荷须是 C 兼容标量"
+        return ""
     if isPointerTypeCode(node.kind):
         if len(node.kids) == 0:
             return "指针缺元素类型"
@@ -346,6 +360,42 @@ checkExportFunction|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode
             done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detail = "返回位：" + why)
     return done
 
+; 错误位准入：`Result<T, E>` 的 E 必须声明为实现 `错误` 特征的类型。
+; 类型层不知道 C 面，放行了任意实参；这一层才判得出谁是错误类型。
+checkErrorAdmissionOf|func(world: MemberWorld, unit: CompilationUnit, decl: DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
+    var done = out
+    let ret = decl.typeId
+    if ret < 0 || ret >= len(unit.ast.types):
+        return done
+    let node = unit.ast.types[ret]
+    if !isGenericTypeCode(node.kind) || len(node.kids) < 2:
+        return done
+    let bytes = unitBytes(unit)
+    let head = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+    if head != "Result":
+        return done
+    let second = unit.ast.types[node.kids[1]]
+    if !isNamedTypeCode(second.kind):
+        return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detail = "返回位：`Result` 的错误位须是实现 `错误` 特征的类型")
+    let errorName = decodeRange(bytes = bytes, start = second.nameStart, end = second.nameEnd)
+    if errorName == "Error" || isErrorTraitType(world = world, name = errorName):
+        return done
+    return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detail = "返回位：`Result` 的错误位须是实现 `错误` 特征的类型，`" + errorName + "` 不是")
+
+; 类型是否实现了错误特征：找不到声明、或实现行里没有 `错误`，都算没实现。
+isErrorTraitType|func(world: MemberWorld, name: String,) -> (Bool,):
+    let symbol = lookupTopByName(index = world.symbols, name = name)
+    if symbol < 0:
+        return false
+    let ref = symbolDecl(world = world, symbol = symbol)
+    if ref.unit < 0:
+        return false
+    let decl = world.units[ref.unit].ast.decls[ref.decl]
+    if !isTypeDecl(decl):
+        return false
+    let traits = implementsOf(unit = world.units[ref.unit], decl = decl, bytes = unitBytes(world.units[ref.unit]))
+    return hasTextIn(items = traits, value = "错误")
+
 ; 给定块项判据：字段非空、非泛型，字段名与类型全部合格；有一个不合格即整块拒。
 checkExportGiven|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
@@ -384,7 +434,8 @@ checkExportTarget|func(unit: CompilationUnit, bytes: Array<U8>, world: MemberWor
     let target = world.units[ref.unit].ast.decls[ref.decl]
     let targetBytes = unitBytes(world.units[ref.unit])
     if isFunctionDeclCode(target.kind):
-        return checkExportFunction(unit = world.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = done)
+        let done = checkExportFunction(unit = world.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = out)
+        return checkErrorAdmissionOf(world = world, unit = world.units[ref.unit], decl = target, name = symbolName, out = done)
     if isGivenDeclCode(target.kind):
         return checkExportGiven(unit = world.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = done)
     let detail = "它是" + symbolKindName(symbol.kind) + "；C 面只收自由函数与给定块"

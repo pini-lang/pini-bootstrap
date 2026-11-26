@@ -160,6 +160,34 @@ symbolDiagnostics|func(_table: SymbolTable,) -> (Array<Diagnostic>,):
         i = i + 1
     return out
 
+; 错误码诊断：载体写错报错，自动码与撞码只提醒；三条判据共用同一张排好的码表。
+errorCodeDiagnostics|func(_check: ErrorCodeCheck,) -> (Array<Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    var i = 0
+    while i < len(_check.issues):
+        let issue = _check.issues[i]
+        if isErrorCodeIssue(issue = issue, kind = .codeAutomatic):
+            let message = "类型 '" + issue.typeName + "' 未指定错误码，已自动分配 " + countText(issue.code)
+            out = out.append(makeCheckWarning(file = issue.file, category = semanticCategory(), code = "E7-004", message = message, offset = issue.offset))
+        elif isErrorCodeIssue(issue = issue, kind = .codeDuplicated):
+            let message = "错误码 " + countText(issue.code) + " 同时属于 '" + issue.typeName + "' 与 " + issue.detail
+            out = out.append(makeCheckWarning(file = issue.file, category = semanticCategory(), code = "E7-005", message = message, offset = issue.offset))
+        else:
+            out = out.append(makeCheckDiagnostic(file = issue.file, category = semanticCategory(), code = "E4-027", message = "错误码无效：" + issue.detail, offset = issue.offset))
+        i = i + 1
+    return out
+
+; 形近标识符：同作用域骨架相同而编码不同，只警告不阻断，故取警告级。
+confusableDiagnostics|func(_check: ConfusableCheck,) -> (Array<Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    var i = 0
+    while i < len(_check.warnings):
+        let warning = _check.warnings[i]
+        let message = "标识符 '" + warning.name + "' 与 '" + warning.existing + "' 骨架相同而编码不同，看着像同一个名字"
+        out = out.append(makeCheckWarning(file = warning.file, category = semanticCategory(), code = "E7-008", message = message, offset = warning.offset))
+        i = i + 1
+    return out
+
 ; 类型诊断码：未定义与不是类型归一处，泛型约束与环归类型能力，外部专属名用句柄码。
 typeErrorCode|func(_kind: TypeErrorKind,) -> (String,):
     match _kind:
@@ -360,14 +388,28 @@ lifecycleDiagnostics|func(_check: LifecycleCheck,) -> (Array<Diagnostic>,):
         i = i + 1
     return out
 
-; 给定块诊断：字段缺初值就没有完整默认实例，位置落字段本身；文案点名块与字段。
+; 给定块物化环：只警告不阻断，`check` 退出码仍为 0；路径由检测层拼好。
+givenCycleDiagnostics|func(_check: GivenCycleCheck,) -> (Array<Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    var i = 0
+    while i < len(_check.cycles):
+        let one = _check.cycles[i]
+        out = out.append(makeCheckWarning(file = one.file, category = typeCategory(), code = "E7-003", message = "给定块物化环：" + one.path, offset = one.offset))
+        i = i + 1
+    return out
+
+; 给定块诊断：缺初值报 E6-007，取用形参类型不合规报 E6-005；两类同表，按类别分文案与码。
 givenDiagnostics|func(_check: GivenCheck,) -> (Array<Diagnostic>,):
     var out: Array<Diagnostic> = []
     var i = 0
     while i < len(_check.errors):
         let error = _check.errors[i]
         var message = "给定块 `" + error.owner + "` 的字段 `" + error.field + "` 缺初值，没有完整默认实例"
-        out = out.append(makeCheckDiagnostic(file = error.file, category = typeCategory(), code = "E6-007", message = message, offset = error.offset))
+        var code = "E6-007"
+        if isGivenError(error = error, kind = .givenUsingParamNotGiven):
+            message = "取用形参 `" + error.field + "` 的类型必须是给定块，实得 '" + error.owner + "'"
+            code = "E6-005"
+        out = out.append(makeCheckDiagnostic(file = error.file, category = typeCategory(), code = code, message = message, offset = error.offset))
         i = i + 1
     return out
 
@@ -607,6 +649,11 @@ checkUnits|func(root: String, ws: WorkspaceUnits, packages: I32, plan: BuildPlan
     while i < len(symbols):
         diagnostics = diagnostics.append(symbols[i])
         i = i + 1
+    var confusables = confusableDiagnostics(checkConfusables(table = build.table))
+    i = 0
+    while i < len(confusables):
+        diagnostics = diagnostics.append(confusables[i])
+        i = i + 1
     var typed = typeDiagnostics(build.types)
     i = 0
     while i < len(typed):
@@ -622,11 +669,26 @@ checkUnits|func(root: String, ws: WorkspaceUnits, packages: I32, plan: BuildPlan
     while i < len(givens):
         diagnostics = diagnostics.append(givens[i])
         i = i + 1
+    var cycles = givenCycleDiagnostics(checkGivenCycles(world = build.world))
+    i = 0
+    while i < len(cycles):
+        diagnostics = diagnostics.append(cycles[i])
+        i = i + 1
     let world = build.world
+    var usingGivens = givenDiagnostics(checkUsingParamTypes(world = world))
+    i = 0
+    while i < len(usingGivens):
+        diagnostics = diagnostics.append(usingGivens[i])
+        i = i + 1
     var exported = exportDiagnostics(checkExportSurface(world = world))
     i = 0
     while i < len(exported):
         diagnostics = diagnostics.append(exported[i])
+        i = i + 1
+    var codes = errorCodeDiagnostics(checkErrorCodes(world = world))
+    i = 0
+    while i < len(codes):
+        diagnostics = diagnostics.append(codes[i])
         i = i + 1
     var foreignErrors = foreignDiagnostics(checkForeignPackage(units = units, types = build.types))
     i = 0
