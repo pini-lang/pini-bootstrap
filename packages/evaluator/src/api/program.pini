@@ -1,0 +1,151 @@
+[program|import]
+_unicode = "../../../unicode"
+_support = "../../../support"
+_syntax = "../../../syntax"
+_module_loader = "../../../module-loader"
+
+; 程序索引：按名字在单元组里线性找声明。程序规模以单元数为限，查找不进热路径的那一层。
+; 声明名一律从源字节解码，标识符面与检查阶段同一把尺子。
+
+; 字节区间解码：逐码点拼字符串，区间越界即停。
+sourceRangeText|func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
+    var out = ""
+    var i = start
+    while i < end:
+        let unit = decodeScalarAt(bytes = bytes, offset = i)
+        if unit.length == 0:
+            return out
+        out = out + "\(chr(unit.code))"
+        i = i + unit.length
+    return out
+
+; 声明名：名字区间缺失时答空串。
+declText|func(unit: CompilationUnit, decl: DeclNode,) -> (String,):
+    if decl.nameStart < 0 || decl.nameEnd <= decl.nameStart:
+        return ""
+    return sourceRangeText(bytes = unitBytes(unit), start = decl.nameStart, end = decl.nameEnd)
+
+; 语句与表达式的名字区间同理，给标签与成员名使用。
+stmtName|func(unit: CompilationUnit, stmt: StmtNode,) -> (String,):
+    if stmt.nameStart < 0 || stmt.nameEnd <= stmt.nameStart:
+        return ""
+    return sourceRangeText(bytes = unitBytes(unit), start = stmt.nameStart, end = stmt.nameEnd)
+
+exprName|func(unit: CompilationUnit, node: ExprNode,) -> (String,):
+    if node.nameStart < 0 || node.nameEnd <= node.nameStart:
+        return ""
+    return sourceRangeText(bytes = unitBytes(unit), start = node.nameStart, end = node.nameEnd)
+
+; 顶层函数：只认单元条目里的函数声明；方法不进这一层。
+lookupFunction|func(units: Array<CompilationUnit>, name: String,) -> (EvalRef,):
+    var u = 0
+    while u < len(units):
+        let unit = units[u]
+        var i = 0
+        while i < unit.ast.itemCount():
+            let id = unit.ast.itemAt(i)
+            let decl = unit.ast.declAt(id)
+            if isFunctionDeclCode(decl.kind) && declText(unit = unit, decl = decl) == name:
+                var hit = EvalRef()
+                hit.unit = u
+                hit.decl = id
+                return hit
+            i = i + 1
+        u = u + 1
+    return EvalRef()
+
+; 类型声明：结构、对象与枚举同层，按名字找第一个。
+findType|func(units: Array<CompilationUnit>, name: String,) -> (EvalRef,):
+    var u = 0
+    while u < len(units):
+        let unit = units[u]
+        var i = 0
+        while i < unit.ast.itemCount():
+            let id = unit.ast.itemAt(i)
+            let decl = unit.ast.declAt(id)
+            if isTypeDeclCode(decl.kind) && declText(unit = unit, decl = decl) == name:
+                var hit = EvalRef()
+                hit.unit = u
+                hit.decl = id
+                return hit
+            i = i + 1
+        u = u + 1
+    return EvalRef()
+
+; 方法：在类型体与同名的扩展块里找函数声明；名字相同且带 self 的就是它。
+findMethod|func(units: Array<CompilationUnit>, typeName: String, methodName: String,) -> (EvalRef,):
+    var u = 0
+    while u < len(units):
+        let unit = units[u]
+        var i = 0
+        while i < unit.ast.itemCount():
+            let id = unit.ast.itemAt(i)
+            let decl = unit.ast.declAt(id)
+            let owner = declText(unit = unit, decl = decl)
+            if owner == typeName && (isTypeDeclCode(decl.kind) || isExtensionDeclCode(decl.kind)):
+                var k = 0
+                while k < len(decl.kids):
+                    let member = unit.ast.declAt(decl.kids[k])
+                    if isFunctionDeclCode(member.kind) && declText(unit = unit, decl = member) == methodName:
+                        var hit = EvalRef()
+                        hit.unit = u
+                        hit.decl = decl.kids[k]
+                        return hit
+                    k = k + 1
+            i = i + 1
+        u = u + 1
+    return EvalRef()
+
+; 给定块声明：按名字找，返回所在单元与声明下标。
+findGiven|func(units: Array<CompilationUnit>, name: String,) -> (EvalRef,):
+    var u = 0
+    while u < len(units):
+        let unit = units[u]
+        var i = 0
+        while i < unit.ast.itemCount():
+            let id = unit.ast.itemAt(i)
+            let decl = unit.ast.declAt(id)
+            if decl.kind == declKindTag(.declGiven) && declText(unit = unit, decl = decl) == name:
+                var hit = EvalRef()
+                hit.unit = u
+                hit.decl = id
+                return hit
+            i = i + 1
+        u = u + 1
+    return EvalRef()
+
+; 枚举项：在类型体的变体里找；返回载荷参数表。
+lookupVariant|func(unit: CompilationUnit, typeId: I32, caseName: String,) -> (I32,):
+    let decl = unit.ast.declAt(typeId)
+    var i = 0
+    while i < len(decl.kids):
+        let member = unit.ast.declAt(decl.kids[i])
+        if member.kind == declKindTag(.declVariant) && declText(unit = unit, decl = member) == caseName:
+            return decl.kids[i]
+        i = i + 1
+    return -1
+
+; 枚举项名判定：任一枚举声明里有同名变体即算；裸名字模式据此区分「项」与「绑定」。
+isEnumCaseName|func(units: Array<CompilationUnit>, name: String,) -> (Bool,):
+    var u = 0
+    while u < len(units):
+        let unit = units[u]
+        var i = 0
+        while i < unit.ast.itemCount():
+            let decl = unit.ast.declAt(unit.ast.itemAt(i))
+            if decl.kind == declKindTag(.declEnum):
+                var k = 0
+                while k < len(decl.kids):
+                    let member = unit.ast.declAt(decl.kids[k])
+                    if member.kind == declKindTag(.declVariant) && declText(unit = unit, decl = member) == name:
+                        return true
+                    k = k + 1
+            i = i + 1
+        u = u + 1
+    return false
+
+; 类型声明种类判定：结构、对象、枚举各自成码，三者都算类型。
+isTypeDeclCode|func(_code: I32,) -> (Bool,):
+    if isStructDeclCode(_code):
+        return true
+    return isObjectDeclCode(_code) || isEnumDeclCode(_code)

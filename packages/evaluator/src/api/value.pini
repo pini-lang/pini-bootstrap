@@ -1,0 +1,327 @@
+[value|import]
+_support = "../../../support"
+
+; 值标签：解释器只认这一组标签，容器、元组与用户类型共用同一结构。
+[ValueKind]
+valueUnit
+valueBool
+valueInt
+valueFloat
+valueString
+valueChar
+valueArray
+valueTuple
+valueDict
+valueSet
+valueStruct
+valueEnum
+valueFunction
+valueResult
+
+; 值：一个标签带一组按需使用的载荷。
+; 结构体取 text 作类型名、names 与 items 作字段名与字段值；枚举另用 caseName 记住项名。
+; 字典的 names 与 items 同长并按序对应；函数值记声明下标、单元下标与闭包环境。
+(Value)
+kind: I32 = 0
+flag: Bool = false
+num: I64 = 0
+dec: F64 = 0.0
+text: String = ""
+caseName: String = ""
+names: Array<String> = []
+items: Array<Value> = []
+declIndex: I32 = -1
+unitIndex: I32 = -1
+envIndex: I32 = -1
+
+unitValue|func() -> (Value,):
+    return Value()
+
+boolValue|func(_flag: Bool,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueBool)
+    out.flag = _flag
+    return out
+
+intValue|func(_num: I64,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueInt)
+    out.num = _num
+    return out
+
+floatValue|func(_dec: F64,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueFloat)
+    out.dec = _dec
+    return out
+
+textValue|func(_text: String,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueString)
+    out.text = _text
+    return out
+
+charValue|func(_code: I64,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueChar)
+    out.num = _code
+    return out
+
+arrayValue|func(_items: Array<Value>,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueArray)
+    out.items = _items
+    return out
+
+tupleValue|func(_items: Array<Value>,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueTuple)
+    out.items = _items
+    return out
+
+resultValue|func(_ok: Bool, _payload: Value,) -> (Value,):
+    var out = Value()
+    out.kind = valueKindTag(.valueResult)
+    out.flag = _ok
+    out.items = [_payload]
+    return out
+
+; 值标签码：比较与分派只认这一份，枚举相等在编译期不可用。
+valueKindTag|func(_kind: ValueKind,) -> (I32,):
+    match _kind:
+        case valueUnit:
+            return 0
+        case valueBool:
+            return 1
+        case valueInt:
+            return 2
+        case valueFloat:
+            return 3
+        case valueString:
+            return 4
+        case valueChar:
+            return 5
+        case valueArray:
+            return 6
+        case valueTuple:
+            return 7
+        case valueDict:
+            return 8
+        case valueSet:
+            return 9
+        case valueStruct:
+            return 10
+        case valueEnum:
+            return 11
+        case valueFunction:
+            return 12
+        case valueResult:
+            return 13
+    return 0
+
+; 真值：只有布尔参与条件，其余类型在调用点先报类型不匹配；这里给布尔兜底。
+valueTruthy|func(value: Value,) -> (Bool,):
+    if value.kind == valueKindTag(.valueBool):
+        return value.flag
+    return false
+
+; 值相等：容器逐项比，结构体比字段名与字段值，枚举比项名与载荷。
+valueEquals|func(left: Value, right: Value,) -> (Bool,):
+    if left.kind != right.kind:
+        return false
+    if left.kind == valueKindTag(.valueUnit):
+        return true
+    if left.kind == valueKindTag(.valueBool):
+        return left.flag == right.flag
+    if left.kind == valueKindTag(.valueInt):
+        return left.num == right.num
+    if left.kind == valueKindTag(.valueChar):
+        return left.num == right.num
+    if left.kind == valueKindTag(.valueFloat):
+        return left.dec == right.dec
+    if left.kind == valueKindTag(.valueString):
+        return left.text == right.text
+    if left.kind == valueKindTag(.valueStruct) || left.kind == valueKindTag(.valueEnum):
+        if left.text != right.text:
+            return false
+        if left.caseName != right.caseName:
+            return false
+    if len(left.items) != len(right.items):
+        return false
+    var i = 0
+    while i < len(left.items):
+        if !valueEquals(left = left.items[i], right = right.items[i]):
+            return false
+        i = i + 1
+    return true
+
+; 整数转文本：I64 不在插值网格里，逐位折成字符再拼。
+intText|func(_value: I64,) -> (String,):
+    if _value == 0 as I64:
+        return "0"
+    var negative = _value < 0 as I64
+    var rest = _value
+    if negative:
+        rest = 0 as I64 - rest
+    var digits = ""
+    while rest > 0 as I64:
+        let digit = (rest % 10 as I64) as I32
+        digits = "\(chr(48 + digit))" + digits
+        rest = rest / 10 as I64
+    if negative:
+        digits = "-" + digits
+    return digits
+
+; 浮点字面量折算：十进制与指数写法；词法已保证形态，这里只折数值。
+; 指数为负时反复除以十，正时反复乘十；小数点两侧分别累加。
+floatSpellingValue|func(text: String,) -> (F64,):
+    let pieces = chars(text)
+    var value: F64 = 0.0
+    var scale: F64 = 1.0
+    var exponent: I32 = 0
+    var exponentSign: I32 = 1
+    var seenDot = false
+    var readingExponent = false
+    var i = 0
+    while i < len(pieces):
+        let code = ord(pieces[i])
+        if code == 46:
+            seenDot = true
+        elif code == 101 || code == 69:
+            readingExponent = true
+        elif code == 45 && readingExponent:
+            exponentSign = -1
+        elif code >= 48 && code <= 57:
+            let digit = (code - 48) as I64
+            if readingExponent:
+                exponent = exponent * 10 + exponentSign * digit as I32
+            elif seenDot:
+                scale = scale * 10.0
+                value = value + digit as F64 / scale
+            else:
+                value = value * 10.0 + digit as F64
+        i = i + 1
+    if exponent > 0:
+        var n = 0
+        while n < exponent:
+            value = value * 10.0
+            n = n + 1
+    if exponent < 0:
+        var n = 0
+        while n < 0 - exponent:
+            value = value / 10.0
+            n = n + 1
+    return value
+
+; 分隔拼接：逐项连文本，首项之外先补分隔符。
+joinTexts|func(items: Array<String>, sep: String,) -> (String,):
+    var out = ""
+    var i = 0
+    while i < len(items):
+        if i > 0:
+            out = out + sep
+        out = out + items[i]
+        i = i + 1
+    return out
+
+; 值的显示文本：字符串原样出，字符出字符，容器出括号形式，结构体出「类型(字段: 值)」。
+displayValue|func(value: Value,) -> (String,):
+    if value.kind == valueKindTag(.valueUnit):
+        return "()"
+    if value.kind == valueKindTag(.valueBool):
+        if value.flag:
+            return "true"
+        return "false"
+    if value.kind == valueKindTag(.valueInt):
+        return intText(value.num)
+    if value.kind == valueKindTag(.valueFloat):
+        return "\(value.dec)"
+    if value.kind == valueKindTag(.valueString):
+        return value.text
+    if value.kind == valueKindTag(.valueChar):
+        return "\(chr(value.num as I32))"
+    if value.kind == valueKindTag(.valueArray) || value.kind == valueKindTag(.valueTuple):
+        var parts: Array<String> = []
+        var i = 0
+        while i < len(value.items):
+            parts = parts.append(displayValue(value = value.items[i]))
+            i = i + 1
+        if value.kind == valueKindTag(.valueTuple):
+            return "(" + joinTexts(items = parts, sep = ", ") + ")"
+        return "[" + joinTexts(items = parts, sep = ", ") + "]"
+    if value.kind == valueKindTag(.valueSet):
+        var parts: Array<String> = []
+        var i = 0
+        while i < len(value.items):
+            parts = parts.append(displayValue(value = value.items[i]))
+            i = i + 1
+        return "{" + joinTexts(items = parts, sep = ", ") + "}"
+    if value.kind == valueKindTag(.valueDict):
+        var parts: Array<String> = []
+        var i = 0
+        while i < len(value.items):
+            parts = parts.append(value.names[i] + ": " + displayValue(value = value.items[i]))
+            i = i + 1
+        return "{" + joinTexts(items = parts, sep = ", ") + "}"
+    if value.kind == valueKindTag(.valueStruct):
+        var parts: Array<String> = []
+        var i = 0
+        while i < len(value.items):
+            parts = parts.append(value.names[i] + ": " + displayValue(value = value.items[i]))
+            i = i + 1
+        return value.text + "(" + joinTexts(items = parts, sep = ", ") + ")"
+    if value.kind == valueKindTag(.valueEnum):
+        if len(value.items) == 0:
+            return "." + value.caseName
+        var parts: Array<String> = []
+        var i = 0
+        while i < len(value.items):
+            parts = parts.append(displayValue(value = value.items[i]))
+            i = i + 1
+        return "." + value.caseName + "(" + joinTexts(items = parts, sep = ", ") + ")"
+    if value.kind == valueKindTag(.valueResult):
+        if len(value.items) == 0:
+            if value.flag:
+                return ".ok(())"
+            return ".err(())"
+        var name = "err"
+        if value.flag:
+            name = "ok"
+        return "." + name + "(" + displayValue(value = value.items[0]) + ")"
+    if value.kind == valueKindTag(.valueFunction):
+        return "<函数>"
+    return "()"
+
+; 结构体字段取值：按名找位，找不到答 -1；调用方据此报成员不存在。
+fieldIndex|func(value: Value, name: String,) -> (I32,):
+    var i = 0
+    while i < len(value.names):
+        if value.names[i] == name:
+            return i
+        i = i + 1
+    return -1
+
+; 结构体字段写值：按名找到位后原位替换；找不到答 -1，由调用方报错。
+withField|func(value: Value, name: String, slot: Value,) -> (WriteBack,):
+    let at = fieldIndex(value = value, name = name)
+    var out = WriteBack()
+    if at < 0:
+        return out
+    var changed = value
+    changed.items[at] = slot
+    out.at = at
+    out.value = changed
+    return out
+
+; 纯十进制数字判定：元组成员名与序号共用同一判据。
+isDigits|func(text: String,) -> (Bool,):
+    if len(text) == 0:
+        return false
+    let pieces = chars(text)
+    var i = 0
+    while i < len(pieces):
+        let code = ord(pieces[i])
+        if code < 48 || code > 57:
+            return false
+        i = i + 1
+    return true
