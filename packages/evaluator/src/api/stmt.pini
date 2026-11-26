@@ -1,0 +1,399 @@
+[stmt|import]
+_module_loader = "../../../module-loader"
+_unicode = "../../../unicode"
+_support = "../../../support"
+_syntax = "../../../syntax"
+
+; 语句求值：块开一层环境，控制流用旗标上抛，defer 在块退出时逆序执行。
+; 任何一步出错即整块停下，旗标不再推进。
+
+; 块：语句按序执行；遇到 return / break / continue 立即停；退出前跑本块登记的 defer。
+evalBlock|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, blockId: I32, envIndex: I32,) -> (Machine,):
+    if blockId < 0:
+        return m
+    var out = m
+    let made = newEnv(m = out, parent = envIndex)
+    out = made
+    let env = made.tempId
+    let mark = len(out.defers)
+    let block = units[unitIndex].ast.stmtAt(blockId)
+    var i = 0
+    while i < len(block.kids) && !out.err:
+        if out.returning || out.breaking || out.continuing:
+            i = len(block.kids)
+        else:
+            out = evalStmt(m = out, units = units, unitIndex = unitIndex, stmtId = block.kids[i], envIndex = env)
+            i = i + 1
+    return drainDefers(m = out, units = units, mark = mark)
+
+; defer：块退出时按逆序执行；错误仍优先。
+drainDefers|func(m: Machine, units: Array<CompilationUnit>, mark: I32,) -> (Machine,):
+    var out = m
+    var pending: Array<DeferEntry> = []
+    var i = mark
+    while i < len(out.defers):
+        pending = pending.append(out.defers[i])
+        i = i + 1
+    var keep: Array<DeferEntry> = []
+    var k = 0
+    while k < mark:
+        keep = keep.append(out.defers[k])
+        k = k + 1
+    out.defers = keep
+    var at = len(pending) - 1
+    while at >= 0 && !out.err:
+        let entry = pending[at]
+        out = evalBlock(m = out, units = units, unitIndex = entry.unitIndex, blockId = entry.blockId, envIndex = entry.envIndex)
+        at = at - 1
+    return out
+
+; 单条语句分派：类别码与语法层同一份。
+evalStmt|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmtId: I32, envIndex: I32,) -> (Machine,):
+    if m.err:
+        return m
+    if stmtId < 0 || stmtId >= units[unitIndex].ast.stmtCount():
+        return fail(m = m, code = "E5-011", message = "语句缺失，无法求值", offset = 0)
+    let stmt = units[unitIndex].ast.stmtAt(stmtId)
+    if stmt.kind == stmtKindTag(.stmtBlock):
+        return evalBlock(m = m, units = units, unitIndex = unitIndex, blockId = stmtId, envIndex = envIndex)
+    if stmt.kind == stmtKindTag(.stmtVariable):
+        return evalVariable(m = m, units = units, unitIndex = unitIndex, stmt = stmt, envIndex = envIndex)
+    if stmt.kind == stmtKindTag(.stmtExpression):
+        let got = evalExpr(m = m, units = units, unitIndex = unitIndex, exprId = stmt.kids[0], envIndex = envIndex)
+        return got
+    if stmt.kind == stmtKindTag(.stmtAssign):
+        return evalAssign(m = m, units = units, unitIndex = unitIndex, stmt = stmt, envIndex = envIndex)
+    if stmt.kind == stmtKindTag(.stmtIf):
+        return evalIf(m = m, units = units, unitIndex = unitIndex, stmt = stmt, envIndex = envIndex)
+    if stmt.kind == stmtKindTag(.stmtWhile):
+        return evalWhile(m = m, units = units, unitIndex = unitIndex, stmt = stmt, envIndex = envIndex)
+    if stmt.kind == stmtKindTag(.stmtFor):
+        return evalFor(m = m, units = units, unitIndex = unitIndex, stmt = stmt, envIndex = envIndex)
+    if stmt.kind == stmtKindTag(.stmtMatch):
+        return evalMatch(m = m, units = units, unitIndex = unitIndex, stmt = stmt, envIndex = envIndex)
+    if stmt.kind == stmtKindTag(.stmtReturn):
+        var out = m
+        var value = unitValue()
+        if len(stmt.kids) > 0 && stmt.kids[0] >= 0:
+            let got = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[0], envIndex = envIndex)
+            out = got
+            value = got.temp
+        if out.err:
+            return out
+        out.ret = value
+        out.returning = true
+        return out
+    if stmt.kind == stmtKindTag(.stmtBreak):
+        var out = m
+        out.breaking = true
+        return out
+    if stmt.kind == stmtKindTag(.stmtContinue):
+        var out = m
+        out.continuing = true
+        return out
+    if stmt.kind == stmtKindTag(.stmtPass):
+        return m
+    if stmt.kind == stmtKindTag(.stmtDefer):
+        var out = m
+        var entry = DeferEntry()
+        entry.unitIndex = unitIndex
+        entry.blockId = stmt.kids[0]
+        entry.envIndex = envIndex
+        out.defers = out.defers.append(entry)
+        return out
+    return fail(m = m, code = "E5-011", message = "该语句类别在解释器里没有实现", offset = stmt.start)
+
+; 变量语句：`var` 可改、`let` 不可改；初值缺省时给空值。
+evalVariable|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
+    var out = m
+    var value = unitValue()
+    if len(stmt.kids) > 1 && stmt.kids[1] >= 0:
+        let got = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[1], envIndex = envIndex)
+        out = got
+        value = got.temp
+    if out.err:
+        return out
+    let mutable = stmt.op == kindTag(.kwVar)
+    return bindPattern(m = out, units = units, unitIndex = unitIndex, patternId = stmt.kids[0], value = value, mutable = mutable, envIndex = envIndex)
+
+; 模式绑定：标识符直接绑，元组按分量逐个绑。
+bindPattern|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, patternId: I32, value: Value, mutable: Bool, envIndex: I32,) -> (Machine,):
+    if patternId < 0:
+        return m
+    let pattern = units[unitIndex].ast.exprAt(patternId)
+    if pattern.kind == exprKindTag(.exprIdentifier):
+        return defineVar(m = m, env = envIndex, name = exprName(unit = units[unitIndex], node = pattern), value = value, mutable = mutable)
+    if pattern.kind == exprKindTag(.exprTuple):
+        if len(pattern.kids) == 1:
+            return bindPattern(m = m, units = units, unitIndex = unitIndex, patternId = pattern.kids[0], value = value, mutable = mutable, envIndex = envIndex)
+        var out = m
+        var i = 0
+        while i < len(pattern.kids) && !out.err:
+            var slot = unitValue()
+            if i < len(value.items):
+                slot = value.items[i]
+            out = bindPattern(m = out, units = units, unitIndex = unitIndex, patternId = pattern.kids[i], value = slot, mutable = mutable, envIndex = envIndex)
+            i = i + 1
+        return out
+    return fail(m = m, code = "E5-011", message = "该绑定模式在解释器里没有实现", offset = pattern.start)
+
+; 赋值语句：简单赋值直写；复合赋值先读旧值再按对应二元运算算。
+evalAssign|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
+    var out = m
+    let got = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[1], envIndex = envIndex)
+    out = got
+    var value = got.temp
+    if out.err:
+        return out
+    if stmt.op != kindTag(.opAssign):
+        let old = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[0], envIndex = envIndex)
+        out = old
+        if out.err:
+            return out
+        let folded = binaryValue(m = out, op = compoundOp(op = stmt.op), left = old.temp, right = value, offset = stmt.start)
+        out = folded
+        value = folded.temp
+        if out.err:
+            return out
+    return assignTarget(m = out, units = units, unitIndex = unitIndex, targetId = stmt.kids[0], value = value, envIndex = envIndex)
+
+; 复合赋值到二元运算的映射：`+=` 就是 `+`。
+compoundOp|func(op: I32,) -> (I32,):
+    if op == kindTag(.opAssignAdd):
+        return kindTag(.opAdd)
+    if op == kindTag(.opAssignSub):
+        return kindTag(.opSub)
+    if op == kindTag(.opAssignMul):
+        return kindTag(.opMul)
+    if op == kindTag(.opAssignDiv):
+        return kindTag(.opDiv)
+    if op == kindTag(.opAssignMod):
+        return kindTag(.opMod)
+    if op == kindTag(.opAssignBitAnd):
+        return kindTag(.opBitAnd)
+    if op == kindTag(.opAssignBitOr):
+        return kindTag(.opBitOr)
+    return kindTag(.opAdd)
+
+; 赋值落点：标识符、成员、下标三种；更深的路径不在解释器射程内。
+assignTarget|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, targetId: I32, value: Value, envIndex: I32,) -> (Machine,):
+    let target = units[unitIndex].ast.exprAt(targetId)
+    if target.kind == exprKindTag(.exprIdentifier):
+        return setVar(m = m, env = envIndex, name = exprName(unit = units[unitIndex], node = target), value = value, offset = target.start)
+    if target.kind == exprKindTag(.exprMember):
+        let baseId = target.kids[0]
+        let baseNode = units[unitIndex].ast.exprAt(baseId)
+        if baseNode.kind != exprKindTag(.exprIdentifier):
+            return fail(m = m, code = "E5-011", message = "成员赋值只支持「名字.字段」", offset = target.start)
+        let baseName = exprName(unit = units[unitIndex], node = baseNode)
+        let looked = lookupVar(m = m, env = envIndex, name = baseName)
+        if !looked.found:
+            return fail(m = m, code = "E5-001", message = "未定义变量 '" + baseName + "'", offset = target.start)
+        let written = withField(value = looked.value, name = exprName(unit = units[unitIndex], node = target), slot = value)
+        if written.at < 0:
+            return fail(m = m, code = "E5-006", message = "无效操作：" + looked.value.text + " 上没有成员 " + exprName(unit = units[unitIndex], node = target), offset = target.start)
+        return setVar(m = m, env = envIndex, name = baseName, value = written.value, offset = target.start)
+    if target.kind == exprKindTag(.exprSubscript):
+        return assignSubscript(m = m, units = units, unitIndex = unitIndex, target = target, value = value, envIndex = envIndex)
+    return fail(m = m, code = "E5-011", message = "该赋值落点不在解释器射程内", offset = target.start)
+
+; 下标赋值：数组按位替换，字典按键写入，越界与类型不合照运行期码报。
+assignSubscript|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, target: ExprNode, value: Value, envIndex: I32,) -> (Machine,):
+    var out = m
+    let baseNode = units[unitIndex].ast.exprAt(target.kids[0])
+    if baseNode.kind != exprKindTag(.exprIdentifier):
+        return fail(m = out, code = "E5-011", message = "下标赋值只支持「名字[下标]」", offset = target.start)
+    let baseName = exprName(unit = units[unitIndex], node = baseNode)
+    let looked = lookupVar(m = out, env = envIndex, name = baseName)
+    if !looked.found:
+        return fail(m = out, code = "E5-001", message = "未定义变量 '" + baseName + "'", offset = target.start)
+    let indexGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = target.kids[1], envIndex = envIndex)
+    out = indexGot
+    if out.err:
+        return out
+    var base = looked.value
+    if base.kind == valueKindTag(.valueDict):
+        let key = displayValue(value = indexGot.temp)
+        var i = 0
+        var found = false
+        while i < len(base.names):
+            if base.names[i] == key:
+                base.items[i] = value
+                found = true
+            i = i + 1
+        if !found:
+            base.names = base.names.append(key)
+            base.items = base.items.append(value)
+        return setVar(m = out, env = envIndex, name = baseName, value = base, offset = target.start)
+    if indexGot.temp.kind != valueKindTag(.valueInt):
+        return fail(m = out, code = "E5-003", message = "类型不匹配：下标期望 I32，实际得到 " + valueTypeName(value = indexGot.temp), offset = target.start)
+    let at = indexGot.temp.num as I32
+    if at < 0 || at >= len(base.items):
+        return fail(m = out, code = "E5-005", message = "索引越界", offset = target.start)
+    base.items[at] = value
+    return setVar(m = out, env = envIndex, name = baseName, value = base, offset = target.start)
+
+; 分支：条件与体成对排在 kids 里，末尾单独一个体是 else。
+evalIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
+    var out = m
+    var i = 0
+    while i + 1 < len(stmt.kids):
+        let condGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[i], envIndex = envIndex)
+        out = condGot
+        if out.err:
+            return out
+        if condGot.temp.kind != valueKindTag(.valueBool):
+            return fail(m = out, code = "E5-003", message = "类型不匹配：条件期望 Bool，实际得到 " + valueTypeName(value = condGot.temp), offset = stmt.start)
+        if condGot.temp.flag:
+            return evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i + 1], envIndex = envIndex)
+        i = i + 2
+    if i < len(stmt.kids):
+        return evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i], envIndex = envIndex)
+    return out
+
+; 循环：条件每轮重算，体后可跟 step 块；break 与 continue 在体后判。
+evalWhile|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
+    var out = m
+    var running = true
+    while running && !out.err:
+        let condGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[0], envIndex = envIndex)
+        out = condGot
+        if out.err:
+            return out
+        if condGot.temp.kind != valueKindTag(.valueBool):
+            return fail(m = out, code = "E5-003", message = "类型不匹配：条件期望 Bool，实际得到 " + valueTypeName(value = condGot.temp), offset = stmt.start)
+        if !condGot.temp.flag:
+            running = false
+        else:
+            out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[1], envIndex = envIndex)
+            if out.breaking:
+                out.breaking = false
+                running = false
+            elif out.continuing:
+                out.continuing = false
+            if running && len(stmt.kids) > 2 && stmt.kids[2] >= 0 && !out.err:
+                out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[2], envIndex = envIndex)
+    return out
+
+; 遍历：数组、元组、集合按项，字典按「键, 值」元组，字符串按字符。
+evalFor|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
+    var out = m
+    let iterGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[1], envIndex = envIndex)
+    out = iterGot
+    if out.err:
+        return out
+    let source = iterGot.temp
+    var items: Array<Value> = []
+    if source.kind == valueKindTag(.valueDict):
+        var i = 0
+        while i < len(source.items):
+            items = items.append(tupleValue([textValue(source.names[i]), source.items[i]]))
+            i = i + 1
+    elif source.kind == valueKindTag(.valueString):
+        let pieces = chars(source.text)
+        var i = 0
+        while i < len(pieces):
+            items = items.append(charValue(ord(pieces[i]) as I64))
+            i = i + 1
+    elif source.kind == valueKindTag(.valueArray) || source.kind == valueKindTag(.valueTuple) || source.kind == valueKindTag(.valueSet):
+        items = source.items
+    else:
+        return fail(m = out, code = "E5-006", message = "无效操作：" + valueTypeName(value = source) + " 不能遍历", offset = stmt.start)
+    var i2 = 0
+    var running = true
+    while i2 < len(items) && running && !out.err:
+        out = bindPattern(m = out, units = units, unitIndex = unitIndex, patternId = stmt.kids[0], value = items[i2], mutable = false, envIndex = envIndex)
+        if !out.err:
+            out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[2], envIndex = envIndex)
+        if out.breaking:
+            out.breaking = false
+            running = false
+        elif out.continuing:
+            out.continuing = false
+        if running && len(stmt.kids) > 3 && stmt.kids[3] >= 0 && !out.err:
+            out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[3], envIndex = envIndex)
+        i2 = i2 + 1
+    return out
+
+; 匹配：主题求值一次，逐条试模式；一条都没中就报未穷尽。
+evalMatch|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
+    var out = m
+    let subjectGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = stmt.kids[0], envIndex = envIndex)
+    out = subjectGot
+    if out.err:
+        return out
+    var i = 1
+    while i + 1 < len(stmt.kids):
+        let tried = matchPattern(m = out, units = units, unitIndex = unitIndex, patternId = stmt.kids[i], subject = subjectGot.temp, envIndex = envIndex)
+        out = tried
+        if out.err:
+            return out
+        if tried.tempFlag:
+            return evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i + 1], envIndex = envIndex)
+        i = i + 2
+    return fail(m = out, code = "E5-012", message = "match 未穷尽：值 '" + displayValue(value = subjectGot.temp) + "' 未匹配任何 case 且无 `case _:` 兜底", offset = stmt.start)
+
+; 模式匹配：命中时把载荷绑进环境；返回是否命中。
+matchPattern|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, patternId: I32, subject: Value, envIndex: I32,) -> (Machine,):
+    var out = m
+    let pattern = units[unitIndex].ast.exprAt(patternId)
+    if pattern.kind == exprKindTag(.exprCase):
+        let name = exprName(unit = units[unitIndex], node = pattern)
+        if subject.kind != valueKindTag(.valueEnum) || subject.caseName != name:
+            var done = out
+            done.tempFlag = false
+            return done
+        var i = 0
+        while i < len(pattern.kids) && !out.err:
+            var slot = unitValue()
+            if i < len(subject.items):
+                slot = subject.items[i]
+            out = bindPattern(m = out, units = units, unitIndex = unitIndex, patternId = pattern.kids[i], value = slot, mutable = false, envIndex = envIndex)
+            i = i + 1
+        var done = out
+        done.tempFlag = !out.err
+        return done
+    if pattern.kind == exprKindTag(.exprIdentifier):
+        let name = exprName(unit = units[unitIndex], node = pattern)
+        if name == "_":
+            var done = out
+            done.tempFlag = true
+            return done
+        if subject.kind == valueKindTag(.valueEnum):
+            if subject.caseName == name:
+                var hit = out
+                hit.tempFlag = true
+                return hit
+            if isEnumCaseName(units = units, name = name):
+                var miss = out
+                miss.tempFlag = false
+                return miss
+        out = defineVar(m = out, env = envIndex, name = name, value = subject, mutable = false)
+        var assigned = out
+        assigned.tempFlag = !out.err
+        return assigned
+    if pattern.kind == exprKindTag(.exprNil):
+        var done = out
+        done.tempFlag = subject.kind == valueKindTag(.valueUnit)
+        return done
+    if pattern.kind == exprKindTag(.exprTrue):
+        var done = out
+        done.tempFlag = subject.kind == valueKindTag(.valueBool) && subject.flag
+        return done
+    if pattern.kind == exprKindTag(.exprFalse):
+        var done = out
+        done.tempFlag = subject.kind == valueKindTag(.valueBool) && !subject.flag
+        return done
+    if pattern.kind == exprKindTag(.exprInteger) || pattern.kind == exprKindTag(.exprFloat) || pattern.kind == exprKindTag(.exprString):
+        let got = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = patternId, envIndex = envIndex)
+        out = got
+        if out.err:
+            var done = out
+            done.tempFlag = false
+            return done
+        var done = out
+        done.tempFlag = valueEquals(left = subject, right = got.temp)
+        return done
+    var done = out
+    done.tempFlag = false
+    return done

@@ -1,0 +1,150 @@
+[machine|import]
+_support = "../../../support"
+
+; 环境：一层名字表挂在父层上，下标即引用；块与函数体各开一层。
+; `mutable` 与 `names` 同长，`let` 绑定为假，赋值判据读它。
+(Env)
+names: Array<String> = []
+values: Array<Value> = []
+mutable: Array<Bool> = []
+parent: I32 = -1
+
+; 给定块实例：同名只物化一次，`ready` 置位前再次进入即报环。
+(GivenSlot)
+name: String = ""
+value: Value = Value()
+ready: Bool = false
+busy: Bool = false
+
+; 延迟块：块退出时按登记的逆序执行；记录所属单元、块号与环境。
+(DeferEntry)
+unitIndex: I32 = -1
+blockId: I32 = -1
+envIndex: I32 = -1
+depth: I32 = 0
+
+; 求值机：环境与给定块的 arena 加上控制流旗标与运行期错误。
+; 任一错误置 `err` 后全部求值函数原样上抛，不再往下算。
+(Machine)
+envs: Array<Env> = []
+givens: Array<GivenSlot> = []
+defers: Array<DeferEntry> = []
+err: Bool = false
+code: String = ""
+message: String = ""
+offset: I32 = 0
+returning: Bool = false
+ret: Value = Value()
+breaking: Bool = false
+continuing: Bool = false
+label: String = ""
+depth: I32 = 0
+steps: I64 = 0
+limit: I64 = 4000000
+out: String = ""
+depthCap: I32 = 200
+temp: Value = Value()
+tempText: String = ""
+tempFlag: Bool = false
+tempArgs: Array<Value> = []
+tempLabels: Array<String> = []
+tempId: I32 = -1
+
+; 查找结果：值加是否命中，命中与否不靠哨兵值区分。
+(Lookup)
+value: Value = Value()
+found: Bool = false
+
+; 声明引用：单元下标与声明下标成对。
+(EvalRef)
+unit: I32 = -1
+decl: I32 = -1
+
+; 字段写回：命中下标与写回后的结构体。
+(WriteBack)
+at: I32 = -1
+value: Value = Value()
+
+; 报错：码与消息只留第一条，位置取当前节点起点。
+fail|func(m: Machine, code: String, message: String, offset: I32,) -> (Machine,):
+    var out = m
+    if out.err:
+        return out
+    out.err = true
+    out.code = code
+    out.message = message
+    out.offset = offset
+    return out
+
+; 新环境：追加到 arena，父层给 -1 表示顶层。
+newEnv|func(m: Machine, parent: I32,) -> (Machine,):
+    var out = m
+    var one = Env()
+    one.parent = parent
+    out.envs = out.envs.append(one)
+    var done = out
+    done.tempId = len(out.envs) - 1
+    return done
+
+; 绑定：同一层重名只改值，不改可变性 —— 重复声明由检查阶段拦下。
+defineVar|func(m: Machine, env: I32, name: String, value: Value, mutable: Bool,) -> (Machine,):
+    var out = m
+    if env < 0 || env >= len(out.envs):
+        return out
+    var one = out.envs[env]
+    var at = -1
+    var i = 0
+    while i < len(one.names):
+        if one.names[i] == name:
+            at = i
+        i = i + 1
+    if at >= 0:
+        one.values[at] = value
+        one.mutable[at] = mutable
+    else:
+        one.names = one.names.append(name)
+        one.values = one.values.append(value)
+        one.mutable = one.mutable.append(mutable)
+    out.envs[env] = one
+    return out
+
+; 查找：沿父链找最近的一层；找不到答假，由调用方决定是报未定义还是当函数名。
+lookupVar|func(m: Machine, env: I32, name: String,) -> (Lookup,):
+    var level = env
+    while level >= 0 && level < len(m.envs):
+        let one = m.envs[level]
+        var i = 0
+        while i < len(one.names):
+            if one.names[i] == name:
+                var hit = Lookup()
+                hit.value = one.values[i]
+                hit.found = true
+                return hit
+            i = i + 1
+        level = one.parent
+    return Lookup()
+
+; 赋值：写最近的一层；命中 `let` 报不可修改，找不到报未定义。
+setVar|func(m: Machine, env: I32, name: String, value: Value, offset: I32,) -> (Machine,):
+    var out = m
+    var level = env
+    while level >= 0 && level < len(out.envs):
+        var one = out.envs[level]
+        var i = 0
+        while i < len(one.names):
+            if one.names[i] == name:
+                if !one.mutable[i]:
+                    return fail(m = out, code = "E5-002", message = "不可修改的变量 '" + name + "'", offset = offset)
+                one.values[i] = value
+                out.envs[level] = one
+                return out
+            i = i + 1
+        level = one.parent
+    return fail(m = out, code = "E5-001", message = "未定义变量 '" + name + "'", offset = offset)
+
+; 清控制流旗标：语句序列每步开头调用，上一轮的 break 不会污染下一轮。
+clearSignals|func(m: Machine,) -> (Machine,):
+    var out = m
+    out.breaking = false
+    out.continuing = false
+    return out

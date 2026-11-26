@@ -1,0 +1,138 @@
+[native|import]
+_support = "../../../support"
+
+; 内建调用：名字面留在语言里，语义按运行期值分派。
+; 输出只写 `out`，由驱动决定何时落到标准输出；这样测试能拿文本判据，REPL 能按步取走。
+
+; 内建判定：函数名在这一组里的归内建，其余找用户函数。
+isNativeName|func(name: String,) -> (Bool,):
+    if name == "print" || name == "len" || name == "assert":
+        return true
+    if name == "ord" || name == "chr" || name == "chars" || name == "F64":
+        return true
+    if name == "readFile" || name == "writeFile" || name == "argv" || name == "moduleRoot":
+        return true
+    return false
+
+; 内建分派：名字命中后按实参求值结果算；数量不对按 E5-009 报。
+callNative|func(m: Machine, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    if name == "print":
+        var text = ""
+        var i = 0
+        while i < len(args):
+            text = text + displayValue(value = args[i])
+            i = i + 1
+        var out = m
+        out.out = out.out + text + "\n"
+        var done = out
+        done.temp = unitValue()
+        return done
+    if name == "len":
+        if len(args) != 1:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = sizeOf(value = args[0])
+        return done
+    if name == "assert":
+        if len(args) == 0:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 0 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        if valueTruthy(value = args[0]):
+            var done = m
+            done.temp = unitValue()
+            return done
+        var message = "断言失败"
+        if len(args) > 1:
+            message = displayValue(value = args[1])
+        var done = fail(m = m, code = "E5-013", message = "断言失败：" + message, offset = offset)
+        done.temp = unitValue()
+        return done
+    if name == "ord":
+        if len(args) != 1:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        if args[0].kind == valueKindTag(.valueChar) || args[0].kind == valueKindTag(.valueInt):
+            var done = m
+            done.temp = intValue(args[0].num)
+            return done
+        var done = fail(m = m, code = "E5-003", message = "类型不匹配：期望 Char，实际得到 " + displayValue(value = args[0]), offset = offset)
+        done.temp = unitValue()
+        return done
+    if name == "chr":
+        if len(args) != 1:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        if args[0].kind != valueKindTag(.valueInt):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：期望 I32，实际得到 " + displayValue(value = args[0]), offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = charValue(args[0].num)
+        return done
+    if name == "chars":
+        if len(args) != 1:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        if args[0].kind != valueKindTag(.valueString):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：期望 String，实际得到 " + displayValue(value = args[0]), offset = offset)
+            done.temp = unitValue()
+            return done
+        let pieces = chars(args[0].text)
+        var items: Array<Value> = []
+        var i = 0
+        while i < len(pieces):
+            items = items.append(charValue(ord(pieces[i]) as I64))
+            i = i + 1
+        var done = m
+        done.temp = arrayValue(items)
+        return done
+    if name == "F64":
+        if len(args) != 1:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        if args[0].kind == valueKindTag(.valueInt):
+            var done = m
+            done.temp = floatValue(args[0].num as F64)
+            return done
+        if args[0].kind == valueKindTag(.valueFloat):
+            var done = m
+            done.temp = args[0]
+            return done
+        var done = fail(m = m, code = "E5-003", message = "类型不匹配：F64 只收数值，实际得到 " + displayValue(value = args[0]), offset = offset)
+        done.temp = unitValue()
+        return done
+    if name == "readFile" && len(args) == 1 && args[0].kind == valueKindTag(.valueString):
+        var done = m
+        done.temp = textValue(readFile(args[0].text))
+        return done
+    if name == "writeFile" && len(args) == 2 && args[0].kind == valueKindTag(.valueString) && args[1].kind == valueKindTag(.valueString):
+        writeFile(args[0].text, args[1].text)
+        var done = m
+        done.temp = unitValue()
+        return done
+    if name == "argv":
+        var done = m
+        done.temp = arrayValue([])
+        return done
+    if name == "moduleRoot":
+        var done = m
+        done.temp = textValue(moduleRoot())
+        return done
+    var done = fail(m = m, code = "E5-011", message = "内建 `" + name + "` 在解释器里没有实现", offset = offset)
+    done.temp = unitValue()
+    return done
+
+; 长度：字符串按字符数，容器按项数，字典按键数；其余报类型不匹配。
+sizeOf|func(value: Value,) -> (Value,):
+    if value.kind == valueKindTag(.valueString):
+        return intValue(len(chars(value.text)) as I64)
+    if value.kind == valueKindTag(.valueArray) || value.kind == valueKindTag(.valueTuple) || value.kind == valueKindTag(.valueSet) || value.kind == valueKindTag(.valueDict):
+        return intValue(len(value.items) as I64)
+    return unitValue()
