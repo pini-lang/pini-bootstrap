@@ -1074,6 +1074,7 @@ parseParams|self(position: UsingParamPosition,) -> (Array<I32>,):
     self.advance()
     self.skipNewlines()
     while !self.at(.rightParen) && !self.atEnd():
+        let before = self.pos
         let start: I32 = self.current().start
         var isOwn = false
         var isUsing = false
@@ -1116,8 +1117,35 @@ parseParams|self(position: UsingParamPosition,) -> (Array<I32>,):
         if self.at(.comma):
             self.advance()
         self.skipNewlines()
+        ; 一项读完仍停在原处：记号不是形参也不是分隔符，吃掉它再走，避免原地建节点。
+        if self.pos == before:
+            self.advance()
     self.expect(kind = .rightParen, what = "`)`")
     return params
+; 类型位右尖号前瞻：`>>` 并写按两个闭合号算，嵌套实参的第二层才不会卡在一条右移记号上。
+atTypeGt|self() -> (Bool,):
+    if self.at(.opGt) || self.at(.opShr):
+        return true
+    return false
+; 类型位右尖号收尾：`>>` 并写时就地拆成两条，先吃前一条，后一条写回游标处留给外层。
+; 不拆时实参循环看不到闭合号，诊断逐轮追加直到节点池耗尽，进程以段错误收场。
+eatTypeGt|self() -> (Bool,):
+    if !self.at(.opShr):
+        return self.expect(kind = .opGt, what = "`>`")
+    let whole = self.current()
+    var head = whole
+    head.kind = .opGt
+    head.tag = kindTag(.opGt)
+    head.end = whole.start + 1
+    self.tokens[self.pos] = head
+    self.advance()
+    var tail = whole
+    tail.kind = .opGt
+    tail.tag = kindTag(.opGt)
+    tail.start = whole.start + 1
+    self.tokens[self.pos - 1] = tail
+    self.pos = self.pos - 1
+    return true
 ; 类型：前缀星号、问号与结果糖、圆括号元组或函数、方括号与花括号容器、具名与泛型实参、后缀问号。
 parseType|self() -> (I32,):
     if self.at(.opMul):
@@ -1172,14 +1200,14 @@ parseType|self() -> (I32,):
         self.advance()
         var args: Array<I32> = []
         self.skipNewlines()
-        while !self.at(.opGt) && !self.atEnd():
+        while !self.atTypeGt() && !self.atEnd():
             let arg: I32 = self.parseType()
             if arg >= 0:
                 args = args.append(arg)
             if self.at(.comma):
                 self.advance()
             self.skipNewlines()
-        self.expect(kind = .opGt, what = "`>`")
+        self.eatTypeGt()
         let id: I32 = self.newType(kind = .typeGeneric, start = start, end = self.previousEnd())
         self.setTypeName(id = id, start = nameStart, end = nameEnd)
         self.setTypeKids(id = id, kids = args)
@@ -1265,6 +1293,7 @@ parseParenType|self() -> (I32,):
     var labeled = false
     self.skipNewlines()
     while !self.at(.rightParen) && !self.atEnd():
+        let before = self.pos
         let label: String = self.parseTypeLabel()
         let item: I32 = self.parseType()
         if item >= 0:
@@ -1277,6 +1306,9 @@ parseParenType|self() -> (I32,):
         if self.at(.comma):
             self.advance()
         self.skipNewlines()
+        ; 分量没解析也没前进：记号不是类型也不是分隔符，吃掉它再走，避免原地建节点。
+        if self.pos == before:
+            self.advance()
     self.expect(kind = .rightParen, what = "`)`")
     if self.at(.arrow):
         self.advance()
