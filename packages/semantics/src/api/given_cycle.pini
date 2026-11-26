@@ -1,0 +1,311 @@
+[given_cycle|import]
+_support = "../../../support"
+_syntax = "../../../syntax"
+_module_loader = "../../../module-loader"
+
+; 给定块物化环：字段初值要物化它自己所在的块时，物化会无限递归；环不阻断，只报路径。
+; 边有两种：调用边（谁调了谁）与取用边（调用点省略取用实参，需要某块的默认实例）。
+; 判定只在「给定块参与的环」上成立：纯函数互相递归不在本条射程内。
+
+; 声明区间：给定块、自由函数与方法各占一段；归属取包含调用点的最小者。
+; 方法名按 `类型.方法` 记账，与环路径的呈现一致。
+(GivenScope)
+name: String = ""
+start: I32 = 0
+end: I32 = 0
+isGiven: Bool = false
+unit: I32 = 0
+decl: I32 = 0
+
+; 一条边：调用边与取用边同表，环检测不区分来源。
+(CycleEdge)
+from: String = ""
+to: String = ""
+
+; 一条环：路径首尾是同一块，位置指向旋转后的起点声明处。
+(GivenCycle)
+file: String = ""
+offset: I32 = 0
+path: String = ""
+
+(GivenCycleCheck)
+cycles: Array<GivenCycle> = []
+
+; 声明收集结果：区间表与给定块名表一起回，调用方只维护一份。
+(ScopeCollect)
+scopes: Array<GivenScope> = []
+givenNames: Array<String> = []
+
+; 名字查表：小表线性扫，调用点不多。
+hasCycleName|func(items: Array<String>, value: String,) -> (Bool,):
+    var i = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 区间归属：包含该偏移且区间最小者胜；方法嵌在类型体里，故必须比区间大小。
+ownerOfOffset|func(scopes: Array<GivenScope>, offset: I32,) -> (I32,):
+    var best = -1
+    var bestSpan = 0
+    var i = 0
+    while i < len(scopes):
+        let scope = scopes[i]
+        if offset >= scope.start && offset < scope.end:
+            let span = scope.end - scope.start
+            if best < 0 || span < bestSpan:
+                best = i
+                bestSpan = span
+        i = i + 1
+    return best
+
+; 按名字找声明：重名时取先登记者，与符号表口径一致。
+scopeByName|func(scopes: Array<GivenScope>, name: String,) -> (I32,):
+    var i = 0
+    while i < len(scopes):
+        if scopes[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 声明末位：类型与给定块的 end 停在块头，成员带的初值要往后取到最后一个子节点。
+scopeEndOf|func(unit: CompilationUnit, decl: DeclNode,) -> (I32,):
+    var end = decl.end
+    var i = 0
+    while i < len(decl.kids):
+        let kid = unit.ast.decls[decl.kids[i]]
+        if kid.end > end:
+            end = kid.end
+        i = i + 1
+    return end
+
+; 声明收集：给定块、顶层函数、类型与扩展块里的方法；嵌套函数按方法名进去。
+collectScope|func(scopes: Array<GivenScope>, givenNames: Array<String>, unit: CompilationUnit, bytes: Array<U8>, unitIndex: I32, declId: I32,) -> (ScopeCollect,):
+    var out = ScopeCollect()
+    out.scopes = scopes
+    out.givenNames = givenNames
+    let decl = unit.ast.decls[declId]
+    let name = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+    if isGivenDeclCode(decl.kind):
+        var one = GivenScope()
+        one.name = name
+        one.start = decl.start
+        one.end = scopeEndOf(unit = unit, decl = decl)
+        one.isGiven = true
+        one.unit = unitIndex
+        one.decl = declId
+        out.scopes = out.scopes.append(one)
+        out.givenNames = out.givenNames.append(name)
+        return out
+    if isFunctionDeclCode(decl.kind):
+        var one = GivenScope()
+        one.name = name
+        one.start = decl.start
+        one.end = decl.end
+        one.unit = unitIndex
+        one.decl = declId
+        out.scopes = out.scopes.append(one)
+        return out
+    if isTypeDecl(decl) || isExtensionDeclCode(decl.kind):
+        var i = 0
+        while i < len(decl.kids):
+            let member = unit.ast.decls[decl.kids[i]]
+            if isFunctionDeclCode(member.kind):
+                let memberName = decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+                var one = GivenScope()
+                one.name = name + "." + memberName
+                one.start = member.start
+                one.end = member.end
+                one.unit = unitIndex
+                one.decl = decl.kids[i]
+                out.scopes = out.scopes.append(one)
+            i = i + 1
+    return out
+
+; 被调方名字：标识符取原名，成员取 `接收者.成员`；函数值调用与其余形态答空串。
+callTargetName|func(unit: CompilationUnit, bytes: Array<U8>, node: I32,) -> (String,):
+    let callee = unit.ast.childOf(id = node, index = 0)
+    if callee < 0:
+        return ""
+    if unit.ast.isIdentifierExpr(callee):
+        let expr = unit.ast.exprAt(callee)
+        return decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    if !unit.ast.isMemberExpr(callee):
+        return ""
+    let member = unit.ast.exprAt(callee)
+    let receiver = unit.ast.childOf(id = callee, index = 0)
+    if receiver < 0 || !unit.ast.isIdentifierExpr(receiver):
+        return ""
+    let recv = unit.ast.exprAt(receiver)
+    let owner = decodeSpelling(bytes = bytes, start = recv.nameStart, end = recv.nameEnd)
+    let memberName = decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+    return owner + "." + memberName
+
+; 省略的取用形参：第 i 个形参是 using 且实参数不超过它，就要一个默认实例。
+; 类型名只在具名标注上取得出；其余形态留给取用面判，不在这里猜。
+omittedGivenOf|func(world: MemberWorld, scopes: Array<GivenScope>, calleeAt: I32, argCount: I32,) -> (Array<String>,):
+    var out: Array<String> = []
+    if calleeAt < 0:
+        return out
+    let scope = scopes[calleeAt]
+    let unit = world.units[scope.unit]
+    let bytes = unitBytes(unit)
+    let decl = unit.ast.decls[scope.decl]
+    var i = 0
+    while i < len(decl.kids):
+        let param = unit.ast.decls[decl.kids[i]]
+        if isParamDeclCode(param.kind) && param.isUsing && argCount <= i:
+            if param.typeId >= 0 && param.typeId < len(unit.ast.types):
+                let node = unit.ast.types[param.typeId]
+                if isNamedTypeCode(node.kind):
+                    let name = decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+                    if !hasCycleName(items = out, value = name):
+                        out = out.append(name)
+        i = i + 1
+    return out
+
+; 调用点收集：逐单元逐表达式找调用，按区间归属定发起者，按形参表定取用边。
+collectEdges|func(edges: Array<CycleEdge>, world: MemberWorld, scopes: Array<GivenScope>, unitIndex: I32,) -> (Array<CycleEdge>,):
+    var out = edges
+    let unit = world.units[unitIndex]
+    let bytes = unitBytes(unit)
+    var i = 0
+    while i < unit.ast.exprCount():
+        if unit.ast.isCallExpr(i):
+            let expr = unit.ast.exprAt(i)
+            let fromAt = ownerOfOffset(scopes = scopes, offset = expr.start)
+            if fromAt >= 0:
+                let fromName = scopes[fromAt].name
+                let target = callTargetName(unit = unit, bytes = bytes, node = i)
+                if len(target) > 0:
+                    var callEdge = CycleEdge()
+                    callEdge.from = fromName
+                    callEdge.to = target
+                    out = out.append(callEdge)
+                    let calleeAt = scopeByName(scopes = scopes, name = target)
+                    let args = len(expr.kids) - 1
+                    let givens = omittedGivenOf(world = world, scopes = scopes, calleeAt = calleeAt, argCount = args)
+                    var g = 0
+                    while g < len(givens):
+                        var givenEdge = CycleEdge()
+                        givenEdge.from = fromName
+                        givenEdge.to = givens[g]
+                        out = out.append(givenEdge)
+                        g = g + 1
+        i = i + 1
+    return out
+
+; 从给定块出发找回到自己的路径：深度上限挡住长链，路径不许重复节点（简单环）。
+; 返回路径含首尾；找不到答空表。
+findCycleFrom|func(edges: Array<CycleEdge>, start: String, current: String, path: Array<String>, depth: I32,) -> (Array<String>,):
+    var none: Array<String> = []
+    if depth > 8:
+        return none
+    var i = 0
+    while i < len(edges):
+        if edges[i].from == current:
+            let next = edges[i].to
+            if next == start:
+                return path.append(next)
+            if !hasCycleName(items = path, value = next):
+                let found = findCycleFrom(edges = edges, start = start, current = next, path = path.append(next), depth = depth + 1)
+                if len(found) > 0:
+                    return found
+        i = i + 1
+    return none
+
+; 去掉末元素：路径末位是回到起点的那一段，旋转时先摘掉。
+dropLastTexts|func(items: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i = 0
+    while i < len(items) - 1:
+        out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 路径旋转到字典序最小的给定块：环的身份与呈现都以它为准，两跑才一致。
+rotateCycle|func(path: Array<String>, givenNames: Array<String>,) -> (Array<String>,):
+    let body = dropLastTexts(items = path)
+    var pivot = -1
+    var best = ""
+    var i = 0
+    while i < len(body):
+        if hasCycleName(items = givenNames, value = body[i]):
+            if len(best) == 0 || compareText(left = body[i], right = best) < 0:
+                best = body[i]
+                pivot = i
+        i = i + 1
+    if pivot < 0:
+        return path
+    let rotated = rotateTexts(items = body, at = pivot)
+    return rotated.append(rotated[0])
+
+; 旋转：从 at 处切开，前段接到尾后；下标越界原样返回。
+rotateTexts|func(items: Array<String>, at: I32,) -> (Array<String>,):
+    if at < 0 || at >= len(items):
+        return items
+    var out: Array<String> = []
+    var i = at
+    while i < len(items):
+        out = out.append(items[i])
+        i = i + 1
+    i = 0
+    while i < at:
+        out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 路径文本：箭头连接，与诊断模板的 `{path}` 同位。
+cyclePathText|func(path: Array<String>,) -> (String,):
+    var out = ""
+    var i = 0
+    while i < len(path):
+        if i > 0:
+            out = out + " → "
+        out = out + path[i]
+        i = i + 1
+    return out
+
+; 环检测入口：逐给定块找环，旋转去重后按声明序输出。
+checkGivenCycles|func(world: MemberWorld,) -> (GivenCycleCheck,):
+    var out = GivenCycleCheck()
+    var scopes: Array<GivenScope> = []
+    var givenNames: Array<String> = []
+    var u = 0
+    while u < len(world.units):
+        let unit = world.units[u]
+        let bytes = unitBytes(unit)
+        var i = 0
+        while i < len(unit.ast.items):
+            let collected = collectScope(scopes = scopes, givenNames = givenNames, unit = unit, bytes = bytes, unitIndex = u, declId = unit.ast.items[i])
+            scopes = collected.scopes
+            givenNames = collected.givenNames
+            i = i + 1
+        u = u + 1
+    if len(givenNames) == 0:
+        return out
+    var edges: Array<CycleEdge> = []
+    u = 0
+    while u < len(world.units):
+        edges = collectEdges(edges = edges, world = world, scopes = scopes, unitIndex = u)
+        u = u + 1
+    var reported: Array<String> = []
+    var g = 0
+    while g < len(givenNames):
+        let start = givenNames[g]
+        let found = findCycleFrom(edges = edges, start = start, current = start, path = [start], depth = 0)
+        if len(found) > 0:
+            let rotated = rotateCycle(path = found, givenNames = givenNames)
+            let text = cyclePathText(path = rotated)
+            if !hasCycleName(items = reported, value = text):
+                reported = reported.append(text)
+                let scopeAt = scopeByName(scopes = scopes, name = rotated[0])
+                var one = GivenCycle()
+                one.path = text
+                if scopeAt >= 0:
+                    one.file = world.units[scopes[scopeAt].unit].path
+                    one.offset = scopes[scopeAt].start
+                out.cycles = out.cycles.append(one)
+        g = g + 1
+    return out

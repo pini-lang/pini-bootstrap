@@ -1,0 +1,89 @@
+[confusable|import]
+_support = "../../../support"
+_unicode = "../../../unicode"
+
+; 形近标识符：同作用域内两个名字的 UTS 39 骨架相同而 NFC 键不同，看着一样却是两个符号。
+; 只警告不改写：两者可能都是有意写的；骨架只用于诊断，查找仍按 NFC 字节。
+
+; 形近警告：位置指向后声明者，参照名给先声明的那个。
+(ConfusableWarning)
+file: String = ""
+offset: I32 = 0
+name: String = ""
+existing: String = ""
+
+; 检查结果：警告表；顺序即符号表顺序，天然可复现。
+(ConfusableCheck)
+warnings: Array<ConfusableWarning> = []
+
+; 已见骨架：作用域、骨架字节、首见键与首见拼写。
+; 首见键置空表示这一桶已报过，后续不同键不再各报一条 —— 一条就够指出这里有两个符号。
+(ConfusableSeen)
+owner: String = ""
+skeleton: Array<U8> = []
+firstKey: Array<U8> = []
+firstSpelling: String = ""
+
+; 单步入参：警告表与已见桶一起回，避免两次遍历重复算骨架。
+(ConfusableStep)
+check: ConfusableCheck = ConfusableCheck()
+seen: Array<ConfusableSeen> = []
+
+; 同桶查找：作用域与骨架都相同才算；找不到答 -1。
+findSeen|func(seen: Array<ConfusableSeen>, owner: String, skeleton: Array<U8>,) -> (I32,):
+    var i = 0
+    while i < len(seen):
+        if seen[i].owner == owner && sameKey(first = seen[i].skeleton, second = skeleton):
+            return i
+        i = i + 1
+    return -1
+
+; 一个符号入桶：先算骨架，再看同桶里有没有编码不同的先到者；返回警告表与更新后的桶。
+checkSymbol|func(out: ConfusableCheck, seen: Array<ConfusableSeen>, symbol: Symbol,) -> (ConfusableStep,):
+    var walk = ConfusableStep()
+    walk.check = out
+    walk.seen = seen
+    if len(symbol.spelling) == 0 || len(symbol.key) == 0:
+        return walk
+    let skeleton = confusableSkeletonBytes(tempUtf8Bytes(symbol.spelling))
+    let at = findSeen(seen = walk.seen, owner = symbol.owner, skeleton = skeleton)
+    if at < 0:
+        var one = ConfusableSeen()
+        one.owner = symbol.owner
+        one.skeleton = skeleton
+        one.firstKey = symbol.key
+        one.firstSpelling = symbol.spelling
+        walk.seen = walk.seen.append(one)
+        return walk
+    var entry = walk.seen[at]
+    if len(entry.firstKey) > 0 && !sameKey(first = entry.firstKey, second = symbol.key):
+        var warning = ConfusableWarning()
+        warning.file = symbol.file
+        warning.offset = symbol.offset
+        warning.name = symbol.spelling
+        warning.existing = entry.firstSpelling
+        var warnings = walk.check.warnings
+        warnings = warnings.append(warning)
+        walk.check.warnings = warnings
+        var emptyKey: Array<U8> = []
+        entry.firstKey = emptyKey
+        walk.seen[at] = entry
+    return walk
+
+; 入口：顶层与导入别名两表都过一遍；成员按 owner 分桶，跨类型同名不互报。
+checkConfusables|func(table: SymbolTable,) -> (ConfusableCheck,):
+    var out = ConfusableCheck()
+    var seen: Array<ConfusableSeen> = []
+    var i = 0
+    while i < table.symbolCount():
+        let walk = checkSymbol(out = out, seen = seen, symbol = table.symbolAt(i))
+        out = walk.check
+        seen = walk.seen
+        i = i + 1
+    i = 0
+    while i < table.importCount():
+        let walk = checkSymbol(out = out, seen = seen, symbol = table.importAt(i))
+        out = walk.check
+        seen = walk.seen
+        i = i + 1
+    return out

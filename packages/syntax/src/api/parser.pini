@@ -90,6 +90,44 @@ isAssignOp|func(_kind: TokenKind,) -> (Bool,):
     return tag >= kindTag(.opAssignAdd) && tag <= kindTag(.opAssignShr)
 
 ; 上一条记号的终点：新节点收尾时用作跨度终点。
+; 参数位所处声明：前三处有 Pini 调用方，`using` 由调用点插默认实例；其余四处没有调用点。
+[UsingParamPosition]
+usingAtFreeFunction
+usingAtTypeBodyMethod
+usingAtAnonymousFunction
+usingAtMainEntry
+usingAtTestBlock
+usingAtForeignBlock
+usingAtTraitSignature
+
+; 拒绝理由：空串表示该位置允许取用形参，非空即诊断正文。
+usingPositionRejection|func(_position: UsingParamPosition,) -> (String,):
+    match _position:
+        case usingAtFreeFunction:
+            return ""
+        case usingAtTypeBodyMethod:
+            return ""
+        case usingAtAnonymousFunction:
+            return ""
+        case usingAtMainEntry:
+            return "`main` 由运行时直接调用，没有 Pini 调用方能在调用点插入默认实例"
+        case usingAtTestBlock:
+            return "`|test` 块由测试驱动直接调用，没有 Pini 调用方能在调用点插入默认实例"
+        case usingAtForeignBlock:
+            return "`|foreign` 签名按 C ABI 调用，没有 Pini 调用方能在调用点插入默认实例"
+        case usingAtTraitSignature:
+            return "特征抽象签名没有函数体，取用点无处插入"
+    return ""
+
+; 位置是否顶层自由函数：只有它需要按名字与修饰符再细分 `main` 与 `|test`。
+usingIsFreePosition|func(_position: UsingParamPosition,) -> (Bool,):
+    match _position:
+        case usingAtFreeFunction:
+            return true
+        case _:
+            return false
+    return false
+
 ((Parser))
 ; 当前记号：越界答结束记号，循环判界靠 `atEnd`。
 current|self() -> (Token,):
@@ -181,6 +219,11 @@ report|self(code: String, message: String,) -> ():
     if self.atEnd() && self.pos > 0:
         start = self.tokens[self.pos - 1].end
         end = start
+    self.reportAt(code = code, message = message, start = start, end = end)
+    return
+; 按给定区间报：位置取自已解析节点的字节位，不随游标走。
+; 延迟判定的检查（如特征签名有体与否）在签名读完时才成立，只能回头按节点位置报。
+reportAt|self(code: String, message: String, start: I32, end: I32,) -> ():
     var d = makeDiagnostic(file = self.file, category = syntaxCategory(), severity = errorSeverity(), code = code, message = message)
     d = d.addLabel(makeLabel(start = start, end = end, message = message, primary = true))
     self.diagnostics = self.diagnostics.append(d)
@@ -249,12 +292,12 @@ parseTopLevel|self() -> ():
             self.ast.addItem(id)
         return
     if self.at(.identifier) && self.isKindAt(offset = 1, kind = .opBitOr):
-        let id = self.parseFunctionDecl()
+        let id: I32 = self.parseFunctionDecl(position = .usingAtFreeFunction)
         if id >= 0:
             self.ast.addItem(id)
         return
     if self.at(.identifier) && self.isKindAt(offset = 1, kind = .leftParen):
-        let bare = self.parseFunctionDecl()
+        let bare: I32 = self.parseFunctionDecl(position = .usingAtFreeFunction)
         if bare >= 0:
             self.ast.addItem(bare)
         return
@@ -386,7 +429,9 @@ finishTraitSignature|self(start: I32, nameStart: I32, nameEnd: I32,) -> (I32,):
     var hasParamList = false
     if self.at(.leftParen):
         hasParamList = true
-        params = self.parseParams()
+        ; 默认实现有体，调用点插得进默认实例；抽象签名没有体，取用位不成立。
+        ; 有没有体要读完签名才知道，故此处放行，收尾时按体缺失补报。
+        params = self.parseParams(position = .usingAtFreeFunction)
     ; 变量签名（`值: 类型`）没有参数表，也就不要求返回箭头。
     if hasParamList && !self.at(.arrow):
         self.report(code = "E2-013", message = "缺少返回类型")
@@ -401,6 +446,15 @@ finishTraitSignature|self(start: I32, nameStart: I32, nameEnd: I32,) -> (I32,):
             body = self.parseIndentedBlock()
         else:
             body = self.parseInlineBlock()
+    ; 抽象签名没有体：取用形参在这里无处插入默认实例，逐参数补一条位置准确的诊断。
+    if body < 0:
+        let reason = usingPositionRejection(.usingAtTraitSignature)
+        var p = 0
+        while p < len(params):
+            let param = self.ast.decls[params[p]]
+            if param.isUsing:
+                self.reportAt(code = "E2-025", message = "`using` 形参不可用在此位置：" + reason, start = param.start, end = param.end)
+            p = p + 1
     let id: I32 = self.newDecl(kind = .declFunction, start = start, end = self.previousEnd())
     self.setDeclName(id = id, start = nameStart, end = nameEnd)
     self.setDeclKids(id = id, kids = params)
@@ -901,7 +955,7 @@ parseMethodLines|self() -> (Array<I32>,):
     var methods: Array<I32> = []
     self.skipNewlines()
     while self.isMethodLine():
-        let id: I32 = self.parseFunctionDecl()
+        let id: I32 = self.parseFunctionDecl(position = .usingAtTypeBodyMethod)
         if id >= 0 && len(self.ast.decls[id].generic) > 0:
             self.report(code = "E2-001", message = "方法不支持类型形参")
         elif id >= 0:
@@ -915,7 +969,7 @@ parseMethodLines|self() -> (Array<I32>,):
     return methods
 ; 函数声明：`名字|func|test|self|foreign(params,) -> (返回,)` 后接块体或同行语句；
 ; 返回箭头写 `=>` 即异步函数，`isAsync` 置位，其余形状不变。
-parseFunctionDecl|self() -> (I32,):
+parseFunctionDecl|self(position: UsingParamPosition,) -> (I32,):
     let start: I32 = self.current().start
     let nameStart: I32 = self.current().nameStart
     let nameEnd: I32 = self.current().nameEnd
@@ -958,11 +1012,21 @@ parseFunctionDecl|self() -> (I32,):
             self.recover()
             return -1
         genericIndex = genericIndex + 1
+    ; 顶层裸函数是 `main` / `|test` / 普通函数三态合一，只能按名字与修饰符分辨；
+    ; `|foreign` 签名不论写在哪一层，都是 C ABI 入口，一律按外部块处理。
+    var paramPosition = position
+    if isForeign:
+        paramPosition = .usingAtForeignBlock
+    elif usingIsFreePosition(position):
+        if matchesWord(bytes = self.bytes, start = nameStart, end = nameEnd, word = "main"):
+            paramPosition = .usingAtMainEntry
+        elif isTest:
+            paramPosition = .usingAtTestBlock
     if !self.at(.leftParen):
         self.report(code = "E2-001", message = "期望参数表 `(`")
         self.recover()
         return -1
-    let params = self.parseParams()
+    let params = self.parseParams(position = paramPosition)
     if !self.at(.arrow) && !self.at(.fatArrow):
         self.report(code = "E2-013", message = "缺少返回类型")
     var returnType = -1
@@ -1004,7 +1068,8 @@ selfAsParamName|self() -> (Bool,):
         return true
     return self.isKindAt(offset = 1, kind = .colon) || self.isKindAt(offset = 1, kind = .opAssign)
 ; 参数表：`(` 到 `)`，每项可带 own / using / self 前缀与默认值。
-parseParams|self() -> (Array<I32>,):
+; 取用位只在有调用方的声明位合法；位置不允许时报码后照常解析，好让后续判据看到完整签名。
+parseParams|self(position: UsingParamPosition,) -> (Array<I32>,):
     var params: Array<I32> = []
     self.advance()
     self.skipNewlines()
@@ -1017,6 +1082,9 @@ parseParams|self() -> (Array<I32>,):
             isOwn = true
             self.advance()
         elif self.at(.kwUsing):
+            let reason = usingPositionRejection(position)
+            if len(reason) > 0:
+                self.report(code = "E2-025", message = "`using` 形参不可用在此位置：" + reason)
             isUsing = true
             self.advance()
         elif self.at(.kwSelf) && !self.selfAsParamName():
@@ -1712,7 +1780,7 @@ parseLambda|self() -> (I32,):
     if !self.at(.leftParen):
         self.report(code = "E2-001", message = "期望参数表 `(`")
         return -1
-    let params = self.parseParams()
+    let params = self.parseParams(position = .usingAtAnonymousFunction)
     if !self.at(.arrow) && !self.at(.fatArrow):
         self.report(code = "E2-013", message = "缺少返回类型")
     var returnType = -1
