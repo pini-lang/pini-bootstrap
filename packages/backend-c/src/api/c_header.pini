@@ -1,0 +1,282 @@
+[c_header|import]
+_support = "../../../support"
+_semantics = "../../../semantics"
+_ir = "../../../ir"
+_backend_kit = "../../../backend-kit"
+
+; C 头通道：把 `|c` 导出面写成一份 C 声明，不产实现。
+; 结构体只镜像给定块字段区，布局断言让错位在 C 编译期就红；错误码表未建模，本后端不发。
+; 只读模块：同输入两跑逐字节相同，函数与给定块按导出表序出。
+
+; 族声明：全族声明；本后端不按类别码分派，只按导出表印声明，故没有会漏的分支。
+cFamilies|func() -> (Array<I32>,):
+    return backendFamilyCodes()
+
+; ASCII 大写：只折 a-z，其余原样；转义后的 C 名已是纯 ASCII。
+cUpperAscii|func(text: String,) -> (String,):
+    let symbols = chars(text)
+    var out = ""
+    var i = 0
+    while i < len(symbols):
+        let code = ord(symbols[i])
+        if code >= 97 && code <= 122:
+            out = out + "\(chr(code - 32))"
+        else:
+            out = out + "\(chr(code))"
+        i = i + 1
+    return out
+
+; 类型类别码：越界答 -1，调用方据此判不可表示。
+cTagOf|func(pool: IrTypePool, typeId: I32,) -> (I32,):
+    if typeId < 0 || typeId >= irTypeCount(pool):
+        return -1
+    return irTypeTag(irTypeAt(pool = pool, id = typeId).kind)
+
+; 标量拼写：指针目标与字段共用；非标量答空串。
+cScalarOf|func(tag: I32,) -> (String,):
+    if tag == 1:
+        return "int32_t"
+    if tag == 2:
+        return "int64_t"
+    if tag == 3:
+        return "uint64_t"
+    if tag == 4:
+        return "uint8_t"
+    if tag == 5:
+        return "int8_t"
+    if tag == 6:
+        return "double"
+    if tag == 7:
+        return "bool"
+    if tag == 9:
+        return "uint32_t"
+    return ""
+
+; 函数指针：返回位取自 ret，形参取自 kids；分量拼不出时退回 void*。
+cFunctionPointerOf|func(pool: IrTypePool, entry: IrTypeEntry,) -> (String,):
+    var returned = "void"
+    if entry.ret >= 0:
+        returned = cTypeOf(pool = pool, typeId = entry.ret)
+    var parts: Array<String> = []
+    var i = 0
+    while i < len(entry.kids):
+        parts = parts.append(cTypeOf(pool = pool, typeId = entry.kids[i]))
+        i = i + 1
+    var inner = ""
+    var k = 0
+    while k < len(parts):
+        if k > 0:
+            inner = inner + ", "
+        inner = inner + parts[k]
+        k = k + 1
+    if len(inner) == 0:
+        inner = "void"
+    return returned + " (*)(" + inner + ")"
+
+; 类型拼写：导出形参、返回与字段共用一份；未建模类别按 void* 收，不静默当标量。
+cTypeOf|func(pool: IrTypePool, typeId: I32,) -> (String,):
+    if typeId < 0 || typeId >= irTypeCount(pool):
+        return "void"
+    let entry = irTypeAt(pool = pool, id = typeId)
+    let tag = irTypeTag(entry.kind)
+    if tag == 8:
+        return "const char*"
+    if tag == 20 || tag == 22:
+        return cFunctionPointerOf(pool = pool, entry = entry)
+    if tag == 21:
+        if len(entry.kids) == 1:
+            let inner = irTypeAt(pool = pool, id = entry.kids[0])
+            let spelling = cScalarOf(tag = irTypeTag(inner.kind))
+            if len(spelling) > 0:
+                return spelling + "*"
+        return "void*"
+    if tag == 23:
+        return "pini_str_handle*"
+    let scalar = cScalarOf(tag = tag)
+    if len(scalar) > 0:
+        return scalar
+    return "void*"
+
+; 字段字节数：标量与指针按目标宽度，名义与枚举按箱指针；不可表示答 -1。
+cFieldSize|func(pool: IrTypePool, target: TargetProfile, typeId: I32,) -> (I32,):
+    let tag = cTagOf(pool = pool, typeId = typeId)
+    let scalar = cScalarOf(tag = tag)
+    if len(scalar) > 0:
+        if tag == 1 || tag == 9:
+            return 4
+        if tag == 6:
+            return 8
+        if tag == 4 || tag == 5 || tag == 7:
+            return 1
+        return 8
+    if tag == 8 || tag == 21 || tag == 23:
+        return target.pointerWidth
+    if tag == 14 || tag == 15:
+        return target.pointerWidth
+    return -1
+
+; 字段对齐：标量按自身宽度但不超指针对齐；指针与箱按指针对齐。
+cFieldAlign|func(pool: IrTypePool, target: TargetProfile, typeId: I32,) -> (I32,):
+    let size = cFieldSize(pool = pool, target = target, typeId = typeId)
+    if size < 0:
+        return -1
+    if size > target.pointerAlign:
+        return target.pointerAlign
+    return size
+
+; 结构体：字段区、总大小断言与逐字段偏移断言；任一字段不可表示答空串。
+cStorageText|func(module: IrModule, target: TargetProfile, storage: IrExportStorage,) -> (String,):
+    var body: Array<String> = []
+    var asserts: Array<String> = []
+    var offset = 0
+    var maxAlign = 1
+    var broken = false
+    var i = 0
+    while i < len(storage.fields):
+        let field = storage.fields[i]
+        let size = cFieldSize(pool = module.types, target = target, typeId = field.typeId)
+        let align = cFieldAlign(pool = module.types, target = target, typeId = field.typeId)
+        if size < 0 || align < 0:
+            broken = true
+        else:
+            let at = (offset + align - 1) / align * align
+            offset = at + size
+            if align > maxAlign:
+                maxAlign = align
+            body = body.append("    " + cTypeOf(pool = module.types, typeId = field.typeId) + " " + field.name + ";")
+            let label = storage.cName + "_t"
+            asserts = asserts.append("_Static_assert(offsetof(" + label + ", " + field.name + ") == " + countText(at) + ", \"字段偏移与 Pini 布局不符\");")
+        i = i + 1
+    if broken:
+        return ""
+    let total = (offset + maxAlign - 1) / maxAlign * maxAlign
+    let name = storage.cName + "_t"
+    var out = "/* 给定块 " + storage.typeName + " 的字段区；箱头在指针之前，C 侧不需要知道它多宽。 */\n"
+    out = out + "typedef struct " + storage.cName + "_s {\n"
+    var b = 0
+    while b < len(body):
+        out = out + body[b] + "\n"
+        b = b + 1
+    out = out + "} " + name + ";\n\n"
+    out = out + "_Static_assert(sizeof(" + name + ") == " + countText(total) + ", \"" + name + " 的大小与 Pini 布局不符\");\n"
+    var a = 0
+    while a < len(asserts):
+        out = out + asserts[a] + "\n"
+        a = a + 1
+    out = out + "\n" + name + "* " + storage.getterName + "(void);\n\n"
+    return out
+
+; 结果载荷：空元组按无载荷处理，C 侧只剩状态码，不留出参。
+cPayloadOf|func(pool: IrTypePool, typeId: I32,) -> (I32,):
+    if typeId < 0:
+        return -1
+    let entry = irTypeAt(pool = pool, id = typeId)
+    if len(entry.kids) == 0:
+        return -1
+    let kid = entry.kids[0]
+    let payload = irTypeAt(pool = pool, id = kid)
+    if irTypeTag(payload.kind) == 19 && len(payload.kids) == 0:
+        return -1
+    return kid
+
+; 导出函数：取用位不进原型；`^T` 返回走状态码加出参，与发射侧的转发层同形。
+cFunctionText|func(module: IrModule, item: IrExportFunction,) -> (String,):
+    var params: Array<String> = []
+    var p = 0
+    while p < len(item.params):
+        if !item.params[p].isUsing:
+            params = params.append(cTypeOf(pool = module.types, typeId = item.params[p].typeId))
+        p = p + 1
+    let status = cTagOf(pool = module.types, typeId = item.returnType) == 10
+    let payload = cPayloadOf(pool = module.types, typeId = item.returnType)
+    var head = "void"
+    if status:
+        head = "int32_t"
+        if payload >= 0:
+            params = params.append(cTypeOf(pool = module.types, typeId = payload) + "* out")
+    elif item.returnType >= 0:
+        head = cTypeOf(pool = module.types, typeId = item.returnType)
+    var list = ""
+    var k = 0
+    while k < len(params):
+        if k > 0:
+            list = list + ", "
+        list = list + params[k]
+        k = k + 1
+    if len(list) == 0:
+        list = "void"
+    var out = head + " " + item.cName + "(" + list + ");\n"
+    if status:
+        out = out + "/* 返回 0 成功，其余是错误码；错误消息不跨边界。 */\n"
+    return out
+
+; 是否碰到字符串句柄：形参与返回都算；只有真用了才发那段声明。
+cUsesStringHandle|func(module: IrModule, block: IrExportBlock,) -> (Bool,):
+    var i = 0
+    while i < len(block.functions):
+        let item = block.functions[i]
+        if cTagOf(pool = module.types, typeId = item.returnType) == 23:
+            return true
+        var p = 0
+        while p < len(item.params):
+            if cTagOf(pool = module.types, typeId = item.params[p].typeId) == 23:
+                return true
+            p = p + 1
+        i = i + 1
+    return false
+
+; 句柄声明：类型与五个入口都来自运行时段，头文件只替调用方省一次抄写。
+cStringHandleText|func() -> (String,):
+    var out = "/* 字符串句柄：C 侧只拿不透明指针；字节与长度走下面的入口读，用完必须 release。 */\n"
+    out = out + "/* 下面五个入口由运行时库提供，C 侧链接时要一并带上 -lPiniRuntime。 */\n"
+    out = out + "typedef struct pini_str_handle pini_str_handle;\n"
+    out = out + "const uint8_t* pini_str_handle_bytes(const pini_str_handle*);\n"
+    out = out + "int64_t pini_str_handle_len(const pini_str_handle*);\n"
+    out = out + "pini_str_handle* pini_str_handle_new(const char*);\n"
+    out = out + "pini_str_handle* pini_str_handle_retain(pini_str_handle*);\n"
+    out = out + "void pini_str_handle_release(pini_str_handle*);\n\n"
+    return out
+
+; 行数：文本行读数按换行计，末行换行不另加一。
+cCountLines|func(text: String,) -> (I32,):
+    let symbols = chars(text)
+    var total = 0
+    var i = 0
+    while i < len(symbols):
+        if ord(symbols[i]) == 10:
+            total = total + 1
+        i = i + 1
+    return total
+
+; 入口：没有导出面即失败，不产空头文件；任一给定块字段不可表示即整份拒发。
+cHeaderModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule,) -> (EmitResult,):
+    if backendOutputCode(entry.output) != backendOutputDumpCode():
+        return failedEmit(detail = "C 头后端不接受档次 " + backendOutputName(entry.output))
+    let block = module.cSurface
+    if !hasExportBlock(block = block):
+        return failedEmit(detail = "模块没有带 `|c` 条目的 export 块，头文件无内容")
+    let guardName = "PINI_" + cUpperAscii(text = cNameEscape(block.name)) + "_H"
+    var out = "/* " + block.name + ".h —— 由 `pini emit --backend c` 生成，勿手改。 */\n"
+    out = out + "#ifndef " + guardName + "\n#define " + guardName + "\n\n"
+    out = out + "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"
+    if cUsesStringHandle(module = module, block = block):
+        out = out + cStringHandleText()
+    var i = 0
+    while i < len(block.storages):
+        let one = cStorageText(module = module, target = target, storage = block.storages[i])
+        if len(one) == 0:
+            return failedEmit(detail = "给定块 `" + block.storages[i].typeName + "` 有字段无法写成 C 类型")
+        out = out + one
+        i = i + 1
+    i = 0
+    while i < len(block.functions):
+        out = out + cFunctionText(module = module, item = block.functions[i]) + "\n"
+        i = i + 1
+    out = out + "void " + block.initName + "(void);\n"
+    out = out + "void " + block.shutdownName + "(void);\n\n"
+    out = out + "#endif /* " + guardName + " */\n"
+    var result = EmitResult()
+    result.text = out
+    result.lines = cCountLines(text = out)
+    result.detail = "c"
+    return result

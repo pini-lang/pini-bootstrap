@@ -46,6 +46,7 @@ if not SEED.is_dir():
 TIMEOUT = 120
 COMMAND_DISPOSITIONS = OUT / "command-disposition.tsv"
 DIAGNOSTIC_BASIS = OUT / "diagnostic-basis.tsv"
+DIAGNOSTIC_DISPOSITION = OUT / "diagnostic-disposition.tsv"
 
 
 def fail(message):
@@ -223,16 +224,16 @@ def self_family_counts():
     return counts
 
 
-def self_json_families():
-    """自举 json 后端：在册即声明全族；它不按节点分派，故每族按契约节点数记接通。
+def self_structural_families(relative: str, marker: str):
+    """结构转储类后端：在册即声明全族；它们不按节点分派，故每族按契约节点数记接通。
 
     与 llvm 列的读数口径不同：那条数的是源码里逐节点接通的类别码，这条数的是该族节点总数 ——
     统一按通用字段印，没有会漏的分支。在册判据取入口函数，缺它按未接线处理。
     """
-    path = ROOT / "packages" / "backend-json" / "src" / "api" / "json.pini"
+    path = ROOT / "packages" / relative
     if not path.is_file():
         return None
-    if "jsonModule|func" not in path.read_text(encoding="utf-8"):
+    if marker not in path.read_text(encoding="utf-8"):
         return None
     reach = load_capability_reach()
     entries = reach.contract_entries()
@@ -243,13 +244,24 @@ def self_json_families():
     return counts
 
 
+def self_json_families():
+    """自举 json 后端：入口函数 jsonModule，源文件 json.pini。"""
+    return self_structural_families("backend-json/src/api/json.pini", "jsonModule|func")
+
+
+def self_c_families():
+    """自举 C 头后端：入口函数 cHeaderModule，源文件 c_header.pini。"""
+    return self_structural_families("backend-c/src/api/c_header.pini", "cHeaderModule|func")
+
+
 def channels_table():
     channels, matrix, outputs = host_matrix()
     counts = self_family_counts()
     json_counts = self_json_families()
+    c_counts = self_c_families()
     lines = ["# 通道表：通道 × 族。宿主列取 backends --tsv，自举列取能力普查；「接通」是已发射的节点数。",
              "# 自举没有的通道整列为「无」；embedded_min 按裁定留差异，不进归零判据。",
-             "# json 行的接通列记该族契约节点数：该后端按通用字段印，不按节点分派，没有会漏的分支。",
+             "# json 与 c 行的接通列记该族契约节点数：两条后端按通用字段印，不按节点分派，没有会漏的分支。",
              "# 由 tools/parity.py 生成，勿手改；只许缩小。",
              "通道\t产出\t族\t宿主\t自举声明\t自举接通\t状态"]
     for channel in channels:
@@ -266,6 +278,9 @@ def channels_table():
                     state = "有" if reach > 0 else "部分"
             elif channel == "json" and json_counts is not None:
                 self_decl, self_reach = "1", str(json_counts.get(family, 0))
+                state = "有" if host_side == "yes" else "异"
+            elif channel == "c" and c_counts is not None:
+                self_decl, self_reach = "1", str(c_counts.get(family, 0))
                 state = "有" if host_side == "yes" else "异"
             else:
                 self_decl, self_reach = "-", "-"
@@ -292,18 +307,21 @@ def diagnostic_sets():
 
 
 def diagnostics_table():
-    """缺码必须带依据：参考件条款、仅宿主实现或待核。
+    """缺码必须带依据与处置：依据说该不该补，处置说谁来做、什么时候做。
 
-    依据缺行即拒生成，让「差集为空」这条总判据的每一行都能回答「该不该补」。
+    两张来源表各缺一行即拒生成，让每一条缺码都能回答「该不该补、由哪条线补」。
     """
     host_codes, registered, emitted = diagnostic_sets()
     basis = ledger(DIAGNOSTIC_BASIS)
+    disposition = ledger(DIAGNOSTIC_DISPOSITION)
     lines = ["# 诊断表：宿主码全集（权威 TOML）对自举已发码。「缺」= 自举永不产出该码。",
              "# 登记列与宿主全集应当相等，不等说明码表生成物落后；已发列只数源码里的发码点。",
              "# 依据：参考件 §节号 / 仅宿主实现 / 待核（说明列写明缺哪一条款）；非缺项记 -。",
+             "# 处置：补齐 / 随执行线 / 保留差异 / 仅宿主实现 / 设计预留；非缺项记 -。",
              "# 由 tools/parity.py 生成，勿手改；只许缩小。",
-             "码\t宿主\t自举登记\t自举已发\t状态\t依据"]
+             "码\t宿主\t自举登记\t自举已发\t状态\t依据\t处置"]
     missing = []
+    undisposed = []
     for code in sorted(host_codes | emitted):
         host_side = "1" if code in host_codes else "0"
         reg = "1" if code in registered else "0"
@@ -313,15 +331,24 @@ def diagnostics_table():
         else:
             state = "一致" if sent == "1" else "缺"
         cell = "-"
+        action = "-"
         if state == "缺":
             entry = basis.get(code)
             if entry is None:
                 missing.append(code)
             else:
                 cell = entry[0]
-        lines.append(f"{code}\t{host_side}\t{reg}\t{sent}\t{state}\t{cell}")
+            decision = disposition.get(code)
+            if decision is None:
+                undisposed.append(code)
+            else:
+                action = decision[0]
+        lines.append(f"{code}\t{host_side}\t{reg}\t{sent}\t{state}\t{cell}\t{action}")
     if missing:
         fail(f"诊断依据表缺行：{', '.join(missing)}")
+        sys.exit(2)
+    if undisposed:
+        fail(f"诊断处置表缺行：{', '.join(undisposed)}")
         sys.exit(2)
     return "\n".join(lines) + "\n"
 
