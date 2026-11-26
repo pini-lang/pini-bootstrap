@@ -36,6 +36,12 @@ exprName|func(unit: CompilationUnit, node: ExprNode,) -> (String,):
         return ""
     return sourceRangeText(bytes = unitBytes(unit), start = node.nameStart, end = node.nameEnd)
 
+; 类型节点名：泛型应用把被调名存放在类型位上，取法与声明名同源。
+typeNodeName|func(unit: CompilationUnit, node: TypeNode,) -> (String,):
+    if node.nameStart < 0 || node.nameEnd <= node.nameStart:
+        return ""
+    return sourceRangeText(bytes = unitBytes(unit), start = node.nameStart, end = node.nameEnd)
+
 ; 顶层函数：只认单元条目里的函数声明；方法不进这一层。
 lookupFunction|func(units: Array<CompilationUnit>, name: String,) -> (EvalRef,):
     var u = 0
@@ -72,8 +78,9 @@ findType|func(units: Array<CompilationUnit>, name: String,) -> (EvalRef,):
         u = u + 1
     return EvalRef()
 
-; 方法：在类型体与同名的扩展块里找函数声明；名字相同且带 self 的就是它。
-findMethod|func(units: Array<CompilationUnit>, typeName: String, methodName: String,) -> (EvalRef,):
+; 方法：在类型体与同名的扩展块里找函数声明；名字相同且修饰符对得上才是它。
+; `wantOwn` 区分两类接收者——`|self` 吃实例，`|own` 吃类型名，同名方法可各存一份。
+findMethod|func(units: Array<CompilationUnit>, typeName: String, methodName: String, wantOwn: Bool,) -> (EvalRef,):
     var u = 0
     while u < len(units):
         let unit = units[u]
@@ -82,11 +89,11 @@ findMethod|func(units: Array<CompilationUnit>, typeName: String, methodName: Str
             let id = unit.ast.itemAt(i)
             let decl = unit.ast.declAt(id)
             let owner = declText(unit = unit, decl = decl)
-            if owner == typeName && (isTypeDeclCode(decl.kind) || isExtensionDeclCode(decl.kind)):
+            if owner == typeName && (isTypeDeclCode(decl.kind) || isExtensionDeclCode(decl.kind) || decl.kind == declKindTag(.declGiven)):
                 var k = 0
                 while k < len(decl.kids):
                     let member = unit.ast.declAt(decl.kids[k])
-                    if isFunctionDeclCode(member.kind) && declText(unit = unit, decl = member) == methodName:
+                    if isFunctionDeclCode(member.kind) && member.isOwn == wantOwn && declText(unit = unit, decl = member) == methodName:
                         var hit = EvalRef()
                         hit.unit = u
                         hit.decl = decl.kids[k]
@@ -94,6 +101,35 @@ findMethod|func(units: Array<CompilationUnit>, typeName: String, methodName: Str
                     k = k + 1
             i = i + 1
         u = u + 1
+    return EvalRef()
+
+; 嵌入的父类型名：类型体里第一个 `composed` 字段的名字；没有答空串。
+composedParentName|func(units: Array<CompilationUnit>, typeName: String,) -> (String,):
+    let ty = findType(units = units, name = typeName)
+    if ty.decl < 0:
+        return ""
+    let decl = units[ty.unit].ast.declAt(ty.decl)
+    var i = 0
+    while i < len(decl.kids):
+        let member = units[ty.unit].ast.declAt(decl.kids[i])
+        if member.composed:
+            return declText(unit = units[ty.unit], decl = member)
+        i = i + 1
+    return ""
+
+; 方法查找含内嵌组合：本类型没有就下探嵌入的父类型；层数封顶，成环时收尾答未命中。
+findMethodAlong|func(units: Array<CompilationUnit>, typeName: String, methodName: String, wantOwn: Bool,) -> (EvalRef,):
+    var current = typeName
+    var hops = 0
+    while hops < 8:
+        let found = findMethod(units = units, typeName = current, methodName = methodName, wantOwn = wantOwn)
+        if found.decl >= 0:
+            return found
+        let parent = composedParentName(units = units, typeName = current)
+        if len(parent) == 0 || parent == current:
+            return EvalRef()
+        current = parent
+        hops = hops + 1
     return EvalRef()
 
 ; 给定块声明：按名字找，返回所在单元与声明下标。
