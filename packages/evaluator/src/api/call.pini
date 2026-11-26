@@ -29,6 +29,21 @@ evalArgList|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, kids
     done.tempLabels = labels
     return done
 
+; 实参回填：普通调用的变量实参按位置对回形参最终值，模拟形参共享同一个箱。
+writeBackParams|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, kids: Array<I32>, envIndex: I32,) -> (Machine,):
+    var out = m
+    var i = 1
+    var p = 0
+    while i < len(kids) && p < len(out.paramValues):
+        let argNode = units[unitIndex].ast.exprAt(kids[i])
+        if argNode.kind == exprKindTag(.exprIdentifier):
+            let argName = exprName(unit = units[unitIndex], node = argNode)
+            if lookupVar(m = out, env = envIndex, name = argName).found:
+                out = overwriteVar(m = out, env = envIndex, name = argName, value = out.paramValues[p])
+        i = i + 1
+        p = p + 1
+    return out
+
 ; 调用分派：成员调用、枚举构造、名字调用各走各的入口。
 evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, envIndex: I32,) -> (Machine,):
     let calleeId = node.kids[0]
@@ -60,7 +75,8 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
                 var done = argsGot
                 done.temp = unitValue()
                 return done
-            return callDecl(m = argsGot, units = units, unitIndex = found.unit, declId = found.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)
+            let called = callDecl(m = argsGot, units = units, unitIndex = found.unit, declId = found.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)
+            return writeBackParams(m = called, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
         if isNativeName(name = name):
             let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
             if argsGot.err:
@@ -299,6 +315,21 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
     if !out.err:
         out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = decl.body, envIndex = env)
     out.depth = out.depth - 1
+    ; 形参最终值随机器带出：调用点据此写回变量实参，结构体的跨调用修改才看得见。
+    var pnames: Array<String> = []
+    var pvalues: Array<Value> = []
+    var pn = 0
+    while pn < len(decl.kids):
+        let paramNode = unit.ast.declAt(decl.kids[pn])
+        if !paramNode.isSelf:
+            let pname = declText(unit = unit, decl = paramNode)
+            let final = lookupVar(m = out, env = env, name = pname)
+            if final.found:
+                pnames = pnames.append(pname)
+                pvalues = pvalues.append(final.value)
+        pn = pn + 1
+    out.paramNames = pnames
+    out.paramValues = pvalues
     var result = unitValue()
     if out.returning:
         result = out.ret

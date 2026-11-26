@@ -195,46 +195,78 @@ assignTarget|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, tar
         let written = withField(value = looked.value, name = exprName(unit = units[unitIndex], node = target), slot = value)
         if written.at < 0:
             return fail(m = m, code = "E5-006", message = "无效操作：" + looked.value.text + " 上没有成员 " + exprName(unit = units[unitIndex], node = target), offset = target.start)
-        return setVar(m = m, env = envIndex, name = baseName, value = written.value, offset = target.start)
+        ; 字段写不是变量重绑定：`let` 绑定的结构体也允许改字段，故走不判可变的回填。
+        return overwriteVar(m = m, env = envIndex, name = baseName, value = written.value)
     if target.kind == exprKindTag(.exprSubscript):
         return assignSubscript(m = m, units = units, unitIndex = unitIndex, target = target, value = value, envIndex = envIndex)
     return fail(m = m, code = "E5-011", message = "该赋值落点不在解释器射程内", offset = target.start)
 
-; 下标赋值：数组按位替换，字典按键写入，越界与类型不合照运行期码报。
+; 下标写入：字典按键写入、数组按位替换；结果放 `temp`，失败置错。
+assignInto|func(m: Machine, base: Value, index: Value, value: Value, offset: I32,) -> (Machine,):
+    var out = m
+    var next = base
+    if base.kind == valueKindTag(.valueDict):
+        let key = displayValue(value = index)
+        var i = 0
+        var found = false
+        while i < len(next.names):
+            if next.names[i] == key:
+                next.items[i] = value
+                found = true
+            i = i + 1
+        if !found:
+            next.names = next.names.append(key)
+            next.items = next.items.append(value)
+        out.temp = next
+        return out
+    if index.kind != valueKindTag(.valueInt):
+        return fail(m = out, code = "E5-003", message = "类型不匹配：下标期望 I32，实际得到 " + valueTypeName(value = index), offset = offset)
+    let at = index.num as I32
+    if at < 0 || at >= len(next.items):
+        return fail(m = out, code = "E5-005", message = "索引越界", offset = offset)
+    next.items[at] = value
+    out.temp = next
+    return out
+
+; 下标赋值：支持「名字[下标]」与「名字.字段[下标]」两种落点；越界与类型不合照运行期码报。
 assignSubscript|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, target: ExprNode, value: Value, envIndex: I32,) -> (Machine,):
     var out = m
     let baseNode = units[unitIndex].ast.exprAt(target.kids[0])
-    if baseNode.kind != exprKindTag(.exprIdentifier):
-        return fail(m = out, code = "E5-011", message = "下标赋值只支持「名字[下标]」", offset = target.start)
-    let baseName = exprName(unit = units[unitIndex], node = baseNode)
-    let looked = lookupVar(m = out, env = envIndex, name = baseName)
-    if !looked.found:
-        return fail(m = out, code = "E5-001", message = "未定义变量 '" + baseName + "'", offset = target.start)
     let indexGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = target.kids[1], envIndex = envIndex)
     out = indexGot
     if out.err:
         return out
-    var base = looked.value
-    if base.kind == valueKindTag(.valueDict):
-        let key = displayValue(value = indexGot.temp)
-        var i = 0
-        var found = false
-        while i < len(base.names):
-            if base.names[i] == key:
-                base.items[i] = value
-                found = true
-            i = i + 1
-        if !found:
-            base.names = base.names.append(key)
-            base.items = base.items.append(value)
-        return setVar(m = out, env = envIndex, name = baseName, value = base, offset = target.start)
-    if indexGot.temp.kind != valueKindTag(.valueInt):
-        return fail(m = out, code = "E5-003", message = "类型不匹配：下标期望 I32，实际得到 " + valueTypeName(value = indexGot.temp), offset = target.start)
-    let at = indexGot.temp.num as I32
-    if at < 0 || at >= len(base.items):
-        return fail(m = out, code = "E5-005", message = "索引越界", offset = target.start)
-    base.items[at] = value
-    return setVar(m = out, env = envIndex, name = baseName, value = base, offset = target.start)
+    if baseNode.kind == exprKindTag(.exprIdentifier):
+        let baseName = exprName(unit = units[unitIndex], node = baseNode)
+        let looked = lookupVar(m = out, env = envIndex, name = baseName)
+        if !looked.found:
+            return fail(m = out, code = "E5-001", message = "未定义变量 '" + baseName + "'", offset = target.start)
+        let changed = assignInto(m = out, base = looked.value, index = indexGot.temp, value = value, offset = target.start)
+        out = changed
+        if out.err:
+            return out
+        return setVar(m = out, env = envIndex, name = baseName, value = out.temp, offset = target.start)
+    if baseNode.kind == exprKindTag(.exprMember):
+        let ownerNode = units[unitIndex].ast.exprAt(baseNode.kids[0])
+        if ownerNode.kind != exprKindTag(.exprIdentifier):
+            return fail(m = out, code = "E5-011", message = "下标赋值只支持「名字.字段[下标]」", offset = target.start)
+        let ownerName = exprName(unit = units[unitIndex], node = ownerNode)
+        let owner = lookupVar(m = out, env = envIndex, name = ownerName)
+        if !owner.found:
+            return fail(m = out, code = "E5-001", message = "未定义变量 '" + ownerName + "'", offset = target.start)
+        let memberGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = target.kids[0], envIndex = envIndex)
+        out = memberGot
+        if out.err:
+            return out
+        let changed = assignInto(m = out, base = memberGot.temp, index = indexGot.temp, value = value, offset = target.start)
+        out = changed
+        if out.err:
+            return out
+        let written = withField(value = owner.value, name = exprName(unit = units[unitIndex], node = baseNode), slot = out.temp)
+        if written.at < 0:
+            return fail(m = out, code = "E5-006", message = "无效操作：" + owner.value.text + " 上没有成员 " + exprName(unit = units[unitIndex], node = baseNode), offset = target.start)
+        return overwriteVar(m = out, env = envIndex, name = ownerName, value = written.value)
+    return fail(m = out, code = "E5-011", message = "下标赋值只支持「名字[下标]」与「名字.字段[下标]」", offset = target.start)
 
 ; 分支：条件与体成对排在 kids 里，末尾单独一个体是 else。
 evalIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):

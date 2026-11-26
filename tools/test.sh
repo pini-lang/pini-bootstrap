@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/test.sh — 自举测试入口：清单与选择由驱动做，落盘、链接与运行归本脚本。
-# 位置参数：工作区根（缺省 bootstrap），其后参数原样交给驱动（--filter/--skip）。
+# 位置参数：工作区根（缺省 bootstrap），其后参数原样交给驱动（--filter/--skip/--target）。
 # 退出码是唯一判据：清单错、发射错、链接错与测试失败都非零，不吞。
 set -uo pipefail
 
