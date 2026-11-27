@@ -2,7 +2,7 @@
 _support = "../../../support"
 
 ; 字面量取值：十进制拼写交给运行时 strtod 口径，与发射通道的常量折叠同一个符号。
-; 块名须全工作区独有：单模块通道把各包的顶层名并进一张表，与他人同名即 E6-004。
+; 块名只是标签：同名块可跨包并存，外部符号按名字裁决。
 [floatSpelling|foreign]
 pini_parse_double: (String,) -> (F64,)
 
@@ -22,10 +22,12 @@ valueStruct
 valueEnum
 valueFunction
 valueResult
+valueRef
+valueLazy
 
-; 值：一个标签带一组按需使用的载荷。
-; 结构体取 text 作类型名、names 与 items 作字段名与字段值；枚举另用 caseName 记住项名。
-; 字典的 names 与 items 同长并按序对应；函数值记声明下标、单元下标与闭包环境。
+; 值：一个标签带一组按需使用的载荷；结构体取 text 作类型名、names 与 items 作字段名与字段值，
+; 枚举另用 caseName 记住项名，字典两组同长并按序对应，函数值记声明、单元与闭包环境下标；
+; 引用记环境层与槽位，惰性值记盒下标，两者都不复制被指内容。
 (Value)
 kind: I32 = 0
 flag: Bool = false
@@ -38,6 +40,9 @@ items: Array<Value> = []
 declIndex: I32 = -1
 unitIndex: I32 = -1
 envIndex: I32 = -1
+refEnv: I32 = -1
+refSlot: I32 = -1
+boxIndex: I32 = -1
 
 unitValue|func() -> (Value,):
     return Value()
@@ -122,6 +127,10 @@ valueKindTag|func(_kind: ValueKind,) -> (I32,):
             return 12
         case valueResult:
             return 13
+        case valueRef:
+            return 14
+        case valueLazy:
+            return 15
     return 0
 
 ; 真值：只有布尔参与条件，其余类型在调用点先报类型不匹配；这里给布尔兜底。
@@ -151,6 +160,12 @@ valueEquals|func(left: Value, right: Value,) -> (Bool,):
             return false
         if left.caseName != right.caseName:
             return false
+    if left.kind == valueKindTag(.valueFunction):
+        return left.declIndex == right.declIndex && left.unitIndex == right.unitIndex
+    if left.kind == valueKindTag(.valueRef):
+        return left.refEnv == right.refEnv && left.refSlot == right.refSlot
+    if left.kind == valueKindTag(.valueLazy):
+        return left.boxIndex == right.boxIndex
     if len(left.items) != len(right.items):
         return false
     var i = 0
@@ -243,18 +258,15 @@ displayValue|func(value: Value,) -> (String,):
             i = i + 1
         return value.text + "(" + joinTexts(items = parts, sep = ", ") + ")"
     if value.kind == valueKindTag(.valueEnum):
-        ; 可选值按 `none` / `some(v)` 显示，用户枚举保留前导点，与宿主同一口径。
-        var prefix = "."
-        if value.text == "Optional":
-            prefix = ""
+        ; 枚举显示不带前导点：`.` 只是构造写法，值与可选值一律出项名。
         if len(value.items) == 0:
-            return prefix + value.caseName
+            return value.caseName
         var parts: Array<String> = []
         var i = 0
         while i < len(value.items):
             parts = parts.append(displayValue(value = value.items[i]))
             i = i + 1
-        return prefix + value.caseName + "(" + joinTexts(items = parts, sep = ", ") + ")"
+        return value.caseName + "(" + joinTexts(items = parts, sep = ", ") + ")"
     if value.kind == valueKindTag(.valueResult):
         if len(value.items) == 0:
             if value.flag:

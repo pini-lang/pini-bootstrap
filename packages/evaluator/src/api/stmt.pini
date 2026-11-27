@@ -90,9 +90,11 @@ evalStmt|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmtId:
         return out
     if stmt.kind == stmtKindTag(.stmtBreak):
         out.breaking = true
+        out.label = stmtName(unit = units[unitIndex], stmt = stmt)
         return out
     if stmt.kind == stmtKindTag(.stmtContinue):
         out.continuing = true
+        out.label = stmtName(unit = units[unitIndex], stmt = stmt)
         return out
     if stmt.kind == stmtKindTag(.stmtPass):
         return out
@@ -282,10 +284,21 @@ evalIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: Stm
         if condGot.temp.kind != valueKindTag(.valueBool):
             return fail(m = out, code = "E5-003", message = "类型不匹配：条件期望 Bool，实际得到 " + valueTypeName(value = condGot.temp), offset = stmt.start)
         if condGot.temp.flag:
-            return evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i + 1], envIndex = envIndex)
+            return leaveIf(m = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i + 1], envIndex = envIndex), units = units, unitIndex = unitIndex, stmt = stmt)
         i = i + 2
     if i < len(stmt.kids):
-        return evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i], envIndex = envIndex)
+        return leaveIf(m = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i], envIndex = envIndex), units = units, unitIndex = unitIndex, stmt = stmt)
+    return out
+
+; 离开分支结构：`break` 点名本层 if 标签时在此消费，其余旗标原样上抛。
+; 无标签 break 只认循环，不在此拦截，否则最内层循环的跳出会被 if 吞掉。
+leaveIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode,) -> (Machine,):
+    var out = m
+    if out.breaking:
+        let mine = stmtName(unit = units[unitIndex], stmt = stmt)
+        if len(mine) > 0 && out.label == mine:
+            out.breaking = false
+            out.label = ""
     return out
 
 ; 循环：条件每轮重算，体后可跟 step 块；break 与 continue 在体后判。
@@ -306,10 +319,23 @@ evalWhile|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: 
             if out.returning:
                 running = false
             elif out.breaking:
+                let wantBreak = out.label
+                let mineBreak = stmtName(unit = units[unitIndex], stmt = stmt)
                 out.breaking = false
+                out.label = ""
+                if len(wantBreak) > 0 && wantBreak != mineBreak:
+                    out.breaking = true
+                    out.label = wantBreak
                 running = false
             elif out.continuing:
+                let wantNext = out.label
+                let mineNext = stmtName(unit = units[unitIndex], stmt = stmt)
                 out.continuing = false
+                out.label = ""
+                if len(wantNext) > 0 && wantNext != mineNext:
+                    out.continuing = true
+                    out.label = wantNext
+                    running = false
             if running && len(stmt.kids) > 2 && stmt.kids[2] >= 0 && !out.err:
                 out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[2], envIndex = envIndex)
     return out
@@ -347,10 +373,23 @@ evalFor|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: St
         if out.returning:
             running = false
         elif out.breaking:
+            let wantBreak = out.label
+            let mineBreak = stmtName(unit = units[unitIndex], stmt = stmt)
             out.breaking = false
+            out.label = ""
+            if len(wantBreak) > 0 && wantBreak != mineBreak:
+                out.breaking = true
+                out.label = wantBreak
             running = false
         elif out.continuing:
+            let wantNext = out.label
+            let mineNext = stmtName(unit = units[unitIndex], stmt = stmt)
             out.continuing = false
+            out.label = ""
+            if len(wantNext) > 0 && wantNext != mineNext:
+                out.continuing = true
+                out.label = wantNext
+                running = false
         if running && len(stmt.kids) > 3 && stmt.kids[3] >= 0 && !out.err:
             out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[3], envIndex = envIndex)
         i2 = i2 + 1
