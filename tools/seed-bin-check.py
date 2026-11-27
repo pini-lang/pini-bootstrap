@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "seed" / "bin.toml"
 PIN = ROOT / "seed" / "pin.toml"
 STAMP = ROOT / ".build" / "release" / "sources.sha256"
-BINARY = ROOT / ".build" / "release" / "bin" / "pini-bootstrap"
+BINARY = ROOT / ".build" / "release" / "bin" / "pini"
 
 
 def triple():
@@ -85,7 +85,11 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser(description="核对首代产物摘要与 seed/bin.toml")
     parser.add_argument("--self-test", action="store_true", help="先证明判据会开火")
+    parser.add_argument("--print-triple", action="store_true", help="只打印本机三元组，供打包脚本取")
     args = parser.parse_args()
+    if args.print_triple:
+        print(triple())
+        return 0
     if args.self_test:
         return self_test()
     if not MANIFEST.is_file() or not PIN.is_file():

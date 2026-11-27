@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+# 发布要建 release 与传附件；别的权限不给。
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux 产物
+    # 容器钉住工具链：与门禁同一份基底，产物不是「某台机器上的 Swift」编的。
+    runs-on: ubuntu-26.04
+    container: swift:6.4-noble
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # 取种要 git，搬运要 patchelf；两者都不是 swift 镜像的默认件。
+      - name: 装 git 与 patchelf
+        run: apt-get update && apt-get install -y --no-install-recommends git patchelf
+
+      - name: 取种并构建
+        run: |
+          bash tools/seed.sh
+          bash tools/build.sh
+
+      # 打包脚本自己会核相对 rpath 与冒烟；起不来的包不会上传。
+      - name: 打包
+        run: bash tools/package-release.sh --out dist
+
+      - name: 留档
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: 发布
+    needs: [ linux ]
+    runs-on: ubuntu-26.04
+    # 手动触发只跑打包，不建 release —— 没有 tag 就没有版本号可发。
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: 建 release 并上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+              --notes "自产产物：pini 与 libPiniRuntime，按平台分包。"
+          gh release upload "$GITHUB_REF_NAME" dist/*/*.tar.gz --clobber
+
+      # 摘要进汇总，顺手就能粘进 seed/bin.toml：清单里的一行由此而来。
+      - name: 清单片段进汇总
+        run: cat dist/*/seed-fragment.toml >> "$GITHUB_STEP_SUMMARY"

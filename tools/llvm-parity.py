@@ -268,7 +268,7 @@ def main():
         return 2
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', default=os.path.join(SEED, '.build/release/pini'))
-    ap.add_argument('--self', default=os.path.join(ROOT, '.build/release/bin/pini-bootstrap'))
+    ap.add_argument('--self', default=os.path.join(ROOT, '.build/release/bin/pini'))
     ap.add_argument('--out', default=os.path.join(ROOT, '.build/tmp/llvm-parity'))
     ap.add_argument('--tsv')
     ap.add_argument('paths', nargs='*')

@@ -59,7 +59,7 @@ def host_binary():
 
 def self_binary():
     candidate = os.environ.get("PINI_BOOTSTRAP_BIN")
-    path = Path(candidate) if candidate else ROOT / ".build" / "release" / "bin" / "pini-bootstrap"
+    path = Path(candidate) if candidate else ROOT / ".build" / "release" / "bin" / "pini"
     if not path.is_file():
         fail("缺自举产物；先 bash tools/build.sh")
         sys.exit(2)
