@@ -35,8 +35,13 @@ fi
 # 运行时库随产物落位：自举产物沿构建目录上溯找库，免每次调用都带环境变量。
 ln -sfn "$PINI_RUNTIME_LIB" "$root/.build/release/$(basename "$PINI_RUNTIME_LIB")" || exit 1
 
+# 产物要能搬走：首代由种子宿主链接，那条 rpath 指向种子目录，换成本产物的相对 rpath。
+# 工具缺失只告警 —— 构建树内照旧能跑，发布脚本会硬性要求补上。
+python3 "$root/tools/relocate-rpath.py" --quiet "$root/.build/release/bin/pini" || \
+    echo " 注意  [构建] 产物仍带绝对 rpath，只在构建树内可用" >&2
+
 # 编译器产物一旦并进标准库，自举链就多一道回边；驱动包出现扩展方法符号即说明没带 --no-stdlib。
-guard_ir="$root/.build/release/packages/driver/pini-bootstrap.ll"
+guard_ir="$root/.build/release/packages/driver/pini.ll"
 if grep -q -E '@[A-Za-z_]+__(String|Array)\(' "$guard_ir"; then
     echo " 行不通  [构建] 编译器产物含标准库扩展符号；构建须带 --no-stdlib" >&2
     exit 1
@@ -52,7 +57,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 started = int(sys.argv[2])
 
-binary = root / ".build" / "release" / "bin" / "pini-bootstrap"
+binary = root / ".build" / "release" / "bin" / "pini"
 if not binary.is_file():
     print(f" 行不通  [构建] 缺产物 {binary}", file=sys.stderr)
     raise SystemExit(1)

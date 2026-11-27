@@ -82,7 +82,7 @@ def ledger(path):
 def bootstrap_binary():
     path = Path(
         os.environ.get("PINI_BOOTSTRAP_BIN")
-        or (ROOT / ".build" / "release" / "bin" / "pini-bootstrap")
+        or (ROOT / ".build" / "release" / "bin" / "pini")
     )
     if not path.is_file() or not os.access(path, os.X_OK):
         fail(f"缺自举产物 {path}；先 bash tools/build.sh")

@@ -30,7 +30,7 @@ if ! python3 "$root/tools/cli-parity.py" > /dev/null; then
     exit 1
 fi
 
-pini="${PINI_BOOTSTRAP_BIN:-$root/.build/release/bin/pini-bootstrap}"
+pini="${PINI_BOOTSTRAP_BIN:-$root/.build/release/bin/pini}"
 clang_bin="$(command -v clang || true)"
 # 宿主产物：格式抽样对照与头翻译都拿它当第二侧，缺了这两条判据都无从比起。
 host_bin="$PINI_HOST_BIN"
@@ -46,6 +46,14 @@ if ! python3 "$root/tools/seed-bin-check.py" --self-test > /dev/null; then
 fi
 if ! python3 "$root/tools/seed-bin-check.py" > /dev/null; then
     echo " 行不通  [测试自检] 种子清单与产物不符" >&2
+    exit 1
+fi
+
+# 安装路径：装到临时前缀后冒烟，判的是「搬得走」——冒烟里清空了种子变量并换了目录。
+install_prefix="$root/.build/release/tests/install"
+rm -rf "$install_prefix" || exit 1
+if ! bash "$root/tools/install.sh" --prefix "$install_prefix" > /dev/null; then
+    echo " 行不通  [测试自检] 装到前缀后冒烟未过" >&2
     exit 1
 fi
 
@@ -1012,5 +1020,5 @@ fi
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，JSON 通道两跑一致且可解析，C 头通道两跑一致且可编译，解释执行按码报运行期错误，种子清单按摘要核对"
+echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，JSON 通道两跑一致且可解析，C 头通道两跑一致且可编译，解释执行按码报运行期错误，种子清单按摘要核对，安装前缀冒烟可搬走"
 exit 0

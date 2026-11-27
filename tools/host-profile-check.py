@@ -14,11 +14,11 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 语义判据：同一行里 `.build` 在 `debug` 前、`pini` 在后，覆盖 `.build/debug/pini`
-# 与 `".build" / "debug" / "pini"` 两种写法；`pini-bootstrap` 与 `.pini` 文件后缀不算。
-HOST_PATTERN = re.compile(r"\.build[^\n]{0,60}\bdebug\b[^\n]{0,60}(?<!\.)\bpini\b(?!-bootstrap)")
-# 产物路径只认两处：任意前缀下的 `.build/<段>/bin/pini-bootstrap`，以及仓根下的
+# 与 `".build" / "debug" / "pini"` 两种写法；`.pini` 文件后缀不算。
+HOST_PATTERN = re.compile(r"\.build[^\n]{0,60}\bdebug\b[^\n]{0,60}(?<!\.)\bpini\b")
+# 产物路径只认两处：任意前缀下的 `.build/<段>/bin/pini`，以及仓根下的
 # `$root/.build/<段>/`（含 `ROOT / ".build" / ...` 写法）。夹具自己的 `.build/<段>/` 不在此列。
-BOOTSTRAP_BIN = re.compile(r"\.build/([^/\s]+)/bin/pini-bootstrap")
+BOOTSTRAP_BIN = re.compile(r"\.build/([^/\s]+)/bin/pini(?![\w.-])")
 ROOT_BUILD = re.compile(r"(?:\$root|\bROOT|\broot)/\.build/([^/\s]+)/")
 # 这两个目录与 profile 无关：临时区与测试工作区，构建与门禁都往里写。
 PROFILE_FREE = {"tmp", "tests"}
@@ -123,10 +123,10 @@ def self_test():
             handle.write('BIN = ROOT / ".build" / "debug" / "pini"\n')
         boot_path = os.path.join(work, "boot.sh")
         with open(boot_path, "w", encoding="utf-8") as handle:
-            handle.write("pini=.build/debug/bin/pini-bootstrap\n")
+            handle.write("pini=.build/custom/bin/pini\n")
         join_path = os.path.join(work, "join.py")
         with open(join_path, "w", encoding="utf-8") as handle:
-            handle.write('BIN = ROOT / ".build" / "release" / "bin" / "pini-bootstrap"\n')
+            handle.write('BIN = ROOT / ".build" / "release" / "bin" / "pini"\n')
         fixture_path = os.path.join(work, "fixture.sh")
         with open(fixture_path, "w", encoding="utf-8") as handle:
             handle.write('plan_file="$fixture/.build/debug/plan.toml"\n')
@@ -141,7 +141,7 @@ def self_test():
             return "自检失败：分段写法未被命中"
         if len(hits_in(boot_path, "release")) != 1:
             return "自检失败：产物路径的 profile 不符未被命中"
-        if hits_in(boot_path, "debug"):
+        if hits_in(boot_path, "custom"):
             return "自检失败：产物路径与清单一致时仍被报"
         if hits_in(join_path, "release"):
             return "自检失败：合规的产物路径被判为违规"

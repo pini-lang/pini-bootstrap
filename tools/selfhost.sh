@@ -9,7 +9,7 @@ cd "$root" || exit 1
 . "$root/tools/seed.sh"
 seed_ensure || exit 1
 
-gen1="${PINI_BOOTSTRAP_BIN:-$root/.build/release/bin/pini-bootstrap}"
+gen1="${PINI_BOOTSTRAP_BIN:-$root/.build/release/bin/pini}"
 if [ ! -x "$gen1" ]; then
     echo " 行不通  [自洽] 缺首代产物 $gen1；先 bash tools/build.sh" >&2
     exit 1

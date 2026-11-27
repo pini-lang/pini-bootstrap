@@ -235,7 +235,7 @@ bash tools/build.sh
 step_end
 
 step_begin "冒烟（产物能启动并认领工作区）"
-if ! out="$(./.build/release/bin/pini-bootstrap)"; then
+if ! out="$(./.build/release/bin/pini)"; then
     step_end
     echo " 行不通  [流水线] 自举产物启动失败" >&2
     exit 1

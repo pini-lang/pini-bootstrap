@@ -14,7 +14,7 @@ if [ "$#" -gt 0 ]; then
     shift
 fi
 
-pini="${PINI_BOOTSTRAP_BIN:-$root/.build/release/bin/pini-bootstrap}"
+pini="${PINI_BOOTSTRAP_BIN:-$root/.build/release/bin/pini}"
 if [ ! -x "$pini" ]; then
     echo " 行不通  [测试] 缺 $pini；先 bash tools/build.sh" >&2
     exit 1
