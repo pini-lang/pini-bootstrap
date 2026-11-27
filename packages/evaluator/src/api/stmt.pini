@@ -8,10 +8,12 @@ _syntax = "../../../syntax"
 ; 任何一步出错即整块停下，旗标不再推进。
 
 ; 块：语句按序执行；遇到 return / break / continue 立即停；退出前跑本块登记的 defer。
+; 退出把块内开的层交还：未钉住的清空，循环体每轮不再滞留一层，父链深度因此不随轮数增长。
 evalBlock|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, blockId: I32, envIndex: I32,) -> (Machine,):
     if blockId < 0:
         return m
     var out = m
+    let envMark = len(out.envs)
     let made = newEnv(m = out, parent = envIndex)
     out = made
     let env = made.tempId
@@ -24,7 +26,15 @@ evalBlock|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, blockI
         else:
             out = evalStmt(m = out, units = units, unitIndex = unitIndex, stmtId = block.kids[i], envIndex = env)
             i = i + 1
-    return drainDefers(m = out, units = units, mark = mark)
+    var done = drainDefers(m = out, units = units, mark = mark)
+    return releaseEnv(m = done, mark = envMark)
+
+; 退出水位：块内开的层整段交还，arena 与父链都不随轮数增长。
+; 闭包记的层下标因此只在它捕获的块存活期内有效，逃逸闭包读外层变量会报未定义。
+releaseEnv|func(m: Machine, mark: I32,) -> (Machine,):
+    var out = m
+    out.envs = out.envs.slice(0, mark)
+    return out
 
 ; defer：块退出时按逆序执行；错误仍优先。
 drainDefers|func(m: Machine, units: Array<CompilationUnit>, mark: I32,) -> (Machine,):
