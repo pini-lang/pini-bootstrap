@@ -49,6 +49,8 @@ lazyDefs: LazyRefDefs = LazyRefDefs()
 ctx: BodyCtx = BodyCtx()
 text: String = ""
 flag: String = "1"
+; 真表示 text 是一次性堆串：拼接消费的是借用，用完必须归还。
+owned: Bool = false
 
 ; 临时值名：按水位编号，不按源码名。
 tempName|func(index: I32,) -> (String,):
@@ -922,6 +924,12 @@ emitStringFaceBinary|func(out: ExprOut, module: IrModule, node: IrNode, left: St
         let args = "ptr " + lhsPtr.text + ", ptr " + rhsPtr.text + ", i32 " + countText(take)
         appendLine(sink = done.ctx.lines, text = "  " + name + " = call ptr @pini_str_concat(" + args + ")")
         done.text = name
+        ; 字符侧是一次性堆串：被拼接消费的那份不再归还，其余当场归还。
+        useExtern(use = done.ctx.externs, name = "pini_str_release")
+        if lhsTag == 9 && take == 0:
+            appendLine(sink = done.ctx.lines, text = "  call void @pini_str_release(ptr " + lhsPtr.text + ")")
+        if rhsTag == 9:
+            appendLine(sink = done.ctx.lines, text = "  call void @pini_str_release(ptr " + rhsPtr.text + ")")
         return done
     if node.op < 6 || node.op > 11:
         done.ctx = addGap(ctx = done.ctx, gap = "字符串面二元运算码 " + countText(node.op))
@@ -3363,7 +3371,8 @@ emitStringSubstring|func(out: ExprOut, module: IrModule, node: IrNode,) -> (Expr
     return done
 
 ; 追加一段：把指针交给运行时拼接，句柄槽接住新句柄；空槽由运行时按零长度起步。
-appendToBuffer|func(ctx: BodyCtx, slot: String, piece: String,) -> (BodyCtx,):
+; `release` 为真表示这一段是一次性堆串，追加完当场归还。
+appendToBuffer|func(ctx: BodyCtx, slot: String, piece: String, release: Bool,) -> (BodyCtx,):
     var out = ctx
     useExtern(use = out.externs, name = "pini_str_append_cstr")
     let curId = out.temp
@@ -3375,6 +3384,9 @@ appendToBuffer|func(ctx: BodyCtx, slot: String, piece: String,) -> (BodyCtx,):
     let next = tempName(index = nextId)
     appendLine(sink = out.lines, text = "  " + next + " = call ptr @pini_str_append_cstr(ptr " + cur + ", ptr " + piece + ", i32 1)")
     appendLine(sink = out.lines, text = "  store ptr " + next + ", ptr " + slot)
+    if release:
+        useExtern(use = out.externs, name = "pini_str_release")
+        appendLine(sink = out.lines, text = "  call void @pini_str_release(ptr " + piece + ")")
     return out
 
 ; 插值段：先求值成节点值，再按类型渲染成 C 串；越界节点只报缺口，不猜类型。
@@ -3411,6 +3423,7 @@ renderValue|func(ctx: BodyCtx, module: IrModule, text: String, typeId: I32,) -> 
         let name = tempName(index = id)
         appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_double_to_string(double " + text + ")")
         out.text = name
+        out.owned = true
         return out
     if tag == 9:
         useExtern(use = out.ctx.externs, name = "pini_char_to_heap_string")
@@ -3419,6 +3432,7 @@ renderValue|func(ctx: BodyCtx, module: IrModule, text: String, typeId: I32,) -> 
         let name = tempName(index = id)
         appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_char_to_heap_string(i64 " + text + ")")
         out.text = name
+        out.owned = true
         return out
     if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 5:
         var wide = text
@@ -3462,7 +3476,7 @@ renderArray|func(ctx: BodyCtx, module: IrModule, text: String, typeId: I32,) -> 
     let slot = allocSlot(ctx = out.ctx, typeName = "ptr")
     out.ctx = slot.ctx
     appendLine(sink = out.ctx.lines, text = "  store ptr null, ptr " + slot.text)
-    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_lbracket")
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_lbracket", release = false)
     let countId = out.ctx.temp
     out.ctx.temp = countId + 1
     let count = tempName(index = countId)
@@ -3496,7 +3510,7 @@ renderArray|func(ctx: BodyCtx, module: IrModule, text: String, typeId: I32,) -> 
     appendLine(sink = out.ctx.lines, text = "  " + first + " = icmp eq i32 " + k + ", 0")
     appendLine(sink = out.ctx.lines, text = "  br i1 " + first + ", label %" + elemLabel + ", label %" + sepLabel)
     appendLine(sink = out.ctx.lines, text = sepLabel + ":")
-    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_comma")
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_comma", release = false)
     appendLine(sink = out.ctx.lines, text = "  br label %" + elemLabel)
     appendLine(sink = out.ctx.lines, text = elemLabel + ":")
     let boxId = out.ctx.temp
@@ -3511,7 +3525,7 @@ renderArray|func(ctx: BodyCtx, module: IrModule, text: String, typeId: I32,) -> 
     out.ctx = piece.ctx
     if len(piece.text) == 0:
         return out
-    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = piece.text)
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = piece.text, release = piece.owned)
     appendLine(sink = out.ctx.lines, text = "  br label %" + incLabel)
     appendLine(sink = out.ctx.lines, text = incLabel + ":")
     let stepId = out.ctx.temp
@@ -3525,7 +3539,7 @@ renderArray|func(ctx: BodyCtx, module: IrModule, text: String, typeId: I32,) -> 
     appendLine(sink = out.ctx.lines, text = "  store i32 " + bumped + ", ptr " + cursor.text)
     appendLine(sink = out.ctx.lines, text = "  br label %" + condLabel)
     appendLine(sink = out.ctx.lines, text = endLabel + ":")
-    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_rbracket")
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_rbracket", release = false)
     let id = out.ctx.temp
     out.ctx.temp = id + 1
     let name = tempName(index = id)
@@ -3545,7 +3559,7 @@ emitInterp|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
         done.ctx = piece.ctx
         if len(piece.text) == 0:
             return done
-        done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = piece.text)
+        done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = piece.text, release = piece.owned)
         i = i + 1
     let id = done.ctx.temp
     done.ctx.temp = id + 1
@@ -3598,7 +3612,7 @@ emitArrayJoin|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
     appendLine(sink = done.ctx.lines, text = "  " + first + " = icmp eq i32 " + k + ", 0")
     appendLine(sink = done.ctx.lines, text = "  br i1 " + first + ", label %" + elemLabel + ", label %" + sepLabel)
     appendLine(sink = done.ctx.lines, text = sepLabel + ":")
-    done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = separator.text)
+    done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = separator.text, release = false)
     appendLine(sink = done.ctx.lines, text = "  br label %" + elemLabel)
     appendLine(sink = done.ctx.lines, text = elemLabel + ":")
     useExtern(use = done.ctx.externs, name = "pini_array_get")
@@ -3610,7 +3624,7 @@ emitArrayJoin|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
     done.ctx.temp = elemId + 1
     let elem = tempName(index = elemId)
     appendLine(sink = done.ctx.lines, text = "  " + elem + " = load ptr, ptr " + box)
-    done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = elem)
+    done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = elem, release = false)
     appendLine(sink = done.ctx.lines, text = "  br label %" + incLabel)
     appendLine(sink = done.ctx.lines, text = incLabel + ":")
     let stepId = done.ctx.temp
@@ -3811,8 +3825,11 @@ emitPanic|func(ctx: BodyCtx, module: IrModule, node: IrNode,) -> (BodyCtx,):
 ; 收口状态按段各记一份：一段返回一段落空是常态，不能拿一段的状态替另一段判。
 emitIf|func(ctx: BodyCtx, module: IrModule, node: IrNode,) -> (BodyCtx,):
     var out = ctx
+    ; 条件里的临时份额在分支前归还：分支各自可能以 return 收口，账上留着就再也发不出归还。
+    let keep = len(out.held)
     let cond = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
     out = cond.ctx
+    out = flushHeldFrom(ctx = out, module = module, keep = keep)
     var thenIds: Array<I32> = []
     var elseIds: Array<I32> = []
     var i = 1
@@ -3873,8 +3890,11 @@ emitWhile|func(ctx: BodyCtx, module: IrModule, node: IrNode,) -> (BodyCtx,):
         headLabel = stepLabel
     appendLine(sink = out.lines, text = "  br label %" + condLabel)
     appendLine(sink = out.lines, text = condLabel + ":")
+    ; 条件每轮重算，临时份额就在本轮头块归还：留到循环尾会跨块引用，发不出来即漏。
+    let keep = len(out.held)
     let cond = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
     out = cond.ctx
+    out = flushHeldFrom(ctx = out, module = module, keep = keep)
     appendLine(sink = out.lines, text = "  br i1 " + cond.text + ", label %" + bodyLabel + ", label %" + endLabel)
     appendLine(sink = out.lines, text = bodyLabel + ":")
     let savedEnds = out.loopEnds
