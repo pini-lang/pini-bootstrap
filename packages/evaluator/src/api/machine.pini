@@ -3,11 +3,13 @@ _support = "../../../support"
 
 ; 环境：一层名字表挂在父层上，下标即引用；块与函数体各开一层。
 ; `mutable` 与 `names` 同长，`let` 绑定为假，赋值判据读它。
+; `serial` 是层的身份：退出时下标会被复用，只有身份相符才算同一层。
 (Env)
 names: Array<String> = []
 values: Array<Value> = []
 mutable: Array<Bool> = []
 parent: I32 = -1
+serial: I32 = -1
 
 ; 给定块实例：同名只物化一次，`ready` 置位前再次进入即报环。
 (GivenSlot)
@@ -43,6 +45,8 @@ line: I32 = 0
 ; 任一错误置 `err` 后全部求值函数原样上抛，不再往下算。
 (Machine)
 envs: Array<Env> = []
+; 层身份计数器：单调递增，下标被复用后老身份不再命中。
+nextSerial: I32 = 0
 givens: Array<GivenSlot> = []
 lazyBoxes: Array<LazyBox> = []
 defers: Array<DeferEntry> = []
@@ -126,10 +130,21 @@ newEnv|func(m: Machine, parent: I32,) -> (Machine,):
     var out = m
     var one = Env()
     one.parent = parent
+    one.serial = out.nextSerial
+    out.nextSerial = out.nextSerial + 1
     out.envs = out.envs.append(one)
     var done = out
     done.tempId = len(out.envs) - 1
     return done
+
+; 闭包环境是否仍成立：层在表内且身份相符。
+; 只比下标会把闭包接到复用了同一下标的别人的层上，父链因此可能成环、求值不再终止。
+envAlive|func(m: Machine, env: I32, serial: I32,) -> (Bool,):
+    if env < 0 || env >= len(m.envs):
+        return false
+    if m.envs[env].serial != serial:
+        return false
+    return true
 
 ; 绑定：同一层重名只改值，不改可变性 —— 重复声明由检查阶段拦下。
 defineVar|func(m: Machine, env: I32, name: String, value: Value, mutable: Bool,) -> (Machine,):
