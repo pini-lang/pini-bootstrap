@@ -594,13 +594,18 @@ stringMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, off
     if name == "split" && len(args) == 1:
         return splitText(m = m, text = base.text, sep = args[0].text, offset = offset)
     if name == "get" && len(args) == 1:
-        let at = args[0].num as I32
+        var at = args[0].num as I32
+        if at < 0:
+            at = at + len(pieces)
         if at < 0 || at >= len(pieces):
+            var empty: Array<Value> = []
             var done = m
-            done.temp = resultValue(false, textValue("索引越界"))
+            done.temp = enumValue(typeName = "Optional", caseName = "none", args = empty)
             return done
+        var payload: Array<Value> = []
+        payload = payload.append(charValue(ord(pieces[at]) as I64))
         var done = m
-        done.temp = resultValue(true, charValue(ord(pieces[at]) as I64))
+        done.temp = enumValue(typeName = "Optional", caseName = "some", args = payload)
         return done
     if name == "getUnchecked" && len(args) == 1:
         let at = args[0].num as I32
@@ -806,7 +811,7 @@ arrayMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offs
     done.temp = unitValue()
     return done
 
-; 字典方法：按键取，缺键时 `get` 给失败结果、`getUnchecked` 报错。
+; 字典方法：按键取，缺键时 `get` 给 `none`、`getUnchecked` 报错。
 dictMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
     if (name == "get" || name == "getUnchecked") && len(args) == 1:
         let key = displayValue(value = args[0])
@@ -814,16 +819,19 @@ dictMethod|func(m: Machine, base: Value, name: String, args: Array<Value>, offse
         while i < len(base.names):
             if base.names[i] == key:
                 if name == "get":
+                    var payload: Array<Value> = []
+                    payload = payload.append(base.items[i])
                     var done = m
-                    done.temp = resultValue(true, base.items[i])
+                    done.temp = enumValue(typeName = "Optional", caseName = "some", args = payload)
                     return done
                 var done = m
                 done.temp = base.items[i]
                 return done
             i = i + 1
         if name == "get":
+            var empty: Array<Value> = []
             var done = m
-            done.temp = resultValue(false, textValue("缺键 " + key))
+            done.temp = enumValue(typeName = "Optional", caseName = "none", args = empty)
             return done
         var done = fail(m = m, code = "E5-006", message = "无效操作：字典里没有键 " + key, offset = offset)
         done.temp = unitValue()
@@ -873,6 +881,20 @@ evalGenericCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, 
         var stopped = out
         stopped.temp = unitValue()
         return stopped
+    if calleeName == "LazyRef":
+        if len(values) != 1 || values[0].kind != valueKindTag(.valueFunction):
+            var bad = fail(m = out, code = "E5-003", message = "类型不匹配：LazyRef 构造期望一个闭包", offset = node.start)
+            bad.temp = unitValue()
+            return bad
+        var box = LazyBox()
+        box.value = values[0]
+        out.lazyBoxes = out.lazyBoxes.append(box)
+        var one = Value()
+        one.kind = valueKindTag(.valueLazy)
+        one.boxIndex = len(out.lazyBoxes) - 1
+        var done = out
+        done.temp = one
+        return done
     let found = lookupFunction(units = units, name = calleeName)
     if found.decl >= 0:
         return callDecl(m = out, units = units, unitIndex = found.unit, declId = found.decl, args = values, labels = labels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)

@@ -123,6 +123,15 @@ evalMember|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node:
     return evalMemberOn(m = m, units = units, unitIndex = unitIndex, node = node, baseId = node.kids[0], envIndex = envIndex)
 
 ; 成员访问本体：基对象先求值，再按名取位。
+; 标签位次：按名找分量下标，未命中答 -1；标签只服务成员读，不参与相等与显示。
+namePosition|func(names: Array<String>, name: String,) -> (I32,):
+    var i = 0
+    while i < len(names):
+        if names[i] == name:
+            return i
+        i = i + 1
+    return -1
+
 evalMemberOn|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, baseId: I32, envIndex: I32,) -> (Machine,):
     ; 限定内建名：`Optional.none` 本身是值，基对象不求值。
     let headNode = units[unitIndex].ast.exprAt(baseId)
@@ -139,6 +148,8 @@ evalMemberOn|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, nod
         done.temp = unitValue()
         return done
     let name = exprName(unit = units[unitIndex], node = node)
+    if base.kind == valueKindTag(.valueLazy) && name == "value":
+        return forceLazy(m = out, units = units, unitIndex = unitIndex, boxIndex = base.boxIndex, offset = node.start)
     if isDigits(text = name):
         let at = intSpellingValue(text = name) as I32
         if at >= 0 && at < len(base.items):
@@ -146,6 +157,15 @@ evalMemberOn|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, nod
             done.temp = base.items[at]
             return done
         var done = fail(m = out, code = "E5-006", message = "无效操作：元组没有第 " + name + " 个分量", offset = node.start)
+        done.temp = unitValue()
+        return done
+    if base.kind == valueKindTag(.valueTuple) && len(base.names) == len(base.items):
+        let at = namePosition(names = base.names, name = name)
+        if at >= 0:
+            var done = out
+            done.temp = base.items[at]
+            return done
+        var done = fail(m = out, code = "E5-006", message = "无效操作：元组上没有分量 " + name, offset = node.start)
         done.temp = unitValue()
         return done
     if base.kind == valueKindTag(.valueStruct):
@@ -206,7 +226,7 @@ subscriptValue|func(m: Machine, base: Value, index: Value, offset: I32,) -> (Mac
         if at < 0:
             at = at + len(pieces)
         if at < 0 || at >= len(pieces):
-            var done = fail(m = m, code = "E5-005", message = "索引越界", offset = offset)
+            var done = fail(m = m, code = "E5-005", message = "索引越界：" + intText(at as I64) + " / " + intText(len(pieces) as I64), offset = offset)
             done.temp = unitValue()
             return done
         var done = m
@@ -221,7 +241,7 @@ subscriptValue|func(m: Machine, base: Value, index: Value, offset: I32,) -> (Mac
         if at < 0:
             at = at + len(base.items)
         if at < 0 || at >= len(base.items):
-            var done = fail(m = m, code = "E5-005", message = "索引越界", offset = offset)
+            var done = fail(m = m, code = "E5-005", message = "索引越界：" + intText(at as I64) + " / " + intText(len(base.items) as I64), offset = offset)
             done.temp = unitValue()
             return done
         var done = m
@@ -297,8 +317,10 @@ evalSlice|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: 
     done.temp = one
     return done
 
-; 一元：负号、按位取反、逻辑非；后缀 `!` 与 `^` 是解包，按值是不是结果区分。
+; 一元：负号、按位取反、逻辑非；`&` 是取址，后缀 `!` 与 `^` 是解包。
 evalUnary|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, envIndex: I32,) -> (Machine,):
+    if node.op == kindTag(.opBitAnd):
+        return evalAddress(m = m, units = units, unitIndex = unitIndex, node = node, envIndex = envIndex)
     let got = evalExpr(m = m, units = units, unitIndex = unitIndex, exprId = node.kids[0], envIndex = envIndex)
     var out = got
     let value = got.temp
@@ -342,6 +364,53 @@ evalUnary|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: 
         return done
     var done = fail(m = out, code = "E5-006", message = "无效操作：一元运算符没有实现", offset = node.start)
     done.temp = unitValue()
+    return done
+
+; 取址：只接变量，引用记下环境层与槽位；之后写变量，`load` 读到的是新值。
+; 非变量操作数按无效操作报；未定义名与普通读取同一条错误。
+evalAddress|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, envIndex: I32,) -> (Machine,):
+    let inner = units[unitIndex].ast.exprAt(node.kids[0])
+    if inner.kind != exprKindTag(.exprIdentifier):
+        var done = fail(m = m, code = "E5-006", message = "无效操作：取址只接变量", offset = node.start)
+        done.temp = unitValue()
+        return done
+    let name = exprName(unit = units[unitIndex], node = inner)
+    let slot = lookupSlot(m = m, env = envIndex, name = name)
+    if !slot.found:
+        var done = fail(m = m, code = "E5-001", message = "未定义变量 '" + name + "'", offset = node.start)
+        done.temp = unitValue()
+        return done
+    var one = Value()
+    one.kind = valueKindTag(.valueRef)
+    one.refEnv = slot.level
+    one.refSlot = slot.slot
+    var done = m
+    done.temp = one
+    return done
+
+; 惰性取值：首访调闭包并把结果写回盒，之后直接读盒；盒按值复制共享，各副本看到同一缓存。
+forceLazy|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, boxIndex: I32, offset: I32,) -> (Machine,):
+    if boxIndex < 0 || boxIndex >= len(m.lazyBoxes):
+        var done = fail(m = m, code = "E5-006", message = "无效操作：惰性引用已失效", offset = offset)
+        done.temp = unitValue()
+        return done
+    let box = m.lazyBoxes[boxIndex]
+    if box.ready:
+        var done = m
+        done.temp = box.value
+        return done
+    let called = callValue(m = m, units = units, value = box.value, args = [], labels = [], selfValue = unitValue(), hasSelf = false)
+    if called.err:
+        var stopped = called
+        stopped.temp = unitValue()
+        return stopped
+    var out = called
+    var one = out.lazyBoxes[boxIndex]
+    one.ready = true
+    one.value = called.temp
+    out.lazyBoxes[boxIndex] = one
+    var done = out
+    done.temp = called.temp
     return done
 
 ; 解包：结果取成功载荷，其余原样返回。
@@ -566,10 +635,30 @@ opText|func(op: I32,) -> (String,):
     return "?"
 
 ; 元组、数组、集合、字典：逐项求值；集合按相等去重，字典按显示键去重。
+; 标签元素的唯一子节点才是值，标签按位记进 `names`，成员读据此按名取。
 evalTuple|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, envIndex: I32,) -> (Machine,):
-    let got = evalItems(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
-    var done = got
-    done.temp = tupleValue(got.tempArgs)
+    var out = m
+    var items: Array<Value> = []
+    var labels: Array<String> = []
+    var labeled = false
+    var i = 0
+    while i < len(node.kids) && !out.err:
+        let kid = node.kids[i]
+        var label = ""
+        if units[unitIndex].ast.isLabeledArgument(kid):
+            label = exprName(unit = units[unitIndex], node = units[unitIndex].ast.exprAt(kid))
+            labeled = true
+        let got = evalPrimaryArg(m = out, units = units, unitIndex = unitIndex, exprId = kid, envIndex = envIndex)
+        out = got
+        if !out.err:
+            items = items.append(got.temp)
+            labels = labels.append(label)
+        i = i + 1
+    var value = tupleValue(items)
+    if labeled:
+        value.names = labels
+    var done = out
+    done.temp = value
     return done
 
 evalArray|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: ExprNode, envIndex: I32,) -> (Machine,):

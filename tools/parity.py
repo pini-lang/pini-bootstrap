@@ -10,7 +10,7 @@ WHY THIS EXISTS
 
 WHAT IT WRITES
     tests/parity/commands.tsv     宿主每条命令的开关对自举同名项
-    tests/parity/channels.tsv     通道 × 族，自举另记接通节点数
+    tests/parity/channels.tsv     通道 × 族，自举另记接通节点数与处置
     tests/parity/diagnostics.tsv  宿主码全集对自举已发码，附缺码依据
     tests/parity/programs.tsv     examples 逐个过 check / lower / emit
     tests/parity/execution.tsv    examples 逐个过 run，附首条运行期诊断与处置
@@ -19,6 +19,7 @@ WHAT IT WRITES
     tests/parity/command-disposition.tsv  每个非「有」命令的去向
     tests/parity/diagnostic-basis.tsv     每条缺码的依据
     tests/parity/execution-disposition.tsv 每个示例的执行面去向
+    tests/parity/channel-disposition.tsv   每个非「有」格的去向
 
 用法：
   python3 tools/parity.py                # 重取四张表
@@ -50,6 +51,8 @@ COMMAND_DISPOSITIONS = OUT / "command-disposition.tsv"
 DIAGNOSTIC_BASIS = OUT / "diagnostic-basis.tsv"
 DIAGNOSTIC_DISPOSITION = OUT / "diagnostic-disposition.tsv"
 EXECUTION_DISPOSITION = OUT / "execution-disposition.tsv"
+CHANNEL_DISPOSITION = OUT / "channel-disposition.tsv"
+CHANNEL_ACTIONS = ("补齐", "自举内部通道", "随执行线", "保留差异")
 
 
 def fail(message):
@@ -264,11 +267,15 @@ def channels_table():
     counts = self_family_counts()
     json_counts = self_json_families()
     c_counts = self_c_families()
+    decisions = ledger(CHANNEL_DISPOSITION)
     lines = ["# 通道表：通道 × 族。宿主列取 backends --tsv，自举列取能力普查；「接通」是已发射的节点数。",
-             "# 自举没有的通道整列为「无」；embedded_min 按裁定留差异，不进归零判据。",
+             "# 自举没有的通道整列为「无」，去向由 channel-disposition.tsv 给出；缺行即拒生成。",
              "# json 与 c 行的接通列记该族契约节点数：两条后端按通用字段印，不按节点分派，没有会漏的分支。",
-             "# 由 tools/parity.py 生成，勿手改；只许缩小。",
-             "通道\t产出\t族\t宿主\t自举声明\t自举接通\t状态"]
+             "# 处置：补齐 / 自举内部通道 / 随执行线 / 保留差异；两侧都没有的格与已收口格记 -。",
+             "# 由 tools/parity.py 生成，勿手改；只许缩小，某格转「有」时门禁会红。",
+             "通道\t产出\t族\t宿主\t自举声明\t自举接通\t状态\t处置"]
+    missing = []
+    used = set()
     for channel in channels:
         for family, cells in matrix.items():
             host_side = cells.get(channel, "no")
@@ -290,9 +297,33 @@ def channels_table():
             else:
                 self_decl, self_reach = "-", "-"
                 state = "无" if host_side == "yes" else "-"
+            if state in ("有", "-"):
+                action = "-"
+            else:
+                # 整列默认写通道名，单格例外写 通道/族；两级都查过才判缺行。
+                cell_key = f"{channel}/{family}"
+                if cell_key in decisions:
+                    action, hit = decisions[cell_key][0], cell_key
+                elif channel in decisions:
+                    action, hit = decisions[channel][0], channel
+                else:
+                    missing.append(cell_key)
+                    action, hit = "-", ""
+                if hit:
+                    used.add(hit)
+                    if action not in CHANNEL_ACTIONS:
+                        fail(f"通道处置非法：{hit} 取 {action or '空'}")
+                        sys.exit(2)
             lines.append(
-                f"{channel}\t{outputs.get(channel, '-')}\t{family}\t{host_side}\t{self_decl}\t{self_reach}\t{state}"
+                f"{channel}\t{outputs.get(channel, '-')}\t{family}\t{host_side}\t{self_decl}\t{self_reach}\t{state}\t{action}"
             )
+    if missing:
+        fail(f"通道处置表缺行：{', '.join(missing)}")
+        sys.exit(2)
+    stale = sorted(key for key in decisions if key not in used)
+    if stale:
+        fail(f"通道处置表有陈旧行：{', '.join(stale)}；该格已无差异，删掉对应行")
+        sys.exit(2)
     return "\n".join(lines) + "\n"
 
 

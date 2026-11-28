@@ -16,6 +16,17 @@ value: Value = Value()
 ready: Bool = false
 busy: Bool = false
 
+; 惰性盒：`ready` 置位前 value 存闭包，置位后存结果；复制值只共享盒下标。
+(LazyBox)
+ready: Bool = false
+value: Value = Value()
+
+; 槽位：环境层与层内下标成对；找不到时 `found` 为假。
+(SlotRef)
+level: I32 = -1
+slot: I32 = -1
+found: Bool = false
+
 ; 延迟块：块退出时按登记的逆序执行；记录所属单元、块号与环境。
 (DeferEntry)
 unitIndex: I32 = -1
@@ -33,6 +44,7 @@ line: I32 = 0
 (Machine)
 envs: Array<Env> = []
 givens: Array<GivenSlot> = []
+lazyBoxes: Array<LazyBox> = []
 defers: Array<DeferEntry> = []
 err: Bool = false
 code: String = ""
@@ -157,6 +169,47 @@ lookupVar|func(m: Machine, env: I32, name: String,) -> (Lookup,):
         level = one.parent
     return Lookup()
 
+; 取址：沿父链找最近的一层与层内下标，供 `&变量` 与 `load` 共用。
+lookupSlot|func(m: Machine, env: I32, name: String,) -> (SlotRef,):
+    var level = env
+    while level >= 0 && level < len(m.envs):
+        let one = m.envs[level]
+        var i = 0
+        while i < len(one.names):
+            if one.names[i] == name:
+                var hit = SlotRef()
+                hit.level = level
+                hit.slot = i
+                hit.found = true
+                return hit
+            i = i + 1
+        level = one.parent
+    return SlotRef()
+
+; 读槽：层或下标失配即答未命中，由调用方报无效引用。
+readSlot|func(m: Machine, level: I32, slot: I32,) -> (Lookup,):
+    if level < 0 || level >= len(m.envs):
+        return Lookup()
+    let one = m.envs[level]
+    if slot < 0 || slot >= len(one.values):
+        return Lookup()
+    var hit = Lookup()
+    hit.value = one.values[slot]
+    hit.found = true
+    return hit
+
+; 写槽：取到的位置本身可写，不再过 `let` 判定。
+writeSlot|func(m: Machine, level: I32, slot: I32, value: Value,) -> (Machine,):
+    var out = m
+    if level < 0 || level >= len(out.envs):
+        return out
+    var one = out.envs[level]
+    if slot < 0 || slot >= len(one.values):
+        return out
+    one.values[slot] = value
+    out.envs[level] = one
+    return out
+
 ; 赋值：写最近的一层；命中 `let` 报不可修改，找不到报未定义。
 setVar|func(m: Machine, env: I32, name: String, value: Value, offset: I32,) -> (Machine,):
     var out = m
@@ -192,9 +245,10 @@ overwriteVar|func(m: Machine, env: I32, name: String, value: Value,) -> (Machine
         level = one.parent
     return out
 
-; 清控制流旗标：语句序列每步开头调用，上一轮的 break 不会污染下一轮。
+; 清控制流旗标：两旗标与它们的目标标签一并复位，上一轮的跳出不会污染下一轮。
 clearSignals|func(m: Machine,) -> (Machine,):
     var out = m
     out.breaking = false
     out.continuing = false
+    out.label = ""
     return out

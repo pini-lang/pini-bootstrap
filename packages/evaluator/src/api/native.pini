@@ -8,6 +8,8 @@ _support = "../../../support"
 isNativeName|func(name: String,) -> (Bool,):
     if name == "print" || name == "len" || name == "assert":
         return true
+    if name == "load" || name == "store":
+        return true
     if name == "ord" || name == "chr" || name == "chars" || name == "F64":
         return true
     if name == "readFile" || name == "writeFile" || name == "argv" || name == "moduleRoot":
@@ -17,6 +19,10 @@ isNativeName|func(name: String,) -> (Bool,):
     if name == "tempUtf8Bytes" || name == "tempByteToInt" || name == "tempIntToByte":
         return true
     if name == "sqrt":
+        return true
+    if name == "abs" || name == "min" || name == "max":
+        return true
+    if name == "sin" || name == "cos" || name == "tan":
         return true
     return false
 
@@ -31,6 +37,47 @@ sqrtApprox|func(value: F64,) -> (F64,):
         i = i + 1
     return x
 
+; 圆周率：双精度能表示的最接近值；三角内建与区间归约共用这一处常量。
+piConstant|func() -> (F64,):
+    return 3.141592653589793
+
+; 角度归约：折进 [-π, π]，级数只在原点邻域收敛；整圈平移不改正弦余弦。
+reduceAngle|func(angle: F64,) -> (F64,):
+    let pi = piConstant()
+    let turn = pi * 2.0
+    var value = angle
+    while value > pi:
+        value = value - turn
+    while value < 0.0 - pi:
+        value = value + turn
+    return value
+
+; 正弦：归约后取泰勒级数；相邻项按乘平方、除相邻整数对递推，不累乘阶乘。
+sineValue|func(angle: F64,) -> (F64,):
+    let x = reduceAngle(angle = angle)
+    let square = x * x
+    var term = x
+    var total = x
+    var i = 1
+    while i < 12:
+        term = 0.0 - term * square / ((2 * i) as F64 * (2 * i + 1) as F64)
+        total = total + term
+        i = i + 1
+    return total
+
+; 余弦：与正弦同一条递推，首项取 1；角度由本函数自行归约。
+cosineValue|func(angle: F64,) -> (F64,):
+    let x = reduceAngle(angle = angle)
+    let square = x * x
+    var term = 1.0
+    var total = 1.0
+    var i = 1
+    while i < 12:
+        term = 0.0 - term * square / ((2 * i - 1) as F64 * (2 * i) as F64)
+        total = total + term
+        i = i + 1
+    return total
+
 ; 路径解析：绝对路径原样；相对路径挂到程序基准上，与发射通道切包根同效。
 resolvePath|func(m: Machine, path: String,) -> (String,):
     if len(m.programBase) == 0 || len(path) == 0:
@@ -41,10 +88,35 @@ resolvePath|func(m: Machine, path: String,) -> (String,):
 
 ; 内建分派：名字命中后按实参求值结果算；数量不对按 E5-009 报。
 callNative|func(m: Machine, name: String, args: Array<Value>, offset: I32,) -> (Machine,):
+    if name == "load":
+        if len(args) != 1 || args[0].kind != valueKindTag(.valueRef):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：load 期望一个引用", offset = offset)
+            done.temp = unitValue()
+            return done
+        let read = readSlot(m = m, level = args[0].refEnv, slot = args[0].refSlot)
+        if !read.found:
+            var done = fail(m = m, code = "E5-006", message = "无效操作：引用已失效", offset = offset)
+            done.temp = unitValue()
+            return done
+        var done = m
+        done.temp = read.value
+        return done
+    if name == "store":
+        if len(args) != 2 || args[0].kind != valueKindTag(.valueRef):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：store 期望一个引用与一个值", offset = offset)
+            done.temp = unitValue()
+            return done
+        let written = writeSlot(m = m, level = args[0].refEnv, slot = args[0].refSlot, value = args[1])
+        var done = written
+        done.temp = unitValue()
+        return done
     if name == "print":
         var text = ""
         var i = 0
         while i < len(args):
+            ; 多参按空格连接、末尾换行；单参行为不变。
+            if i > 0:
+                text = text + " "
             text = text + displayValue(value = args[i])
             i = i + 1
         var out = m
@@ -72,6 +144,67 @@ callNative|func(m: Machine, name: String, args: Array<Value>, offset: I32,) -> (
             operand = args[0].dec
         var done = m
         done.temp = floatValue(sqrtApprox(value = operand))
+        return done
+    if name == "abs":
+        if len(args) != 1:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        if args[0].kind == valueKindTag(.valueFloat):
+            var decimal = args[0].dec
+            if decimal < 0.0:
+                decimal = 0.0 - decimal
+            var done = m
+            done.temp = floatValue(decimal)
+            return done
+        if args[0].kind == valueKindTag(.valueInt):
+            var whole = args[0].num
+            if whole < 0 as I64:
+                whole = 0 as I64 - whole
+            var done = m
+            done.temp = intValue(whole)
+            return done
+        var done = fail(m = m, code = "E5-003", message = "类型不匹配：abs 只收数值，实际得到 " + displayValue(value = args[0]), offset = offset)
+        done.temp = unitValue()
+        return done
+    if name == "min" || name == "max":
+        if len(args) != 2:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 2 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        if args[0].kind != valueKindTag(.valueInt) || args[1].kind != valueKindTag(.valueInt):
+            var done = fail(m = m, code = "E5-003", message = "类型不匹配：" + name + " 只收 I32", offset = offset)
+            done.temp = unitValue()
+            return done
+        var pick = args[0].num
+        if name == "min":
+            if args[1].num < pick:
+                pick = args[1].num
+        else:
+            if args[1].num > pick:
+                pick = args[1].num
+        var done = m
+        done.temp = intValue(pick)
+        return done
+    if name == "sin" || name == "cos" || name == "tan":
+        if len(args) != 1:
+            var done = fail(m = m, code = "E5-009", message = "参数数量不匹配：期望 1 个，实际 " + intText(len(args) as I64) + " 个", offset = offset)
+            done.temp = unitValue()
+            return done
+        var operand = 0.0
+        if args[0].kind == valueKindTag(.valueInt):
+            operand = args[0].num as F64
+        else:
+            operand = args[0].dec
+        var result = 0.0
+        if name == "sin":
+            result = sineValue(angle = operand)
+        elif name == "cos":
+            result = cosineValue(angle = operand)
+        else:
+            result = sineValue(angle = operand) / cosineValue(angle = operand)
+        var done = m
+        done.temp = floatValue(result)
         return done
     if name == "assert":
         if len(args) == 0:

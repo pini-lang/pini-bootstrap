@@ -8,10 +8,12 @@ _syntax = "../../../syntax"
 ; 任何一步出错即整块停下，旗标不再推进。
 
 ; 块：语句按序执行；遇到 return / break / continue 立即停；退出前跑本块登记的 defer。
+; 退出把块内开的层交还：未钉住的清空，循环体每轮不再滞留一层，父链深度因此不随轮数增长。
 evalBlock|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, blockId: I32, envIndex: I32,) -> (Machine,):
     if blockId < 0:
         return m
     var out = m
+    let envMark = len(out.envs)
     let made = newEnv(m = out, parent = envIndex)
     out = made
     let env = made.tempId
@@ -24,7 +26,15 @@ evalBlock|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, blockI
         else:
             out = evalStmt(m = out, units = units, unitIndex = unitIndex, stmtId = block.kids[i], envIndex = env)
             i = i + 1
-    return drainDefers(m = out, units = units, mark = mark)
+    var done = drainDefers(m = out, units = units, mark = mark)
+    return releaseEnv(m = done, mark = envMark)
+
+; 退出水位：块内开的层整段交还，arena 与父链都不随轮数增长。
+; 闭包记的层下标因此只在它捕获的块存活期内有效，逃逸闭包读外层变量会报未定义。
+releaseEnv|func(m: Machine, mark: I32,) -> (Machine,):
+    var out = m
+    out.envs = out.envs.slice(0, mark)
+    return out
 
 ; defer：块退出时按逆序执行；错误仍优先。
 drainDefers|func(m: Machine, units: Array<CompilationUnit>, mark: I32,) -> (Machine,):
@@ -90,9 +100,11 @@ evalStmt|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmtId:
         return out
     if stmt.kind == stmtKindTag(.stmtBreak):
         out.breaking = true
+        out.label = stmtName(unit = units[unitIndex], stmt = stmt)
         return out
     if stmt.kind == stmtKindTag(.stmtContinue):
         out.continuing = true
+        out.label = stmtName(unit = units[unitIndex], stmt = stmt)
         return out
     if stmt.kind == stmtKindTag(.stmtPass):
         return out
@@ -282,10 +294,21 @@ evalIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: Stm
         if condGot.temp.kind != valueKindTag(.valueBool):
             return fail(m = out, code = "E5-003", message = "类型不匹配：条件期望 Bool，实际得到 " + valueTypeName(value = condGot.temp), offset = stmt.start)
         if condGot.temp.flag:
-            return evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i + 1], envIndex = envIndex)
+            return leaveIf(m = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i + 1], envIndex = envIndex), units = units, unitIndex = unitIndex, stmt = stmt)
         i = i + 2
     if i < len(stmt.kids):
-        return evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i], envIndex = envIndex)
+        return leaveIf(m = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[i], envIndex = envIndex), units = units, unitIndex = unitIndex, stmt = stmt)
+    return out
+
+; 离开分支结构：`break` 点名本层 if 标签时在此消费，其余旗标原样上抛。
+; 无标签 break 只认循环，不在此拦截，否则最内层循环的跳出会被 if 吞掉。
+leaveIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode,) -> (Machine,):
+    var out = m
+    if out.breaking:
+        let mine = stmtName(unit = units[unitIndex], stmt = stmt)
+        if len(mine) > 0 && out.label == mine:
+            out.breaking = false
+            out.label = ""
     return out
 
 ; 循环：条件每轮重算，体后可跟 step 块；break 与 continue 在体后判。
@@ -306,10 +329,23 @@ evalWhile|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: 
             if out.returning:
                 running = false
             elif out.breaking:
+                let wantBreak = out.label
+                let mineBreak = stmtName(unit = units[unitIndex], stmt = stmt)
                 out.breaking = false
+                out.label = ""
+                if len(wantBreak) > 0 && wantBreak != mineBreak:
+                    out.breaking = true
+                    out.label = wantBreak
                 running = false
             elif out.continuing:
+                let wantNext = out.label
+                let mineNext = stmtName(unit = units[unitIndex], stmt = stmt)
                 out.continuing = false
+                out.label = ""
+                if len(wantNext) > 0 && wantNext != mineNext:
+                    out.continuing = true
+                    out.label = wantNext
+                    running = false
             if running && len(stmt.kids) > 2 && stmt.kids[2] >= 0 && !out.err:
                 out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[2], envIndex = envIndex)
     return out
@@ -347,10 +383,23 @@ evalFor|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: St
         if out.returning:
             running = false
         elif out.breaking:
+            let wantBreak = out.label
+            let mineBreak = stmtName(unit = units[unitIndex], stmt = stmt)
             out.breaking = false
+            out.label = ""
+            if len(wantBreak) > 0 && wantBreak != mineBreak:
+                out.breaking = true
+                out.label = wantBreak
             running = false
         elif out.continuing:
+            let wantNext = out.label
+            let mineNext = stmtName(unit = units[unitIndex], stmt = stmt)
             out.continuing = false
+            out.label = ""
+            if len(wantNext) > 0 && wantNext != mineNext:
+                out.continuing = true
+                out.label = wantNext
+                running = false
         if running && len(stmt.kids) > 3 && stmt.kids[3] >= 0 && !out.err:
             out = evalBlock(m = out, units = units, unitIndex = unitIndex, blockId = stmt.kids[3], envIndex = envIndex)
         i2 = i2 + 1
