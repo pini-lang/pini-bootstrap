@@ -395,6 +395,8 @@ missingCases|func(all: Array<String>, covered: Array<String>,) -> (Array<String>
     return out
 
 ; 单臂判定：按主体类别分流，返回累积后的结果；错误不中断后续臂。
+; 结果主体：臂名只认 ok / err，载荷各一格；省略括号按绑定数不符报，不按未知用例放过。
+; 与枚举带参变体同规：限定名写明所有者时须是 Result，其余所有者按未知用例处理。
 checkOneArm|func(world: MemberWorld, unit: CompilationUnit, enumName: String, subjectType: I32, info: PatternInfo, out: MatchResult,) -> (MatchResult,):
     if isPatternForm(form = info.form, expected = .patternWildcard):
         var wild = out
@@ -403,6 +405,8 @@ checkOneArm|func(world: MemberWorld, unit: CompilationUnit, enumName: String, su
     if isPatternForm(form = info.form, expected = .patternLiteral):
         if len(enumName) > 0:
             return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchLiteralOnEnum, caseName = info.name, detail = enumName)
+        if isResultType(pool = world.types.pool, id = subjectType):
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchLiteralOnEnum, caseName = info.name, detail = "Result")
         return out
     if isPatternForm(form = info.form, expected = .patternNil):
         if !isNullableType(pool = world.types.pool, id = subjectType):
@@ -431,9 +435,21 @@ checkOneArm|func(world: MemberWorld, unit: CompilationUnit, enumName: String, su
                 return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detail = countText(slots) + " / " + countText(len(info.bindings)))
             return addCovered(out = out, name = info.name)
         return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = "可选")
+    if isResultType(pool = world.types.pool, id = subjectType):
+        if len(info.owner) > 0 && info.owner != "Result":
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = info.owner)
+        if info.name != "ok" && info.name != "err":
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = "Result")
+        let done = addCovered(out = out, name = info.name)
+        if len(info.bindings) != 1:
+            return appendMatchError(out = done, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detail = "1 / " + countText(len(info.bindings)))
+        let dup = duplicateBinding(info)
+        if len(dup) > 0:
+            return appendMatchError(out = done, unit = unit, offset = info.offset, kind = .matchBindingDuplicated, caseName = dup, detail = info.name)
+        return done
     return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = typeText(pool = world.types.pool, id = subjectType))
 
-; 判定入口：主体类型未定即待定；枚举主体在收尾处补穷尽性。
+; 判定入口：主体类型未定即待定；枚举与结果主体在收尾处补穷尽性。
 checkMatch|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmt: I32, types: ExprTypes,) -> (MatchResult,):
     var out = MatchResult()
     if stmt < 0 || stmt >= unit.ast.stmtCount():
@@ -446,13 +462,18 @@ checkMatch|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmt:
         out.deferred = true
         return out
     let enumName = enumNameOf(pool = world.types.pool, id = subjectType)
-    let all = enumVariantNames(world = world, enumName = enumName)
+    var all: Array<String> = []
+    if isResultType(pool = world.types.pool, id = subjectType):
+        all = all.append("ok")
+        all = all.append("err")
+    else:
+        all = enumVariantNames(world = world, enumName = enumName)
     var i = 1
     while i + 1 < len(kids):
         let info = classifyPattern(unit = unit, node = kids[i])
         out = checkOneArm(world = world, unit = unit, enumName = enumName, subjectType = subjectType, info = info, out = out)
         i = i + 2
-    if len(enumName) > 0 && !out.hasWildcard:
+    if len(all) > 0 && !out.hasWildcard:
         out.missing = missingCases(all = all, covered = out.covered)
         if len(out.missing) > 0:
             let offset = unit.ast.stmtAt(stmt).start

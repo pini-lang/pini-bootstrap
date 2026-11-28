@@ -67,6 +67,47 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
   - `chore(git): add workflow meta-info and contributor registry`
 - 不要用无意义的消息（如 `workbuddy`、`wip`）——若确需草稿提交，用 `chore: ...` 并随后改写。
 
+### 4.1 提交时机与跨仓配对
+
+- **完成即提交**：一个可验收的改动（门禁跑完、读数在手）完成即提交，不攒批、不等提醒。
+  未提交的改动不算交付——换分支、升种子或切工作树都会把它带走。
+- **跨仓配对**：判据（`pini-swift` 的规范与计划）与实现（本仓）同轮提交，两笔各自引用
+  对方仓名与主题；不让规范单独挂着等实现，也不让实现先于判据进主干。
+- **按改动面选门禁**：只跑与改动面相关的门禁，全量与自举闭环留给合并前。
+
+| 改动面 | 至少跑 |
+|---|---|
+| 语义检查 | `tools/test.sh . --target semantics`、`tools/conformance.py` |
+| 降载 / IR | `tools/test.sh . --target ir`、`tools/conformance.py` |
+| 驱动 / 发射 | `tools/test.sh . --target driver`、`tools/selfhost.sh` |
+| 仅语料 | `tools/conformance.py --filter <主题>` |
+
+注意 `--target` 取包名（`semantics`），不是清单里的 target 名（`semantics-tests`）；写后者会
+得到「未收集到任何 |test 测试函数」。
+
+### 4.2 提交之后：合并、验证与升种子
+
+- **合并前**：分支上跑完 §4.1 的门禁，`git fetch` 确认 `main` 最新。
+- **合并**：`git merge --no-ff <branch>`。合并提交由 `pre-merge-commit` 转交 `pre-commit`，
+  在容器里跑 `ci/run.sh`（`PINI_CI_TIER=full`）；Docker 不在就拒绝，不降级放行。
+- **推送**：合并通过后推 `origin main`。推送档只到构建冒烟，全量用例在 PR 与手动档。
+- **回退**：合并在钩子上失败就回分支修；已推送的 `main` 出错用新提交前滚，不在 `main` 上
+  rebase 或 force push。
+
+**升种子**（只在改过宿主实现时；只改 `pini-swift` 的规范与文档不升）：
+
+1. 先让 `pini-swift` 的改动合回它的 `main` 并推送，取 `main` 的提交哈希。
+2. 改 `seed/pin.toml` 的 `rev`；同一笔改 `seed/bin.toml` 对应三元组的 `rev`、`sources`
+   （取自 `.build/release/sources.sha256`）、产物 `sha256` 与字节数。
+3. `bash tools/build.sh` 后跑 `python3 tools/seed-bin-check.py`，清单与产物须一致。
+4. 同一次提交里重跑生成器与全量门禁：`tools/gen-diagnostics-table.py --check`、
+   `tools/gen-ir-contract-table.py --check`、`tools/gen-unicode-tables.py --check`，
+   再跑 `bash tools/test.sh .`、`python3 tools/conformance.py`、`bash tools/selfhost.sh`。
+5. 单独一笔 `chore(seed): pin the host at <短哈希>`；混进别的改动就分不清哪一步读的。
+6. 这笔同样走合并与容器 CI，不直接落 `main`。
+
+注意 种子只能钉已推送的提交：钉分支 tip 或未推送的合并提交，换机器或清缓存后取不回。
+
 ---
 
 ## 5. 防弹跳强制（可选启用，推荐）
