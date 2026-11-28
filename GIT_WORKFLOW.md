@@ -67,6 +67,24 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
   - `chore(git): add workflow meta-info and contributor registry`
 - 不要用无意义的消息（如 `workbuddy`、`wip`）——若确需草稿提交，用 `chore: ...` 并随后改写。
 
+### 4.1 提交时机与跨仓配对
+
+- **完成即提交**：一个可验收的改动（门禁跑完、读数在手）完成即提交，不攒批、不等提醒。
+  未提交的改动不算交付——换分支、升种子或切工作树都会把它带走。
+- **跨仓配对**：判据（`pini-swift` 的规范与计划）与实现（本仓）同轮提交，两笔各自引用
+  对方仓名与主题；不让规范单独挂着等实现，也不让实现先于判据进主干。
+- **按改动面选门禁**：只跑与改动面相关的门禁，全量与自举闭环留给合并前。
+
+| 改动面 | 至少跑 |
+|---|---|
+| 语义检查 | `tools/test.sh . --target semantics`、`tools/conformance.py` |
+| 降载 / IR | `tools/test.sh . --target ir`、`tools/conformance.py` |
+| 驱动 / 发射 | `tools/test.sh . --target driver`、`tools/selfhost.sh` |
+| 仅语料 | `tools/conformance.py --filter <主题>` |
+
+注意 `--target` 取包名（`semantics`），不是清单里的 target 名（`semantics-tests`）；写后者会
+得到「未收集到任何 |test 测试函数」。
+
 ---
 
 ## 5. 防弹跳强制（可选启用，推荐）
