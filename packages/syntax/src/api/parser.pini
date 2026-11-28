@@ -103,26 +103,26 @@ usingAtTraitSignature
 ; 拒绝理由：空串表示该位置允许取用形参，非空即诊断正文。
 usingPositionRejection|func(_position: UsingParamPosition,) -> (String,):
     match _position:
-        case usingAtFreeFunction:
+        case .usingAtFreeFunction:
             return ""
-        case usingAtTypeBodyMethod:
+        case .usingAtTypeBodyMethod:
             return ""
-        case usingAtAnonymousFunction:
+        case .usingAtAnonymousFunction:
             return ""
-        case usingAtMainEntry:
+        case .usingAtMainEntry:
             return "`main` 由运行时直接调用，没有 Pini 调用方能在调用点插入默认实例"
-        case usingAtTestBlock:
+        case .usingAtTestBlock:
             return "`|test` 块由测试驱动直接调用，没有 Pini 调用方能在调用点插入默认实例"
-        case usingAtForeignBlock:
+        case .usingAtForeignBlock:
             return "`|foreign` 签名按 C ABI 调用，没有 Pini 调用方能在调用点插入默认实例"
-        case usingAtTraitSignature:
+        case .usingAtTraitSignature:
             return "特征抽象签名没有函数体，取用点无处插入"
     return ""
 
 ; 位置是否顶层自由函数：只有它需要按名字与修饰符再细分 `main` 与 `|test`。
 usingIsFreePosition|func(_position: UsingParamPosition,) -> (Bool,):
     match _position:
-        case usingAtFreeFunction:
+        case .usingAtFreeFunction:
             return true
         case _:
             return false
@@ -2159,41 +2159,101 @@ parseMatch|self() -> (I32,):
         self.advance()
     self.setStmtEnd(id = id, end = self.previousEnd())
     return id
-; 模式：裸枚举项可带绑定，`名字: 变量` 记具名绑定，裸名字与 `_` 各占一位。
+; 模式：限定名与点号推断可带绑定，`名字: 变量` 记具名绑定；`_` 作通配，其余裸名报错。
+; 两种新形态各自收口：交给表达式解析会认不出具名绑定，`名字: 变量` 在实参位不是合法语法。
 parsePattern|self() -> (I32,):
+    if self.at(.dot) && self.isKindAt(offset = 1, kind = .identifier):
+        return self.parseDotCasePattern()
+    if self.at(.identifier) && self.isKindAt(offset = 1, kind = .dot) && self.isKindAt(offset = 2, kind = .identifier):
+        return self.parseQualifiedCasePattern()
     if self.at(.identifier) && self.isKindAt(offset = 1, kind = .leftParen):
+        self.report(code = "E2-007", message = "枚举项须写限定名 `枚举.项` 或点号推断 `.项`；裸名不再是 match 模式")
         let token: Token = self.current()
-        self.advance()
         self.advance()
         let id: I32 = self.newExpr(kind = .exprCase, start = token.start, end = token.end)
         self.setExprName(id = id, start = token.nameStart, end = token.nameEnd)
-        while !self.at(.rightParen) && !self.atEnd():
-            if self.at(.identifier) && self.isKindAt(offset = 1, kind = .colon):
-                let labelStart: I32 = self.current().nameStart
-                let labelEnd: I32 = self.current().nameEnd
-                self.advance()
-                self.advance()
-                if self.at(.identifier):
-                    let bind = self.current()
-                    self.advance()
-                    let binding: I32 = self.newExpr(kind = .exprIdentifier, start = bind.start, end = bind.end)
-                    self.setExprName(id = binding, start = bind.nameStart, end = bind.nameEnd)
-                    self.setExprLabel(id = binding, start = labelStart, end = labelEnd)
-                    self.pushExprKid(id = id, kid = binding)
-            elif self.at(.identifier):
+        let kids: Array<I32> = self.parseCaseBindingKids()
+        if len(kids) > 0:
+            self.setExprKids(id = id, kids = kids)
+            self.setExprEnd(id = id, end = self.previousEnd())
+        return id
+    let single: I32 = self.parseExpression(1)
+    ; 裸名单标识符同样是旧写法；`_` 例外，它是通配。
+    if single >= 0:
+        let node = self.ast.exprs[single]
+        if node.kind == exprKindTag(.exprIdentifier):
+            let name: String = spellOf(bytes = self.bytes, start = node.nameStart, end = node.nameEnd)
+            if name != "_":
+                self.report(code = "E2-007", message = "枚举项须写限定名 `枚举.项` 或点号推断 `.项`；裸名不再是 match 模式")
+    return single
+; 绑定表：当前游标在 `(`，逐位读成标识符子节点；具名绑定把标签记在子节点上。
+parseCaseBindingKids|self() -> (Array<I32>,):
+    var kids: Array<I32> = []
+    if !self.at(.leftParen):
+        return kids
+    self.advance()
+    while !self.at(.rightParen) && !self.atEnd():
+        if self.at(.identifier) && self.isKindAt(offset = 1, kind = .colon):
+            let labelStart: I32 = self.current().nameStart
+            let labelEnd: I32 = self.current().nameEnd
+            self.advance()
+            self.advance()
+            if self.at(.identifier):
                 let bind = self.current()
                 self.advance()
                 let binding: I32 = self.newExpr(kind = .exprIdentifier, start = bind.start, end = bind.end)
                 self.setExprName(id = binding, start = bind.nameStart, end = bind.nameEnd)
-                self.pushExprKid(id = id, kid = binding)
-            else:
-                self.advance()
-            if self.at(.comma):
-                self.advance()
-        self.expect(kind = .rightParen, what = "`)`")
+                self.setExprLabel(id = binding, start = labelStart, end = labelEnd)
+                kids = kids.append(binding)
+        elif self.at(.identifier):
+            let bind = self.current()
+            self.advance()
+            let binding: I32 = self.newExpr(kind = .exprIdentifier, start = bind.start, end = bind.end)
+            self.setExprName(id = binding, start = bind.nameStart, end = bind.nameEnd)
+            kids = kids.append(binding)
+        else:
+            self.advance()
+        if self.at(.comma):
+            self.advance()
+    self.expect(kind = .rightParen, what = "`)`")
+    return kids
+; 点号推断：起点记在点上（打印器据此补点），名字区间取标识符，绑定直接挂进节点。
+parseDotCasePattern|self() -> (I32,):
+    let start: I32 = self.current().start
+    self.advance()
+    let nameStart: I32 = self.current().nameStart
+    let nameEnd: I32 = self.current().nameEnd
+    self.advance()
+    let id: I32 = self.newExpr(kind = .exprCase, start = start, end = self.previousEnd())
+    self.setExprName(id = id, start = nameStart, end = nameEnd)
+    let kids: Array<I32> = self.parseCaseBindingKids()
+    if len(kids) > 0:
+        self.setExprKids(id = id, kids = kids)
         self.setExprEnd(id = id, end = self.previousEnd())
-        return id
-    return self.parseExpression(1)
+    return id
+; 限定名：成员节点保留父枚举；带绑定时在外层包一层调用，与表达式解析同形。
+parseQualifiedCasePattern|self() -> (I32,):
+    let ownerToken: Token = self.current()
+    self.advance()
+    self.advance()
+    let nameStart: I32 = self.current().nameStart
+    let nameEnd: I32 = self.current().nameEnd
+    self.advance()
+    let owner: I32 = self.newExpr(kind = .exprIdentifier, start = ownerToken.start, end = ownerToken.end)
+    self.setExprName(id = owner, start = ownerToken.nameStart, end = ownerToken.nameEnd)
+    let member: I32 = self.newExpr(kind = .exprMember, start = ownerToken.start, end = self.previousEnd())
+    self.setExprName(id = member, start = nameStart, end = nameEnd)
+    self.pushExprKid(id = member, kid = owner)
+    let kids: Array<I32> = self.parseCaseBindingKids()
+    if len(kids) == 0:
+        return member
+    let call: I32 = self.newExpr(kind = .exprCall, start = ownerToken.start, end = self.previousEnd())
+    self.pushExprKid(id = call, kid = member)
+    var i = 0
+    while i < len(kids):
+        self.pushExprKid(id = call, kid = kids[i])
+        i = i + 1
+    return call
 ; 返回语句：无值返回与带值返回同形，缺省值答 -1；值在收尾符前结束，故单行处理器里可裸写 return。
 parseReturn|self() -> (I32,):
     let start: I32 = self.current().start
