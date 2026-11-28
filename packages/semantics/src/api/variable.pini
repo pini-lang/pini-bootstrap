@@ -171,7 +171,43 @@ resolveAnnotation|func(world: MemberWorld, unit: CompilationUnit, node: I32, out
     let resolved = resolveNode(cursor = cursor, pool = out.pool, typeId = node)
     return hitType(pool = resolved.pool, id = resolved.root)
 
-; 初值定型：先读类型表；未写且是基本字面量时按期望补判，失败按无解或类型不符记账。
+; 容器字面量判定：数组、集合与字典三类共用一条补判路径。
+isContainerLiteralNode|func(unit: CompilationUnit, node: I32,) -> (Bool,):
+    return unit.ast.isArrayExpr(node) || unit.ast.isSetExpr(node) || unit.ast.isDictionaryExpr(node)
+
+; 容器初值补判：推断面挂起的空字面量在这里按期望定型；仍定不出报缺少期望，元素不一致报类型不符。
+; 补判成功即写回类型表，同一函数后续语句按定好的类型继续判。
+checkContainerInitializer|func(unit: CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck,) -> (TypedValue,):
+    var working = out
+    var expectation = noExpectation()
+    if expected >= 0:
+        expectation = expectType(expected)
+    var result = ContainerResult()
+    result.pool = working.pool
+    result.types = working.types
+    if unit.ast.isArrayExpr(node):
+        result = checkArrayLiteral(unit = unit, unitIndex = unitIndex, node = node, expectation = expectation, pool = working.pool, types = working.types)
+    elif unit.ast.isSetExpr(node):
+        result = checkSetLiteral(unit = unit, unitIndex = unitIndex, node = node, expectation = expectation, pool = working.pool, types = working.types)
+    else:
+        result = checkDictionaryLiteral(unit = unit, unitIndex = unitIndex, node = node, expectation = expectation, pool = working.pool, types = working.types)
+    working.pool = result.pool
+    working.types = result.types
+    var done = TypedValue()
+    if result.failed:
+        var kind = .storeValueMismatch
+        if isContainerError(error = result.error, kind = .containerNeedsExpectation):
+            kind = .storeValueUnknown
+        working = appendStoreError(out = working, unit = unit, offset = result.error.offset, kind = kind, name = name, op = "", expected = result.error.expected, got = result.error.got)
+        done.check = working
+        done.typeId = errorTypeId()
+        return done
+    working.types = writeExprType(table = working.types, unit = unitIndex, node = node, typeId = result.typeId)
+    done.check = working
+    done.typeId = result.typeId
+    return done
+
+; 初值定型：先读类型表；未写且是基本字面量或容器字面量时按期望补判，失败按无解或类型不符记账。
 checkInitializer|func(unit: CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck,) -> (TypedValue,):
     var working = out
     var typeId = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = node, scope = working.scope, types = working.types, pool = working.pool)
@@ -190,6 +226,10 @@ checkInitializer|func(unit: CompilationUnit, unitIndex: I32, node: I32, expected
             typeId = errorTypeId()
         else:
             typeId = typed.typeId
+    if typeId < 0 && node >= 0 && node < unit.ast.exprCount() && isContainerLiteralNode(unit = unit, node = node):
+        let typed = checkContainerInitializer(unit = unit, unitIndex = unitIndex, node = node, expected = expected, name = name, out = working)
+        working = typed.check
+        typeId = typed.typeId
     var done = TypedValue()
     done.check = working
     done.typeId = typeId
