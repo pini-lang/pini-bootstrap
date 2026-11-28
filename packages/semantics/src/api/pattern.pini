@@ -32,12 +32,13 @@ matchBadPattern
 matchBindingDuplicated
 matchNilOnNonNullable
 
-; 匹配错误：类别、文件、偏移、用例名与补充说明。
+; 匹配错误：类别、文件、偏移、用例名、缺项与补充说明；缺项只给穷尽性错误。
 (MatchError)
 kind: MatchErrorKind = .matchUnknownCase
 file: String = ""
 offset: I32 = 0
 caseName: String = ""
+missing: Array<String> = []
 detail: String = ""
 
 ; 匹配结果：错误表、已覆盖项、缺项、通配标记与待定标记。
@@ -115,6 +116,17 @@ matchErrorCode|func(_kind: MatchErrorKind,) -> (String,):
             return "E4-001"
     return "E3-006"
 
+; 诊断文本：类别名起头，依次补用例名、缺项与补充说明，没有的段跳过。
+matchErrorText|func(error: MatchError,) -> (String,):
+    var text = matchErrorName(error.kind)
+    if len(error.caseName) > 0:
+        text = text + "：" + error.caseName
+    if len(error.missing) > 0:
+        text = text + "：缺少 " + error.missing.join("、")
+    if len(error.detail) > 0:
+        text = text + "（" + error.detail + "）"
+    return text
+
 ; 造错误：用例名与补充说明由调用方给。
 makeMatchError|func(kind: MatchErrorKind, file: String, offset: I32, caseName: String, detail: String,) -> (MatchError,):
     var out = MatchError()
@@ -129,6 +141,14 @@ makeMatchError|func(kind: MatchErrorKind, file: String, offset: I32, caseName: S
 appendMatchError|func(out: MatchResult, unit: CompilationUnit, offset: I32, kind: MatchErrorKind, caseName: String, detail: String,) -> (MatchResult,):
     var done = out
     done.errors = done.errors.append(makeMatchError(kind = kind, file = unit.path, offset = offset, caseName = caseName, detail = detail))
+    return done
+
+; 追加穷尽性错误：缺项随错误一起带走，渲染与测试从错误自身取，不回查语句。
+appendExhaustiveError|func(out: MatchResult, unit: CompilationUnit, offset: I32, detail: String,) -> (MatchResult,):
+    var error = makeMatchError(kind = .matchNotExhaustive, file = unit.path, offset = offset, caseName = "", detail = detail)
+    error.missing = out.missing
+    var done = out
+    done.errors = done.errors.append(error)
     return done
 
 ; 枚举名：只有枚举类型有条目名，其余答空串。
@@ -435,9 +455,8 @@ checkMatch|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmt:
     if len(enumName) > 0 && !out.hasWildcard:
         out.missing = missingCases(all = all, covered = out.covered)
         if len(out.missing) > 0:
-            var offset = 0
-            offset = unit.ast.stmtAt(stmt).start
-            out = appendMatchError(out = out, unit = unit, offset = offset, kind = .matchNotExhaustive, caseName = "", detail = typeText(pool = world.types.pool, id = subjectType))
+            let offset = unit.ast.stmtAt(stmt).start
+            out = appendExhaustiveError(out = out, unit = unit, offset = offset, detail = typeText(pool = world.types.pool, id = subjectType))
     return out
 
 ; 绑定入臂：进匹配臂帧后逐位声明，`_` 与空位不占局部，类型取变体形参。
