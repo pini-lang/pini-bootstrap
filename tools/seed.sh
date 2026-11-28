@@ -25,7 +25,7 @@ seed_runtime() {
 }
 
 seed_ensure() {
-    local root manifest repo rev dir managed=1 fetched=0
+    local root manifest repo rev dir managed=1 fetched=0 stamp
     root="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
     manifest="$root/seed/pin.toml"
     if [ ! -f "$manifest" ]; then
@@ -58,12 +58,16 @@ seed_ensure() {
         fi
     fi
 
-    if [ "$fetched" -eq 1 ] || [ ! -x "$dir/.build/release/pini" ]; then
+    # 戳记只在构建成功后写：失败或中断都不留戳，下一轮据此重建，不静默复用旧产物。
+    stamp="$dir/.build/seed.stamp"
+    if [ "$fetched" -eq 1 ] || [ ! -x "$dir/.build/release/pini" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$rev" ]; then
         echo "种子构建中：${dir}（首次或换提交后要几分钟）" >&2
+        rm -f "$stamp"
         if ! ( cd "$dir" && swift build -c release --disable-sandbox ); then
             echo " 行不通  [种子] 构建失败；先在该目录手工 swift build 看报错" >&2
             return 1
         fi
+        mkdir -p "$dir/.build" && printf '%s\n' "$rev" > "$stamp" || return 1
     fi
 
     PINI_SEED_ROOT="$dir"
