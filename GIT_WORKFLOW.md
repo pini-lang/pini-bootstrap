@@ -94,7 +94,7 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
 - **回退**：合并在钩子上失败就回分支修；已推送的 `main` 出错用新提交前滚，不在 `main` 上
   rebase 或 force push。
 
-**升种子**（只在改过宿主实现时；只改 `pini-swift` 的规范与文档不升）：
+**换宿主**（改了 `pini-swift` 的 `Sources/` 或 `Package.swift`）：
 
 1. 先让 `pini-swift` 的改动合回它的 `main` 并推送，取 `main` 的提交哈希。
 2. 改 `seed/pin.toml` 的 `rev`；同一笔改 `seed/bin.toml` 对应三元组的 `rev`、`sources`
@@ -105,6 +105,12 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
    再跑 `bash tools/test.sh .`、`python3 tools/conformance.py`、`bash tools/selfhost.sh`。
 5. 单独一笔 `chore(seed): pin the host at <短哈希>`；混进别的改动就分不清哪一步读的。
 6. 这笔同样走合并与容器 CI，不直接落 `main`。
+
+**重登产物**（只改本仓源码，宿主未动）：只改 `seed/bin.toml` 对应三元组的 `sources`、
+`sha256` 与字节数，`rev` 不动；跑 `tools/seed-bin-check.py` 核一致，单独一笔
+`chore(seed): re-register the first-generation binary`；不碰 `seed/pin.toml`。
+
+两边都没改就不登记；漏了重登不会红——核对脚本见源码已变就跳过，清单会一直停在上一版。
 
 注意 种子只能钉已推送的提交：钉分支 tip 或未推送的合并提交，换机器或清缓存后取不回。
 
