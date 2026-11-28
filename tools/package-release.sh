@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/package-release.sh — 把产物打成发布包，并吐出可直接粘进 seed/bin.toml 的片段。
-# 包内布局 pini-<三元组>/{bin/pini,lib/libPiniRuntime.*}；摘要是**二进制**的，与清单同口径。
+# 包内布局 pini-<三元组>/{bin/pini,lib/libPiniRuntime.*,stdlib}；摘要是**二进制**的，与清单同口径。
 # 相对 rpath 这里是硬要求：补不上就失败，不发一个换机即坏的包。
 set -uo pipefail
 
@@ -69,11 +69,27 @@ rm -rf "$stage" || exit 1
 mkdir -p "$stage/bin" "$stage/lib" || exit 1
 cp "$binary" "$stage/bin/pini" || exit 1
 cp -L "$lib" "$stage/lib/$(basename "$lib")" || exit 1
+cp -R "$root/stdlib" "$stage/stdlib" || exit 1
 chmod 755 "$stage/bin/pini" || exit 1
 
 # 打包前先起一次：包里的东西跑不起来，摘要记得再准也没意义。
 if ! ( cd "$stage" && env -u PINI_RUNTIME_LIB -u PINI_HOST_BIN -u PINI_SEED_ROOT ./bin/pini version ) >/dev/null; then
     echo " 行不通  [发布] 包内产物起不来；先查相对 rpath 与库是否成对" >&2
+    exit 1
+fi
+
+# 再编一个程序：标准库与运行时库都随包落位，包外目录里也要能编译并运行。
+smoke="$(mktemp -d)" || exit 1
+trap 'rm -rf "$smoke"' EXIT
+printf 'main|func() -> ():\n    print("pkg-ok")\n    return\n' > "$smoke/hello.pini"
+greeted="$(
+    cd "$smoke" && env -u PINI_RUNTIME_LIB -u PINI_HOST_BIN -u PINI_SEED_ROOT "$stage/bin/pini" compile hello.pini 2>&1
+)" || {
+    echo " 行不通  [发布] 包内编译器编不了程序：$greeted" >&2
+    exit 1
+}
+if [ "$greeted" != "pkg-ok" ]; then
+    echo " 行不通  [发布] 包内样例输出不符：$greeted" >&2
     exit 1
 fi
 
