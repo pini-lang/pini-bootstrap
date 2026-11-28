@@ -899,29 +899,42 @@ printWriteMatch|func(out: Source, ast: Ast, node: StmtNode,) -> (Source,):
     state.exitBlock()
     return state
 
-; 模式文本：用例名带绑定表，其余按表达式原文。
+; 模式绑定表：逐位打印，具名绑定带上标签，尾逗号由调用方补。
+printPatternBindings|func(ast: Ast, bytes: Array<U8>, kids: Array<I32>, first: I32,) -> (String,):
+    var inner = ""
+    var i = first
+    while i < len(kids):
+        if i > first:
+            inner = inner + ", "
+        let bind = ast.exprs[kids[i]]
+        if bind.labelStart >= 0:
+            inner = inner + printNameOf(bytes = bytes, start = bind.labelStart, end = bind.labelEnd) + ": "
+        inner = inner + printNameOf(bytes = bytes, start = bind.nameStart, end = bind.nameEnd)
+        i = i + 1
+    return inner
+
+; 模式文本：用例名带绑定表，其余按表达式原文；点号推断形态按节点起点补点。
 printPatternText|func(ast: Ast, bytes: Array<U8>, source: SourceText, id: I32,) -> (String,):
     if id < 0 || id >= len(ast.exprs):
         return "_"
     let node = ast.exprs[id]
     if node.kind == exprKindTag(.exprNil):
-        return "none"
-    if node.kind != exprKindTag(.exprCase):
-        return printExprText(ast = ast, bytes = bytes, source = source, id = id, column = 0, indent = 4)
-    var text = printNameOf(bytes = bytes, start = node.nameStart, end = node.nameEnd)
-    if len(node.kids) == 0:
-        return text
-    var inner = ""
-    var i = 0
-    while i < len(node.kids):
-        if i > 0:
-            inner = inner + ", "
-        let bind = ast.exprs[node.kids[i]]
-        if bind.labelStart >= 0:
-            inner = inner + printNameOf(bytes = bytes, start = bind.labelStart, end = bind.labelEnd) + ": "
-        inner = inner + printNameOf(bytes = bytes, start = bind.nameStart, end = bind.nameEnd)
-        i = i + 1
-    return text + "(" + inner + ",)"
+        return "nil"
+    if node.kind == exprKindTag(.exprCase):
+        var text = printNameOf(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+        if node.start >= 0 && node.start < len(bytes) && tempByteToInt(bytes[node.start]) == 46:
+            text = "." + text
+        if len(node.kids) == 0:
+            return text
+        return text + "(" + printPatternBindings(ast = ast, bytes = bytes, kids = node.kids, first = 0) + ",)"
+    ; 限定与点号的带绑定形态是调用节点，绑定表按模式规则补尾逗号，不走表达式打印。
+    if node.kind == exprKindTag(.exprCall) && len(node.kids) > 0:
+        let callee = ast.exprs[node.kids[0]]
+        let isCaseCallee = callee.kind == exprKindTag(.exprCase) || callee.kind == exprKindTag(.exprMember)
+        if isCaseCallee && len(node.kids) > 1:
+            let head = printAtomText(ast = ast, bytes = bytes, source = source, id = node.kids[0], column = 0, indent = 4)
+            return head + "(" + printPatternBindings(ast = ast, bytes = bytes, kids = node.kids, first = 1) + ",)"
+    return printExprText(ast = ast, bytes = bytes, source = source, id = id, column = 0, indent = 4)
 
 ; 变量行：`var` / `let`、名字或解构、可选类型与初值。
 printVarLine|func(ast: Ast, bytes: Array<U8>, source: SourceText, id: I32, column: I32,) -> (String,):
