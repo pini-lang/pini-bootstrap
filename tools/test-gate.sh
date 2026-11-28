@@ -49,9 +49,10 @@ if ! python3 "$root/tools/seed-bin-check.py" > /dev/null; then
     exit 1
 fi
 
-# 安装路径：装到临时前缀后冒烟，判的是「搬得走」——冒烟里清空了种子变量并换了目录。
-install_prefix="$root/.build/release/tests/install"
-rm -rf "$install_prefix" || exit 1
+# 安装路径：装到仓外临时前缀后冒烟，判的是「搬得走」——冒烟里清空了种子变量并换了目录；
+# 前缀离仓，标准库与运行时库才不能靠上溯借回构建树。
+install_prefix="$(mktemp -d)" || exit 1
+trap 'rm -rf "$install_prefix"' EXIT
 if ! bash "$root/tools/install.sh" --prefix "$install_prefix" > /dev/null; then
     echo " 行不通  [测试自检] 装到前缀后冒烟未过" >&2
     exit 1

@@ -7,15 +7,15 @@ Pini 语言的自举实现：编译器、标准库与全部门禁都由 Pini 源
 
 | 方式 | 要什么 | 得到 |
 | --- | --- | --- |
-| 发布包 `pini-<三元组>.tar.gz` | 无 | 解压即用：`bin/pini` 与 `lib/libPiniRuntime` |
+| 发布包 `pini-<三元组>.tar.gz` | 无 | 解压即用：`bin/pini`、`lib/libPiniRuntime` 与 `stdlib` |
 | 源码构建 | Swift 6.4，只用来编种子 | `bash tools/seed.sh` → `bash tools/build.sh` → `bash tools/install.sh` |
 
-装好后的落位是 `<前缀>/bin/pini` 与 `<前缀>/lib/libPiniRuntime`，前缀缺省 `$HOME/.local`，
-换用 `--prefix` 或 `PINI_PREFIX`。产物按自身位置找库，不认构建目录；装完当场冒烟，
+装好后的落位是 `<前缀>/bin/pini`、`<前缀>/lib/libPiniRuntime` 与 `<前缀>/stdlib`，前缀缺省 `$HOME/.local`，
+换用 `--prefix` 或 `PINI_PREFIX`。产物按自身位置找库与标准库，不认构建目录；装完当场冒烟，
 冒烟在清空三个种子变量、离开仓库目录的条件下跑，靠构建树活着的话那里就会露。
 
 注意  源码构建那一步的 Swift 只用来编种子。自产产物不再回头依赖宿主，
-换机器只需把 `bin/` 与 `lib/` 一起搬走。
+换机器只需把 `bin/`、`lib/` 与 `stdlib/` 一起搬走。
 
 ## 种子
 
@@ -39,7 +39,7 @@ Pini 语言的自举实现：编译器、标准库与全部门禁都由 Pini 源
 ```bash
 bash tools/seed.sh             # 取回并构建种子（幂等，已就位只核对）
 bash tools/build.sh            # 构建自举工作区，产物在 .build/release/
-bash tools/install.sh          # 装到前缀：bin/pini 与 lib/libPiniRuntime
+bash tools/install.sh          # 装到前缀：bin/pini、lib/libPiniRuntime 与 stdlib
 bash tools/package-release.sh  # 打发布包，并吐出 seed/bin.toml 片段
 bash tools/test-gate.sh        # 自举测试入口自检：对照夹具、抽样格式、头翻译与各段读数
 bash tools/test.sh             # 用自举产物跑测试（小工作区；全量用例走宿主的 test）

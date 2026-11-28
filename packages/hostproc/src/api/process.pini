@@ -7,6 +7,10 @@ pini_process_stderr: (*U8,) -> (*U8,)
 pini_process_stdout: (*U8,) -> (*U8,)
 pini_process_wait: (*U8,) -> (I32,)
 
+; 工具链资源：可执行文件目录由运行时段给出，借用指针活到进程结束，不归还。
+[toolchain|foreign]
+pini_exe_dir: () -> (*U8,)
+
 ; 进程结局：退出码与两路输出。句柄在 runProcess 内归还，这里的串是从句柄视图复制出来的副本。
 (ProcessOutcome)
 code: I32 = -1
@@ -72,9 +76,13 @@ toolPath|func(tool: String,) -> (String,):
         i = i + 1
     return tool
 
-; 运行时库：环境变量优先，其次沿程序基准上溯。构建树按 `.build/release` 找，装好的按
-; 编译器旁边的 `lib/` 找 —— 两条布局都要覆盖，否则装到别处的 pini 编不了程序。
-; 上溯六层是因为产物可能落在工作区根、包目录或示例目录下，层级不固定。
+; 可执行文件目录：工具链随行资源按它定位，与进程工作目录无关；取不到答空串。
+executableDir|func() -> (String,):
+    return fromCString(unsafe pini_exe_dir())
+
+; 运行时库：环境变量优先，其次沿可执行文件目录与程序基准分别上溯。构建树按 `.build/release` 找，
+; 装好的按编译器的 `lib/` 找 —— 两条布局都要覆盖，否则装到别处的 pini 编不了程序。
+; 可执行文件目录排在程序基准之前：安装后的产物只有它落在实体安装处，工作目录不可靠。
 runtimeLibrary|func() -> (String,):
     let probe = runProcess(argv = ["/usr/bin/printenv", "PINI_RUNTIME_LIB"], keepOutput = true)
     let fromEnv = stripTrailingNewline(text = probe.stdoutText)
@@ -82,23 +90,27 @@ runtimeLibrary|func() -> (String,):
         return fromEnv
     var bases: Array<String> = ["/.build/release/libPiniRuntime", "/libPiniRuntime", "/lib/libPiniRuntime"]
     var suffixes: Array<String> = [".dylib", ".so"]
-    var dir = moduleRoot()
-    var up = 0
-    while up < 6:
-        var b = 0
-        while b < len(bases):
-            var s = 0
-            while s < len(suffixes):
-                let cand = dir + bases[b] + suffixes[s]
-                if exists(cand):
-                    return cand
-                s = s + 1
-            b = b + 1
-        let cut = processLastSlash(text = dir)
-        if cut <= 0:
-            return ""
-        dir = dir.slice(0, cut)
-        up = up + 1
+    var starts: Array<String> = [executableDir(), moduleRoot()]
+    var i = 0
+    while i < len(starts):
+        var dir = starts[i]
+        var up = 0
+        while up < 6:
+            var b = 0
+            while b < len(bases):
+                var s = 0
+                while s < len(suffixes):
+                    let cand = dir + bases[b] + suffixes[s]
+                    if exists(cand):
+                        return cand
+                    s = s + 1
+                b = b + 1
+            let cut = processLastSlash(text = dir)
+            if cut <= 0:
+                break
+            dir = dir.slice(0, cut)
+            up = up + 1
+        i = i + 1
     return ""
 
 ; 临时路径：没有随机源，靠「存在即换号」避让既有文件；号段用完退到固定名，由写入方覆盖。

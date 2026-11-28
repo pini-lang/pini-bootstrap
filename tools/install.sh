@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/install.sh — 把自产产物装到一个前缀：<prefix>/bin/pini 与 <prefix>/lib/libPiniRuntime。
+# tools/install.sh — 把自产产物装到一个前缀：<prefix>/bin/pini、<prefix>/lib/libPiniRuntime 与 <prefix>/stdlib。
 # 装的是构建树里的现成产物，不重新构建；要重新构建先跑 tools/build.sh。
 # 装完当场冒烟，并在清空环境变量、离开仓库目录的条件下验证它不靠构建树。
 set -uo pipefail
@@ -59,6 +59,15 @@ cp "$binary" "$prefix/bin/pini" || exit 1
 cp -L "$lib" "$prefix/lib/$(basename "$lib")" || exit 1
 chmod 755 "$prefix/bin/pini" || exit 1
 
+# 标准库随编译器落位：装好的 pini 从自己的目录上溯找它，不依赖调用方的工作目录。
+stdlib="$root/stdlib"
+if [ ! -f "$stdlib/pini.toml" ]; then
+    echo " 行不通  [安装] 缺标准库源 $stdlib" >&2
+    exit 1
+fi
+mkdir -p "$prefix/stdlib" || exit 1
+cp -R "$stdlib/." "$prefix/stdlib/" || exit 1
+
 if ! python3 "$root/tools/relocate-rpath.py" --quiet "$prefix/bin/pini"; then
     echo " 注意  [安装] 没补上相对 rpath；换机后可能加载不到库" >&2
 fi
@@ -88,5 +97,6 @@ fi
 digest="$(shasum -a 256 "$prefix/bin/pini" | awk '{print $1}')"
 printf ' 完成  [安装] %s\n' "$prefix/bin/pini"
 printf '       运行时 %s\n' "$prefix/lib/$(basename "$lib")"
+printf '       标准库 %s\n' "$prefix/stdlib"
 printf '       %s · %s 字节 · %s\n' "$version" "$(wc -c < "$prefix/bin/pini" | tr -d ' ')" "$digest"
 printf '       把 %s 加进 PATH 即可用 pini\n' "$prefix/bin"
