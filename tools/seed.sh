@@ -50,7 +50,7 @@ seed_ensure() {
         fi
         if [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" != "$rev" ]; then
             if ! git -C "$dir" fetch --depth 1 origin "$rev"; then
-                echo " 行不通  [种子] 取不回 $rev；查网络与 $repo" >&2
+                echo " 行不通  [种子] 取不回 ${rev}；查网络与 ${repo}" >&2
                 return 1
             fi
             git -C "$dir" checkout -q FETCH_HEAD || return 1
@@ -59,7 +59,7 @@ seed_ensure() {
     fi
 
     if [ "$fetched" -eq 1 ] || [ ! -x "$dir/.build/release/pini" ]; then
-        echo "种子构建中：$dir（首次或换提交后要几分钟）" >&2
+        echo "种子构建中：${dir}（首次或换提交后要几分钟）" >&2
         if ! ( cd "$dir" && swift build -c release --disable-sandbox ); then
             echo " 行不通  [种子] 构建失败；先在该目录手工 swift build 看报错" >&2
             return 1
