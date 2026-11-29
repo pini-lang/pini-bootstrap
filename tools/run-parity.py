@@ -152,12 +152,17 @@ def build():
             "原生": observe(bootstrap, "run-llvm", path),
         }
         diffs = []
-        if not agree(legs["宿主"], legs["自举"]):
-            diffs.append("宿主≠自举")
-        if not agree(legs["自举"], legs["原生"]):
-            diffs.append("自举≠原生")
-        if not agree(legs["宿主"], legs["原生"]):
-            diffs.append("宿主≠原生")
+        pairs = (
+            ("宿主≠自举", legs["宿主"], legs["自举"]),
+            ("自举≠原生", legs["自举"], legs["原生"]),
+            ("宿主≠原生", legs["宿主"], legs["原生"]),
+        )
+        for label, one, other in pairs:
+            if agree(one, other):
+                continue
+            # 两边都成功却仍不同：这是静默分歧，与「一侧报错」不是同一类，标出来。
+            both_ok = one["state"] == "ok" and other["state"] == "ok"
+            diffs.append(label + "(异文)" if both_ok else label)
         decision = decisions.get(name)
         if decision is None:
             missing.append(name)
@@ -217,6 +222,11 @@ def check():
             problems.append(f"{name} 仍分叉，处置却是通过")
         if decisions.get(name, ("",))[0] != action:
             problems.append(f"{name} 处置与 runtime-disposition.tsv 不一致")
+        # 两条腿都成功却给出不同正文（差异带「异文」标记）：处置说明要写明为什么。
+        if "异文" in diff:
+            note = decisions.get(name, ("", "-"))[1]
+            if "非确定" not in note and "顺序" not in note:
+                problems.append(f"{name} 两条腿都成功但输出不同，处置说明未写明缘由")
     stale = sorted(key for key in decisions if key not in seen)
     if stale:
         problems.append(f"处置表有陈旧行：{', '.join(stale)}")
