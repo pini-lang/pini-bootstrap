@@ -192,28 +192,60 @@ compoundOp|func(op: I32,) -> (I32,):
         return kindTag(.opBitOr)
     return kindTag(.opAdd)
 
-; 赋值落点：标识符、成员、下标三种；更深的路径不在解释器射程内。
+; 赋值落点：标识符走可变的变量绑定，其余交给 writeBackPath。
 assignTarget|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, targetId: I32, value: Value, envIndex: I32,) -> (Machine,):
     let target = units[unitIndex].ast.exprAt(targetId)
     if target.kind == exprKindTag(.exprIdentifier):
         return setVar(m = m, env = envIndex, name = exprName(unit = units[unitIndex], node = target), value = value, offset = target.start)
     if target.kind == exprKindTag(.exprMember):
-        let baseId = target.kids[0]
-        let baseNode = units[unitIndex].ast.exprAt(baseId)
-        if baseNode.kind != exprKindTag(.exprIdentifier):
-            return fail(m = m, code = "E5-011", message = "成员赋值只支持「名字.字段」", offset = target.start)
-        let baseName = exprName(unit = units[unitIndex], node = baseNode)
-        let looked = lookupVar(m = m, env = envIndex, name = baseName)
-        if !looked.found:
-            return fail(m = m, code = "E5-001", message = "未定义变量 '" + baseName + "'", offset = target.start)
-        let written = withField(value = looked.value, name = exprName(unit = units[unitIndex], node = target), slot = value)
-        if written.at < 0:
-            return fail(m = m, code = "E5-006", message = "无效操作：" + looked.value.text + " 上没有成员 " + exprName(unit = units[unitIndex], node = target), offset = target.start)
-        ; 字段写不是变量重绑定：`let` 绑定的结构体也允许改字段，故走不判可变的回填。
-        return overwriteVar(m = m, env = envIndex, name = baseName, value = written.value)
+        return writeBackPath(m = m, units = units, unitIndex = unitIndex, baseId = targetId, value = value, envIndex = envIndex)
     if target.kind == exprKindTag(.exprSubscript):
         return assignSubscript(m = m, units = units, unitIndex = unitIndex, target = target, value = value, envIndex = envIndex)
     return fail(m = m, code = "E5-011", message = "该赋值落点不在解释器射程内", offset = target.start)
+
+; 落点写回：把 value 放到 baseId 指的位置，成员段换字段、下标段换元素，末段落在名字上整体覆写。
+; 只认名字打头的成员与下标链，其余形态报 E5-011；字段与元素写不改绑定，故不判可变。
+; 取基对象要过求值器、会改写 `temp`：入口存一份，成功出口还回，调用点的返回值不受回填影响。
+writeBackPath|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, baseId: I32, value: Value, envIndex: I32,) -> (Machine,):
+    let keep = m.temp
+    var out = m
+    let node = units[unitIndex].ast.exprAt(baseId)
+    if node.kind == exprKindTag(.exprIdentifier):
+        out = overwriteVar(m = out, env = envIndex, name = exprName(unit = units[unitIndex], node = node), value = value)
+        out.temp = keep
+        return out
+    if node.kind == exprKindTag(.exprMember):
+        let fieldName = exprName(unit = units[unitIndex], node = node)
+        let ownerGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = node.kids[0], envIndex = envIndex)
+        out = ownerGot
+        if out.err:
+            return out
+        let written = withField(value = ownerGot.temp, name = fieldName, slot = value)
+        if written.at < 0:
+            return fail(m = out, code = "E5-006", message = "无效操作：" + ownerGot.temp.text + " 上没有成员 " + fieldName, offset = node.start)
+        return keepTemp(m = writeBackPath(m = out, units = units, unitIndex = unitIndex, baseId = node.kids[0], value = written.value, envIndex = envIndex), temp = keep)
+    if node.kind != exprKindTag(.exprSubscript):
+        return fail(m = out, code = "E5-011", message = "该赋值落点不在解释器射程内", offset = node.start)
+    let baseGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = node.kids[0], envIndex = envIndex)
+    out = baseGot
+    if out.err:
+        return out
+    let indexGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = node.kids[1], envIndex = envIndex)
+    out = indexGot
+    if out.err:
+        return out
+    let changed = assignInto(m = out, base = baseGot.temp, index = indexGot.temp, value = value, offset = node.start)
+    out = changed
+    if out.err:
+        return out
+    return keepTemp(m = writeBackPath(m = out, units = units, unitIndex = unitIndex, baseId = node.kids[0], value = out.temp, envIndex = envIndex), temp = keep)
+
+; 还原 `temp`：回填成功后把入口存下的值写回，失败照旧上抛。
+keepTemp|func(m: Machine, temp: Value,) -> (Machine,):
+    var out = m
+    if !out.err:
+        out.temp = temp
+    return out
 
 ; 下标写入：字典按键写入、数组按位替换；结果放 `temp`，失败置错。
 assignInto|func(m: Machine, base: Value, index: Value, value: Value, offset: I32,) -> (Machine,):
@@ -242,7 +274,7 @@ assignInto|func(m: Machine, base: Value, index: Value, value: Value, offset: I32
     out.temp = next
     return out
 
-; 下标赋值：支持「名字[下标]」与「名字.字段[下标]」两种落点；越界与类型不合照运行期码报。
+; 下标赋值：落点可以是名字，或名字打头的成员链；越界与类型不合照运行期码报。
 assignSubscript|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, target: ExprNode, value: Value, envIndex: I32,) -> (Machine,):
     var out = m
     let baseNode = units[unitIndex].ast.exprAt(target.kids[0])
@@ -261,13 +293,6 @@ assignSubscript|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, 
             return out
         return setVar(m = out, env = envIndex, name = baseName, value = out.temp, offset = target.start)
     if baseNode.kind == exprKindTag(.exprMember):
-        let ownerNode = units[unitIndex].ast.exprAt(baseNode.kids[0])
-        if ownerNode.kind != exprKindTag(.exprIdentifier):
-            return fail(m = out, code = "E5-011", message = "下标赋值只支持「名字.字段[下标]」", offset = target.start)
-        let ownerName = exprName(unit = units[unitIndex], node = ownerNode)
-        let owner = lookupVar(m = out, env = envIndex, name = ownerName)
-        if !owner.found:
-            return fail(m = out, code = "E5-001", message = "未定义变量 '" + ownerName + "'", offset = target.start)
         let memberGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = target.kids[0], envIndex = envIndex)
         out = memberGot
         if out.err:
@@ -276,11 +301,8 @@ assignSubscript|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, 
         out = changed
         if out.err:
             return out
-        let written = withField(value = owner.value, name = exprName(unit = units[unitIndex], node = baseNode), slot = out.temp)
-        if written.at < 0:
-            return fail(m = out, code = "E5-006", message = "无效操作：" + owner.value.text + " 上没有成员 " + exprName(unit = units[unitIndex], node = baseNode), offset = target.start)
-        return overwriteVar(m = out, env = envIndex, name = ownerName, value = written.value)
-    return fail(m = out, code = "E5-011", message = "下标赋值只支持「名字[下标]」与「名字.字段[下标]」", offset = target.start)
+        return writeBackPath(m = out, units = units, unitIndex = unitIndex, baseId = target.kids[0], value = out.temp, envIndex = envIndex)
+    return fail(m = out, code = "E5-011", message = "下标赋值只支持名字与成员链打头的落点", offset = target.start)
 
 ; 分支：条件与体成对排在 kids 里，末尾单独一个体是 else。
 evalIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
@@ -310,6 +332,21 @@ leaveIf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: St
             out.breaking = false
             out.label = ""
     return out
+
+; 函数体收尾：跳出与继续到这一步还没被循环消费，就是标签写错或跨函数跳出。
+; 报陷阱而不是静默返回 —— 静默会把 `break 无此层` 读成空操作，与原生通道分叉。
+rejectEscapedJump|func(m: Machine, offset: I32,) -> (Machine,):
+    var out = m
+    if !out.breaking && !out.continuing:
+        return out
+    var word = "break"
+    if out.continuing:
+        word = "continue"
+    let label = out.label
+    out = clearSignals(m = out)
+    if len(label) == 0:
+        return fail(m = out, code = "E5-006", message = "无效操作：" + word + " 不在循环内", offset = offset)
+    return fail(m = out, code = "E5-006", message = "无效操作：" + word + " 的标签 '" + label + "' 不在外层循环", offset = offset)
 
 ; 循环：条件每轮重算，体后可跟 step 块；break 与 continue 在体后判。
 evalWhile|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: StmtNode, envIndex: I32,) -> (Machine,):
@@ -427,6 +464,11 @@ evalMatch|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmt: 
 matchPattern|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, patternId: I32, subject: Value, envIndex: I32,) -> (Machine,):
     var out = m
     let pattern = units[unitIndex].ast.exprAt(patternId)
+    ; `case nil:` 在模式位解析成 nil 字面量，与 `.none` 同义：只命中 `Optional` 的 none。
+    if pattern.kind == exprKindTag(.exprNil):
+        var nilDone = out
+        nilDone.tempFlag = subject.kind == valueKindTag(.valueEnum) && subject.caseName == "none"
+        return nilDone
     if pattern.kind == exprKindTag(.exprCase):
         let name = exprName(unit = units[unitIndex], node = pattern)
         if subject.kind != valueKindTag(.valueEnum) || subject.caseName != name:
@@ -444,7 +486,10 @@ matchPattern|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, pat
         done.tempFlag = !out.err
         return done
     if pattern.kind == exprKindTag(.exprIdentifier):
-        let name = exprName(unit = units[unitIndex], node = pattern)
+        var name = exprName(unit = units[unitIndex], node = pattern)
+        ; `case nil:` 与 `case .none:` 指同一用例：nil 是 none 的字面写法，模式位同样成立。
+        if name == "nil":
+            name = "none"
         if name == "_":
             var done = out
             done.tempFlag = true

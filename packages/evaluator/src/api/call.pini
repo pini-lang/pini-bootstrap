@@ -84,6 +84,14 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
                 done.temp = unitValue()
                 return done
             return callNative(m = argsGot, name = name, args = argsGot.tempArgs, offset = node.start)
+        let ext = lookupForeign(units = units, name = name)
+        if ext.decl >= 0:
+            let extArgs = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
+            if extArgs.err:
+                var done = extArgs
+                done.temp = unitValue()
+                return done
+            return callForeign(m = extArgs, name = name, args = extArgs.tempArgs, offset = node.start)
         let ty = findType(units = units, name = name)
         if ty.decl >= 0:
             let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
@@ -129,13 +137,20 @@ evalMethodCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, n
             let headGiven = findGiven(units = units, name = headName)
             if headTy.decl >= 0 || headGiven.decl >= 0:
                 return callTypedMember(m = m, units = units, unitIndex = unitIndex, node = node, callee = callee, typeName = headName, envIndex = envIndex)
-    let baseGot = evalExpr(m = m, units = units, unitIndex = unitIndex, exprId = callee.kids[0], envIndex = envIndex)
-    var out = baseGot
-    let base = baseGot.temp
-    if out.err:
-        var done = out
-        done.temp = unitValue()
-        return done
+    ; 求值次序：落点形接收者（名字、成员、下标）先求实参再取基对象 —— 实参里的 `|self` 调用会改
+    ; 基对象，先取会拿到旧副本，回填时把那些改动盖掉。其余形保持原序，求值次数不变。
+    let baseNode = units[unitIndex].ast.exprAt(callee.kids[0])
+    var isPlace = baseNode.kind == exprKindTag(.exprIdentifier) || baseNode.kind == exprKindTag(.exprMember) || baseNode.kind == exprKindTag(.exprSubscript)
+    var out = m
+    var base = unitValue()
+    if !isPlace:
+        let baseGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = callee.kids[0], envIndex = envIndex)
+        out = baseGot
+        base = baseGot.temp
+        if out.err:
+            var done = out
+            done.temp = unitValue()
+            return done
     let name = exprName(unit = units[unitIndex], node = callee)
     let argsGot = evalArgList(m = out, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
     out = argsGot
@@ -143,6 +158,14 @@ evalMethodCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, n
         var done = out
         done.temp = unitValue()
         return done
+    if isPlace:
+        let placeGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = callee.kids[0], envIndex = envIndex)
+        out = placeGot
+        base = placeGot.temp
+        if out.err:
+            var done = out
+            done.temp = unitValue()
+            return done
     ; 用户方法先于内建：标准库的成员形态挂在 `((String))`、`((Array))` 一类扩展块上。
     let typeLabel = valueTypeName(value = base)
     let found = findMethodAlong(units = units, typeName = typeLabel, methodName = name, wantOwn = false)
@@ -176,16 +199,16 @@ callTypedMember|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, 
     done.temp = unitValue()
     return done
 
-; 接收者回填：`|self` 方法改过的字段沿原变量名写回调用方；基对象不是裸名字时不动。
+; 接收者回填：`|self` 方法改过的接收者经 writeBackPath 写回，名字、成员与下标链都算落点；
+; 其余基表达式（调用结果等）没有可写的位置，静默不动 —— 与发射通道丢弃临时值同效。
 writeBackSelf|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, baseId: I32, envIndex: I32,) -> (Machine,):
     var out = m
     if out.err || out.tempSelf.kind == valueKindTag(.valueUnit):
         return out
     let node = units[unitIndex].ast.exprAt(baseId)
-    if node.kind != exprKindTag(.exprIdentifier):
+    if node.kind != exprKindTag(.exprIdentifier) && node.kind != exprKindTag(.exprMember) && node.kind != exprKindTag(.exprSubscript):
         return out
-    let value = out.tempSelf
-    out = overwriteVar(m = out, env = envIndex, name = exprName(unit = units[unitIndex], node = node), value = value)
+    out = writeBackPath(m = out, units = units, unitIndex = unitIndex, baseId = baseId, value = out.tempSelf, envIndex = envIndex)
     out.tempSelf = unitValue()
     return out
 
@@ -223,6 +246,7 @@ callValue|func(m: Machine, units: Array<CompilationUnit>, value: Value, args: Ar
         out = evalBlock(m = out, units = units, unitIndex = value.unitIndex, blockId = node.kids[len(node.kids) - 1], envIndex = env)
     out = debugPopFrame(m = out)
     out.depth = out.depth - 1
+    out = rejectEscapedJump(m = out, offset = node.start)
     var result = unitValue()
     if out.returning:
         result = out.ret
@@ -236,9 +260,7 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
     let unit = units[unitIndex]
     let decl = unit.ast.declAt(declId)
     if decl.isForeign:
-        var done = fail(m = m, code = "E5-017", message = "外部符号 '" + declText(unit = unit, decl = decl) + "' 在解释器里没有绑定", offset = decl.start)
-        done.temp = unitValue()
-        return done
+        return callForeign(m = m, name = declText(unit = unit, decl = decl), args = args, offset = decl.start)
     var out = m
     if out.depth >= out.depthCap:
         var done = fail(m = out, code = "E5-011", message = "调用层次过深", offset = decl.start)
@@ -339,6 +361,7 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
         pn = pn + 1
     out.paramNames = pnames
     out.paramValues = pvalues
+    out = rejectEscapedJump(m = out, offset = decl.start)
     var result = unitValue()
     if out.returning:
         result = out.ret

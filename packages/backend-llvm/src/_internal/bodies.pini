@@ -43,6 +43,9 @@ testLocTexts: Array<String> = []
 taskDefs: TaskDefs = TaskDefs()
 givenDefs: GivenDefs = GivenDefs()
 lazyDefs: LazyRefDefs = LazyRefDefs()
+; 除零 helper：定义行按需追加，`divDone` 记已生成的名字，避免同一宽度重复定义。
+divDefs: Array<String> = []
+divDone: Array<String> = []
 
 ; 表达式结果：上下文与值串；值串只给操作数，类型由所在指令给；flag 给并列的第二值串。
 (ExprOut)
@@ -496,6 +499,44 @@ zeroTextOf|func(typeName: String,) -> (String,):
         return "null"
     return "0"
 
+; 除零 helper 的名字：宽度与运算各占一段，除法与取模分开，互不复用。
+divHelperName|func(typeName: String, isRemainder: Bool,) -> (String,):
+    if isRemainder:
+        return "@__pini_rem_" + typeName
+    return "@__pini_div_" + typeName
+
+; 整数除法与取模的零检查：有的目标架构上除零静默给零，必须在发射侧显式陷阱。
+; 每个「宽度 × 运算」一份模块内 helper，定义追加进 `divDefs`，用过的名字记进 `divDone`。
+ensureDivHelper|func(ctx: BodyCtx, typeName: String, isRemainder: Bool,) -> (BodyCtx,):
+    var out = ctx
+    let name = divHelperName(typeName = typeName, isRemainder = isRemainder)
+    var op = "sdiv"
+    if isRemainder:
+        op = "srem"
+    var i = 0
+    while i < len(out.divDone):
+        if out.divDone[i] == name:
+            return out
+        i = i + 1
+    out.divDone = out.divDone.append(name)
+    useExtern(use = out.externs, name = "pini_panic")
+    let at = internString(pool = out.strings, value = "Pini runtime error: division by zero")
+    let size = countText(out.strings.lengths[at])
+    let global = out.strings.names[at]
+    out.divDefs = out.divDefs.append("define internal " + typeName + " " + name + "(" + typeName + " %a, " + typeName + " %b) {")
+    out.divDefs = out.divDefs.append("entry:")
+    out.divDefs = out.divDefs.append("  %zero = icmp eq " + typeName + " %b, 0")
+    out.divDefs = out.divDefs.append("  br i1 %zero, label %bad, label %ok")
+    out.divDefs = out.divDefs.append("bad:")
+    out.divDefs = out.divDefs.append("  %msg = getelementptr [" + size + " x i8], ptr " + global + ", i32 0, i32 16")
+    out.divDefs = out.divDefs.append("  call void @pini_panic(ptr %msg)")
+    out.divDefs = out.divDefs.append("  unreachable")
+    out.divDefs = out.divDefs.append("ok:")
+    out.divDefs = out.divDefs.append("  %r = " + op + " " + typeName + " %a, %b")
+    out.divDefs = out.divDefs.append("  ret " + typeName + " %r")
+    out.divDefs = out.divDefs.append("}")
+    return out
+
 ; 二元指令：整数一套，浮点一套；min/max 走比较加选择，其余直出。
 binaryOpText|func(op: I32, isFloat: Bool,) -> (String,):
     if op == 1:
@@ -890,6 +931,17 @@ emitBinary|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
         let pick = tempName(index = pickId)
         appendLine(sink = done.ctx.lines, text = "  " + pick + " = select i1 " + name + ", " + opType + " " + left.text + ", " + opType + " " + right.text)
         done.text = pick
+        return done
+    ; 整数除法与取模先过零检查：目标架构上除零可能静默给零，落成答案就是静默分歧。
+    if !isFloat && (node.op == 4 || node.op == 5):
+        done.ctx = ensureDivHelper(ctx = done.ctx, typeName = opType, isRemainder = node.op == 5)
+        let helper = divHelperName(typeName = opType, isRemainder = node.op == 5)
+        let divId = done.ctx.temp
+        done.ctx.temp = divId + 1
+        let divName = tempName(index = divId)
+        let call = "  " + divName + " = call " + opType + " " + helper + "(" + opType + " " + left.text + ", " + opType + " " + right.text + ")"
+        appendLine(sink = done.ctx.lines, text = call)
+        done.text = divName
         return done
     let opText = binaryOpText(op = node.op, isFloat = isFloat)
     if len(opText) == 0:
