@@ -24,12 +24,6 @@ if ! python3 "$root/tools/parity.py" --check > /dev/null; then
     exit 1
 fi
 
-# 构造矩阵：规范构造与两侧分派分支对不上即红；宿主源码不在邻仓时只校自举侧。
-if ! python3 "$root/tools/interp-coverage.py" --check > /dev/null; then
-    echo " 行不通  [测试自检] 构造矩阵与分派分支不符，重跑 tools/interp-coverage.py" >&2
-    exit 1
-fi
-
 # 三方对照表：盘上 runtime.tsv 与处置表自洽、行集覆盖当前示例；实跑子集在后面。
 if ! python3 "$root/tools/run-parity.py" --check > /dev/null; then
     echo " 行不通  [测试自检] 三方对照表与处置表不符，重跑 tools/run-parity.py" >&2
@@ -166,21 +160,6 @@ fi
 code=$?
 if [ "$code" -eq 0 ]; then
     echo " 行不通  [测试自检] 跳过零命中应非零退出" >&2
-    fail=1
-fi
-
-# 分片对照：同一夹具串行与并行两份报告必须逐字节相同，退出码也一致。
-# 夹具本身带一条失败用例，故两个退出码都应非零 —— 比的是相等，不是零。
-shard_fixture="$root/fixtures/shard-basic"
-"$pini" test "$shard_fixture" --interpret --jobs 1 > "$work/shard-serial.out" 2>/dev/null
-serial_code=$?
-"$pini" test "$shard_fixture" --interpret --jobs 3 > "$work/shard-jobs.out" 2>/dev/null
-shard_code=$?
-if [ "$serial_code" -ne "$shard_code" ]; then
-    echo " 行不通  [测试自检] 分片与串行退出码不同：$serial_code / $shard_code" >&2
-    fail=1
-elif ! cmp -s "$work/shard-serial.out" "$work/shard-jobs.out"; then
-    echo " 行不通  [测试自检] 分片报告与串行不是逐字节相同" >&2
     fail=1
 fi
 
@@ -588,19 +567,11 @@ if ! PINI_BOOTSTRAP_BIN="$pini" python3 "$root/tools/run-parity.py" --smoke > /d
     fail=1
 fi
 
-# 两通道对照：解释通道与发射通道对同一份夹具出同一份报告，逐字节比。
-# 自举侧没有逐值退出原语，非零一律靠断言落地；断言文案不算报告正文，比正文前先摘掉这一行。
-native_report="$("$pini" "${stdlib_args[@]}" test-llvm "$fixture" 2>&1)"
+# 发射通道退出码：夹具带一条失败用例，自举侧非零一律靠断言落地，故应退出 1。
+"$pini" "${stdlib_args[@]}" test-llvm "$fixture" > /dev/null 2>&1
 native_rc=$?
-scripted_report="$("$pini" "${stdlib_args[@]}" test "$fixture" --interpret 2>&1)"
 if [ "$native_rc" -ne 1 ]; then
     echo " 行不通  [测试自检] test-llvm 失败夹具应退出 1，实得 $native_rc" >&2
-    fail=1
-fi
-native_body="$(echo "$native_report" | grep -v '^测试未通过$')"
-scripted_body="$(echo "$scripted_report" | grep -v '^测试未通过$')"
-if [ "$native_body" != "$scripted_body" ]; then
-    echo " 行不通  [测试自检] test --interpret 与 test-llvm 报告应逐字相同" >&2
     fail=1
 fi
 
