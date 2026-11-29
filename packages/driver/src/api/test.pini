@@ -9,6 +9,7 @@ _backend_kit = "../../../backend-kit"
 _backend_llvm = "../../../backend-llvm"
 _testkit = "../../../testkit"
 _evaluator = "../../../evaluator"
+_hostproc = "../../../hostproc"
 
 ; 测试入口两条通道：`test` 走解释器，`test-llvm` 走发射加链接。
 ; 报告措辞共用 testkit 模板，字节序由两条通道各自复刻，对照门禁钉住。
@@ -114,7 +115,7 @@ printTestList|func(rootLabel: String, selection: TestSelection,) -> ():
     print(testListSummaryLine(selection = selection))
     return
 
-; 测试调用参数：根、筛选、跳过、目标包、通道开关与「只列清单」；两条通道共用一份解析。
+; 测试调用参数：根、筛选、跳过、目标包、通道开关、并发数与分片落点；两条通道共用一份解析。
 (TestInvocation)
 root: String = ""
 filter: String = ""
@@ -122,6 +123,10 @@ skips: Array<String> = []
 targetFilter: String = ""
 listOnly: Bool = false
 interpret: Bool = false
+; 并发片数：零或一按串行走，解片入口与 `--jobs` 同义。
+jobs: I32 = 0
+; 分片子进程的落点：非空时本进程只跑本片，把结果写进这个文件。
+shardOut: String = ""
 
 ; 参数解析：`--filter` / `--skip` / `--target` 收两种写法且可重复，`--list` 只列不跑。
 parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocation,):
@@ -147,6 +152,18 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
             cursor = cursor + 2
         elif arg.indexOf("--target=") == 0:
             out.targetFilter = arg.slice(9, len(arg))
+            cursor = cursor + 1
+        elif arg == "--jobs" && cursor + 1 < len(args):
+            out.jobs = intSpellingValue(text = args[cursor + 1]) as I32
+            cursor = cursor + 2
+        elif arg.indexOf("--jobs=") == 0:
+            out.jobs = intSpellingValue(text = arg.slice(7, len(arg))) as I32
+            cursor = cursor + 1
+        elif arg == "--shard" && cursor + 1 < len(args):
+            out.shardOut = args[cursor + 1]
+            cursor = cursor + 2
+        elif arg.indexOf("--shard=") == 0:
+            out.shardOut = arg.slice(8, len(arg))
             cursor = cursor + 1
         elif arg == "--list":
             out.listOnly = true
@@ -311,7 +328,7 @@ reportGroup|func(group: TestGroup, failed: I32,) -> (String,):
 ; 解释通道主流程：装载、发现、选择、逐条执行、按通道同形打印报告。
 ; 不降载也不发射：解释执行只要单元与测试声明，省下的正是降载那几分钟。
 ; 带目标时只装该包的依赖闭包：整树装配是分片跑的主要成本，闭包占比决定省下多少。
-runTestInterpreted|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: StdlibOption,) -> ():
+runTestInterpreted|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, jobs: I32, shardOut: String, stdlib: StdlibOption,) -> ():
     let entry = loadEntryTargeted(root = root, target = targetFilter, stdlib = stdlib)
     if len(entry.plan.errors) > 0 || !entry.ok:
         print("workspace-plan-failed", len(entry.plan.errors) + len(entry.units.errors))
@@ -330,10 +347,35 @@ runTestInterpreted|func(root: String, filter: String, skips: Array<String>, targ
         return
     ; 索引只在真要跑用例时才建：列表入口不查名，建了也用不上，装配读数还会偏高。
     let index = buildIndex(units = units)
-    var outs = ""
-    var failRows: Array<String> = []
-    var groupFails: Array<I32> = []
-    var total = 0
+    ; 分片子进程只跑本片：结果落文件，标准输出留空，整轮的字节由父进程拼。
+    if len(shardOut) > 0:
+        let block = runSelection(units = units, index = index, selection = selection)
+        writeShardResult(path = shardOut, selection = selection, run = block)
+        if block.total > 0:
+            assert(false, "测试未通过")
+        return
+    ; 并发数：未指定时取核数一半；算下来不足两片就走串行，单核环境行为因此不变。
+    var 并发 = jobs
+    if 并发 <= 0:
+        并发 = coreCount() / 2
+    if 并发 > 1 && len(selection.groups) > 1:
+        runShards(rootLabel = root, root = root, filter = filter, skips = skips, targets = targets, groupCount = len(selection.groups), totalTests = len(selection.refs), jobs = 并发, stdlib = stdlib)
+        return
+    let block = runSelection(units = units, index = index, selection = selection)
+    printWholeReport(rootLabel = root, selection = selection, run = block)
+    if block.total > 0:
+        assert(false, "测试未通过")
+    return
+
+; 一片的跑法：逐组逐例执行，收用例输出、失败行与每组失败数。
+(TestRunBlock)
+outs: String = ""
+failRows: Array<String> = []
+groupFails: Array<I32> = []
+total: I32 = 0
+
+runSelection|func(units: Array<CompilationUnit>, index: ProgramIndex, selection: TestSelection,) -> (TestRunBlock,):
+    var out = TestRunBlock()
     var g = 0
     while g < len(selection.groups):
         let group = selection.groups[g]
@@ -341,34 +383,166 @@ runTestInterpreted|func(root: String, filter: String, skips: Array<String>, targ
         var j = group.firstTest
         while j < group.firstTest + group.count:
             let one = runOneTest(units = units, index = index, name = selection.refs[j].name, basePath = group.basePath)
-            outs = outs + one.out
+            out.outs = out.outs + one.out
             if one.failed:
                 gf = gf + 1
-                total = total + 1
-                failRows = failRows.append(" ✗ " + selection.refs[j].name + "（" + one.location + "）: " + one.message)
+                out.total = out.total + 1
+                out.failRows = out.failRows.append(" ✗ " + selection.refs[j].name + "（" + one.location + "）: " + one.message)
             else:
-                failRows = failRows.append("")
+                out.failRows = out.failRows.append("")
             j = j + 1
-        groupFails = groupFails.append(gf)
+        out.groupFails = out.groupFails.append(gf)
         g = g + 1
-    if len(outs) > 0:
-        print(dropTrailingNewline(text = outs))
-    print(testHeaderLine(rootLabel = root, targetCount = len(selection.groups)))
-    g = 0
+    return out
+
+; 报告体：逐组头行与该组失败行；整轮与分片共用这一份拼法，拼回的字节由它保证。
+reportBody|func(selection: TestSelection, run: TestRunBlock,) -> (String,):
+    var out = ""
+    var g = 0
     while g < len(selection.groups):
         let group = selection.groups[g]
         if group.skipped:
-            print("包 " + group.label + "（0 个测试，--skip 全数排除）")
+            out = out + "包 " + group.label + "（0 个测试，--skip 全数排除）" + "\n"
         else:
-            print(reportGroup(group = group, failed = groupFails[g]))
+            out = out + reportGroup(group = group, failed = run.groupFails[g]) + "\n"
             var j = group.firstTest
             while j < group.firstTest + group.count:
-                if len(failRows[j]) > 0:
-                    print(failRows[j])
+                if len(run.failRows[j]) > 0:
+                    out = out + run.failRows[j] + "\n"
                 j = j + 1
         g = g + 1
-    print("结果: " + countText(len(selection.refs) - total) + " 通过, " + countText(total) + " 失败")
-    if total > 0:
+    return out
+
+; 整轮报告：用例输出在前，报告体居中，合计行收尾；串行通道只走这一条。
+printWholeReport|func(rootLabel: String, selection: TestSelection, run: TestRunBlock,) -> ():
+    if len(run.outs) > 0:
+        print(dropTrailingNewline(text = run.outs))
+    print(testHeaderLine(rootLabel = rootLabel, targetCount = len(selection.groups)))
+    let body = reportBody(selection = selection, run = run)
+    if len(body) > 0:
+        print(dropTrailingNewline(text = body))
+    print("结果: " + countText(len(selection.refs) - run.total) + " 通过, " + countText(run.total) + " 失败")
+    return
+
+; 分片标记：子进程把用例输出与报告体串成一段，父进程按它切开；两侧都不引入分隔空白。
+shardMark|func() -> (String,):
+    return "@@pini-shard@@"
+
+; 分片落点：首行是本片失败数，其后「用例输出 + 标记 + 报告体」；不打印，标准输出留给父进程拼。
+writeShardResult|func(path: String, selection: TestSelection, run: TestRunBlock,) -> ():
+    let payload = "\(run.total)" + "\n" + run.outs + shardMark() + reportBody(selection = selection, run = run)
+    writeFile(path, payload)
+    return
+
+; 分片读出：文件缺失按空片算 —— 子进程早死时其余片照常出报告。
+(ShardResult)
+outs: String = ""
+body: String = ""
+total: I32 = 0
+
+readShardResult|func(path: String,) -> (ShardResult,):
+    var out = ShardResult()
+    if !exists(path):
+        return out
+    let text = readFile(path)
+    let 首行 = text.indexOf("\n")
+    if 首行 < 0:
+        return out
+    out.total = intSpellingValue(text = text.slice(0, 首行)) as I32
+    let rest = text.slice(首行 + 1, len(text))
+    let at = rest.indexOf(shardMark())
+    if at < 0:
+        out.outs = rest
+        return out
+    out.outs = rest.slice(0, at)
+    out.body = rest.slice(at + len(shardMark()), len(rest))
+    return out
+
+; 核数：先问 sysctl（macOS）再问 nproc（Linux），都问不到按一核算 —— 一核退回串行。
+coreCount|func() -> (I32,):
+    let mac = runProcess(argv = ["/usr/sbin/sysctl", "-n", "hw.ncpu"], keepOutput = true)
+    if mac.code == 0:
+        let n = intSpellingValue(text = stripTrailingNewline(text = mac.stdoutText)) as I32
+        if n > 0:
+            return n
+    let linux = runProcess(argv = ["/usr/bin/nproc"], keepOutput = true)
+    if linux.code == 0:
+        let n = intSpellingValue(text = stripTrailingNewline(text = linux.stdoutText)) as I32
+        if n > 0:
+            return n
+    return 1
+
+; 分片表：一片一个有测试的包，按计划里的包序去重。
+shardHasText|func(items: Array<String>, text: String,) -> (Bool,):
+    var i = 0
+    while i < len(items):
+        if items[i] == text:
+            return true
+        i = i + 1
+    return false
+
+shardPackages|func(targets: Array<TestTarget>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i = 0
+    while i < len(targets):
+        if !shardHasText(items = out, text = targets[i].packageName):
+            out = out.append(targets[i].packageName)
+        i = i + 1
+    return out
+
+; 分片命令：一条 argv 对应一片；筛选、跳过与标准库开关原样转给子进程，缺一项两轮就不等价。
+shardCommand|func(exe: String, root: String, filter: String, skips: Array<String>, pkg: String, outPath: String, stdlib: StdlibOption,) -> (ProcessCommand,):
+    var row = ProcessCommand()
+    row.argv = [exe, "test", root, "--interpret", "--target", pkg, "--shard", outPath, "--jobs", "1"]
+    if len(filter) > 0:
+        row.argv = row.argv.append("--filter")
+        row.argv = row.argv.append(filter)
+    var i = 0
+    while i < len(skips):
+        row.argv = row.argv.append("--skip")
+        row.argv = row.argv.append(skips[i])
+        i = i + 1
+    if !stdlib.enabled:
+        row.argv = row.argv.append("--no-stdlib")
+    elif len(stdlib.path) > 0:
+        row.argv = row.argv.append("--stdlib=" + stdlib.path)
+    return row
+
+; 分片并行：各片独立进程、求值机不共享；三段（用例输出、报告体、合计行）分别按包序拼回。
+; 拼法与串行同一份，故 `--jobs` 只改墙钟不改字节；任一片非零即整轮非零，其余片照常出报告。
+runShards|func(rootLabel: String, root: String, filter: String, skips: Array<String>, targets: Array<TestTarget>, groupCount: I32, totalTests: I32, jobs: I32, stdlib: StdlibOption,) -> ():
+    let pkgs = shardPackages(targets = targets)
+    let exe = executableDir() + "/pini"
+    var cmds: Array<ProcessCommand> = []
+    var paths: Array<String> = []
+    var i = 0
+    while i < len(pkgs):
+        let path = tempPath(tag = "shard_" + pkgs[i], suffix = ".txt")
+        paths = paths.append(path)
+        cmds = cmds.append(shardCommand(exe = exe, root = root, filter = filter, skips = skips, pkg = pkgs[i], outPath = path, stdlib = stdlib))
+        i = i + 1
+    let done = runProcesses(cmds = cmds, keepOutput = true, limit = jobs)
+    var 用例输出 = ""
+    var 报告体 = ""
+    var 失败数 = 0
+    var 出错 = false
+    i = 0
+    while i < len(paths):
+        if i < len(done) && done[i].code != 0:
+            出错 = true
+        let one = readShardResult(path = paths[i])
+        用例输出 = 用例输出 + one.outs
+        报告体 = 报告体 + one.body
+        失败数 = 失败数 + one.total
+        removeFile(path = paths[i])
+        i = i + 1
+    if len(用例输出) > 0:
+        print(dropTrailingNewline(text = 用例输出))
+    print(testHeaderLine(rootLabel = rootLabel, targetCount = groupCount))
+    if len(报告体) > 0:
+        print(dropTrailingNewline(text = 报告体))
+    print("结果: " + countText(totalTests - 失败数) + " 通过, " + countText(失败数) + " 失败")
+    if 失败数 > 0 || 出错:
         assert(false, "测试未通过")
     return
 

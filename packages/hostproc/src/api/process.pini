@@ -17,13 +17,8 @@ code: I32 = -1
 stdoutText: String = ""
 stderrText: String = ""
 
-; 起子进程并等它结束。keepOutput 为零时子进程直通调用方的 stdout / stderr，输出不进结局。
-; 句柄在返回前一律归还：调用方只关心结局，留着手柄只会漏。
-runProcess|func(argv: Array<String>, keepOutput: Bool,) -> (ProcessOutcome,):
-    var done = ProcessOutcome()
-    var 模式 = 0
-    if keepOutput:
-        模式 = 1
+; 参数拼行：运行时段按换行切分，空参数也保留占位。
+processArgv|func(argv: Array<String>,) -> (String,):
     var 文本 = ""
     var i = 0
     while i < len(argv):
@@ -31,13 +26,54 @@ runProcess|func(argv: Array<String>, keepOutput: Bool,) -> (ProcessOutcome,):
             文本 = 文本 + "\n"
         文本 = 文本 + argv[i]
         i = i + 1
-    let handle = unsafe pini_process_spawn(文本, 模式)
+    return 文本
+
+; 收一个句柄：等到退出、按需抓两路输出、归还句柄；归还后不得再用。
+collectProcess|func(handle: *U8, keepOutput: Bool,) -> (ProcessOutcome,):
+    var done = ProcessOutcome()
     done.code = unsafe pini_process_wait(handle)
     if keepOutput:
         done.stdoutText = fromCString(unsafe pini_process_stdout(handle))
         done.stderrText = fromCString(unsafe pini_process_stderr(handle))
     unsafe pini_process_release(handle)
     return done
+
+; 起子进程并等它结束。keepOutput 为零时子进程直通调用方的 stdout / stderr，输出不进结局。
+; 句柄在返回前一律归还：调用方只关心结局，留着手柄只会漏。
+runProcess|func(argv: Array<String>, keepOutput: Bool,) -> (ProcessOutcome,):
+    var 模式 = 0
+    if keepOutput:
+        模式 = 1
+    let handle = unsafe pini_process_spawn(processArgv(argv = argv), 模式)
+    return collectProcess(handle = handle, keepOutput = keepOutput)
+
+; 分片命令：一条 argv 装成一个值，批量并发按它排窗。
+(ProcessCommand)
+argv: Array<String> = []
+
+; 批量并发：窗口内先起出、按提交序回收，故结局序与 cmds 一一对应。
+; 窗口小于一按一算；句柄只在本次调用内活，收一个还一个。
+runProcesses|func(cmds: Array<ProcessCommand>, keepOutput: Bool, limit: I32,) -> (Array<ProcessOutcome>,):
+    var 窗口 = limit
+    if 窗口 < 1:
+        窗口 = 1
+    var 模式 = 0
+    if keepOutput:
+        模式 = 1
+    var 手: Array<*U8> = []
+    var outs: Array<ProcessOutcome> = []
+    var i = 0
+    while i < len(cmds):
+        手 = 手.append(unsafe pini_process_spawn(processArgv(argv = cmds[i].argv), 模式))
+        if len(手) >= 窗口:
+            outs = outs.append(collectProcess(handle = 手[0], keepOutput = keepOutput))
+            手 = 手.slice(1, len(手))
+        i = i + 1
+    i = 0
+    while i < len(手):
+        outs = outs.append(collectProcess(handle = 手[i], keepOutput = keepOutput))
+        i = i + 1
+    return outs
 
 ; 末个分隔符位置：找不到答 -1。字符串面没有 lastIndexOf，反向扫一次。
 processLastSlash|func(text: String,) -> (I32,):
