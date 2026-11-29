@@ -13,12 +13,10 @@ WHAT IT WRITES
     tests/parity/channels.tsv     通道 × 族，自举另记接通节点数与处置
     tests/parity/diagnostics.tsv  宿主码全集对自举已发码，附缺码依据
     tests/parity/programs.tsv     examples 逐个过 check / lower / emit
-    tests/parity/execution.tsv    examples 逐个过 run，附首条运行期诊断与处置
 
 人工来源（不生成，只读）：
     tests/parity/command-disposition.tsv  每个非「有」命令的去向
     tests/parity/diagnostic-basis.tsv     每条缺码的依据
-    tests/parity/execution-disposition.tsv 每个示例的执行面去向
     tests/parity/channel-disposition.tsv   每个非「有」格的去向
 
 用法：
@@ -55,7 +53,6 @@ TIMEOUT = 120
 COMMAND_DISPOSITIONS = OUT / "command-disposition.tsv"
 DIAGNOSTIC_BASIS = OUT / "diagnostic-basis.tsv"
 DIAGNOSTIC_DISPOSITION = OUT / "diagnostic-disposition.tsv"
-EXECUTION_DISPOSITION = OUT / "execution-disposition.tsv"
 CHANNEL_DISPOSITION = OUT / "channel-disposition.tsv"
 CHANNEL_ACTIONS = ("补齐", "自举内部通道", "随执行线", "保留差异")
 
@@ -559,119 +556,16 @@ def programs_table():
     return "\n".join(lines) + "\n"
 
 
-def execution_entries():
-    """执行通道的取样面：与程序表同一条枚举规则，规则本身在 example_set。"""
-    return example_set.entries(EXAMPLES, PARITY_FIXTURES)
-
-
-def run_diagnostic(text):
-    """执行通道的首条诊断：运行期码没有行列，只取码与摘要；无码项取首条带 error 的行。"""
-    hit = DIAG_PLAIN.search(text)
-    if hit:
-        code, message = hit.groups()
-        return code, message.strip()[:48] or "-"
-    for line in text.splitlines():
-        if "error" in line.lower():
-            return "", line.strip()[:48]
-    return "", "-"
-
-
-def execution_table():
-    """执行通道表：examples 逐个过 run，记首条运行期诊断与处置。
-
-    「编得过」与「跑得起来」是两件事：程序表管 check / lower / emit 三腿，本表补第四腿。
-    失败行必须在 execution-disposition.tsv 有处置；处置写「通过」而实际变红即拒生成。
-    """
-    binary = bootstrap_binary()
-    decisions = ledger(EXECUTION_DISPOSITION)
-    lines = ["# 执行通道表：语料逐个过 run（解释执行）。归因按首条运行期诊断，不按措辞。",
-             "# 处置：通过 / 补齐 / 随执行线 / 保留差异；通过行同样登记，供判「原本能跑的又变红」。",
-             "# 失败集只许缩小：处置写「通过」的行必须真通过，新失败行必须补处置。",
-             "# 由 tools/parity.py --full 重取，勿手改。",
-             "程序\t形态\trun\t首条诊断\t摘要\t处置"]
-    missing = []
-    contradicted = []
-    for name, path, shape in execution_entries():
-        status, out, err = run([binary, "run", str(path)])
-        passed = status == 0
-        code, summary = ("", "-") if passed else run_diagnostic(out + err)
-        where = code or ("-" if passed else "无码")
-        decision = decisions.get(name)
-        if decision is None:
-            missing.append(name)
-            action = "缺处置"
-        else:
-            action = decision[0]
-            if passed and action != "通过":
-                contradicted.append(name)
-            elif not passed and action == "通过":
-                contradicted.append(name)
-        lines.append(f"{name}\t{shape}\t{'ok' if passed else 'fail'}\t{where}\t{summary}\t{action}")
-    if missing:
-        fail(f"执行处置表缺行：{', '.join(missing)}；先跑 run 定位再逐条登记")
-        sys.exit(2)
-    if contradicted:
-        fail(f"执行处置与读数不符：{', '.join(contradicted)} 的处置与实跑结论相反；按读数改处置")
-        sys.exit(2)
-    names = {name for name, _path, _shape in execution_entries()}
-    stale = sorted(key for key in decisions if key not in names)
-    if stale:
-        fail(f"执行处置表有陈旧行：{', '.join(stale)}；示例已删，处置行同批删")
-        sys.exit(2)
-    return "\n".join(lines) + "\n"
-
-
-EXECUTION_ACTIONS = ("通过", "补齐", "随执行线", "保留差异")
-
-
-def check_execution_file():
-    """盘上执行表的自洽校验：不重跑 run，只验处置与读数不矛盾。
-
-    run 一遍要几分钟，进不了每次提交；这条守的是表与处置表被手工改坏的情况。
-    """
-    path = OUT / "execution.tsv"
-    if not path.is_file():
-        return True
-    decisions = ledger(EXECUTION_DISPOSITION)
-    names = set()
-    problems = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line or line.startswith("#"):
-            continue
-        cols = line.split("\t")
-        if cols[0] == "程序":
-            continue
-        name = cols[0]
-        names.add(name)
-        state = cols[2] if len(cols) > 2 else ""
-        action = cols[5] if len(cols) > 5 else ""
-        if action not in EXECUTION_ACTIONS:
-            problems.append(f"{name} 处置非法：{action or '空'}")
-        elif state == "ok" and action != "通过":
-            problems.append(f"{name} 已通过，处置仍是 {action}")
-        elif state == "fail" and action == "通过":
-            problems.append(f"{name} 仍失败，处置却是通过")
-        if decisions.get(name, ("",))[0] != action:
-            problems.append(f"{name} 处置与 execution-disposition.tsv 不一致")
-    stale = sorted(key for key in decisions if key not in names)
-    if stale:
-        problems.append(f"处置表有陈旧行：{', '.join(stale)}")
-    if problems:
-        for one in problems:
-            fail(one)
-        return False
-    return True
-
 
 def check_example_coverage():
-    """行集相等：示例增删而程序表或执行表没重取，这里红。
+    """行集相等：示例增删而程序表没重取，这里红。
 
     不重跑编译器：结论是否仍成立由 --full 与三方对照子集各管一段，这条只管「这一行在不在」。
-    两张表与示例共用一条枚举规则（example_set），差集因此只有缺行与陈旧行两种。
+    表与示例共用一条枚举规则（example_set），差集因此只有缺行与陈旧行两种。
     """
-    expected = {name for name, _path, _shape in execution_entries()}
+    expected = {name for name, _path, _shape in example_set.entries(EXAMPLES, PARITY_FIXTURES)}
     problems = []
-    for name in ("programs.tsv", "execution.tsv"):
+    for name in ("programs.tsv",):
         path = OUT / name
         if not path.is_file():
             problems.append(f"缺 {name}；先跑 python3 tools/parity.py --full")
@@ -736,7 +630,6 @@ def main():
     }
     if args.full or not args.check:
         produced["programs.tsv"] = programs_table()
-        produced["execution.tsv"] = execution_table()
 
     if args.check:
         stale = []
@@ -753,9 +646,7 @@ def main():
             return 1
         if not check_example_coverage():
             return 1
-        if not check_execution_file():
-            return 1
-        print(f"差异普查通过：{len(produced)} 张静态表与盘上一致，两张运行表的行集与处置自洽")
+        print(f"差异普查通过：{len(produced)} 张静态表与盘上一致，程序表行集与处置自洽")
         return 0
 
     OUT.mkdir(parents=True, exist_ok=True)

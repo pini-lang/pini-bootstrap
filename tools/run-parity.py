@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""运行时三方对照：同一份语料跑宿主 run、自举 run、自举 run-llvm，比输出与首条诊断码。
+"""运行时两方对照：同一份语料跑宿主 run 与自举 run-llvm，比输出与首条诊断码。
 
 WHY THIS EXISTS
 ---------------
-解释通道缺什么一直是撞出来的。执行表只记自举 `run` 一条腿的结论，宿主那条腿与原生那条腿都不在场，
-于是「两边给不同答案」这种最该先发现的事，反而要等人手跑才知道。
+自举侧不再有解释执行的 `run`，可执行面只剩原生发射；宿主那条腿仍在场，于是「两套实现
+给不同答案」这种最该先发现的事，不必等人手跑才知道。
 
 语料面 = 宿主仓 `examples` 加本仓 `fixtures/parity`：同一套枚举规则，后者的判据不随种子升版漂移。
 
 WHAT IT COMPARES
-    成功：三腿标准输出逐字节相同
+    成功：两腿标准输出逐字节相同
     失败：首条错误码相同，且标准输出里的程序输出相同（措辞不参与比较，两侧文案各写各的）
 
 归因只认错误域 E0–E6：E7 是警告，语义提醒先于运行结果出现，拿它当归因会把整行记到别处去。
 
 WHAT IT WRITES
-    tests/parity/runtime.tsv               每个示例三腿结论与差异归因
+    tests/parity/runtime.tsv               每个示例两腿结论与差异归因
 人工来源（不生成，只读）：
     tests/parity/runtime-disposition.tsv   每个示例的去向；一致写「通过」，分叉写去向与理由
     tests/parity/runtime-smoke.tsv         子集的选行与覆盖意图；读数以 runtime.tsv 为准
@@ -52,7 +52,7 @@ ACTIONS = ("通过", "补齐", "随执行线", "保留差异")
 
 
 def fail(message):
-    print(f" 行不通  [三方对照] {message}", file=sys.stderr)
+    print(f" 行不通  [两方对照] {message}", file=sys.stderr)
 
 
 def bootstrap_binary():
@@ -136,27 +136,21 @@ def ledger():
 
 
 def measure(path, host, bootstrap):
-    """三腿各跑一遍，返回读数与两两差异。
+    """两腿各跑一遍，返回读数与差异。
 
     差异标记只在这里定义：出表、子集比对、静默分歧的 `(异文)` 都由它判，
-    三处各写一遍就会出现「表里记分叉、门禁算一致」的假绿。
+    两处各写一遍就会出现「表里记分叉、门禁算一致」的假绿。
     """
     legs = {
         "宿主": observe(host, "run", path),
-        "自举": observe(bootstrap, "run", path),
         "原生": observe(bootstrap, "run-llvm", path),
     }
     diffs = []
-    for label, one, other in (
-        ("宿主≠自举", legs["宿主"], legs["自举"]),
-        ("自举≠原生", legs["自举"], legs["原生"]),
-        ("宿主≠原生", legs["宿主"], legs["原生"]),
-    ):
-        if agree(one, other):
-            continue
+    one, other = legs["宿主"], legs["原生"]
+    if not agree(one, other):
         # 两边都成功却仍不同：这是静默分歧，与「一侧报错」不是同一类，标出来。
         both_ok = one["state"] == "ok" and other["state"] == "ok"
-        diffs.append(label + "(异文)" if both_ok else label)
+        diffs.append("宿主≠原生(异文)" if both_ok else "宿主≠原生")
     return legs, diffs
 
 
@@ -188,11 +182,11 @@ def build():
     host, bootstrap = host_binary(), bootstrap_binary()
     decisions = ledger()
     lines = [
-        "# 运行时三方对照：宿主 run、自举 run、自举 run-llvm 跑同一份语料。",
+        "# 运行时两方对照：宿主 run 与自举 run-llvm 跑同一份语料。",
         "# 归因按首条错误码（E0–E6，警告不计），不按措辞；比较的是标准输出里的程序输出。",
         "# 处置：通过 / 补齐 / 随执行线 / 保留差异；一致行必须写「通过」，分叉行不许写「通过」。",
         "# 由 tools/run-parity.py 重取，勿手改。",
-        "程序\t形态\t宿主\t自举\t原生\t差异\t处置",
+        "程序\t形态\t宿主\t原生\t差异\t处置",
     ]
     started = time.monotonic()
     missing, contradicted, diverged = [], [], 0
@@ -211,15 +205,15 @@ def build():
         if diffs:
             diverged += 1
         lines.append(
-            f"{name}\t{shape}\t{cell(legs['宿主'])}\t{cell(legs['自举'])}\t{cell(legs['原生'])}\t"
+            f"{name}\t{shape}\t{cell(legs['宿主'])}\t{cell(legs['原生'])}\t"
             f"{','.join(diffs) if diffs else '-'}\t{action}"
         )
     OUT.mkdir(parents=True, exist_ok=True)
     TABLE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     total = time.monotonic() - started
     print(
-        f"三方对照已重取：{len(lines) - 5} 个程序，{diverged} 个分叉，"
-        f"三腿各跑一遍共 {total:.1f} 秒"
+        f"两方对照已重取：{len(lines) - 5} 个程序，{diverged} 个分叉，"
+        f"两腿各跑一遍共 {total:.1f} 秒"
     )
     names = {name for name, _path, _shape in entries()}
     stale = sorted(key for key in decisions if key not in names)
@@ -234,7 +228,7 @@ def build():
 
 
 def check():
-    """盘上自洽：不重跑，只验处置与三腿结论不矛盾、无陈旧行。"""
+    """盘上自洽：不重跑，只验处置与两腿结论不矛盾、无陈旧行。"""
     if not TABLE.is_file():
         fail("缺 runtime.tsv；先跑 tools/run-parity.py")
         return False
@@ -247,12 +241,12 @@ def check():
         cols = line.split("\t")
         if cols[0] == "程序":
             continue
-        name, action, diff = cols[0], cols[6] if len(cols) > 6 else "", cols[5]
+        name, action, diff = cols[0], cols[5] if len(cols) > 5 else "", cols[4]
         seen.add(name)
         if action not in ACTIONS:
             problems.append(f"{name} 处置非法：{action or '空'}")
         elif diff == "-" and action != "通过":
-            problems.append(f"{name} 三腿一致，处置仍是 {action}")
+            problems.append(f"{name} 两腿一致，处置仍是 {action}")
         elif diff != "-" and action == "通过":
             problems.append(f"{name} 仍分叉，处置却是通过")
         if decisions.get(name, ("",))[0] != action:
@@ -279,7 +273,7 @@ def check():
         for one in problems:
             fail(one)
         return False
-    print(f"三方对照通过：{len(seen)} 行与处置表一致")
+    print(f"两方对照通过：{len(seen)} 行与处置表一致")
     return True
 
 
@@ -315,7 +309,7 @@ def load_smoke():
 
 
 def expected_cells():
-    """盘上读数：程序 → (宿主, 自举, 原生, 差异)，列序与 runtime.tsv 一致。"""
+    """盘上读数：程序 → (宿主, 原生, 差异)，列序与 runtime.tsv 一致。"""
     cells = {}
     if not TABLE.is_file():
         return cells
@@ -323,14 +317,14 @@ def expected_cells():
         if not line or line.startswith("#"):
             continue
         cols = line.split("\t")
-        if cols[0] == "程序" or len(cols) < 6:
+        if cols[0] == "程序" or len(cols) < 5:
             continue
-        cells[cols[0]] = tuple(cols[2:6])
+        cells[cols[0]] = tuple(cols[2:5])
     return cells
 
 
 def smoke():
-    """子集实跑：三腿结论必须与盘上 runtime.tsv 一致；标了异文的差异可缺。
+    """子集实跑：两腿结论必须与盘上 runtime.tsv 一致；标了异文的差异可缺。
 
     全量要几分钟，进不了每次提交；这里挑一批覆盖各类分叉的行，把「表被改坏」
     与「某条腿悄悄变了」都拦在提交前。读数与表不符时先重取再复核处置，不就地改期望。
@@ -363,12 +357,11 @@ def smoke():
         legs, diffs = measure(path, host, bootstrap)
         got = (
             cell(legs["宿主"]),
-            cell(legs["自举"]),
             cell(legs["原生"]),
             ",".join(diffs) if diffs else "-",
         )
         want = expected[name]
-        if got[:3] != want[:3] or not diff_matches(want[3], got[3]):
+        if got[:2] != want[:2] or not diff_matches(want[2], got[2]):
             problems.append(
                 f"{name}（{intent}）读数已变：表记 {'/'.join(want)}，实得 {'/'.join(got)}；"
                 "确属预期就重取 tools/run-parity.py 并复核处置"
@@ -382,7 +375,7 @@ def smoke():
             fail(one)
         return False
     note = f"，跳过 {len(skipped)} 条（平台相关：{'、'.join(skipped)}）" if skipped else ""
-    print(f"三方对照子集通过：{ran} 条，{total:.1f} 秒{note}")
+    print(f"两方对照子集通过：{ran} 条，{total:.1f} 秒{note}")
     return True
 
 
