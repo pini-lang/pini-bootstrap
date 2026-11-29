@@ -6,6 +6,8 @@ WHY THIS EXISTS
 解释通道缺什么一直是撞出来的。执行表只记自举 `run` 一条腿的结论，宿主那条腿与原生那条腿都不在场，
 于是「两边给不同答案」这种最该先发现的事，反而要等人手跑才知道。
 
+语料面 = 宿主仓 `examples` 加本仓 `fixtures/parity`：同一套枚举规则，后者的判据不随种子升版漂移。
+
 WHAT IT COMPARES
     成功：三腿标准输出逐字节相同
     失败：首条错误码相同，且标准输出里的程序输出相同（措辞不参与比较，两侧文案各写各的）
@@ -16,9 +18,11 @@ WHAT IT WRITES
     tests/parity/runtime.tsv               每个示例三腿结论与差异归因
 人工来源（不生成，只读）：
     tests/parity/runtime-disposition.tsv   每个示例的去向；一致写「通过」，分叉写去向与理由
+    tests/parity/runtime-smoke.tsv         子集的选行与覆盖意图；读数以 runtime.tsv 为准
 
-用法：python3 tools/run-parity.py [--check]
-    --check  只校盘上表与处置表自洽，不重跑（几分钟的跑腿进不了每次提交）
+用法：python3 tools/run-parity.py [--check | --smoke]
+    --check  只校盘上表与处置表自洽、行集覆盖当前示例，不重跑
+    --smoke  只跑子集的选行，读数逐列对 runtime.tsv（每次提交跑这个）
 """
 
 import argparse
@@ -29,12 +33,18 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import example_set  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 SEED = Path(os.environ.get("PINI_SEED_ROOT") or ROOT / ".seed" / "pini-swift")
 OUT = ROOT / "tests" / "parity"
 EXAMPLES = SEED / "examples"
+# 对照专用语料：自带 C 库或只在某条腿上成立的那类不进宿主仓示例，放本仓随仓走。
+PARITY_FIXTURES = ROOT / "fixtures" / "parity"
 DISPOSITION = OUT / "runtime-disposition.tsv"
 TABLE = OUT / "runtime.tsv"
+SMOKE = OUT / "runtime-smoke.tsv"
 TIMEOUT = 120
 
 DIAG = re.compile(r"\[(E[0-6]-[0-9]{3})\]")
@@ -62,16 +72,8 @@ def host_binary():
 
 
 def entries():
-    """取样面与执行表同一条规则：单文件 `.pini` 与带清单的目录，排除产物目录。"""
-    found = []
-    for path in sorted(EXAMPLES.iterdir()):
-        if path.name in ("golden", "README.md", "gate-baseline.tsv"):
-            continue
-        if path.is_file() and path.suffix == ".pini":
-            found.append((path.stem, path, "单文件"))
-        elif path.is_dir() and (path / "pini.toml").is_file():
-            found.append((path.name, path, "目录"))
-    return found
+    """取样面：与程序表、执行表同一条规则，规则本身在 example_set。"""
+    return example_set.entries(EXAMPLES, PARITY_FIXTURES)
 
 
 def observe(binary, mode, path):
@@ -133,6 +135,38 @@ def ledger():
     return rows
 
 
+def measure(path, host, bootstrap):
+    """三腿各跑一遍，返回读数与两两差异。
+
+    差异标记只在这里定义：出表、子集比对、静默分歧的 `(异文)` 都由它判，
+    三处各写一遍就会出现「表里记分叉、门禁算一致」的假绿。
+    """
+    legs = {
+        "宿主": observe(host, "run", path),
+        "自举": observe(bootstrap, "run", path),
+        "原生": observe(bootstrap, "run-llvm", path),
+    }
+    diffs = []
+    for label, one, other in (
+        ("宿主≠自举", legs["宿主"], legs["自举"]),
+        ("自举≠原生", legs["自举"], legs["原生"]),
+        ("宿主≠原生", legs["宿主"], legs["原生"]),
+    ):
+        if agree(one, other):
+            continue
+        # 两边都成功却仍不同：这是静默分歧，与「一侧报错」不是同一类，标出来。
+        both_ok = one["state"] == "ok" and other["state"] == "ok"
+        diffs.append(label + "(异文)" if both_ok else label)
+    return legs, diffs
+
+
+def example_names():
+    """当前示例集；种子缺失时答 None，调用方跳过行集校验而不是误报整表陈旧。"""
+    if not EXAMPLES.is_dir():
+        return None
+    return {name for name, _path, _shape in entries()}
+
+
 def build():
     host, bootstrap = host_binary(), bootstrap_binary()
     decisions = ledger()
@@ -146,23 +180,7 @@ def build():
     started = time.monotonic()
     missing, contradicted, diverged = [], [], 0
     for name, path, shape in entries():
-        legs = {
-            "宿主": observe(host, "run", path),
-            "自举": observe(bootstrap, "run", path),
-            "原生": observe(bootstrap, "run-llvm", path),
-        }
-        diffs = []
-        pairs = (
-            ("宿主≠自举", legs["宿主"], legs["自举"]),
-            ("自举≠原生", legs["自举"], legs["原生"]),
-            ("宿主≠原生", legs["宿主"], legs["原生"]),
-        )
-        for label, one, other in pairs:
-            if agree(one, other):
-                continue
-            # 两边都成功却仍不同：这是静默分歧，与「一侧报错」不是同一类，标出来。
-            both_ok = one["state"] == "ok" and other["state"] == "ok"
-            diffs.append(label + "(异文)" if both_ok else label)
+        legs, diffs = measure(path, host, bootstrap)
         decision = decisions.get(name)
         if decision is None:
             missing.append(name)
@@ -230,6 +248,16 @@ def check():
     stale = sorted(key for key in decisions if key not in seen)
     if stale:
         problems.append(f"处置表有陈旧行：{', '.join(stale)}")
+    expected = example_names()
+    if expected is None:
+        print(f"注意  示例目录不在 {EXAMPLES}，本次跳过行集校验")
+    else:
+        missing = sorted(expected - seen)
+        if missing:
+            problems.append(f"runtime.tsv 缺行：{', '.join(missing)}；示例已加，表未重取")
+        gone = sorted(seen - expected)
+        if gone:
+            problems.append(f"runtime.tsv 陈旧行：{', '.join(gone)}；示例已删，表未重取")
     if problems:
         for one in problems:
             fail(one)
@@ -238,12 +266,98 @@ def check():
     return True
 
 
+def load_smoke():
+    """子集清单：程序 → 覆盖意图。缺表或空表都算红——没有子集时这道门禁等于没接。"""
+    if not SMOKE.is_file():
+        fail(f"缺子集清单 {SMOKE}；按覆盖意图挑行，不照抄全表")
+        return None
+    rows = []
+    for number, line in enumerate(SMOKE.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if cols[0] == "程序":
+            continue
+        rows.append((cols[0], cols[1] if len(cols) > 1 else "-", number))
+    if not rows:
+        fail(f"{SMOKE} 只有表头，没有子集")
+        return None
+    return rows
+
+
+def expected_cells():
+    """盘上读数：程序 → (宿主, 自举, 原生, 差异)，列序与 runtime.tsv 一致。"""
+    cells = {}
+    if not TABLE.is_file():
+        return cells
+    for line in TABLE.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if cols[0] == "程序" or len(cols) < 6:
+            continue
+        cells[cols[0]] = tuple(cols[2:6])
+    return cells
+
+
+def smoke():
+    """子集实跑：三腿结论必须与盘上 runtime.tsv 一致。
+
+    全量要几分钟，进不了每次提交；这里挑一批覆盖各类分叉的行，把「表被改坏」
+    与「某条腿悄悄变了」都拦在提交前。读数与表不符时先重取再复核处置，不就地改期望。
+    """
+    rows = load_smoke()
+    if rows is None:
+        return False
+    expected = expected_cells()
+    if not expected:
+        fail("缺 runtime.tsv；先跑 tools/run-parity.py")
+        return False
+    host, bootstrap = host_binary(), bootstrap_binary()
+    known = {name: path for name, path, _shape in entries()}
+    problems = []
+    started = time.monotonic()
+    for name, intent, number in rows:
+        path = known.get(name)
+        if path is None:
+            problems.append(f"第 {number} 行：示例里没有 {name}")
+            continue
+        if name not in expected:
+            problems.append(f"第 {number} 行：{name} 不在 runtime.tsv；先重取全量")
+            continue
+        legs, diffs = measure(path, host, bootstrap)
+        got = (
+            cell(legs["宿主"]),
+            cell(legs["自举"]),
+            cell(legs["原生"]),
+            ",".join(diffs) if diffs else "-",
+        )
+        want = expected[name]
+        if got != want:
+            problems.append(
+                f"{name}（{intent}）读数已变：表记 {'/'.join(want)}，实得 {'/'.join(got)}；"
+                "确属预期就重取 tools/run-parity.py 并复核处置"
+            )
+    total = time.monotonic() - started
+    if problems:
+        for one in problems:
+            fail(one)
+        return False
+    print(f"三方对照子集通过：{len(rows)} 条，{total:.1f} 秒")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="只校盘上表，不重跑")
+    parser.add_argument("--smoke", action="store_true", help="只跑子集，读数对 runtime.tsv")
     args = parser.parse_args()
+    if args.check and args.smoke:
+        parser.error("--check 与 --smoke 分开跑：前者校表，后者实跑")
     if args.check:
         sys.exit(0 if check() else 2)
+    if args.smoke:
+        sys.exit(0 if smoke() else 2)
     build()
 
 

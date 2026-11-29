@@ -22,9 +22,9 @@ WHAT IT WRITES
     tests/parity/channel-disposition.tsv   每个非「有」格的去向
 
 用法：
-  python3 tools/parity.py                # 重取四张表
-  python3 tools/parity.py --check        # 只验三张静态表；程序表要 --full
-  python3 tools/parity.py --check --full  # 连程序表一起验（交付前跑）
+  python3 tools/parity.py                 # 重取五张表
+  python3 tools/parity.py --check         # 验三张静态表，并校两张运行表的行集与处置
+  python3 tools/parity.py --check --full  # 连程序表与执行表一起重取再验（交付前跑）
 """
 
 import argparse
@@ -36,6 +36,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import example_set  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 SEED = Path(os.environ.get("PINI_SEED_ROOT") or ROOT / ".seed" / "pini-swift")
 OUT = ROOT / "tests" / "parity"
@@ -44,6 +47,8 @@ SELF_MAIN = ROOT / "packages" / "driver" / "src" / "api" / "main.pini"
 DIAG_TOML = SEED / "Sources" / "PiniSemantics" / "Resources" / "Diagnostics.zh.toml"
 CODES_PINI = ROOT / "packages" / "diagnostics" / "src" / "_internal" / "codes.pini"
 EXAMPLES = SEED / "examples"
+# 对照专用语料：自带 C 库或只在某条腿上成立的那类不进宿主仓示例，放本仓随仓走。
+PARITY_FIXTURES = ROOT / "fixtures" / "parity"
 if not SEED.is_dir():
     raise SystemExit(f" 行不通  [种子] 缺 {SEED}；先 bash tools/seed.sh")
 TIMEOUT = 120
@@ -505,15 +510,8 @@ def lower_errors(text):
 def programs_table():
     binary = bootstrap_binary()
     overrides = attribution_exceptions()
-    entries = []
-    for path in sorted(EXAMPLES.iterdir()):
-        if path.name in ("golden", "README.md", "gate-baseline.tsv"):
-            continue
-        if path.is_file() and path.suffix == ".pini":
-            entries.append((path.stem, path, "单文件"))
-        elif path.is_dir() and (path / "pini.toml").is_file():
-            entries.append((path.name, path, "目录"))
-    lines = ["# 程序表：examples 逐个过 check / lower / emit。归因按首条诊断的域段，不按措辞。",
+    entries = example_set.entries(EXAMPLES, PARITY_FIXTURES)
+    lines = ["# 程序表：语料逐个过 check / lower / emit。归因按首条诊断的域段，不按措辞。",
              "# 归因列按域段：E1/E2 语法、E3/E4/E5 语义、lower 腿降载、emit 腿发射；无码记待核。",
              "# 归因类列按修复落点：缺符号进注册面，缺判定进检查规则，缺语法构造进解析器。",
              "# 示例违规与夹具未就绪单列，不进三类；例外见 attribution-exceptions.tsv。",
@@ -521,7 +519,8 @@ def programs_table():
              "# 由 tools/parity.py --full 生成，勿手改；只许缩小。",
              "程序\t形态\tcheck\tlower\temit\t归因\t归因类\t修复落点\t首条诊断\t摘要"]
     for name, path, shape in entries:
-        root = str(path.relative_to(ROOT))
+        # 绝对路径：种子按设计可在仓外，相对化到本仓会在那里抛错，且差异只在路径写法。
+        root = str(path)
         if shape == "目录":
             # 目录夹具先预备生成模块：翻译归宿主工具，自举只按计划消费生成物。
             # 这里不判红——build 失败时后续 check 腿会报出缺哪个产物，归因指向真因。
@@ -561,16 +560,8 @@ def programs_table():
 
 
 def execution_entries():
-    """执行通道的取样面：与程序表同一条枚举规则，目录夹具带清单才算一个程序。"""
-    entries = []
-    for path in sorted(EXAMPLES.iterdir()):
-        if path.name in ("golden", "README.md", "gate-baseline.tsv"):
-            continue
-        if path.is_file() and path.suffix == ".pini":
-            entries.append((path.stem, path, "单文件"))
-        elif path.is_dir() and (path / "pini.toml").is_file():
-            entries.append((path.name, path, "目录"))
-    return entries
+    """执行通道的取样面：与程序表同一条枚举规则，规则本身在 example_set。"""
+    return example_set.entries(EXAMPLES, PARITY_FIXTURES)
 
 
 def run_diagnostic(text):
@@ -593,7 +584,7 @@ def execution_table():
     """
     binary = bootstrap_binary()
     decisions = ledger(EXECUTION_DISPOSITION)
-    lines = ["# 执行通道表：examples 逐个过 run（解释执行）。归因按首条运行期诊断，不按措辞。",
+    lines = ["# 执行通道表：语料逐个过 run（解释执行）。归因按首条运行期诊断，不按措辞。",
              "# 处置：通过 / 补齐 / 随执行线 / 保留差异；通过行同样登记，供判「原本能跑的又变红」。",
              "# 失败集只许缩小：处置写「通过」的行必须真通过，新失败行必须补处置。",
              "# 由 tools/parity.py --full 重取，勿手改。",
@@ -601,7 +592,7 @@ def execution_table():
     missing = []
     contradicted = []
     for name, path, shape in execution_entries():
-        status, out, err = run([binary, "run", str(path.relative_to(ROOT))])
+        status, out, err = run([binary, "run", str(path)])
         passed = status == 0
         code, summary = ("", "-") if passed else run_diagnostic(out + err)
         where = code or ("-" if passed else "无码")
@@ -672,6 +663,40 @@ def check_execution_file():
     return True
 
 
+def check_example_coverage():
+    """行集相等：示例增删而程序表或执行表没重取，这里红。
+
+    不重跑编译器：结论是否仍成立由 --full 与三方对照子集各管一段，这条只管「这一行在不在」。
+    两张表与示例共用一条枚举规则（example_set），差集因此只有缺行与陈旧行两种。
+    """
+    expected = {name for name, _path, _shape in execution_entries()}
+    problems = []
+    for name in ("programs.tsv", "execution.tsv"):
+        path = OUT / name
+        if not path.is_file():
+            problems.append(f"缺 {name}；先跑 python3 tools/parity.py --full")
+            continue
+        seen = set()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if cols[0] == "程序":
+                continue
+            seen.add(cols[0])
+        missing = sorted(expected - seen)
+        stale = sorted(seen - expected)
+        if missing:
+            problems.append(f"{name} 缺行：{', '.join(missing)}；示例已加，表未重取")
+        if stale:
+            problems.append(f"{name} 陈旧行：{', '.join(stale)}；示例已删，表未重取")
+    if problems:
+        for one in problems:
+            fail(one)
+        return False
+    return True
+
+
 def failed_names_from_table(text):
     """从程序表取失败集：归因类不是「通过」的行。"""
     names = set()
@@ -726,9 +751,11 @@ def main():
         failed = failed_names_from_table(table.read_text(encoding="utf-8")) if table.is_file() else set()
         if not check_exceptions(failed):
             return 1
+        if not check_example_coverage():
+            return 1
         if not check_execution_file():
             return 1
-        print(f"差异普查通过：{len(produced)} 张表与盘上一致")
+        print(f"差异普查通过：{len(produced)} 张静态表与盘上一致，两张运行表的行集与处置自洽")
         return 0
 
     OUT.mkdir(parents=True, exist_ok=True)

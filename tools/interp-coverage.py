@@ -18,12 +18,12 @@ WHAT IT CHECKS
     1. 矩阵的标签列并集等于两侧全集（`*Unknown` 哨兵除外），漏登记即红。
     2. 现状「实现」的标签必须在分派集里；在分派集里却记成「显式拒绝」「未登记」也算过期。
     3. 现状「显式拒绝」必须给出诊断码，否则无法与「未登记」区分。
-    4. 现状「未登记」的行数即缺口数；`--strict` 时缺口不为零判红。
+    4. 缺口集等于 `interp-gaps.tsv` 的登记集：新增未登记即红，登记过期（已修好未删行）也红。
 
 用法：python3 tools/interp-coverage.py [--list] [--check] [--strict]
     --list   打印两侧全集与命中情况，供填表
-    --check  校矩阵与源码一致
-    --strict 缺口不为零即判红
+    --check  校矩阵与源码一致，并校缺口集与基线相等
+    --strict 缺口不为零即判红（收口后启用）
 """
 
 import argparse
@@ -35,6 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOST_SOURCES = Path(os.environ.get("PINI_HOST_SOURCES") or ROOT.parent / "pini-swift" / "Sources")
 TABLE = ROOT / "tests" / "parity" / "interp-coverage.tsv"
+GAPS = ROOT / "tests" / "parity" / "interp-gaps.tsv"
 
 AST = ROOT / "packages" / "syntax" / "src" / "api" / "ast.pini"
 EVALUATOR = ROOT / "packages" / "evaluator" / "src" / "api"
@@ -139,6 +140,24 @@ def read_table():
     return rows
 
 
+def read_gaps():
+    """缺口基线：构造 → (归属, 说明)。缺表答 None，由调用方判红。"""
+    if not GAPS.is_file():
+        return None
+    rows = {}
+    for line in GAPS.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if cols[0] == "构造":
+            continue
+        if len(cols) < 3:
+            fail(f"缺口基线行不足三列：{line}")
+            continue
+        rows[cols[0]] = (cols[1], cols[2])
+    return rows
+
+
 def check(rows, strict):
     problems = []
     if not rows:
@@ -194,13 +213,26 @@ def check(rows, strict):
                     problems.append(f"{row['construct']}：记「{state}」，但执行器已有 {tag} 的分支")
 
     gaps = [row["construct"] for row in rows if "未登记" in (row["bootstrapState"], row["hostState"])]
+    baseline = read_gaps()
+    if baseline is None:
+        problems.append(f"缺缺口基线 {GAPS}；未登记构造要先登记归属再进矩阵")
+    else:
+        known = set(baseline)
+        constructs = {row["construct"] for row in rows}
+        for name in gaps:
+            if name not in known:
+                problems.append(f"新增未登记构造：{name}；修掉，或在 interp-gaps.tsv 登记归属")
+        for name in sorted(known - set(gaps)):
+            problems.append(f"缺口基线过期：{name} 已不再是缺口，删掉这一行")
+        for name in sorted(known - constructs):
+            problems.append(f"缺口基线里的构造不在矩阵：{name}；名字对不上就是登记错了")
     for problem in problems:
         fail(problem)
     if problems:
         return 1
     print(f"构造矩阵通过：{len(rows)} 行；自举 {len(exprs) + len(stmts)} 个标签、宿主 {len(host_exprs) + len(host_stmts)} 个标签全部有归属")
     if gaps:
-        print(f"未登记构造 {len(gaps)} 条：{'、'.join(gaps)}")
+        print(f"未登记构造 {len(gaps)} 条（基线登记 {len(baseline)} 条）：{'、'.join(gaps)}")
         if strict:
             fail("--strict 下缺口不为零")
             return 1

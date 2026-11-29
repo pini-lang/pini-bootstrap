@@ -30,6 +30,12 @@ if ! python3 "$root/tools/interp-coverage.py" --check > /dev/null; then
     exit 1
 fi
 
+# 三方对照表：盘上 runtime.tsv 与处置表自洽、行集覆盖当前示例；实跑子集在后面。
+if ! python3 "$root/tools/run-parity.py" --check > /dev/null; then
+    echo " 行不通  [测试自检] 三方对照表与处置表不符，重跑 tools/run-parity.py" >&2
+    exit 1
+fi
+
 # 命令行对照：同一批用例两侧各跑一遍，按侧比期望并核对读数表；缺命令只登记不判红。
 if ! python3 "$root/tools/cli-parity.py" > /dev/null; then
     echo " 行不通  [测试自检] 命令行对照夹具未通过" >&2
@@ -558,6 +564,14 @@ case "$run_out" in
     fail=1
     ;;
 esac
+
+# 三方对照子集：宿主 run、自举 run、自举 run-llvm 各跑一批选行，读数逐列对 runtime.tsv。
+# 全量要几分钟，留 --full 口径；这里守的是「某条腿悄悄变了」与「表被改坏」。
+# 产物显式传给脚本：次代门禁要验的正是次代读数，让脚本按默认路径取会验成首代。
+if ! PINI_BOOTSTRAP_BIN="$pini" python3 "$root/tools/run-parity.py" --smoke > /dev/null; then
+    echo " 行不通  [测试自检] 三方对照子集读数与 runtime.tsv 不符" >&2
+    fail=1
+fi
 
 # 两通道对照：解释通道与发射通道对同一份夹具出同一份报告，逐字节比。
 # 自举侧没有逐值退出原语，非零一律靠断言落地；断言文案不算报告正文，比正文前先摘掉这一行。
