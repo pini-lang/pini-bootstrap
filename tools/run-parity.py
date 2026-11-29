@@ -266,8 +266,13 @@ def check():
     return True
 
 
+def host_platform():
+    """平台标签：语料自带的 .dylib 只有 macOS 能载，Linux 上这几条读不通。"""
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
 def load_smoke():
-    """子集清单：程序 → 覆盖意图。缺表或空表都算红——没有子集时这道门禁等于没接。"""
+    """子集清单：程序 → (覆盖意图, 平台)。缺表或空表都算红——没有子集时这道门禁等于没接。"""
     if not SMOKE.is_file():
         fail(f"缺子集清单 {SMOKE}；按覆盖意图挑行，不照抄全表")
         return None
@@ -278,7 +283,14 @@ def load_smoke():
         cols = line.split("\t")
         if cols[0] == "程序":
             continue
-        rows.append((cols[0], cols[1] if len(cols) > 1 else "-", number))
+        rows.append(
+            (
+                cols[0],
+                cols[1] if len(cols) > 1 else "-",
+                cols[2] if len(cols) > 2 else "任意",
+                number,
+            )
+        )
     if not rows:
         fail(f"{SMOKE} 只有表头，没有子集")
         return None
@@ -305,6 +317,7 @@ def smoke():
 
     全量要几分钟，进不了每次提交；这里挑一批覆盖各类分叉的行，把「表被改坏」
     与「某条腿悄悄变了」都拦在提交前。读数与表不符时先重取再复核处置，不就地改期望。
+    清单标了平台的按平台跳过：带 vendored `.dylib` 的语料在 Linux 上读不通，不构成回归。
     """
     rows = load_smoke()
     if rows is None:
@@ -315,9 +328,14 @@ def smoke():
         return False
     host, bootstrap = host_binary(), bootstrap_binary()
     known = {name: path for name, path, _shape in entries()}
+    here = host_platform()
+    skipped = []
     problems = []
     started = time.monotonic()
-    for name, intent, number in rows:
+    for name, intent, platform, number in rows:
+        if platform != "任意" and platform != here:
+            skipped.append(name)
+            continue
         path = known.get(name)
         if path is None:
             problems.append(f"第 {number} 行：示例里没有 {name}")
@@ -339,11 +357,15 @@ def smoke():
                 "确属预期就重取 tools/run-parity.py 并复核处置"
             )
     total = time.monotonic() - started
+    ran = len(rows) - len(skipped)
+    if ran == 0:
+        problems.append("子集全部被平台过滤，这道门禁等于没接")
     if problems:
         for one in problems:
             fail(one)
         return False
-    print(f"三方对照子集通过：{len(rows)} 条，{total:.1f} 秒")
+    note = f"，跳过 {len(skipped)} 条（平台相关：{'、'.join(skipped)}）" if skipped else ""
+    print(f"三方对照子集通过：{ran} 条，{total:.1f} 秒{note}")
     return True
 
 
