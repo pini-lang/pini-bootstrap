@@ -24,6 +24,12 @@ if ! python3 "$root/tools/parity.py" --check > /dev/null; then
     exit 1
 fi
 
+# 构造矩阵：规范构造与两侧分派分支对不上即红；宿主源码不在邻仓时只校自举侧。
+if ! python3 "$root/tools/interp-coverage.py" --check > /dev/null; then
+    echo " 行不通  [测试自检] 构造矩阵与分派分支不符，重跑 tools/interp-coverage.py" >&2
+    exit 1
+fi
+
 # 命令行对照：同一批用例两侧各跑一遍，按侧比期望并核对读数表；缺命令只登记不判红。
 if ! python3 "$root/tools/cli-parity.py" > /dev/null; then
     echo " 行不通  [测试自检] 命令行对照夹具未通过" >&2
