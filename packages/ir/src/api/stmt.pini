@@ -8,10 +8,12 @@ _module_loader = "../../../module-loader"
 ; 半截体在发射期能跑却少了语句。存储点在这里填 `adopt` 与 `releaseOld`，后端只翻译不另判。
 
 ; 语句降载结果：池、文本池、帧、语句产出、逐语句源位置与失败原因。
+; `loops` 是外层到本层的循环标签，空串记无标签循环；跳出按它换算到第几层。
 (LowerStmt)
 pool: IrNodePool = IrNodePool()
 texts: IrTextPool = IrTextPool()
 frame: LowerFrame = LowerFrame()
+loops: Array<String> = []
 ids: Array<I32> = []
 positions: Array<IrPosition> = []
 failed: Bool = false
@@ -515,7 +517,8 @@ lowerIfStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map: T
 
 ; 循环：条件与体，可选 step 块接在体后；`tail` 切出体段与 step 段。
 lowerWhileStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, stmtId: I32,) -> (LowerStmt,):
-    let kids = unit.ast.stmtAt(stmtId).kids
+    let stmt = unit.ast.stmtAt(stmtId)
+    let kids = stmt.kids
     if len(kids) < 2:
         return missStmt(out = out, unit = unit, stmtId = stmtId, what = "缺体的循环")
     var done = out
@@ -525,6 +528,8 @@ lowerWhileStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map
     done.frame = cond.frame
     if cond.failed:
         return takeStmtFailure(out = done, detail = cond.detail, offset = cond.offset)
+    let outerLoops = done.loops
+    done = enterLoop(out = done, bytes = bytes, stmt = stmt)
     let bodyPart = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = kids[1])
     done = bodyPart
     if done.failed:
@@ -536,6 +541,7 @@ lowerWhileStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map
         if done.failed:
             return done
         stepIds = stepPart.ids
+    done.loops = outerLoops
     var nodes: Array<I32> = [cond.id]
     var i = 0
     while i < len(bodyPart.ids):
@@ -619,6 +625,8 @@ lowerForStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map: 
         done.frame = declared
         slots = slots.append(declared.locals[len(declared.locals) - 1].slot)
         n = n + 1
+    let outerLoops = done.loops
+    done = enterLoop(out = done, bytes = bytes, stmt = stmt)
     let bodyPart = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = stmt.kids[2])
     done = bodyPart
     if done.failed:
@@ -630,6 +638,7 @@ lowerForStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map: 
         if done.failed:
             return done
         stepIds = stepPart.ids
+    done.loops = outerLoops
     var nodes: Array<I32> = [iter.id]
     var i = 0
     while i < len(bodyPart.ids):
@@ -1005,13 +1014,39 @@ lowerMatchStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map
     done.ids = allIds
     return done
 
-; 跳出与继续：只接无标签形态，深度一；带标签的控制流等标签面接线。
-lowerJumpStmt|func(out: LowerStmt, unit: CompilationUnit, stmtId: I32, kind: IrStmtKind,) -> (LowerStmt,):
+; 标签换算：从栈尾往前找最近的同名层，答帧深（一即最内层）；没有同名层答负一。
+; 无标签的跳出不走这里 —— 调用点直接取一，不必扫栈。
+loopDepthOf|func(out: LowerStmt, bytes: Array<U8>, start: I32, end: I32,) -> (I32,):
+    if start < 0 || end <= start:
+        return 1
+    let name = decodeSpelling(bytes = bytes, start = start, end = end)
+    var i = len(out.loops) - 1
+    while i >= 0:
+        if out.loops[i] == name:
+            return len(out.loops) - i
+        i = i - 1
+    return -1
+
+; 进循环：把本层标签压进栈，无标签压空串；出循环时调用点把栈换回进入前那份。
+enterLoop|func(out: LowerStmt, bytes: Array<U8>, stmt: StmtNode,) -> (LowerStmt,):
+    var done = out
+    var name = ""
+    if stmt.nameEnd > stmt.nameStart:
+        name = decodeSpelling(bytes = bytes, start = stmt.nameStart, end = stmt.nameEnd)
+    done.loops = done.loops.append(name)
+    return done
+
+; 跳出与继续：`op` 记帧深，从一数，一即最内层循环。无标签取一，带标签按栈换算。
+; 跳出不携带值，故不求值子节点；同名层缺失在此报缺口，越界由后端 emitJump 兜底。
+lowerJumpStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, stmtId: I32, kind: IrStmtKind,) -> (LowerStmt,):
     let stmt = unit.ast.stmtAt(stmtId)
-    if len(stmt.kids) > 0 && stmt.kids[0] >= 0:
-        return missStmt(out = out, unit = unit, stmtId = stmtId, what = "带标签的跳出")
+    var depth = 1
+    if stmt.nameEnd > stmt.nameStart:
+        depth = loopDepthOf(out = out, bytes = bytes, start = stmt.nameStart, end = stmt.nameEnd)
+        if depth < 0:
+            return missStmt(out = out, unit = unit, stmtId = stmtId, what = "跳出的标签不在循环上")
     var node = irMakeNode(kind = irStmtTag(kind), typeId = -1)
-    node.op = 1
+    node.op = depth
     return appendStmtNode(out = out, node = node, offset = stmt.start)
 
 ; 单条语句：按类别分派；`pass` 不产节点，其余未知类别报缺口。
@@ -1045,9 +1080,9 @@ lowerStmt|func(out: LowerStmt, unit: CompilationUnit, bytes: Array<U8>, map: Typ
     if unit.ast.isMatchStmt(stmtId):
         return lowerMatchStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
     if unit.ast.isBreakStmt(stmtId):
-        return lowerJumpStmt(out = out, unit = unit, stmtId = stmtId, kind = .irBreakStmt)
+        return lowerJumpStmt(out = out, unit = unit, bytes = bytes, stmtId = stmtId, kind = .irBreakStmt)
     if unit.ast.isContinueStmt(stmtId):
-        return lowerJumpStmt(out = out, unit = unit, stmtId = stmtId, kind = .irContinueStmt)
+        return lowerJumpStmt(out = out, unit = unit, bytes = bytes, stmtId = stmtId, kind = .irContinueStmt)
     if unit.ast.isDetachStmt(stmtId):
         return lowerDetachStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
     if unit.ast.isPassStmt(stmtId):

@@ -8,7 +8,9 @@ WHY THIS EXISTS
 
 WHAT IT COMPARES
     成功：三腿标准输出逐字节相同
-    失败：首条诊断码相同，且诊断行之前的输出相同（措辞不参与比较，两侧文案各写各的）
+    失败：首条错误码相同，且标准输出里的程序输出相同（措辞不参与比较，两侧文案各写各的）
+
+归因只认错误域 E0–E6：E7 是警告，语义提醒先于运行结果出现，拿它当归因会把整行记到别处去。
 
 WHAT IT WRITES
     tests/parity/runtime.tsv               每个示例三腿结论与差异归因
@@ -35,7 +37,7 @@ DISPOSITION = OUT / "runtime-disposition.tsv"
 TABLE = OUT / "runtime.tsv"
 TIMEOUT = 120
 
-DIAG = re.compile(r"\[(E[0-9]-[0-9]{3})\]")
+DIAG = re.compile(r"\[(E[0-6]-[0-9]{3})\]")
 ACTIONS = ("通过", "补齐", "随执行线", "保留差异")
 
 
@@ -88,7 +90,7 @@ def observe(binary, mode, path):
         return {"state": "timeout", "code": "", "body": "", "secs": TIMEOUT}
     hit = DIAG.search(text)
     code = hit.group(1) if hit else ""
-    body = "\n".join(line for line in text.splitlines() if not DIAG.search(line)).strip()
+    body = "\n".join(line for line in done.stdout.splitlines() if not DIAG.search(line)).strip()
     return {
         "state": "ok" if status == 0 else "fail",
         "code": code,
@@ -136,7 +138,7 @@ def build():
     decisions = ledger()
     lines = [
         "# 运行时三方对照：宿主 run、自举 run、自举 run-llvm 跑同一份语料。",
-        "# 归因按首条诊断码，不按措辞；成功行比全文，失败行比码与诊断行之前的输出。",
+        "# 归因按首条错误码（E0–E6，警告不计），不按措辞；比较的是标准输出里的程序输出。",
         "# 处置：通过 / 补齐 / 随执行线 / 保留差异；一致行必须写「通过」，分叉行不许写「通过」。",
         "# 由 tools/run-parity.py 重取，勿手改。",
         "程序\t形态\t宿主\t自举\t原生\t差异\t处置",
