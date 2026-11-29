@@ -99,12 +99,59 @@ emitByBackend|func(entry: BackendEntry, module: IrModule,) -> (EmitResult,):
         return cHeaderModule(entry = entry, target = defaultTarget(), module = module)
     return emitModule(entry = entry, target = defaultTarget(), module = module)
 
-; lli 参数：运行时段存在时先 --dlopen，再给 IR 路径；lli 没有链接期，库只能预载。
-lliArgs|func(irPath: String,) -> (Array<String>,):
+; 入口基准目录：目录取自身，文件取所在目录；`[ffi].search_paths` 相对它解析。
+entryBaseOf|func(path: String,) -> (String,):
+    if isDir(path):
+        return path
+    let cut = processLastSlash(text = path)
+    if cut <= 0:
+        return "."
+    return path.slice(0, cut)
+
+; 外部库文件：search_paths 逐条试 .dylib 与 .so，相对项按入口目录拼。
+; 找不到答空串——系统库在共享缓存里没有盘上文件，真缺符号时 lli 自己会说。
+foreignLibraryPath|func(name: String, searchPaths: Array<String>, base: String,) -> (String,):
+    var i = 0
+    while i < len(searchPaths):
+        let dir = searchPaths[i]
+        var prefix = dir + "/"
+        if dir.indexOf("/") != 0:
+            prefix = base + "/" + dir + "/"
+        let dylib = prefix + "lib" + name + ".dylib"
+        if exists(dylib):
+            return dylib
+        let so = prefix + "lib" + name + ".so"
+        if exists(so):
+            return so
+        i = i + 1
+    return ""
+
+; 外部库清单：按计划各包的 `[ffi]` 收集可定位的库文件，顺序照包序与库序。
+; 定位不到的跳过：清单与磁盘不一致时由 lli 的缺符号报错接手，不在这里抢先判死。
+foreignDylibs|func(plan: BuildPlan, base: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i = 0
+    while i < plan.packageCount():
+        let ffi = plan.packageAt(i).ffi
+        var j = 0
+        while j < len(ffi.libs):
+            let found = foreignLibraryPath(name = ffi.libs[j], searchPaths = ffi.searchPaths, base = base)
+            if len(found) > 0:
+                out = out.append(found)
+            j = j + 1
+        i = i + 1
+    return out
+
+; lli 参数：运行时段与 `[ffi]` 的库都先 --dlopen，再给 IR 路径；lli 没有链接期。
+lliArgs|func(irPath: String, dylibs: Array<String>,) -> (Array<String>,):
     var out: Array<String> = [toolPath(tool = "lli")]
     let lib = runtimeLibrary()
     if len(lib) > 0:
         out = out.append("--dlopen=" + lib)
+    var i = 0
+    while i < len(dylibs):
+        out = out.append("--dlopen=" + dylibs[i])
+        i = i + 1
     out = out.append(irPath)
     return out
 
@@ -137,7 +184,8 @@ runLLI|func(path: String, stdlib: StdlibOption,) -> ():
         return
     let irPath = tempPath(tag = "run-llvm", suffix = ".ll")
     writeFile(irPath, emitted.text)
-    let ran = runProcess(argv = lliArgs(irPath = irPath), keepOutput = false)
+    let dylibs = foreignDylibs(plan = lowered.plan, base = entryBaseOf(path = path))
+    let ran = runProcess(argv = lliArgs(irPath = irPath, dylibs = dylibs), keepOutput = false)
     removeFile(path = irPath)
     if ran.code != 0:
         assert(false, "程序以非零码退出")
