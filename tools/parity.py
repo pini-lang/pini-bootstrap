@@ -613,12 +613,14 @@ def execution_table():
             action = decision[0]
             if passed and action != "通过":
                 contradicted.append(name)
+            elif not passed and action == "通过":
+                contradicted.append(name)
         lines.append(f"{name}\t{shape}\t{'ok' if passed else 'fail'}\t{where}\t{summary}\t{action}")
     if missing:
         fail(f"执行处置表缺行：{', '.join(missing)}；先跑 run 定位再逐条登记")
         sys.exit(2)
     if contradicted:
-        fail(f"执行处置与读数不符：{', '.join(contradicted)} 已通过，处置应改成「通过」")
+        fail(f"执行处置与读数不符：{', '.join(contradicted)} 的处置与实跑结论相反；按读数改处置")
         sys.exit(2)
     names = {name for name, _path, _shape in execution_entries()}
     stale = sorted(key for key in decisions if key not in names)
