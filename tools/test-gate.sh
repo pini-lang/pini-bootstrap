@@ -169,6 +169,21 @@ if [ "$code" -eq 0 ]; then
     fail=1
 fi
 
+# 分片对照：同一夹具串行与并行两份报告必须逐字节相同，退出码也一致。
+# 夹具本身带一条失败用例，故两个退出码都应非零 —— 比的是相等，不是零。
+shard_fixture="$root/fixtures/shard-basic"
+"$pini" test "$shard_fixture" --interpret --jobs 1 > "$work/shard-serial.out" 2>/dev/null
+serial_code=$?
+"$pini" test "$shard_fixture" --interpret --jobs 3 > "$work/shard-jobs.out" 2>/dev/null
+shard_code=$?
+if [ "$serial_code" -ne "$shard_code" ]; then
+    echo " 行不通  [测试自检] 分片与串行退出码不同：$serial_code / $shard_code" >&2
+    fail=1
+elif ! cmp -s "$work/shard-serial.out" "$work/shard-jobs.out"; then
+    echo " 行不通  [测试自检] 分片报告与串行不是逐字节相同" >&2
+    fail=1
+fi
+
 # 分段降载：stage 1 只到装载，读数应止于 stage-load；默认路径仍一路到降载与校验。
 stage_out="$("$pini" lower "$fixture" --stage=1 2>/dev/null)"
 case "$stage_out" in

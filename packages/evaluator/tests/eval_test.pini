@@ -105,3 +105,137 @@ _module_loader = "../../module-loader"
     assert(结果.code == 0, "应正常结束，实得 " + 结果.errorCode)
     assert(结果.out == "6.28318\n12.56636\n0.001\n", "输出不符，实得 " + 结果.out)
     return
+
+; 造源单元：单文件源码解析成一个单元，路径只进诊断。
+造源单元|func(_路径: String, _源码: String,) -> (CompilationUnit,):
+    var unit = CompilationUnit()
+    unit.path = _路径
+    unit.text = _源码
+    unit.ast = parseText(_源码).ast
+    return unit
+
+; 查名同答：同一组单元、同一个名字，查表与顺序扫描给出的落点必须一致。
+; 传默认构造的索引即走扫描，这条同时是乱序对照的基准。
+查名同答|func(_单元: Array<CompilationUnit>, _名字: String,) -> (Bool,):
+    let 表答 = lookupFunction(units = _单元, index = buildIndex(units = _单元), name = _名字)
+    let 扫答 = lookupFunction(units = _单元, index = ProgramIndex(), name = _名字)
+    return 表答.unit == 扫答.unit && 表答.decl == 扫答.decl
+
+; 乱序对照：单元表颠倒后重建索引，命中仍与顺序扫描一致，且落在同一条声明上。
+乱序对照|test() -> ():
+    let 甲 = 造源单元("甲.pini", "甲函数|func() -> ():\n    return\n\n(甲型)\n值: I32 = 0\n")
+    let 乙 = 造源单元("乙.pini", "[乙枚]\n红\n\n乙函数|func() -> ():\n    return\n")
+    let 正序 = [甲, 乙]
+    let 反序 = [乙, 甲]
+    let 名字: Array<String> = ["甲函数", "乙函数", "查无此名"]
+    let 正表 = buildIndex(units = 正序)
+    let 反表 = buildIndex(units = 反序)
+    assert(正表.built && 反表.built, "两份索引都应建成")
+    var i = 0
+    while i < len(名字):
+        assert(查名同答(正序, 名字[i]), "正序同答：" + 名字[i])
+        assert(查名同答(反序, 名字[i]), "反序同答：" + 名字[i])
+        i = i + 1
+    ; 单元下标随顺序变，声明下标不变：同一声明在两个顺序下必须指回同一处。
+    let 正答 = lookupFunction(units = 正序, index = 正表, name = "甲函数")
+    let 反答 = lookupFunction(units = 反序, index = 反表, name = "甲函数")
+    assert(正答.unit == 0 && 反答.unit == 1, "单元下标随顺序变")
+    assert(正答.decl == 反答.decl, "声明下标不变")
+    return
+
+; 三类名字：类型与方法各按名字命中；方法键带接收者种类，`|self` 与 `|own` 各答各的。
+索引各类命中|test() -> ():
+    let 单元 = [造源单元("甲.pini", "(盒)\n值: I32 = 0\n\n((盒))\n取|self() -> (I32,):\n    return self.值\n\n造|own() -> (I32,):\n    return 0\n")]
+    let 索引 = buildIndex(units = 单元)
+    assert(findType(units = 单元, index = 索引, name = "盒").decl >= 0, "类型命中")
+    assert(findType(units = 单元, index = 索引, name = "无此类型").decl < 0, "类型未命中")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "取", wantOwn = false).decl >= 0, "`|self` 命中")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "取", wantOwn = true).decl < 0, "`|self` 不是 `|own`")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "造", wantOwn = true).decl >= 0, "`|own` 命中")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "造", wantOwn = false).decl < 0, "`|own` 不是 `|self`")
+    return
+
+; 给定与枚举项：两段各自按名字命中，跨类不互认。
+索引给定与枚举项|test() -> ():
+    let 单元 = [造源单元("甲.pini", "[配置|given]\n名称: String = \"默认\"\n\n[形状]\n圆(F64,)\n点\n")]
+    let 索引 = buildIndex(units = 单元)
+    assert(findGiven(units = 单元, index = 索引, name = "配置").decl >= 0, "给定块命中")
+    assert(findGiven(units = 单元, index = 索引, name = "形状").decl < 0, "枚举不是给定块")
+    assert(isEnumCaseName(units = 单元, index = 索引, name = "圆"), "枚举项名命中")
+    assert(!isEnumCaseName(units = 单元, index = 索引, name = "配置"), "给定块不是枚举项")
+    return
+
+; 跨类同名：函数与类型同叫一个名字时两段各答各的，前缀分域后不互相顶掉。
+跨类同名|test() -> ():
+    let 单元 = [造源单元("甲.pini", "同名|func() -> ():\n    return\n\n(同名)\n值: I32 = 0\n")]
+    let 索引 = buildIndex(units = 单元)
+    let 函数答 = lookupFunction(units = 单元, index = 索引, name = "同名")
+    let 类型答 = findType(units = 单元, index = 索引, name = "同名")
+    assert(函数答.decl >= 0, "函数段命中")
+    assert(类型答.decl >= 0, "类型段命中")
+    assert(函数答.decl != 类型答.decl, "两段答不同声明")
+    return
+
+; 首见者胜：两个单元声明同名函数时，查表与扫描都答先见的那个。
+同名取首见|test() -> ():
+    let 甲 = 造源单元("甲.pini", "同名|func() -> ():\n    return\n")
+    let 乙 = 造源单元("乙.pini", "同名|func() -> ():\n    return\n")
+    let 单元 = [甲, 乙]
+    let 索引 = buildIndex(units = 单元)
+    assert(lookupFunction(units = 单元, index = 索引, name = "同名").unit == 0, "应取单元 0")
+    assert(查名同答(单元, "同名"), "与扫描同答")
+    return
+
+; 未建索引：查找退回顺序扫描，默认构造的索引因此仍是可用值，结论不变。
+未建索引退回扫描|test() -> ():
+    let 单元 = [造源单元("甲.pini", "甲函数|func() -> ():\n    return\n")]
+    let 空 = ProgramIndex()
+    assert(!空.built, "默认未建")
+    assert(lookupFunction(units = 单元, index = 空, name = "甲函数").decl >= 0, "扫描命中")
+    assert(lookupFunction(units = 单元, index = 空, name = "乙函数").decl < 0, "扫描未命中")
+    return
+
+; 路径解析：绝对路径原样、相对路径挂基准、已挂基准的不再二次拼接。
+; 测试模式里 `moduleRoot()` 返回的就是基准本身，拼出来的路径必须原样放过。
+路径解析|test() -> ():
+    var 基 = Machine()
+    基.programBase = "./packages/syntax"
+    assert(resolvePath(m = 基, path = "/abs/x.pini") == "/abs/x.pini", "绝对路径原样")
+    assert(resolvePath(m = 基, path = "src/x.pini") == "./packages/syntax/src/x.pini", "相对路径挂基准")
+    assert(resolvePath(m = 基, path = "./packages/syntax/src/x.pini") == "./packages/syntax/src/x.pini", "已挂基准不再拼接")
+    assert(resolvePath(m = 基, path = "./packages/syntaxx/x.pini") == "./packages/syntax/./packages/syntaxx/x.pini", "仅字面前缀相同仍要拼")
+    var 无基 = Machine()
+    assert(resolvePath(m = 无基, path = "src/x.pini") == "src/x.pini", "无基准原样")
+    var 尾斜 = Machine()
+    尾斜.programBase = "./packages/syntax/"
+    assert(resolvePath(m = 尾斜, path = "src/x.pini") == "./packages/syntax/src/x.pini", "尾斜杠归一")
+    assert(resolvePath(m = 尾斜, path = "./packages/syntax/src/x.pini") == "./packages/syntax/src/x.pini", "尾斜杠下不再拼接")
+    return
+
+; 出错位置：跨单元调用里的错误按被调单元的路径报，不落到调用方。
+出错位置跨单元|test() -> ():
+    let 甲 = 造源单元("甲单元.pini", "main|func() -> ():\n    let 值 = 取首(x = \"\")\n    print(值)\n    return\n")
+    let 乙 = 造源单元("乙单元.pini", "取首|func(x: String,) -> (I32,):\n    return x[0] as I32\n")
+    let 结果 = runUnits(units = [甲, 乙], entry = "main")
+    assert(结果.code == 1, "应报错")
+    assert(结果.file == "乙单元.pini", "位置应落在被调单元，实得 " + 结果.file)
+    assert(结果.offset > 0, "偏移应指向被调单元里的下标节点")
+    return
+
+; 对象：字段改动跨副本可见，新构造的各自一格；副本之间传参也不复制。
+对象引用共享|test() -> ():
+    let 结果 = 跑片段("{箱}\n数: I32 = 0\n\n改|func(s: 箱,) -> ():\n    s.数 = 7\n    return\n\nmain|func() -> ():\n    let 甲 = 箱()\n    let 乙 = 甲\n    改(s = 乙)\n    print(甲.数)\n    let 丙 = 箱()\n    丙.数 = 9\n    print(甲.数)\n    print(丙.数)\n    return\n")
+    assert(结果.code == 0, "应正常结束，实得 " + 结果.errorCode)
+    assert(结果.out == "7\n7\n9\n", "对象应共享字段，实得 " + 结果.out)
+
+; 结构体：传参与赋值都按值拷贝，改副本不动原值 —— 与对象的差别只在这一条上。
+结构体值拷贝|test() -> ():
+    let 结果 = 跑片段("(点)\n甲: I32 = 0\n乙: I32 = 0\n\n填|func(p: 点,) -> ():\n    p.甲 = 4\n    return\n\nmain|func() -> ():\n    var 原 = 点()\n    原.乙 = 8\n    填(p = 原)\n    print(原.甲)\n    let 拷 = 原\n    原.甲 = 2\n    print(拷.甲)\n    return\n")
+    assert(结果.code == 0, "应正常结束，实得 " + 结果.errorCode)
+    assert(结果.out == "0\n0\n", "结构体应按值拷贝，实得 " + 结果.out)
+
+; 对象套对象：穿过外层取内层，拿到的仍是同一格，改动立刻可见而不是旧快照。
+嵌套对象可见|test() -> ():
+    let 结果 = 跑片段("{内}\n数: I32 = 0\n\n{外}\n子: 内 = 内()\n\nmain|func() -> ():\n    let 物 = 外()\n    物.子.数 = 5\n    print(物.子)\n    return\n")
+    assert(结果.code == 0, "应正常结束，实得 " + 结果.errorCode)
+    assert(结果.out == "内(数: 5)\n", "嵌套对象应按同一格显示，实得 " + 结果.out)

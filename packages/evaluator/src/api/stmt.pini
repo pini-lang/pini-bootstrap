@@ -61,11 +61,12 @@ drainDefers|func(m: Machine, units: Array<CompilationUnit>, mark: I32,) -> (Mach
 evalStmt|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, stmtId: I32, envIndex: I32,) -> (Machine,):
     if m.err:
         return m
+    var out = m
+    out.errUnit = unitIndex
     if stmtId < 0 || stmtId >= units[unitIndex].ast.stmtCount():
-        return fail(m = m, code = "E5-011", message = "语句缺失，无法求值", offset = 0)
+        return fail(m = out, code = "E5-011", message = "语句缺失，无法求值", offset = 0)
     let stmt = units[unitIndex].ast.stmtAt(stmtId)
     ; 暂停点：每条语句执行前咨询一次；非调试时只读一个假旗标。
-    var out = m
     if out.debugging:
         out = debugConsult(m = out, units = units, unitIndex = unitIndex, stmt = stmt, envIndex = envIndex)
         if out.err:
@@ -219,6 +220,14 @@ writeBackPath|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, ba
         let ownerGot = evalExpr(m = out, units = units, unitIndex = unitIndex, exprId = node.kids[0], envIndex = envIndex)
         out = ownerGot
         if out.err:
+            return out
+        if ownerGot.temp.kind == valueKindTag(.valueObject):
+            ; 对象字段写落到单元上，写到即生效，不再往上层回填：单元本身就是落点。
+            let at = fieldIndex(value = ownerGot.temp, name = fieldName)
+            if at < 0:
+                return fail(m = out, code = "E5-006", message = "无效操作：" + ownerGot.temp.text + " 上没有成员 " + fieldName, offset = node.start)
+            out.cells = setObjectField(cells = out.cells, cell = ownerGot.temp.cellIndex, at = at, slot = value)
+            out.temp = keep
             return out
         let written = withField(value = ownerGot.temp, name = fieldName, slot = value)
         if written.at < 0:
@@ -499,7 +508,7 @@ matchPattern|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, pat
                 var hit = out
                 hit.tempFlag = true
                 return hit
-            if isEnumCaseName(units = units, name = name):
+            if isEnumCaseName(units = units, index = out.index, name = name):
                 var miss = out
                 miss.tempFlag = false
                 return miss

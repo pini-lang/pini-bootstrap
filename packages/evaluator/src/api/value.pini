@@ -24,10 +24,11 @@ valueFunction
 valueResult
 valueRef
 valueLazy
+valueObject
 
 ; 值：一个标签带一组按需使用的载荷；结构体取 text 作类型名、names 与 items 作字段名与字段值，
 ; 枚举另用 caseName 记住项名，字典两组同长并按序对应，函数值记声明、单元与闭包环境下标；
-; 引用记环境层与槽位，惰性值记盒下标，两者都不复制被指内容。
+; 引用与惰性值记下标且不复制被指内容；对象另记单元下标，字段值存在求值机的单元堆里。
 (Value)
 kind: I32 = 0
 flag: Bool = false
@@ -45,6 +46,8 @@ envSerial: I32 = -1
 refEnv: I32 = -1
 refSlot: I32 = -1
 boxIndex: I32 = -1
+; 对象单元：字段值存在求值机的单元堆里，这里只记下标；-1 表示不是对象。
+cellIndex: I32 = -1
 
 unitValue|func() -> (Value,):
     return Value()
@@ -133,6 +136,8 @@ valueKindTag|func(_kind: ValueKind,) -> (I32,):
             return 14
         case .valueLazy:
             return 15
+        case .valueObject:
+            return 16
     return 0
 
 ; 真值：只有布尔参与条件，其余类型在调用点先报类型不匹配；这里给布尔兜底。
@@ -168,6 +173,9 @@ valueEquals|func(left: Value, right: Value,) -> (Bool,):
         return left.refEnv == right.refEnv && left.refSlot == right.refSlot
     if left.kind == valueKindTag(.valueLazy):
         return left.boxIndex == right.boxIndex
+    ; 对象按身份比：同一格才相等，字段一样但格子不同仍是两个对象。
+    if left.kind == valueKindTag(.valueObject):
+        return left.cellIndex == right.cellIndex
     if len(left.items) != len(right.items):
         return false
     var i = 0
@@ -252,7 +260,7 @@ displayValue|func(value: Value,) -> (String,):
             parts = parts.append(value.names[i] + ": " + displayValue(value = value.items[i]))
             i = i + 1
         return "{" + joinTexts(items = parts, sep = ", ") + "}"
-    if value.kind == valueKindTag(.valueStruct):
+    if value.kind == valueKindTag(.valueStruct) || value.kind == valueKindTag(.valueObject):
         var parts: Array<String> = []
         var i = 0
         while i < len(value.items):
@@ -301,6 +309,43 @@ withField|func(value: Value, name: String, slot: Value,) -> (WriteBack,):
     changed.items[at] = slot
     out.at = at
     out.value = changed
+    return out
+
+; 对象单元：一格的字段值表；值上只留这一格的下标，副本共享它。
+(ObjectCell)
+items: Array<Value> = []
+
+; 对象取值：字段值以单元堆为准，取用前按单元刷一遍快照，打印与判等才看到最新内容。
+; 单元下标失效时原样返回，调用方按快照继续，不把错误伪装成空对象。
+refreshObject|func(cells: Array<ObjectCell>, value: Value,) -> (Value,):
+    if value.kind != valueKindTag(.valueObject):
+        return value
+    if value.cellIndex < 0 || value.cellIndex >= len(cells):
+        return value
+    var out = value
+    out.items = cells[value.cellIndex].items
+    return out
+
+; 对象字段读：单元下标失效时答空值，调用方按未命中处理。
+cellField|func(cells: Array<ObjectCell>, cell: I32, at: I32,) -> (Value,):
+    if cell < 0 || cell >= len(cells):
+        return unitValue()
+    let row = cells[cell].items
+    if at < 0 || at >= len(row):
+        return unitValue()
+    return refreshObject(cells = cells, value = row[at])
+
+; 对象字段写：直接落到单元堆那一格，字段名与类型名只在值上，不进单元。
+; 下标越界时原样返回，调用方先按 fieldIndex 判过，这里只做搬值。
+setObjectField|func(cells: Array<ObjectCell>, cell: I32, at: I32, slot: Value,) -> (Array<ObjectCell>,):
+    var out = cells
+    if cell < 0 || cell >= len(out) || at < 0:
+        return out
+    var row = out[cell]
+    if at >= len(row.items):
+        return out
+    row.items[at] = slot
+    out[cell] = row
     return out
 
 ; 枚举值：类型名、项名与载荷三件齐备，`match` 按类型名隔离同名项。

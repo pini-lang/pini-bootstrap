@@ -160,6 +160,23 @@ def measure(path, host, bootstrap):
     return legs, diffs
 
 
+def diff_matches(want, got):
+    """差异列：标了「异文」的条目可缺，其余须一致；多出或确定项变化算变。"""
+    def classify(text):
+        firm, loose = set(), set()
+        for one in text.split(","):
+            if one and one != "-":
+                if one.endswith("(异文)"):
+                    loose.add(one[: -len("(异文)")])
+                else:
+                    firm.add(one)
+        return firm, loose
+
+    want_firm, want_loose = classify(want)
+    got_firm, got_loose = classify(got)
+    return got_firm == want_firm and got_loose <= want_loose
+
+
 def example_names():
     """当前示例集；种子缺失时答 None，调用方跳过行集校验而不是误报整表陈旧。"""
     if not EXAMPLES.is_dir():
@@ -313,7 +330,7 @@ def expected_cells():
 
 
 def smoke():
-    """子集实跑：三腿结论必须与盘上 runtime.tsv 一致。
+    """子集实跑：三腿结论必须与盘上 runtime.tsv 一致；标了异文的差异可缺。
 
     全量要几分钟，进不了每次提交；这里挑一批覆盖各类分叉的行，把「表被改坏」
     与「某条腿悄悄变了」都拦在提交前。读数与表不符时先重取再复核处置，不就地改期望。
@@ -351,7 +368,7 @@ def smoke():
             ",".join(diffs) if diffs else "-",
         )
         want = expected[name]
-        if got != want:
+        if got[:3] != want[:3] or not diff_matches(want[3], got[3]):
             problems.append(
                 f"{name}（{intent}）读数已变：表记 {'/'.join(want)}，实得 {'/'.join(got)}；"
                 "确属预期就重取 tools/run-parity.py 并复核处置"

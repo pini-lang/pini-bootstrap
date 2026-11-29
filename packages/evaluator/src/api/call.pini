@@ -68,7 +68,7 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
                 done.temp = unitValue()
                 return done
             return callValue(m = argsGot, units = units, value = looked.value, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = unitValue(), hasSelf = false)
-        let found = lookupFunction(units = units, name = name)
+        let found = lookupFunction(units = units, index = m.index, name = name)
         if found.decl >= 0:
             let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
             if argsGot.err:
@@ -84,7 +84,7 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
                 done.temp = unitValue()
                 return done
             return callNative(m = argsGot, name = name, args = argsGot.tempArgs, offset = node.start)
-        let ext = lookupForeign(units = units, name = name)
+        let ext = lookupForeign(units = units, index = m.index, name = name)
         if ext.decl >= 0:
             let extArgs = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
             if extArgs.err:
@@ -92,7 +92,7 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
                 done.temp = unitValue()
                 return done
             return callForeign(m = extArgs, name = name, args = extArgs.tempArgs, offset = node.start)
-        let ty = findType(units = units, name = name)
+        let ty = findType(units = units, index = m.index, name = name)
         if ty.decl >= 0:
             let argsGot = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
             if argsGot.err:
@@ -101,7 +101,7 @@ evalCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, node: E
                 return done
             return constructType(m = argsGot, units = units, unitIndex = ty.unit, declId = ty.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, envIndex = envIndex, offset = node.start)
         ; 枚举变体与结果构造按裸名出现：`圆(2.0)`、`err(消息)`，与类型构造同一位置。
-        if name == "ok" || name == "err" || isEnumCaseName(units = units, name = name):
+        if name == "ok" || name == "err" || isEnumCaseName(units = units, index = m.index, name = name):
             let caseArgs = evalArgList(m = m, units = units, unitIndex = unitIndex, kids = node.kids, envIndex = envIndex)
             if caseArgs.err:
                 var done = caseArgs
@@ -133,8 +133,8 @@ evalMethodCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, n
         let headName = exprName(unit = units[unitIndex], node = headNode)
         let headVar = lookupVar(m = m, env = envIndex, name = headName)
         if !headVar.found:
-            let headTy = findType(units = units, name = headName)
-            let headGiven = findGiven(units = units, name = headName)
+            let headTy = findType(units = units, index = m.index, name = headName)
+            let headGiven = findGiven(units = units, index = m.index, name = headName)
             if headTy.decl >= 0 || headGiven.decl >= 0:
                 return callTypedMember(m = m, units = units, unitIndex = unitIndex, node = node, callee = callee, typeName = headName, envIndex = envIndex)
     ; 求值次序：落点形接收者（名字、成员、下标）先求实参再取基对象 —— 实参里的 `|self` 调用会改
@@ -168,7 +168,7 @@ evalMethodCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, n
             return done
     ; 用户方法先于内建：标准库的成员形态挂在 `((String))`、`((Array))` 一类扩展块上。
     let typeLabel = valueTypeName(value = base)
-    let found = findMethodAlong(units = units, typeName = typeLabel, methodName = name, wantOwn = false)
+    let found = findMethodAlong(units = units, index = out.index, typeName = typeLabel, methodName = name, wantOwn = false)
     if found.decl >= 0:
         out.tempSelf = unitValue()
         let called = callDecl(m = out, units = units, unitIndex = found.unit, declId = found.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = base, hasSelf = true, closureEnv = -1)
@@ -184,7 +184,7 @@ callTypedMember|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, 
         var stopped = out
         stopped.temp = unitValue()
         return stopped
-    let ty = findType(units = units, name = typeName)
+    let ty = findType(units = units, index = out.index, name = typeName)
     if ty.decl >= 0:
         let variant = lookupVariant(unit = units[ty.unit], typeId = ty.decl, caseName = memberName)
         if variant >= 0:
@@ -192,7 +192,7 @@ callTypedMember|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, 
             made.temp = enumValue(typeName = typeName, caseName = memberName, args = argsGot.tempArgs)
             return made
     ; 给定块的扩展块也按类型名挂方法：`配置.取数()` 与类型名同形，声明在 `[[配置]]` 里。
-    let ownFound = findMethodAlong(units = units, typeName = typeName, methodName = memberName, wantOwn = true)
+    let ownFound = findMethodAlong(units = units, index = out.index, typeName = typeName, methodName = memberName, wantOwn = true)
     if ownFound.decl >= 0:
         return callDecl(m = out, units = units, unitIndex = ownFound.unit, declId = ownFound.decl, args = argsGot.tempArgs, labels = argsGot.tempLabels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)
     var done = fail(m = out, code = "E5-006", message = "无效操作：" + typeName + " 上没有方法 " + memberName, offset = node.start)
@@ -223,6 +223,7 @@ callValue|func(m: Machine, units: Array<CompilationUnit>, value: Value, args: Ar
         gone.temp = unitValue()
         return gone
     var out = m
+    out.errUnit = value.unitIndex
     if out.depth >= out.depthCap:
         var done = fail(m = out, code = "E5-011", message = "调用层次过深", offset = node.start)
         done.temp = unitValue()
@@ -252,6 +253,8 @@ callValue|func(m: Machine, units: Array<CompilationUnit>, value: Value, args: Ar
         result = out.ret
         out.returning = false
     var done = out
+    if !out.err:
+        done.errUnit = m.errUnit
     done.temp = result
     return done
 
@@ -259,9 +262,14 @@ callValue|func(m: Machine, units: Array<CompilationUnit>, value: Value, args: Ar
 callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId: I32, args: Array<Value>, labels: Array<String>, selfValue: Value, hasSelf: Bool, closureEnv: I32,) -> (Machine,):
     let unit = units[unitIndex]
     let decl = unit.ast.declAt(declId)
-    if decl.isForeign:
-        return callForeign(m = m, name = declText(unit = unit, decl = decl), args = args, offset = decl.start)
     var out = m
+    out.errUnit = unitIndex
+    if decl.isForeign:
+        var got = callForeign(m = out, name = declText(unit = unit, decl = decl), args = args, offset = decl.start)
+        ; 成功即离开本单元：调用方随后在同一语句里失败时，位置要落回调用方。
+        if !got.err:
+            got.errUnit = m.errUnit
+        return got
     if out.depth >= out.depthCap:
         var done = fail(m = out, code = "E5-011", message = "调用层次过深", offset = decl.start)
         done.temp = unitValue()
@@ -367,6 +375,9 @@ callDecl|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, declId:
         result = out.ret
         out.returning = false
     var done = out
+    ; 成功返回同样交回单元：内建断言在主调语句上失败时，位置不能停在被调函数里。
+    if !out.err:
+        done.errUnit = m.errUnit
     done.temp = result
     ; 接收者的最终值交回调用点：`|self` 方法改了字段，调用方的变量要跟着变。
     if decl.isSelf && hasSelf && !out.err:
@@ -417,7 +428,7 @@ constructType|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, de
         if field.kind == declKindTag(.declField) && field.composed:
             ; 内嵌组合：父类型的字段整段并入本类型，方法继承另按声明链查。
             let parentName = declText(unit = unit, decl = field)
-            let parentTy = findType(units = units, name = parentName)
+            let parentTy = findType(units = units, index = out.index, name = parentName)
             if parentTy.decl >= 0:
                 let got = constructType(m = out, units = units, unitIndex = parentTy.unit, declId = parentTy.decl, args = [], labels = [], envIndex = envIndex, offset = offset)
                 out = got
@@ -461,6 +472,13 @@ constructType|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, de
     one.names = names
     one.items = items
     var done = out
+    if decl.kind == declKindTag(.declObject):
+        ; 对象：字段值搬进单元堆，值上留身份与一份快照；此后所有副本共享这一格。
+        var cell = ObjectCell()
+        cell.items = items
+        done.cells = done.cells.append(cell)
+        one.kind = valueKindTag(.valueObject)
+        one.cellIndex = len(done.cells) - 1
     done.temp = one
     return done
 
@@ -485,7 +503,7 @@ materializeGiven|func(m: Machine, units: Array<CompilationUnit>, name: String,) 
         var done = fail(m = out, code = "E5-011", message = "给定块 `" + name + "` 的初值成环，无法物化", offset = 0)
         done.temp = unitValue()
         return done
-    let found = findGiven(units = units, name = name)
+    let found = findGiven(units = units, index = out.index, name = name)
     if found.decl < 0:
         var done = fail(m = out, code = "E5-001", message = "未定义给定块 '" + name + "'", offset = 0)
         done.temp = unitValue()
@@ -923,10 +941,10 @@ evalGenericCall|func(m: Machine, units: Array<CompilationUnit>, unitIndex: I32, 
         var done = out
         done.temp = one
         return done
-    let found = lookupFunction(units = units, name = calleeName)
+    let found = lookupFunction(units = units, index = out.index, name = calleeName)
     if found.decl >= 0:
         return callDecl(m = out, units = units, unitIndex = found.unit, declId = found.decl, args = values, labels = labels, selfValue = unitValue(), hasSelf = false, closureEnv = -1)
-    let ty = findType(units = units, name = calleeName)
+    let ty = findType(units = units, index = out.index, name = calleeName)
     if ty.decl >= 0:
         return constructType(m = out, units = units, unitIndex = ty.unit, declId = ty.decl, args = values, labels = labels, envIndex = envIndex, offset = node.start)
     var done = fail(m = out, code = "E5-008", message = "值不可调用：`" + calleeName + "` 既不是函数也不是类型", offset = node.start)
