@@ -105,3 +105,92 @@ _module_loader = "../../module-loader"
     assert(结果.code == 0, "应正常结束，实得 " + 结果.errorCode)
     assert(结果.out == "6.28318\n12.56636\n0.001\n", "输出不符，实得 " + 结果.out)
     return
+
+; 造源单元：单文件源码解析成一个单元，路径只进诊断。
+造源单元|func(_路径: String, _源码: String,) -> (CompilationUnit,):
+    var unit = CompilationUnit()
+    unit.path = _路径
+    unit.text = _源码
+    unit.ast = parseText(_源码).ast
+    return unit
+
+; 查名同答：同一组单元、同一个名字，查表与顺序扫描给出的落点必须一致。
+; 传默认构造的索引即走扫描，这条同时是乱序对照的基准。
+查名同答|func(_单元: Array<CompilationUnit>, _名字: String,) -> (Bool,):
+    let 表答 = lookupFunction(units = _单元, index = buildIndex(units = _单元), name = _名字)
+    let 扫答 = lookupFunction(units = _单元, index = ProgramIndex(), name = _名字)
+    return 表答.unit == 扫答.unit && 表答.decl == 扫答.decl
+
+; 乱序对照：单元表颠倒后重建索引，命中仍与顺序扫描一致，且落在同一条声明上。
+乱序对照|test() -> ():
+    let 甲 = 造源单元(_路径 = "甲.pini", _源码 = "甲函数|func() -> ():\n    return\n\n(甲型)\n值: I32 = 0\n")
+    let 乙 = 造源单元(_路径 = "乙.pini", _源码 = "[乙枚]\n红\n\n乙函数|func() -> ():\n    return\n")
+    let 正序 = [甲, 乙]
+    let 反序 = [乙, 甲]
+    let 名字: Array<String> = ["甲函数", "乙函数", "查无此名"]
+    let 正表 = buildIndex(units = 正序)
+    let 反表 = buildIndex(units = 反序)
+    assert(正表.built && 反表.built, "两份索引都应建成")
+    var i = 0
+    while i < len(名字):
+        assert(查名同答(_单元 = 正序, _名字 = 名字[i]), "正序同答：" + 名字[i])
+        assert(查名同答(_单元 = 反序, _名字 = 名字[i]), "反序同答：" + 名字[i])
+        i = i + 1
+    ; 单元下标随顺序变，声明下标不变：同一声明在两个顺序下必须指回同一处。
+    let 正答 = lookupFunction(units = 正序, index = 正表, name = "甲函数")
+    let 反答 = lookupFunction(units = 反序, index = 反表, name = "甲函数")
+    assert(正答.unit == 0 && 反答.unit == 1, "单元下标随顺序变")
+    assert(正答.decl == 反答.decl, "声明下标不变")
+    return
+
+; 三类名字：类型与方法各按名字命中；方法键带接收者种类，`|self` 与 `|own` 各答各的。
+索引各类命中|test() -> ():
+    let 单元 = [造源单元(_路径 = "甲.pini", _源码 = "(盒)\n值: I32 = 0\n\n((盒))\n取|self() -> (I32,):\n    return self.值\n\n造|own() -> (I32,):\n    return 0\n")]
+    let 索引 = buildIndex(units = 单元)
+    assert(findType(units = 单元, index = 索引, name = "盒").decl >= 0, "类型命中")
+    assert(findType(units = 单元, index = 索引, name = "无此类型").decl < 0, "类型未命中")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "取", wantOwn = false).decl >= 0, "`|self` 命中")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "取", wantOwn = true).decl < 0, "`|self` 不是 `|own`")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "造", wantOwn = true).decl >= 0, "`|own` 命中")
+    assert(findMethod(units = 单元, index = 索引, typeName = "盒", methodName = "造", wantOwn = false).decl < 0, "`|own` 不是 `|self`")
+    return
+
+; 给定与枚举项：两段各自按名字命中，跨类不互认。
+索引给定与枚举项|test() -> ():
+    let 单元 = [造源单元(_路径 = "甲.pini", _源码 = "[配置|given]\n名称: String = \"默认\"\n\n[形状]\n圆(F64,)\n点\n")]
+    let 索引 = buildIndex(units = 单元)
+    assert(findGiven(units = 单元, index = 索引, name = "配置").decl >= 0, "给定块命中")
+    assert(findGiven(units = 单元, index = 索引, name = "形状").decl < 0, "枚举不是给定块")
+    assert(isEnumCaseName(units = 单元, index = 索引, name = "圆"), "枚举项名命中")
+    assert(!isEnumCaseName(units = 单元, index = 索引, name = "配置"), "给定块不是枚举项")
+    return
+
+; 跨类同名：函数与类型同叫一个名字时两段各答各的，前缀分域后不互相顶掉。
+跨类同名|test() -> ():
+    let 单元 = [造源单元(_路径 = "甲.pini", _源码 = "同名|func() -> ():\n    return\n\n(同名)\n值: I32 = 0\n")]
+    let 索引 = buildIndex(units = 单元)
+    let 函数答 = lookupFunction(units = 单元, index = 索引, name = "同名")
+    let 类型答 = findType(units = 单元, index = 索引, name = "同名")
+    assert(函数答.decl >= 0, "函数段命中")
+    assert(类型答.decl >= 0, "类型段命中")
+    assert(函数答.decl != 类型答.decl, "两段答不同声明")
+    return
+
+; 首见者胜：两个单元声明同名函数时，查表与扫描都答先见的那个。
+同名取首见|test() -> ():
+    let 甲 = 造源单元(_路径 = "甲.pini", _源码 = "同名|func() -> ():\n    return\n")
+    let 乙 = 造源单元(_路径 = "乙.pini", _源码 = "同名|func() -> ():\n    return\n")
+    let 单元 = [甲, 乙]
+    let 索引 = buildIndex(units = 单元)
+    assert(lookupFunction(units = 单元, index = 索引, name = "同名").unit == 0, "应取单元 0")
+    assert(查名同答(_单元 = 单元, _名字 = "同名"), "与扫描同答")
+    return
+
+; 未建索引：查找退回顺序扫描，默认构造的索引因此仍是可用值，结论不变。
+未建索引退回扫描|test() -> ():
+    let 单元 = [造源单元(_路径 = "甲.pini", _源码 = "甲函数|func() -> ():\n    return\n")]
+    let 空 = ProgramIndex()
+    assert(!空.built, "默认未建")
+    assert(lookupFunction(units = 单元, index = 空, name = "甲函数").decl >= 0, "扫描命中")
+    assert(lookupFunction(units = 单元, index = 空, name = "乙函数").decl < 0, "扫描未命中")
+    return
