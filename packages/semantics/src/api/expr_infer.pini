@@ -1,6 +1,6 @@
 [expr_infer|import]
-_syntax = "../../../syntax"
-_module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
 
 ; 类型推导：按函数、按语句序求表达式类型，写进类型表，不产诊断；推不出的留未写，调用方按「未定即放过」处理。
 ; 名字表按函数分组并在语句序里增量登记，`let a = f(x)` 之后 a 及其下游因此可推。
@@ -59,7 +59,7 @@ lookupNameType|func(table: NameTable, name: String,) -> (I32,):
     return -1
 
 ; 类型标注：用当前池解析，返回增长后的池与类型下标。
-annotationType|func(world: MemberWorld, unit: CompilationUnit, node: I32, pool: TypePool,) -> (TypeInsert,):
+annotationType|func(world: MemberWorld, unit: module_loader.CompilationUnit, node: I32, pool: TypePool,) -> (TypeInsert,):
     var holder = StoreCheck()
     holder.pool = pool
     return resolveAnnotation(world = world, unit = unit, node = node, out = holder)
@@ -82,7 +82,7 @@ returnType: I32 = -1
 
 ; 函数名表：自身与参数先入表；方法体里的局部声明在语句序里增量加入。
 ; 自身按所属类型的池下标入表，`self.字段` 的接收者因此有型可查；非方法传 -1。
-functionNameTable|func(world: MemberWorld, unit: CompilationUnit, declId: I32, ownerType: I32, pool: TypePool, bytes: Array<U8>,) -> (NameBuild,):
+functionNameTable|func(world: MemberWorld, unit: module_loader.CompilationUnit, declId: I32, ownerType: I32, pool: TypePool, bytes: Array<U8>,) -> (NameBuild,):
     var out = NameBuild()
     out.pool = pool
     let decl = unit.ast.decls[declId]
@@ -91,7 +91,7 @@ functionNameTable|func(world: MemberWorld, unit: CompilationUnit, declId: I32, o
     var i = 0
     while i < len(decl.kids):
         let param = unit.ast.decls[decl.kids[i]]
-        if isParamDeclCode(param.kind):
+        if syntax.isParamDeclCode(param.kind):
             let name = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
             let resolved = annotationType(world = world, unit = unit, node = param.typeId, pool = out.pool)
             out.pool = resolved.pool
@@ -118,13 +118,13 @@ caseOwnerFor|func(world: MemberWorld, name: String, expected: Expectation,) -> (
             let ref = symbolDecl(world = world, symbol = symbol)
             if ref.unit >= 0:
                 let decl = world.units[ref.unit].ast.decls[ref.decl]
-                if isVariantDeclCode(decl.kind):
+                if syntax.isVariantDeclCode(decl.kind):
                     return named
     return uniqueCaseOwner(index = world.symbols, name = name)
 
 ; 可选限定名：`Optional` 是内建类型名，只在值的限定位出现（`Optional.some` / `Optional.none`）。
 ; 与检查面同规，判名不判位；单独写出的 `Optional` 也认，留给检查面报未定义。
-isOptionalQualifier|func(unit: CompilationUnit, bytes: Array<U8>, node: I32,) -> (Bool,):
+isOptionalQualifier|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, node: I32,) -> (Bool,):
     if !unit.ast.isIdentifierExpr(node):
         return false
     let expr = unit.ast.exprAt(node)
@@ -141,7 +141,7 @@ expectedOptional|func(pool: TypePool, expected: Expectation,) -> (I32,):
     return expected.typeId
 
 ; 推一个表达式节点：缺位与已定型都直接返回；推不出不拦，后续语句照走。
-inferAtNode|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, state: WalkState, expected: Expectation,) -> (WalkState,):
+inferAtNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, state: WalkState, expected: Expectation,) -> (WalkState,):
     var out = state
     if node < 0 || node >= unit.ast.exprCount():
         return out
@@ -152,11 +152,11 @@ inferAtNode|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node
 
 ; 推语句的第 n 个子节点：子节点按源序排，缺位由 inferAtNode 挡掉。
 ; 语句子节点：默认无期望；要带期望的调用方直接走 inferAtNode。
-inferStmtKid|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, index: I32, state: WalkState,) -> (WalkState,):
+inferStmtKid|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, index: I32, state: WalkState,) -> (WalkState,):
     return inferAtNode(world = world, unit = unit, unitIndex = unitIndex, node = unit.ast.stmtChild(id = stmtId, index = index), state = state, expected = noExpectation())
 
 ; 模式登记：按被遍历表达式的容器分量给模式变量定型并入表；分量不够就少登记。
-registerLoopPattern|func(unit: CompilationUnit, unitIndex: I32, pattern: I32, source: I32, state: WalkState,) -> (WalkState,):
+registerLoopPattern|func(unit: module_loader.CompilationUnit, unitIndex: I32, pattern: I32, source: I32, state: WalkState,) -> (WalkState,):
     var out = state
     let sourceType = exprTypeAt(table = out.types, unit = unitIndex, node = source)
     let components = loopComponents(pool = out.pool, id = sourceType)
@@ -172,7 +172,7 @@ registerLoopPattern|func(unit: CompilationUnit, unitIndex: I32, pattern: I32, so
     return out
 
 ; 块：逐条语句按源序走；语句之间共享同一张函数级名字表，增量的用处正在这里。
-walkInferBlock|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, blockId: I32, state: WalkState,) -> (WalkState,):
+walkInferBlock|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, state: WalkState,) -> (WalkState,):
     var out = state
     let kids = unit.ast.stmtAt(blockId).kids
     var i = 0
@@ -183,7 +183,7 @@ walkInferBlock|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, b
 
 ; 变量声明：先推初值，再按标注或初值类型登记名字，标注类型同时写回模式节点。
 ; 写回是给降载用的：降载读模式节点取声明类型，不必再解一次标注。
-walkInferVariable|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
+walkInferVariable|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
     let stmt = unit.ast.stmtAt(stmtId)
     var out = state
     var declared = -1
@@ -212,14 +212,14 @@ walkInferVariable|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32
     return out
 
 ; 遍历与展开：被遍历表先推，模式变量按分量定型，体与步进随后走。
-walkInferLoopLike|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
+walkInferLoopLike|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
     var out = inferStmtKid(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, index = 1, state = state)
     out = registerLoopPattern(unit = unit, unitIndex = unitIndex, pattern = unit.ast.stmtChild(id = stmtId, index = 0), source = unit.ast.stmtChild(id = stmtId, index = 1), state = out)
     out = walkInferStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = unit.ast.stmtChild(id = stmtId, index = 2), state = out)
     return walkInferStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = unit.ast.stmtChild(id = stmtId, index = 3), state = out)
 
 ; 条件语句：kids 交替是「条件、块」，末尾可能是孤立的分支块；由奇偶定尾部，不按节点池猜。
-walkInferIf|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
+walkInferIf|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
     var out = state
     let count = len(unit.ast.stmtAt(stmtId).kids)
     var k = 0
@@ -235,7 +235,7 @@ walkInferIf|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmt
     return out
 
 ; 匹配语句：只推主题与各分支块；模式里的绑定名不猜类型 —— 枚举载荷不在推导面。
-walkInferMatch|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
+walkInferMatch|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
     var out = inferStmtKid(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, index = 0, state = state)
     let subject = unit.ast.stmtChild(id = stmtId, index = 0)
     let subjectType = exprTypeAt(table = out.types, unit = unitIndex, node = subject)
@@ -260,7 +260,7 @@ walkInferMatch|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, s
     return out
 
 ; 语句分派：语句序即源序，分支与块递归；未列的类别没有要推的表达式，直接过。
-walkInferStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
+walkInferStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
     if stmtId < 0 || stmtId >= unit.ast.stmtCount():
         return state
     let ast = unit.ast
@@ -288,7 +288,7 @@ walkInferStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, st
     return inferStmtKid(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, index = 0, state = state)
 
 ; 连走若干语句子节点：从 from 起到末尾，缺位由 walkInferStmt 挡掉。
-walkStmtKidsFrom|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, from: I32, state: WalkState,) -> (WalkState,):
+walkStmtKidsFrom|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, from: I32, state: WalkState,) -> (WalkState,):
     var out = state
     let count = len(unit.ast.stmtAt(stmtId).kids)
     var i = from
@@ -298,7 +298,7 @@ walkStmtKidsFrom|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32,
     return out
 
 ; 函数体：本函数的名字表先建好再走体，走过即弃 —— 名字表按函数分组，跨函数不再互相干扰。
-walkInferFunction|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, declId: I32, ownerType: I32, state: WalkState,) -> (WalkState,):
+walkInferFunction|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, declId: I32, ownerType: I32, state: WalkState,) -> (WalkState,):
     let decl = unit.ast.decls[declId]
     if decl.isForeign || decl.body < 0:
         return state
@@ -324,12 +324,12 @@ walkInferFunction|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32
     return out
 
 ; 逐声明走体：顶层函数直接走，类型与扩展块下钻到成员函数，所属类型按块名解一次；内建目标同样有型。
-walkInferDecls|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, state: WalkState,) -> (WalkState,):
+walkInferDecls|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, state: WalkState,) -> (WalkState,):
     var out = state
     var d = 0
     while d < unit.ast.declCount():
         let decl = unit.ast.decls[d]
-        if isFunctionDeclCode(decl.kind):
+        if syntax.isFunctionDeclCode(decl.kind):
             out = walkInferFunction(world = world, unit = unit, unitIndex = unitIndex, declId = d, ownerType = -1, state = out)
         elif isOwnerDeclCode(decl.kind):
             var ownerType = world.types.overrideOf(unit = unitIndex, decl = d)
@@ -339,7 +339,7 @@ walkInferDecls|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, s
             var i = 0
             while i < len(decl.kids):
                 let child = decl.kids[i]
-                if isFunctionDeclCode(unit.ast.decls[child].kind):
+                if syntax.isFunctionDeclCode(unit.ast.decls[child].kind):
                     out = walkInferFunction(world = world, unit = unit, unitIndex = unitIndex, declId = child, ownerType = ownerType, state = out)
                 i = i + 1
         d = d + 1
@@ -352,7 +352,7 @@ returnTypeOf|func(world: MemberWorld, symbol: I32, pool: TypePool,) -> (TypeInse
     if ref.unit < 0:
         return hitType(pool = pool, id = -1)
     let decl = world.units[ref.unit].ast.decls[ref.decl]
-    if !isFunctionDeclCode(decl.kind):
+    if !syntax.isFunctionDeclCode(decl.kind):
         return hitType(pool = pool, id = -1)
     let resolved = annotationType(world = world, unit = world.units[ref.unit], node = decl.typeId, pool = pool)
     if !decl.isAsync || resolved.id < 0:
@@ -370,16 +370,16 @@ foreignDataSymbolType|func(world: MemberWorld, name: String,) -> (I32,):
         return -1
     let unit = world.units[ref.unit]
     let decl = unit.ast.decls[ref.decl]
-    if !isForeignSymbolCode(decl.kind):
+    if !syntax.isForeignSymbolCode(decl.kind):
         return -1
     if decl.typeId < 0 || decl.typeId >= len(unit.ast.types):
         return -1
-    if isFunctionTypeCode(unit.ast.types[decl.typeId].kind):
+    if syntax.isFunctionTypeCode(unit.ast.types[decl.typeId].kind):
         return -1
     return world.types.typeOf(unit = ref.unit, decl = ref.decl)
 
 ; 实参预推：先把调用节点的全部子节点推一遍，实参类型因此在提取时可用。
-inferKids|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, pool: TypePool, types: ExprTypes, bytes: Array<U8>,) -> (InferResult,):
+inferKids|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, pool: TypePool, types: ExprTypes, bytes: Array<U8>,) -> (InferResult,):
     var out = InferResult()
     out.pool = pool
     out.types = types
@@ -394,7 +394,7 @@ inferKids|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: 
     return out
 
 ; 推导一个节点：已定型的直接复用，其余按类别后序求值并写表。
-inferNode|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, pool: TypePool, types: ExprTypes, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
+inferNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, pool: TypePool, types: ExprTypes, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
     var out = InferResult()
     out.pool = pool
     out.types = types
@@ -531,7 +531,7 @@ inferNode|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: 
 
 ; 函数字面量：形参先取声明标注，缺标注时取期望函数类型的同位形参；返回取 `op`。
 ; 两处都给不出的形参答 -1，函数类型因此缺分量，降载期按能力缺口报，不猜类型。
-inferFunction|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
+inferFunction|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
     var done = out
     let expr = unit.ast.exprAt(node)
     var table = names
@@ -586,7 +586,7 @@ inferFunction|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, no
     return done
 
 ; 成员：接收者先推；类型已知才问成员面，成员不存在答未写。
-inferMember|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
+inferMember|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
     let receiver = unit.ast.childOf(id = node, index = 0)
     let inner = inferNode(world = world, unit = unit, unitIndex = unitIndex, node = receiver, names = names, pool = out.pool, types = out.types, bytes = bytes, expected = noExpectation())
     var done = out
@@ -612,6 +612,17 @@ inferMember|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node
                 done.typeId = nominal
                 done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = nominal)
                 return done
+            ; 模块别名限定的用例值 `别名.用例`：接收者是导入别名不是值，类型名判定落空；
+            ; 用例归属只看末段名。缺这条，此类读取的类型为空，整条语句在降载期失败。
+            let aliasMember = unit.ast.exprAt(node)
+            let aliasCase = decodeRange(bytes = bytes, start = aliasMember.nameStart, end = aliasMember.nameEnd)
+            let owner = uniqueCaseOwner(index = world.symbols, name = aliasCase)
+            if len(owner) > 0:
+                let planted = nominalTypeId(world = world, name = owner)
+                if planted >= 0:
+                    done.typeId = planted
+                    done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = planted)
+                    return done
     if inner.typeId < 0:
         return done
     let member = unit.ast.exprAt(node)
@@ -649,7 +660,7 @@ inferMember|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node
 ; 调用：先推被调与实参，顶层函数取声明返回类型，内建交给调用面。
 ; 实参：有标签按名对位传期望；纯位置调用按声明序传。
 ; 混写时位置实参不传期望 —— 位置与已填槽的对应要另算，传错比不传更糟。
-inferActuals|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, params: Array<CallParam>, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferActuals|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, params: Array<CallParam>, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     var done = out
     let expr = unit.ast.exprAt(node)
     var labeled = false
@@ -682,7 +693,7 @@ inferActuals|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, nod
     done.typeId = unsetTypeId()
     return done
 
-inferCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
+inferCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
     var done = out
     let expr = unit.ast.exprAt(node)
     if len(expr.kids) < 1:
@@ -803,9 +814,9 @@ inferCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: 
         let ref = symbolDecl(world = world, symbol = symbol)
         if ref.unit >= 0:
             let decl = world.units[ref.unit].ast.decls[ref.decl]
-            if isForeignSymbolCode(decl.kind):
+            if syntax.isForeignSymbolCode(decl.kind):
                 return inferForeignCall(world = world, unit = unit, unitIndex = unitIndex, node = node, ref = ref, names = names, out = done, bytes = bytes)
-            if (isStructDeclCode(decl.kind) || isObjectDeclCode(decl.kind) || isGivenDeclCode(decl.kind)) && len(expr.kids) == 1:
+            if (syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind)) && len(expr.kids) == 1:
                 let planted = nominalTypeId(world = world, name = name)
                 if planted >= 0:
                     done.typeId = planted
@@ -850,7 +861,7 @@ inferCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: 
     return done
 
 ; 指针读写：先按源序推实参，再交给指针判定取结果；`store` 无值，不写类型表。
-inferPointerCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, name: String, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferPointerCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, name: String, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     var done = inferActuals(world = world, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = out, bytes = bytes)
     var site = CallSite()
     site.name = name
@@ -870,7 +881,7 @@ inferPointerCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32,
     return done
 
 ; 外部调用：签名取自符号的类型位（函数类型），形参不接标签，返回类型取签名尾。
-inferForeignCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, ref: DeclRef, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferForeignCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, ref: DeclRef, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     var done = out
     let sigId = world.types.typeOf(unit = ref.unit, decl = ref.decl)
     if sigId < 0 || sigId >= len(world.types.pool.entries):
@@ -893,7 +904,7 @@ inferForeignCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32,
 
 ; 成员被调：接收者先定型，再按成员面分方法、内建与函数值三路；方法带标签期望。
 ; 别名调用不在此路 —— 别名不是值，留给降载按限定调用处理。
-inferMemberCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, callee: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferMemberCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, callee: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     var done = out
     let member = unit.ast.exprAt(callee)
     if len(member.kids) < 1:
@@ -927,6 +938,45 @@ inferMemberCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, 
         done.pool = inner.pool
         done.types = inner.types
         receiverType = inner.typeId
+    ; 模块别名限定的调用与构造 `别名.符号(…)`：接收者是导入别名不是值，类型推不出；
+    ; 成员按裸名到顶层符号表里查，与自己模块里的同名调用同一条路。
+    ; 缺这一条，限定调用的结果没有类型，整条语句在降载期报「表达式类型未定」。
+    if receiverType < 0 && unit.ast.isIdentifierExpr(recvNode):
+        let recvExpr = unit.ast.exprAt(recvNode)
+        let recvName = decodeRange(bytes = bytes, start = recvExpr.nameStart, end = recvExpr.nameEnd)
+        if lookupNameType(table = names, name = recvName) < 0:
+            let qualified = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+            let symbol = lookupTopByName(index = world.symbols, name = qualified)
+            if symbol >= 0:
+                let ref = symbolDecl(world = world, symbol = symbol)
+                if ref.unit >= 0:
+                    let decl = world.units[ref.unit].ast.decls[ref.decl]
+                    let callKids = len(unit.ast.exprAt(node).kids)
+                    if (syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind)) && callKids == 1:
+                        let planted = nominalTypeId(world = world, name = qualified)
+                        if planted >= 0:
+                            done.typeId = planted
+                            done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = planted)
+                            return done
+                    done = inferActuals(world = world, unit = unit, unitIndex = unitIndex, node = node, params = declParams(world = world, ref = ref), names = names, out = done, bytes = bytes)
+                    let ret = returnTypeOf(world = world, symbol = symbol, pool = done.pool)
+                    done.pool = ret.pool
+                    if ret.id >= 0:
+                        done.typeId = ret.id
+                        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = ret.id)
+                    return done
+            ; 别名限定的用例构造 `别名.圆(1.0)`：用例不是顶层符号，按归属取父枚举。
+            let caseOwner = uniqueCaseOwner(index = world.symbols, name = qualified)
+            if len(caseOwner) > 0:
+                let caseSymbol = lookupMemberByName(index = world.symbols, owner = caseOwner, name = qualified)
+                let caseRef = symbolDecl(world = world, symbol = caseSymbol)
+                if caseRef.unit >= 0:
+                    done = inferActuals(world = world, unit = unit, unitIndex = unitIndex, node = node, params = declParams(world = world, ref = caseRef), names = names, out = done, bytes = bytes)
+                    let planted = nominalTypeId(world = world, name = caseOwner)
+                    if planted >= 0:
+                        done.typeId = planted
+                        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = planted)
+                    return done
     if receiverType < 0:
         return inferActuals(world = world, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
     ; 无主引用透传：方法按元素类型找；unsafe 门禁在检查面。
@@ -984,7 +1034,7 @@ inferMemberCall|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, 
 
 ; 一元：操作数先推；`!` 答布尔，取负与按位取反都不改类型。
 ; 缺这一条时，以 `-1` 起头的声明没有类型，下游的数组字面量与成员读会连着落空。
-inferUnary|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferUnary|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     let operand = unit.ast.childOf(id = node, index = 0)
     let inner = inferNode(world = world, unit = unit, unitIndex = unitIndex, node = operand, names = names, pool = out.pool, types = out.types, bytes = bytes, expected = noExpectation())
     var done = out
@@ -993,7 +1043,7 @@ inferUnary|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node:
     if inner.typeId < 0:
         return done
     let expr = unit.ast.exprAt(node)
-    let spelling = opSymbol(expr.op)
+    let spelling = syntax.opSymbol(expr.op)
     if spelling == "!":
         let made = boolType(done.pool)
         done.pool = made.pool
@@ -1011,7 +1061,7 @@ inferUnary|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node:
     return done
 
 ; 二元：两侧都推得出才判；标签实参的 `=` 不是运算，运算面自然拒绝。
-inferBinary|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferBinary|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     let kids = inferKids(world = world, unit = unit, unitIndex = unitIndex, node = node, names = names, pool = out.pool, types = out.types, bytes = bytes)
     var done = out
     done.pool = kids.pool
@@ -1024,7 +1074,7 @@ inferBinary|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node
     if left < 0 || right < 0:
         return done
     let expr = unit.ast.exprAt(node)
-    let result = checkBinary(pool = done.pool, op = opSymbol(expr.op), left = left, right = right, file = unit.path, offset = expr.start)
+    let result = checkBinary(pool = done.pool, op = syntax.opSymbol(expr.op), left = left, right = right, file = unit.path, offset = expr.start)
     done.pool = result.pool
     if result.failed:
         return done
@@ -1034,7 +1084,7 @@ inferBinary|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node
 
 ; 元组：逐元素推类型，标签按分量序拼串；标签进类型身份，同形不同标签因此不同型。
 ; 标签元素自身也写值类型：兜底扫描不再重复推，降载侧照旧跳过标签只取值。
-inferTuple|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferTuple|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     var done = out
     let expr = unit.ast.exprAt(node)
     var kids: Array<I32> = []
@@ -1073,7 +1123,7 @@ inferTuple|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node:
     return done
 
 ; 容器字面量：元素推完后交给容器面统一元素类型；期望类型决定空字面量的元素。
-inferContainer|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
+inferContainer|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
     let kids = inferKids(world = world, unit = unit, unitIndex = unitIndex, node = node, names = names, pool = out.pool, types = out.types, bytes = bytes)
     var done = out
     done.pool = kids.pool
@@ -1096,7 +1146,7 @@ inferContainer|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, n
     return done
 
 ; 下标与切片：先推容器和界，类型由容器面按元素或自身给出。
-inferIndex|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+inferIndex|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
     let kids = inferKids(world = world, unit = unit, unitIndex = unitIndex, node = node, names = names, pool = out.pool, types = out.types, bytes = bytes)
     var done = out
     done.pool = kids.pool
@@ -1130,7 +1180,7 @@ inferUnitExprs|func(world: MemberWorld, unitIndex: I32, types: ExprTypes,) -> (I
     if unitIndex < 0 || unitIndex >= len(world.units):
         return out
     let unit = world.units[unitIndex]
-    let bytes = unitBytes(unit)
+    let bytes = module_loader.unitBytes(unit)
     var state = WalkState()
     state.types = out.types
     state.pool = out.pool
@@ -1158,7 +1208,7 @@ pool: TypePool = TypePool()
 ; 声明标注定型：变量声明的模式节点按标注写类型，覆盖推导期按名匹配出的近似值。
 ; 只在有标注时写：无标注声明的类型由初值决定，推导表里已有初值节点的类型。
 ; 声明节点按名推类型本就不可靠（同名局部互串），故这一步必须排在推导之后。
-fillDeclaredTypes|func(world: MemberWorld, units: Array<CompilationUnit>, types: ExprTypes, pool: TypePool,) -> (ExprFill,):
+fillDeclaredTypes|func(world: MemberWorld, units: Array<module_loader.CompilationUnit>, types: ExprTypes, pool: TypePool,) -> (ExprFill,):
     var out = ExprFill()
     out.types = types
     out.pool = pool
@@ -1172,7 +1222,7 @@ fillDeclaredTypes|func(world: MemberWorld, units: Array<CompilationUnit>, types:
         let unit = units[u]
         cursor.file = unit.path
         cursor.ast = unit.ast
-        cursor.bytes = unitBytes(unit)
+        cursor.bytes = module_loader.unitBytes(unit)
         var s = 0
         while s < unit.ast.stmtCount():
             if unit.ast.isVariableStmt(s):
@@ -1192,7 +1242,7 @@ fillDeclaredTypes|func(world: MemberWorld, units: Array<CompilationUnit>, types:
 
 ; 全工作区推导：逐单元推，后一单元基于前一单元增长后的池。
 ; 池增长只追加，故既有下标不变；调用方用返回的池解释表，不得用入参世界的池。
-fillExprTypes|func(world: MemberWorld, units: Array<CompilationUnit>,) -> (ExprFill,):
+fillExprTypes|func(world: MemberWorld, units: Array<module_loader.CompilationUnit>,) -> (ExprFill,):
     var out = ExprFill()
     out.types = makeExprTypes(units)
     out.pool = world.types.pool

@@ -1,12 +1,12 @@
 [control|import]
-_module_loader = "../../../module-loader"
+module_loader = "../../../module-loader"
 
 ; 分支、循环、匹配与延迟：条件定型、遍历绑定、循环深度、匹配臂作用域与延迟记录。
 ; 条件或目标判不出时只放过该项，模式本身照查：名字解析归解析表，本层不越界报未定义。
 ; 循环变量落循环帧、匹配绑定落臂帧，体内可见、出帧截断；延迟体另开块帧，自身只记录。
 
 ; 条件定型：先读类型表，未写且是基本字面量时按无期望补判；全为 Bool 才放行。
-checkCondition|func(unit: CompilationUnit, unitIndex: I32, node: I32, out: StoreCheck,) -> (StoreCheck,):
+checkCondition|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, out: StoreCheck,) -> (StoreCheck,):
     var working = out
     if node < 0 || node >= unit.ast.exprCount():
         return working
@@ -36,7 +36,7 @@ loopComponents|func(pool: TypePool, id: I32,) -> (Array<I32>,):
     return out
 
 ; 模式字段：元组模式逐位取子节点，单名模式自成一位；越界答空表。
-loopPatternFields|func(unit: CompilationUnit, pattern: I32,) -> (Array<I32>,):
+loopPatternFields|func(unit: module_loader.CompilationUnit, pattern: I32,) -> (Array<I32>,):
     var out: Array<I32> = []
     if pattern < 0 || pattern >= unit.ast.exprCount():
         return out
@@ -45,18 +45,18 @@ loopPatternFields|func(unit: CompilationUnit, pattern: I32,) -> (Array<I32>,):
     return out.append(pattern)
 
 ; 声明一个遍历字段：只收名字与 `_`，占位不占局部；名字按元素类型入循环帧。
-declareLoopField|func(out: StoreCheck, unit: CompilationUnit, kid: I32, typeId: I32,) -> (StoreCheck,):
+declareLoopField|func(out: StoreCheck, unit: module_loader.CompilationUnit, kid: I32, typeId: I32,) -> (StoreCheck,):
     if !unit.ast.isIdentifierExpr(kid):
         let offset = unit.ast.exprAt(kid).start
         return appendStoreError(out = out, unit = unit, offset = offset, kind = .storeBadLoopPattern, name = "", op = "", expected = "名字或占位", got = "其他形态")
     let expr = unit.ast.exprAt(kid)
-    let name = decodeRange(bytes = unitBytes(unit), start = expr.nameStart, end = expr.nameEnd)
+    let name = decodeRange(bytes = module_loader.unitBytes(unit), start = expr.nameStart, end = expr.nameEnd)
     if name == "_":
         return out
     return declareStoreAs(out = out, unit = unit, kind = .localLoopVar, name = name, typeId = typeId, mutable = true, offset = expr.start)
 
 ; 条件语句：逐个分支查条件再走块；末位落单的是 else 块，没有条件可查。
-walkIfStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkIfStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let kids = unit.ast.stmtAt(stmtId).kids
     let count = len(kids)
     var done = out
@@ -76,7 +76,7 @@ walkIfStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtI
     return done
 
 ; 循环语句：条件在循环外判，体与 step 块都在循环帧内走。
-walkWhileStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkWhileStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let kids = unit.ast.stmtAt(stmtId).kids
     var done = checkCondition(unit = unit, unitIndex = unitIndex, node = kids[0], out = out)
     done.scope = enterScope(stack = done.scope, kind = .scopeLoop, file = unit.path, offset = unit.ast.stmtAt(stmtId).start)
@@ -90,7 +90,7 @@ walkWhileStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, st
     return done
 
 ; 遍历语句：集合定型后按字段个数绑定循环变量，体与 step 块共用同一个循环帧。
-walkForStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkForStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let kids = unit.ast.stmtAt(stmtId).kids
     if len(kids) < 2:
         return out
@@ -130,7 +130,7 @@ walkForStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmt
     return done
 
 ; 跳出与继续：只在循环内成立；带标签的形态随语法补面接入，判据不变。
-checkLoopControl|func(unit: CompilationUnit, stmtId: I32, keyword: String, out: StoreCheck,) -> (StoreCheck,):
+checkLoopControl|func(unit: module_loader.CompilationUnit, stmtId: I32, keyword: String, out: StoreCheck,) -> (StoreCheck,):
     if out.loopDepth > 0:
         return out
     return appendStoreError(out = out, unit = unit, offset = unit.ast.stmtAt(stmtId).start, kind = .storeLoopControlOutside, name = "", op = keyword, expected = "循环内", got = "循环外")
@@ -156,7 +156,7 @@ recordArmLocals|func(declared: Array<LocalSymbol>, scope: ScopeStack, from: I32,
 ; 匹配语句：主体类型先补进类型表，再复用匹配面判臂与穷尽性，最后逐臂进帧绑定、走臂体。
 ; 主体判不出时匹配面按待定放过，绑定名仍入臂帧供体内解析，类型留未定。
 ; 同一错误只报一次：臂绑定只在匹配面待定时补报，其余情况以匹配面的记录为准。
-walkMatchStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkMatchStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let ast = unit.ast
     let kids = ast.stmtAt(stmtId).kids
     var working = out
@@ -187,7 +187,7 @@ walkMatchStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, st
 
 ; 延迟语句：语句本身记入清单供 IR 排清理栈，体按独立块帧走，体内绑定不外泄。
 ; 与 return 的交互不在本层门禁：IR 契约把这条列为覆盖缺口，检查面只保证体被走一遍。
-walkDeferStmt|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkDeferStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     var working = out
     working.defers = working.defers.append(stmtId)
     let body = unit.ast.stmtChild(id = stmtId, index = 0)

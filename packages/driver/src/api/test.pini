@@ -1,27 +1,27 @@
 [test|import]
-_support = "../../../support"
-_diagnostics = "../../../diagnostics"
-_package = "../../../package"
-_module_loader = "../../../module-loader"
-_semantics = "../../../semantics"
-_ir = "../../../ir"
-_backend_kit = "../../../backend-kit"
-_backend_llvm = "../../../backend-llvm"
-_testkit = "../../../testkit"
+support = "../../../support"
+diagnosticsModule = "../../../diagnostics"
+package = "../../../package"
+module_loader = "../../../module-loader"
+semantics = "../../../semantics"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
+backend_llvm = "../../../backend-llvm"
+testkit = "../../../testkit"
 
 ; 测试入口两条命令：`test` 出测试模块交脚本链接执行，`test-llvm` 发射原生程序再跑。
 ; 报告措辞共用 testkit 模板，字节序各自复刻，两侧对照门禁钉住。
 
 ; 测试目标：从包计划取每个 [[test]] 的源码前缀与包根；归属按前缀算。
-testTargetsOf|func(plan: BuildPlan,) -> (Array<TestTarget>,):
+testTargetsOf|func(plan: package.BuildPlan,) -> (Array<testkit.TestTarget>,):
     var out: Array<TestTarget> = []
     var i = 0
     while i < len(plan.packages):
         let pkg = plan.packages[i]
         var t = 0
         while t < len(pkg.targets):
-            if isTestTarget(pkg.targets[t]):
-                var row = TestTarget()
+            if package.isTestTarget(pkg.targets[t]):
+                var row = testkit.TestTarget()
                 row.packageName = pkg.name
                 row.targetName = pkg.targets[t].name
                 row.rootPath = pkg.rootPath + "/" + pkg.targets[t].sourceRoot
@@ -32,22 +32,22 @@ testTargetsOf|func(plan: BuildPlan,) -> (Array<TestTarget>,):
     return out
 
 ; 单元源文本：按路径精确命中，未命中答空文本 —— 该文件的语句就不带位置。
-sourceTextOf|func(units: Array<CompilationUnit>, path: String,) -> (SourceText,):
+sourceTextOf|func(units: Array<module_loader.CompilationUnit>, path: String,) -> (support.SourceText,):
     var i = 0
     while i < len(units):
         if units[i].path == path:
-            return makeSourceText(units[i].text)
+            return support.makeSourceText(units[i].text)
         i = i + 1
-    return SourceText()
+    return support.SourceText()
 
 ; 断言位置收集：沿语句子树找断言节点，找到就登记这条语句的位置。
 ; 位置表按创建序累积，最内层语句先创建先登记，故重访时已登记的条目不被改写。
-collectAssertLocs|func(plan: EmitTestPlan, pool: IrNodePool, node: I32, 位置: String,) -> (EmitTestPlan,):
+collectAssertLocs|func(plan: backend_llvm.EmitTestPlan, pool: ir.IrNodePool, node: I32, 位置: String,) -> (backend_llvm.EmitTestPlan,):
     if node < 0:
         return plan
-    let one = irNodeAt(pool = pool, id = node)
+    let one = ir.irNodeAt(pool = pool, id = node)
     var out = plan
-    if one.kind == irExprTag(.irAssertCall) && testLocOf(plan = out, node = node) == "":
+    if one.kind == ir.irExprTag(.irAssertCall) && backend_llvm.testLocOf(plan = out, node = node) == "":
         out.locNodes = out.locNodes.append(node)
         out.locTexts = out.locTexts.append(位置)
     var i = 0
@@ -57,7 +57,7 @@ collectAssertLocs|func(plan: EmitTestPlan, pool: IrNodePool, node: I32, 位置: 
     return out
 
 ; 断言位置表：逐函数扫语句位置表，偏移转行列后登记进计划；失败行据此指向断言所在行。
-testLocTable|func(plan: EmitTestPlan, module: IrModule, units: Array<CompilationUnit>,) -> (EmitTestPlan,):
+testLocTable|func(plan: backend_llvm.EmitTestPlan, module: ir.IrModule, units: Array<module_loader.CompilationUnit>,) -> (backend_llvm.EmitTestPlan,):
     var out = plan
     var f = 0
     while f < len(module.functions):
@@ -67,20 +67,20 @@ testLocTable|func(plan: EmitTestPlan, module: IrModule, units: Array<Compilation
             if text.byteLength() > 0:
                 var i = 0
                 while i < len(fn.positions):
-                    let at = locationOf(text = text, offset = fn.positions[i].offset)
-                    let 位置 = fn.sourceFile + ":" + countText(at.line) + ":" + countText(at.column)
+                    let at = diagnosticsModule.locationOf(text = text, offset = fn.positions[i].offset)
+                    let 位置 = fn.sourceFile + ":" + semantics.countText(at.line) + ":" + semantics.countText(at.column)
                     out = collectAssertLocs(plan = out, pool = module.nodes, node = fn.positions[i].node, 位置 = 位置)
                     i = i + 1
         f = f + 1
     return out
 
 ; 发射计划：把选择结果折成后端要的形状；报告措辞全部来自 testkit。
-testEmitPlan|func(rootLabel: String, selection: TestSelection, module: IrModule, units: Array<CompilationUnit>,) -> (EmitTestPlan,):
-    var out = EmitTestPlan()
-    out.header = testHeaderLine(rootLabel = rootLabel, targetCount = len(selection.groups))
+testEmitPlan|func(rootLabel: String, selection: testkit.TestSelection, module: ir.IrModule, units: Array<module_loader.CompilationUnit>,) -> (backend_llvm.EmitTestPlan,):
+    var out = backend_llvm.EmitTestPlan()
+    out.header = testkit.testHeaderLine(rootLabel = rootLabel, targetCount = len(selection.groups))
     var i = 0
     while i < len(selection.groups):
-        var row = EmitTestGroup()
+        var row = backend_llvm.EmitTestGroup()
         row.label = selection.groups[i].label
         row.basePath = selection.groups[i].basePath
         row.firstTest = selection.groups[i].firstTest
@@ -92,25 +92,25 @@ testEmitPlan|func(rootLabel: String, selection: TestSelection, module: IrModule,
     while i < len(selection.refs):
         out.selection = out.selection.append(selection.refs[i].name)
         i = i + 1
-    out.fmtGroup = testGroupFormat()
-    out.fmtGroupSkipped = testGroupSkippedFormat()
-    out.fmtFail = testFailFormat()
-    out.fmtResult = testResultFormat()
+    out.fmtGroup = testkit.testGroupFormat()
+    out.fmtGroupSkipped = testkit.testGroupSkippedFormat()
+    out.fmtFail = testkit.testFailFormat()
+    out.fmtResult = testkit.testResultFormat()
     out = testLocTable(plan = out, module = module, units = units)
     return out
 
 ; 清单：首行、逐目标、逐测试、汇总；只读装配结果，不发射。
-printTestList|func(rootLabel: String, selection: TestSelection,) -> ():
-    print(testHeaderLine(rootLabel = rootLabel, targetCount = len(selection.groups)))
+printTestList|func(rootLabel: String, selection: testkit.TestSelection,) -> ():
+    print(testkit.testHeaderLine(rootLabel = rootLabel, targetCount = len(selection.groups)))
     var i = 0
     while i < len(selection.groups):
-        print(testListGroupLine(group = selection.groups[i]))
+        print(testkit.testListGroupLine(group = selection.groups[i]))
         var t = selection.groups[i].firstTest
         while t < selection.groups[i].firstTest + selection.groups[i].count:
-            print(testListTestLine(name = selection.refs[t].name))
+            print(testkit.testListTestLine(name = selection.refs[t].name))
             t = t + 1
         i = i + 1
-    print(testListSummaryLine(selection = selection))
+    print(testkit.testListSummaryLine(selection = selection))
     return
 
 ; 测试调用参数：根、筛选、跳过、目标包与只列开关；两条命令共用一份解析。
@@ -159,7 +159,7 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
     return out
 
 ; 目标过滤：按包名留一个包的测试目标，空串表示全留。
-filterTargets|func(targets: Array<TestTarget>, want: String,) -> (Array<TestTarget>,):
+filterTargets|func(targets: Array<testkit.TestTarget>, want: String,) -> (Array<testkit.TestTarget>,):
     if len(want) == 0:
         return targets
     var out: Array<TestTarget> = []
@@ -171,7 +171,7 @@ filterTargets|func(targets: Array<TestTarget>, want: String,) -> (Array<TestTarg
     return out
 
 ; 归属过滤：按目标表只留已归属的测试；不筛时原样返回，未归属仍由选择面报错。
-keepAttributed|func(refs: Array<TestRef>, want: String,) -> (Array<TestRef>,):
+keepAttributed|func(refs: Array<testkit.TestRef>, want: String,) -> (Array<testkit.TestRef>,):
     if len(want) == 0:
         return refs
     var out: Array<TestRef> = []
@@ -184,8 +184,8 @@ keepAttributed|func(refs: Array<TestRef>, want: String,) -> (Array<TestRef>,):
 
 ; 测试发射：装配、发现、选择、发射四段；清单错与结构错都当场报并断言。
 ; 列出清单时打印后答空串，调用方据此不再发射；成功交出整份 LLVM 文本。
-prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: StdlibOption,) -> (String,):
-    let plan = planEntry(root)
+prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> (String,):
+    let plan = package.planEntry(root)
     if !plan.isOK():
         print("workspace-plan-failed", plan.errorCount())
         assert(false, "工作区清单未通过")
@@ -199,8 +199,8 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetF
         assert(false, "结构校验未通过")
         return ""
     let targets = filterTargets(targets = testTargetsOf(plan = plan), want = targetFilter)
-    let refs = keepAttributed(refs = discoverTests(module = 产物.module, targets = targets), want = targetFilter)
-    let selection = selectTests(refs = refs, targets = targets, filter = filter, skips = skips)
+    let refs = keepAttributed(refs = testkit.discoverTests(module = 产物.module, targets = targets), want = targetFilter)
+    let selection = testkit.selectTests(refs = refs, targets = targets, filter = filter, skips = skips)
     if selection.failed:
         print("test-error", selection.errorText)
         assert(false, selection.errorText)
@@ -208,17 +208,17 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetF
     if listOnly:
         printTestList(rootLabel = root, selection = selection)
         return ""
-    let entry = makeBackendOf(name = "llvm", outputCode = backendOutputNativeCode(), families = llvmFamilies(), entry = 3)
+    let entry = backend_kit.makeBackendOf(name = "llvm", outputCode = backend_kit.backendOutputNativeCode(), families = backend_llvm.llvmFamilies(), entry = 3)
     let 发射计划 = testEmitPlan(rootLabel = root, selection = selection, module = 产物.module, units = collectWorkspaceUnits(产物.units))
-    let emitted = emitTestModule(entry = entry, target = defaultTarget(), module = 产物.module, plan = 发射计划)
+    let emitted = backend_llvm.emitTestModule(entry = entry, target = backend_kit.defaultTarget(), module = 产物.module, plan = 发射计划)
     if emitted.failed:
-        print("test-emit-failed", emitted.detail, emitGapCount(result = emitted))
+        print("test-emit-failed", emitted.detail, backend_kit.emitGapCount(result = emitted))
         assert(false, emitted.detail)
         return ""
     return emitted.text
 
 ; 主流程：出测试模块，文本交脚本落盘链接执行。
-runTest|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: StdlibOption,) -> ():
+runTest|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
     let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = listOnly, stdlib = stdlib)
     if len(text) > 0:
         print(text)

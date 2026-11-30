@@ -1,13 +1,13 @@
 [expr|import]
-_support = "../../../support"
-_syntax = "../../../syntax"
-_semantics = "../../../semantics"
-_module_loader = "../../../module-loader"
+support = "../../../support"
+syntax = "../../../syntax"
+semantics = "../../../semantics"
+module_loader = "../../../module-loader"
 
 ; 函数字面量：体挂在本节点的 `kids`，另建同体函数条目供发射期出定义。
 ; 帧换成闭包帧：形参占低位槽，外层可见名字按首次使用登记为捕获；捕获槽记的是创建点
 ; 外层帧的槽位，env 由发射期按同序填槽地址。编号取帧上的工作区水位，跨单元不撞。
-lowerClosure|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerClosure|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     var done = out
     let serial = done.frame.closureSerial
@@ -41,12 +41,12 @@ lowerClosure|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: 
             body = kid
         else:
             let decl = unit.ast.decls[kid]
-            let name = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+            let name = semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
             var param = IrParam()
             param.name = name
             ; 形参类型先取声明标注，缺标注时取函数类型的同位分量：匿名函数不经顶层声明面。
             if decl.typeId >= 0:
-                let resolved = annotationType(world = closure.world, unit = unit, node = decl.typeId, pool = closure.world.types.pool)
+                let resolved = semantics.annotationType(world = closure.world, unit = unit, node = decl.typeId, pool = closure.world.types.pool)
                 param.typeId = irIdOf(map = map, semanticId = resolved.id)
             elif i < len(paramTypes):
                 param.typeId = paramTypes[i]
@@ -56,8 +56,8 @@ lowerClosure|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: 
         i = i + 1
     var ret = -1
     if expr.op >= 0:
-        let resolved = annotationType(world = closure.world, unit = unit, node = expr.op, pool = closure.world.types.pool)
-        if isEmptyTupleType(pool = resolved.pool, id = resolved.id):
+        let resolved = semantics.annotationType(world = closure.world, unit = unit, node = expr.op, pool = closure.world.types.pool)
+        if semantics.isEmptyTupleType(pool = resolved.pool, id = resolved.id):
             ret = -1
         else:
             ret = irIdOf(map = map, semanticId = resolved.id)
@@ -76,7 +76,7 @@ lowerClosure|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: 
         done.offset = lowered.offset
         return done
     var fn = IrFunction()
-    fn.name = "__closure_" + countText(serial)
+    fn.name = "__closure_" + semantics.countText(serial)
     fn.params = params
     fn.returnType = ret
     fn.body = lowered.ids
@@ -296,12 +296,12 @@ addIrNode|func(pool: IrNodePool, kind: I32, typeId: I32, op: I32, kids: Array<I3
 
 ; 类型后备：推导表不覆盖非字面量初始化的局部，其下游的字段读仍会落空，这里按形状补判。
 ; 比较与逻辑答布尔，一元答操作数类型，成员查字段声明；下标类型由推导表给出，不在此兜底。
-fallbackIrType|func(map: TypeMap, types: ExprTypes, unit: CompilationUnit, unitIndex: I32, frame: LowerFrame, bytes: Array<U8>, id: I32,) -> (I32,):
+fallbackIrType|func(map: TypeMap, types: semantics.ExprTypes, unit: module_loader.CompilationUnit, unitIndex: I32, frame: LowerFrame, bytes: Array<U8>, id: I32,) -> (I32,):
     if id < 0 || id >= unit.ast.exprCount():
         return -1
     let expr = unit.ast.exprAt(id)
     if unit.ast.isBinaryExpr(id):
-        let spelling = opSymbol(expr.op)
+        let spelling = syntax.opSymbol(expr.op)
         if spelling == "==" || spelling == "!=":
             return map.booleanId
         if spelling == "<" || spelling == "<=":
@@ -314,7 +314,7 @@ fallbackIrType|func(map: TypeMap, types: ExprTypes, unit: CompilationUnit, unitI
             return exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = frame, bytes = bytes, id = expr.kids[0])
         return -1
     if unit.ast.isUnaryExpr(id):
-        if opSymbol(expr.op) == "!":
+        if syntax.opSymbol(expr.op) == "!":
             return map.booleanId
         if len(expr.kids) > 0:
             return exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = frame, bytes = bytes, id = expr.kids[0])
@@ -339,20 +339,20 @@ fallbackIrType|func(map: TypeMap, types: ExprTypes, unit: CompilationUnit, unitI
         let owner = receiverOwner(map = map, typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = frame, bytes = bytes, id = recv))
         if len(owner) == 0:
             return -1
-        let fieldName = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+        let fieldName = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
         return irIdOf(map = map, semanticId = fieldTypeOf(frame = frame, owner = owner, fieldName = fieldName))
     return -1
 
 ; 表达式类型：先读推导表，标识符回查帧，最后按运算符形状取后备；都没有答 -1。
-exprIrType|func(map: TypeMap, types: ExprTypes, unit: CompilationUnit, unitIndex: I32, frame: LowerFrame, bytes: Array<U8>, id: I32,) -> (I32,):
-    let known = exprTypeAt(table = types, unit = unitIndex, node = id)
+exprIrType|func(map: TypeMap, types: semantics.ExprTypes, unit: module_loader.CompilationUnit, unitIndex: I32, frame: LowerFrame, bytes: Array<U8>, id: I32,) -> (I32,):
+    let known = semantics.exprTypeAt(table = types, unit = unitIndex, node = id)
     if known >= 0:
         return irIdOf(map = map, semanticId = known)
     if id < 0 || id >= unit.ast.exprCount():
         return -1
     if unit.ast.isIdentifierExpr(id):
         let expr = unit.ast.exprAt(id)
-        let name = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+        let name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
         let at = findIrLocal(frame = frame, name = name)
         if at >= 0:
             return frame.locals[at].typeId
@@ -362,7 +362,7 @@ exprIrType|func(map: TypeMap, types: ExprTypes, unit: CompilationUnit, unitIndex
     return fallbackIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = frame, bytes = bytes, id = id)
 
 ; 报写法需改：与 missExpr 分开，因为这句话不是能力缺口，而是调用点该换写法。
-missNeed|func(out: LowerExpr, unit: CompilationUnit, id: I32, what: String,) -> (LowerExpr,):
+missNeed|func(out: LowerExpr, unit: module_loader.CompilationUnit, id: I32, what: String,) -> (LowerExpr,):
     var done = out
     done.failed = true
     done.detail = what
@@ -372,20 +372,20 @@ missNeed|func(out: LowerExpr, unit: CompilationUnit, id: I32, what: String,) -> 
 
 ; 缺类型：类型未定或不可映射；偏移记在结果上，由调用方写进错误表。
 ; 细节带类别名，标识符另带拼写：同一句「类型未定」的修法按类别与名字分，分不出就分不出批。
-missType|func(out: LowerExpr, unit: CompilationUnit, id: I32, bytes: Array<U8>,) -> (LowerExpr,):
+missType|func(out: LowerExpr, unit: module_loader.CompilationUnit, id: I32, bytes: Array<U8>,) -> (LowerExpr,):
     var done = out
     done.failed = true
     done.detail = "表达式类型未定"
     if id >= 0 && id < unit.ast.exprCount():
         done.offset = unit.ast.exprAt(id).start
-        done.detail = done.detail + " " + exprKindName(unit.ast.exprAt(id).kind)
+        done.detail = done.detail + " " + syntax.exprKindName(unit.ast.exprAt(id).kind)
         if unit.ast.isIdentifierExpr(id):
             let node = unit.ast.exprAt(id)
-            done.detail = done.detail + " " + decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+            done.detail = done.detail + " " + semantics.decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
     return done
 
 ; 缺能力：类别尚未降载，带类别与位置，不产占位节点。
-missExpr|func(out: LowerExpr, unit: CompilationUnit, id: I32, what: String,) -> (LowerExpr,):
+missExpr|func(out: LowerExpr, unit: module_loader.CompilationUnit, id: I32, what: String,) -> (LowerExpr,):
     var done = out
     done.failed = true
     done.detail = what + " 尚未降载"
@@ -407,13 +407,13 @@ takeFailure|func(out: LowerExpr, one: LowerExpr,) -> (LowerExpr,):
 ; 顶层函数名判定：符号表里有该名字且声明是函数；与语义层的取值同源。
 ; 只判声明存在，不看签名 —— 签名能不能映射由类型表独立报。
 isTopFunctionName|func(frame: LowerFrame, name: String,) -> (Bool,):
-    let symbol = lookupTopByName(index = frame.world.symbols, name = name)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = name)
     if symbol < 0:
         return false
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return false
-    return isFunctionDeclCode(frame.world.units[ref.unit].ast.decls[ref.decl].kind)
+    return syntax.isFunctionDeclCode(frame.world.units[ref.unit].ast.decls[ref.decl].kind)
 
 ; 按签名在既有类型池里查函数类型：降载期不新增类型，只认已映射出来的条目。
 ; 形参与返回逐项相等才算命中，差一项就交回缺口。
@@ -436,17 +436,17 @@ findIrFunctionType|func(pool: IrTypePool, params: Array<I32>, ret: I32,) -> (I32
 ; 裸函数名的函数类型：签名逐项映射后在池里找等价条目；找不到答 -1。
 ; 语义层不替值位读的函数名定型，故这一步只能在降载面自己做。
 topFunctionIrType|func(frame: LowerFrame, map: TypeMap, name: String,) -> (I32,):
-    let symbol = lookupTopByName(index = frame.world.symbols, name = name)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = name)
     if symbol < 0:
         return -1
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return -1
     let decl = frame.world.units[ref.unit].ast.decls[ref.decl]
-    if !isFunctionDeclCode(decl.kind):
+    if !syntax.isFunctionDeclCode(decl.kind):
         return -1
     var ids: Array<I32> = []
-    let params = declParams(world = frame.world, ref = ref)
+    let params = semantics.declParams(world = frame.world, ref = ref)
     var i = 0
     while i < len(params):
         let one = irIdOf(map = map, semanticId = params[i].typeId)
@@ -473,10 +473,10 @@ functionAdapterFor|func(frame: LowerFrame, map: TypeMap, name: String,) -> (Adap
         if out.frame.closures[i].name == out.name:
             return out
         i = i + 1
-    let symbol = lookupTopByName(index = out.frame.world.symbols, name = name)
+    let symbol = semantics.lookupTopByName(index = out.frame.world.symbols, name = name)
     if symbol < 0:
         return out
-    let ref = symbolDecl(world = out.frame.world, symbol = symbol)
+    let ref = semantics.symbolDecl(world = out.frame.world, symbol = symbol)
     if ref.unit < 0:
         return out
     var fn = IrFunction()
@@ -484,7 +484,7 @@ functionAdapterFor|func(frame: LowerFrame, map: TypeMap, name: String,) -> (Adap
     fn.isClosure = true
     fn.adapterTarget = name
     var params: Array<IrParam> = []
-    let declared = declParams(world = out.frame.world, ref = ref)
+    let declared = semantics.declParams(world = out.frame.world, ref = ref)
     var s = 0
     while s < len(declared):
         var param = IrParam()
@@ -495,37 +495,37 @@ functionAdapterFor|func(frame: LowerFrame, map: TypeMap, name: String,) -> (Adap
         s = s + 1
     fn.params = params
     let ret = out.frame.world.types.typeOf(unit = ref.unit, decl = ref.decl)
-    if !isEmptyTupleType(pool = out.frame.world.types.pool, id = ret):
+    if !semantics.isEmptyTupleType(pool = out.frame.world.types.pool, id = ret):
         fn.returnType = irIdOf(map = map, semanticId = ret)
     out.frame.closures = out.frame.closures.append(fn)
     return out
 
 ; 标识符：名字表命中即按变量读，槽位由帧给出；值位读的裸函数名走函数值。
 ; 未命中但命中用例表，说明写成了裸名用例：用例必须写成前导点或限定形式。
-lowerIdentifier|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerIdentifier|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     var typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
     if typeId < 0:
         let missExprNode = unit.ast.exprAt(id)
-        let missName = decodeSpelling(bytes = bytes, start = missExprNode.nameStart, end = missExprNode.nameEnd)
-        let candidates = caseCandidateCount(index = out.frame.world.symbols, name = missName)
+        let missName = semantics.decodeSpelling(bytes = bytes, start = missExprNode.nameStart, end = missExprNode.nameEnd)
+        let candidates = semantics.caseCandidateCount(index = out.frame.world.symbols, name = missName)
         if candidates > 0:
-            return missNeed(out = out, unit = unit, id = id, what = "裸名用例 " + missName + " 须写成 ." + missName + "（候选枚举 " + countText(candidates) + " 个）")
+            return missNeed(out = out, unit = unit, id = id, what = "裸名用例 " + missName + " 须写成 ." + missName + "（候选枚举 " + semantics.countText(candidates) + " 个）")
         ; 值位读的裸函数名：语义层不给它定型，这里按声明签名找回等价函数类型。
         typeId = topFunctionIrType(frame = out.frame, map = map, name = missName)
         if typeId < 0:
             return missType(out = out, unit = unit, id = id, bytes = bytes)
     let expr = unit.ast.exprAt(id)
-    let name = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    let name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     ; 宏常量：有值直接出字面量，没有存储也没有取址；未求值与缺计划都在读点报缺口。
-    let pkg = packageNameAt(items = out.frame.unitPackages, index = unitIndex)
+    let pkg = module_loader.packageNameAt(items = out.frame.unitPackages, index = unitIndex)
     let macroAt = findIrMacro(items = out.frame.macros, package = pkg, name = name)
     if macroAt >= 0:
         let macro = out.frame.macros[macroAt]
         if !macro.resolved:
-            return missExpr(out = out, unit = unit, id = id, what = "宏常量 '" + name + "' 在这里取不到值：" + macroReasonLine(reason = macro.reason, detail = macro.detail))
+            return missExpr(out = out, unit = unit, id = id, what = "宏常量 '" + name + "' 在这里取不到值：" + module_loader.macroReasonLine(reason = macro.reason, detail = macro.detail))
         return lowerMacroValue(out = out, map = map, typeId = typeId, macro = macro)
     if isForeignMacroSymbol(frame = out.frame, name = name):
-        return missExpr(out = out, unit = unit, id = id, what = "宏常量 '" + name + "' 在这里取不到值：" + macroReasonLine(reason = "missingPlan", detail = ""))
+        return missExpr(out = out, unit = unit, id = id, what = "宏常量 '" + name + "' 在这里取不到值：" + module_loader.macroReasonLine(reason = "missingPlan", detail = ""))
     ; 顶层函数名作值：既不在帧里也不是外部数据，发适配器上的函数值节点。
     if findIrLocal(frame = out.frame, name = name) < 0 && findOuterLocal(frame = out.frame, name = name) < 0 && isTopFunctionName(frame = out.frame, name = name):
         let adapter = functionAdapterFor(frame = out.frame, map = map, name = name)
@@ -602,19 +602,19 @@ lowerMacroValue|func(out: LowerExpr, map: TypeMap, typeId: I32, macro: IrMacro,)
 ; 宏值里的整数允许前导负号：计划存的是值，不是源里那个正数拼写。
 macroIntValue|func(text: String,) -> (I64,):
     if len(text) > 0 && text.substring(0, 1) == "-":
-        return -intSpellingValue(text = text.substring(1, len(text)))
-    return intSpellingValue(text = text)
+        return -support.intSpellingValue(text = text.substring(1, len(text)))
+    return support.intSpellingValue(text = text)
 
 ; 声明为宏却没有计划条目：它是 `|macro` 条目，不是可 dlsym 的数据符号。
 isForeignMacroSymbol|func(frame: LowerFrame, name: String,) -> (Bool,):
-    let symbol = lookupTopByName(index = frame.world.symbols, name = name)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = name)
     if symbol < 0:
         return false
     let entry = frame.world.table.symbolAt(symbol)
-    return entry.isForeign && containsFlagText(items = entry.foreignFlags, name = "macro")
+    return entry.isForeign && semantics.containsFlagText(items = entry.foreignFlags, name = "macro")
 
 ; 二元：短路逻辑单独成节点，其余按值二元；带标签实参的 `=` 不是运算，报缺口。
-lowerBinary|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerBinary|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     if unit.ast.isLabeledArgument(id):
         return missExpr(out = out, unit = unit, id = id, what = "带标签实参")
     let expr = unit.ast.exprAt(id)
@@ -633,7 +633,7 @@ lowerBinary|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: T
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
     if typeId < 0:
         return missType(out = done, unit = unit, id = id, bytes = bytes)
-    let spelling = opSymbol(expr.op)
+    let spelling = syntax.opSymbol(expr.op)
     if spelling == "&&":
         let inserted = addIrNode(pool = done.pool, kind = irExprTag(.irShortCircuit), typeId = typeId, op = irLogicalTag(.irLogicalAnd), kids = kids)
         done.pool = inserted.pool
@@ -653,10 +653,10 @@ lowerBinary|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: T
     return done
 
 ; 一元：操作数是唯一子节点；符号未登记报缺口。取址先于值读，目标不是值。
-lowerUnary|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerUnary|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     var done = out
-    let spelling = opSymbol(expr.op)
+    let spelling = syntax.opSymbol(expr.op)
     if spelling == "&" && len(expr.kids) == 1:
         return lowerAddressOf(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, target = expr.kids[0])
     var kids: Array<I32> = []
@@ -683,14 +683,14 @@ lowerUnary|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Ty
 
 ; 取址：局部取槽地址，外部数据符号取符号地址；两条路都不先读值。
 ; 节点类型取指针类型：它是「地址」这个值的类型，读写面据此取元素。
-lowerAddressOf|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, target: I32,) -> (LowerExpr,):
+lowerAddressOf|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, target: I32,) -> (LowerExpr,):
     if !unit.ast.isIdentifierExpr(target):
         return missExpr(out = out, unit = unit, id = id, what = "取址目标不是变量")
     let pointerType = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
     if pointerType < 0:
         return missType(out = out, unit = unit, id = id, bytes = bytes)
     let expr = unit.ast.exprAt(target)
-    let name = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    let name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     var done = out
     let placed = internText(texts = done.texts, value = name)
     done.texts = placed.texts
@@ -717,19 +717,19 @@ lowerAddressOf|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map
 
 ; 外部数据符号的 IR 类型：只认外部块里非函数类型的条目，其余答 -1。
 foreignDataType|func(frame: LowerFrame, map: TypeMap, name: String,) -> (I32,):
-    let symbol = lookupTopByName(index = frame.world.symbols, name = name)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = name)
     if symbol < 0:
         return -1
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return -1
     let unit = frame.world.units[ref.unit]
     let decl = unit.ast.decls[ref.decl]
-    if !isForeignSymbolCode(decl.kind):
+    if !syntax.isForeignSymbolCode(decl.kind):
         return -1
     if decl.typeId < 0 || decl.typeId >= len(unit.ast.types):
         return -1
-    if isFunctionTypeCode(unit.ast.types[decl.typeId].kind):
+    if syntax.isFunctionTypeCode(unit.ast.types[decl.typeId].kind):
         return -1
     let semanticId = frame.world.types.typeOf(unit = ref.unit, decl = ref.decl)
     if semanticId < 0:
@@ -764,7 +764,7 @@ detail: String = ""
 (IrCallee)
 found: Bool = false
 name: String = ""
-params: Array<CallParam> = []
+params: Array<semantics.CallParam> = []
 ret: I32 = -1
 ordered: Bool = false
 takesReceiver: Bool = false
@@ -782,24 +782,24 @@ id: I32 = -1
 ; 字段类型：所有者名加字段名查符号，命中的字段声明给出语义类型下标。
 ; 名义类型的字段都带标注，故这里不需要再回溯推导表。
 fieldTypeOf|func(frame: LowerFrame, owner: String, fieldName: String,) -> (I32,):
-    let symbol = lookupMemberByName(index = frame.world.symbols, owner = owner, name = fieldName)
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let symbol = semantics.lookupMemberByName(index = frame.world.symbols, owner = owner, name = fieldName)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return -1
     let decl = frame.world.units[ref.unit].ast.decls[ref.decl]
-    if !isFieldDeclCode(decl.kind):
+    if !syntax.isFieldDeclCode(decl.kind):
         return -1
     return frame.world.types.typeOf(unit = ref.unit, decl = ref.decl)
 
 ; 实例世界：按实例符号找到替换表，方法的形参与返回据此定型；不是实例名答原世界。
-instanceWorldOf|func(frame: LowerFrame, owner: String,) -> (MemberWorld,):
+instanceWorldOf|func(frame: LowerFrame, owner: String,) -> (semantics.MemberWorld,):
     var i = 0
     while i < len(frame.world.types.instances):
         let inst = frame.world.types.instances[i]
         if inst.typeId >= 0 && inst.typeId < len(frame.world.types.pool.entries):
             let entry = frame.world.types.pool.entries[inst.typeId]
-            if nominalSymbolText(pool = frame.world.types.pool, entry = entry) == owner:
-                return worldWithOverrides(world = frame.world, overrides = inst.overrides)
+            if semantics.nominalSymbolText(pool = frame.world.types.pool, entry = entry) == owner:
+                return semantics.worldWithOverrides(world = frame.world, overrides = inst.overrides)
         i = i + 1
     return frame.world
 
@@ -836,7 +836,7 @@ makeLoadNode|func(pool: IrNodePool, texts: IrTextPool, name: String, typeId: I32
 ; 实参归位：标签按名对位，位置实参填剩余槽位，结果按形参声明序。
 ; `requireLabel` 为假时位置实参可落进收标签的槽：检查面未拦的写法不在这里二次拒绝。
 ; 缺位即失败并给原因：默认值与取用位不在降载期补，补出来是伪实现。
-orderActuals|func(actuals: Array<IrActual>, params: Array<CallParam>, requireLabel: Bool,) -> (IrOrder,):
+orderActuals|func(actuals: Array<IrActual>, params: Array<semantics.CallParam>, requireLabel: Bool,) -> (IrOrder,):
     var out = IrOrder()
     var slots: Array<I32> = []
     var i = 0
@@ -848,7 +848,7 @@ orderActuals|func(actuals: Array<IrActual>, params: Array<CallParam>, requireLab
     while e < len(actuals):
         let actual = actuals[e]
         if len(actual.label) > 0:
-            let at = paramIndexOf(params = params, name = actual.label)
+            let at = semantics.paramIndexOf(params = params, name = actual.label)
             if at < 0:
                 out.failed = true
                 out.detail = "未知实参标签 " + actual.label
@@ -901,13 +901,13 @@ actualIds|func(actuals: Array<IrActual>,) -> (Array<I32>,):
 
 ; 调用结果类型：空元组答 -1（IR 用 -1 表达空返回），判不出答 -2。
 ; 推导表没覆盖调用结果时退回声明返回类型，两者都缺才按缺口报。
-callResultType|func(map: TypeMap, types: ExprTypes, unit: CompilationUnit, unitIndex: I32, frame: LowerFrame, bytes: Array<U8>, id: I32, ret: I32,) -> (I32,):
-    let known = exprTypeAt(table = types, unit = unitIndex, node = id)
+callResultType|func(map: TypeMap, types: semantics.ExprTypes, unit: module_loader.CompilationUnit, unitIndex: I32, frame: LowerFrame, bytes: Array<U8>, id: I32, ret: I32,) -> (I32,):
+    let known = semantics.exprTypeAt(table = types, unit = unitIndex, node = id)
     var hint = known
     if hint < 0:
         hint = ret
     if hint >= 0:
-        if isVoidReturn(pool = frame.world.types.pool, id = hint):
+        if semantics.isVoidReturn(pool = frame.world.types.pool, id = hint):
             return -1
         let mapped = irIdOf(map = map, semanticId = hint)
         if mapped >= 0:
@@ -930,8 +930,8 @@ calleeOfBuiltin|func(frame: LowerFrame, map: TypeMap, name: String,) -> (IrCalle
     while i < len(frame.world.functions):
         let fn = frame.world.functions[i]
         if fn.name == name:
-            let typed = builtinParams(pool = frame.world.types.pool, params = fn.params)
-            let retType = builtinShapeType(pool = typed.pool, shape = fn.ret, kids = [])
+            let typed = semantics.builtinParams(pool = frame.world.types.pool, params = fn.params)
+            let retType = semantics.builtinShapeType(pool = typed.pool, shape = fn.ret, kids = [])
             out.found = true
             out.name = name
             out.params = typed.params
@@ -944,10 +944,10 @@ calleeOfBuiltin|func(frame: LowerFrame, map: TypeMap, name: String,) -> (IrCalle
 ; 具名函数：裸名先查包级符号表，再查内建表；命中的函数声明给出形参序。
 calleeOfFunction|func(frame: LowerFrame, map: TypeMap, name: String,) -> (IrCallee,):
     var out = IrCallee()
-    let symbol = lookupTopByName(index = frame.world.symbols, name = name)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = name)
     if symbol < 0:
         return calleeOfBuiltin(frame = frame, map = map, name = name)
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return calleeOfBuiltin(frame = frame, map = map, name = name)
     let decl = frame.world.units[ref.unit].ast.decls[ref.decl]
@@ -962,11 +962,11 @@ calleeOfFunction|func(frame: LowerFrame, map: TypeMap, name: String,) -> (IrCall
         if out.sigId >= 0 && out.sigId < len(frame.world.types.pool.entries):
             out.ret = frame.world.types.pool.entries[out.sigId].ret
         return out
-    if !isFunctionDeclCode(decl.kind):
+    if !syntax.isFunctionDeclCode(decl.kind):
         return calleeOfBuiltin(frame = frame, map = map, name = name)
     out.found = true
     out.name = name
-    out.params = declParams(world = frame.world, ref = ref)
+    out.params = semantics.declParams(world = frame.world, ref = ref)
     out.ret = frame.world.types.typeOf(unit = ref.unit, decl = ref.decl)
     out.ordered = true
     return out
@@ -977,31 +977,31 @@ calleeOfMethod|func(frame: LowerFrame, map: TypeMap, pool: IrNodePool, receiver:
     let owner = receiverOwner(map = map, typeId = irNodeAt(pool = pool, id = receiver).typeId)
     if len(owner) == 0:
         return out
-    var symbol = lookupMemberByName(index = frame.world.symbols, owner = owner, name = memberName)
+    var symbol = semantics.lookupMemberByName(index = frame.world.symbols, owner = owner, name = memberName)
     var methodOwner = owner
     ; 实例接收者：符号按实例名出，声明仍挂在模板名下，故查表回落到 `$` 之前的前缀。
     var lookupOwner = owner
     if symbol < 0 && owner.indexOf("$") > 0:
         lookupOwner = owner.substring(0, owner.indexOf("$"))
-        symbol = lookupMemberByName(index = frame.world.symbols, owner = lookupOwner, name = memberName)
+        symbol = semantics.lookupMemberByName(index = frame.world.symbols, owner = lookupOwner, name = memberName)
     if symbol < 0:
         ; 组合：方法声明在嵌入的父类型上，逐级向上找；符号名按声明所在的类型出。
-        let parents = composedParentNames(world = frame.world, owner = lookupOwner)
+        let parents = semantics.composedParentNames(world = frame.world, owner = lookupOwner)
         var p = 0
         while p < len(parents) && symbol < 0:
-            symbol = lookupMemberByName(index = frame.world.symbols, owner = parents[p], name = memberName)
+            symbol = semantics.lookupMemberByName(index = frame.world.symbols, owner = parents[p], name = memberName)
             if symbol >= 0:
                 methodOwner = parents[p]
             p = p + 1
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return out
     let decl = frame.world.units[ref.unit].ast.decls[ref.decl]
-    if !isFunctionDeclCode(decl.kind):
+    if !syntax.isFunctionDeclCode(decl.kind):
         return out
     let retWorld = instanceWorldOf(frame = frame, owner = methodOwner)
     out.found = true
-    out.params = declParams(world = retWorld, ref = ref)
+    out.params = semantics.declParams(world = retWorld, ref = ref)
     out.ret = retWorld.types.typeOf(unit = ref.unit, decl = ref.decl)
     out.ordered = true
     if decl.isOwn:
@@ -1017,38 +1017,38 @@ calleeOfMethod|func(frame: LowerFrame, map: TypeMap, pool: IrNodePool, receiver:
     return out
 
 ; 本型方法：接收者是类型名而非值，调用点不带接收者实参。
-calleeOfOwnType|func(frame: LowerFrame, unit: CompilationUnit, bytes: Array<U8>, recvNode: I32, memberName: String,) -> (IrCallee,):
+calleeOfOwnType|func(frame: LowerFrame, unit: module_loader.CompilationUnit, bytes: Array<U8>, recvNode: I32, memberName: String,) -> (IrCallee,):
     var out = IrCallee()
     if !unit.ast.isIdentifierExpr(recvNode):
         return out
     let node = unit.ast.exprAt(recvNode)
-    let recvName = decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+    let recvName = semantics.decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
     if findIrLocal(frame = frame, name = recvName) >= 0:
         return out
-    let symbol = lookupMemberByName(index = frame.world.symbols, owner = recvName, name = memberName)
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let symbol = semantics.lookupMemberByName(index = frame.world.symbols, owner = recvName, name = memberName)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return out
     let decl = frame.world.units[ref.unit].ast.decls[ref.decl]
-    if !isFunctionDeclCode(decl.kind) || !decl.isOwn:
+    if !syntax.isFunctionDeclCode(decl.kind) || !decl.isOwn:
         return out
     out.found = true
     out.name = ownMethodName(method = memberName, owner = recvName)
-    out.params = declParams(world = frame.world, ref = ref)
+    out.params = semantics.declParams(world = frame.world, ref = ref)
     out.ret = frame.world.types.typeOf(unit = ref.unit, decl = ref.decl)
     out.ordered = true
     return out
 
 ; 导入别名：`别名.函数` 是具名调用，别名只是限定符，不进实参。
-calleeOfAlias|func(frame: LowerFrame, map: TypeMap, unit: CompilationUnit, bytes: Array<U8>, recvNode: I32, memberName: String,) -> (IrCallee,):
+calleeOfAlias|func(frame: LowerFrame, map: TypeMap, unit: module_loader.CompilationUnit, bytes: Array<U8>, recvNode: I32, memberName: String,) -> (IrCallee,):
     var out = IrCallee()
     if !unit.ast.isIdentifierExpr(recvNode):
         return out
     let node = unit.ast.exprAt(recvNode)
-    let recvName = decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+    let recvName = semantics.decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
     if findIrLocal(frame = frame, name = recvName) >= 0:
         return out
-    if lookupImportByName(index = frame.world.symbols, file = unit.path, name = recvName) < 0:
+    if semantics.lookupImportByName(index = frame.world.symbols, file = unit.path, name = recvName) < 0:
         return out
     return calleeOfFunction(frame = frame, map = map, name = memberName)
 
@@ -1067,21 +1067,21 @@ zeroConstructType|func(map: TypeMap, name: String, isObject: Bool,) -> (I32,):
 unit: I32 = -1
 expr: I32 = -1
 
-findFieldDefault|func(world: MemberWorld, owner: String, name: String, depth: I32,) -> (FieldDefault,):
+findFieldDefault|func(world: semantics.MemberWorld, owner: String, name: String, depth: I32,) -> (FieldDefault,):
     var out = FieldDefault()
     if depth > 4:
         return out
-    let symbol = lookupTopByName(index = world.symbols, name = owner)
-    let ref = symbolDecl(world = world, symbol = symbol)
+    let symbol = semantics.lookupTopByName(index = world.symbols, name = owner)
+    let ref = semantics.symbolDecl(world = world, symbol = symbol)
     if ref.unit < 0:
         return out
     let unit = world.units[ref.unit]
     let decl = unit.ast.decls[ref.decl]
-    let view = unitBytes(unit)
+    let view = module_loader.unitBytes(unit)
     var i = 0
     while i < len(decl.kids):
         let child = unit.ast.decls[decl.kids[i]]
-        if isFieldDeclCode(child.kind):
+        if syntax.isFieldDeclCode(child.kind):
             let fieldName = declName(unit = unit, bytes = view, decl = child)
             if fieldName == name:
                 out.unit = ref.unit
@@ -1089,7 +1089,7 @@ findFieldDefault|func(world: MemberWorld, owner: String, name: String, depth: I3
                     out.expr = child.kids[0]
                 return out
         i = i + 1
-    let parents = composedParentNames(world = world, owner = owner)
+    let parents = semantics.composedParentNames(world = world, owner = owner)
     var p = 0
     while p < len(parents):
         let up = findFieldDefault(world = world, owner = parents[p], name = name, depth = depth + 1)
@@ -1100,11 +1100,11 @@ findFieldDefault|func(world: MemberWorld, owner: String, name: String, depth: I3
 
 ; 构造默认值：按扁平化后的字段序逐个找初值，父字段的初值从父声明取。
 ; 缺初值的字段不发节点，由构造节点留零值。
-lowerConstructDefaults|func(out: LowerExpr, map: TypeMap, types: ExprTypes, ref: DeclRef, typeId: I32,) -> (LowerExpr,):
+lowerConstructDefaults|func(out: LowerExpr, map: TypeMap, types: semantics.ExprTypes, ref: semantics.DeclRef, typeId: I32,) -> (LowerExpr,):
     var done = out
     let declUnit = done.frame.world.units[ref.unit]
     let decl = declUnit.ast.decls[ref.decl]
-    let ownerName = declName(unit = declUnit, bytes = unitBytes(declUnit), decl = decl)
+    let ownerName = declName(unit = declUnit, bytes = module_loader.unitBytes(declUnit), decl = decl)
     let flat = declAt(table = done.frame.decls, typeId = typeId)
     var kids: Array<I32> = []
     var index = 0
@@ -1115,7 +1115,7 @@ lowerConstructDefaults|func(out: LowerExpr, map: TypeMap, types: ExprTypes, ref:
         if source.unit >= 0 && source.expr >= 0:
             let sourceUnit = done.frame.world.units[source.unit]
             let before = done
-            let one = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = sourceUnit, unitIndex = source.unit, bytes = unitBytes(sourceUnit), frame = done.frame, id = source.expr)
+            let one = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = sourceUnit, unitIndex = source.unit, bytes = module_loader.unitBytes(sourceUnit), frame = done.frame, id = source.expr)
             if !one.failed:
                 var mark = irMakeNode(kind = irExprTag(.irIntConst), typeId = map.i32Id)
                 mark.intValue = index as I64
@@ -1142,13 +1142,13 @@ givenTypeName|func(frame: LowerFrame, map: TypeMap, semanticTypeId: I32,) -> (St
     let entry = irTypeAt(pool = map.pool, id = irId)
     if irTypeTag(entry.kind) != irTypeTag(.irTypeNominal):
         return ""
-    let symbol = lookupTopByName(index = frame.world.symbols, name = entry.name)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = entry.name)
     if symbol < 0:
         return ""
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return ""
-    if isGivenDeclCode(frame.world.units[ref.unit].ast.decls[ref.decl].kind):
+    if syntax.isGivenDeclCode(frame.world.units[ref.unit].ast.decls[ref.decl].kind):
         return entry.name
     return ""
 
@@ -1163,18 +1163,18 @@ noteExternFunction|func(frame: LowerFrame, map: TypeMap, symbol: I32, sigId: I32
     var row = IrExternFunction()
     row.name = name
     ; 空返回记无值：C 侧写 void，不按空元组聚合成一个指针。
-    if !isEmptyTupleType(pool = out.world.types.pool, id = sig.ret):
+    if !semantics.isEmptyTupleType(pool = out.world.types.pool, id = sig.ret):
         row.returnType = irIdOf(map = map, semanticId = sig.ret)
     var i = 0
     while i < len(sig.kids):
         row.params = row.params.append(irIdOf(map = map, semanticId = sig.kids[i]))
         i = i + 1
-    row.isVarargs = containsFlagText(items = entry.foreignFlags, name = "varargs")
+    row.isVarargs = semantics.containsFlagText(items = entry.foreignFlags, name = "varargs")
     out.externs = mergeExternFunction(table = out.externs, more = [row])
     return out
 
 ; 外部调用：按源序传参、名字用 C 拼写；不接标签，也不进内建特判。
-lowerForeignCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, name: String, actuals: Array<IrActual>, leading: I32, ret: I32,) -> (LowerExpr,):
+lowerForeignCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, name: String, actuals: Array<IrActual>, leading: I32, ret: I32,) -> (LowerExpr,):
     var done = out
     let typeId = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = ret)
     if typeId == -2:
@@ -1197,7 +1197,7 @@ lowerForeignCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, m
     return done
 
 ; 具名调用：实参按形参序归位，接收者（若有）排在最前；归位失败即报缺口。
-lowerNamedCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, name: String, actuals: Array<IrActual>, params: Array<CallParam>, leading: I32, ret: I32,) -> (LowerExpr,):
+lowerNamedCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, name: String, actuals: Array<IrActual>, params: Array<semantics.CallParam>, leading: I32, ret: I32,) -> (LowerExpr,):
     var done = out
     let order = orderActuals(actuals = actuals, params = params, requireLabel = true)
     if order.failed:
@@ -1236,23 +1236,23 @@ lowerNamedCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map
     return done
 
 ; 错误值判定：匹配错误支绑定的局部，或语义类型是内建错误两个名义名之一。
-isErrorValueArg|func(world: MemberWorld, frame: LowerFrame, types: ExprTypes, unit: CompilationUnit, unitIndex: I32, bytes: Array<U8>, id: I32,) -> (Bool,):
+isErrorValueArg|func(world: semantics.MemberWorld, frame: LowerFrame, types: semantics.ExprTypes, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, id: I32,) -> (Bool,):
     if id >= 0 && id < unit.ast.exprCount() && unit.ast.isIdentifierExpr(id):
         let expr = unit.ast.exprAt(id)
-        let name = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+        let name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
         let at = findIrLocal(frame = frame, name = name)
         if at >= 0 && isErrorSlot(frame = frame, slot = frame.locals[at].slot):
             return true
-    let semantic = exprTypeAt(table = types, unit = unitIndex, node = id)
+    let semantic = semantics.exprTypeAt(table = types, unit = unitIndex, node = id)
     if semantic < 0 || semantic >= len(world.types.pool.entries):
         return false
     let entry = world.types.pool.entries[semantic]
-    if !isScalarClass(entry.kind):
+    if !semantics.isScalarClass(entry.kind):
         return false
     return entry.name == "Error" || entry.name == "CancelError"
 
 ; 按名调用：被调方未知或内建时按源序传参，名字就用源码里的拼写。
-lowerPlainCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, name: String, actuals: Array<IrActual>, leading: I32,) -> (LowerExpr,):
+lowerPlainCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, name: String, actuals: Array<IrActual>, leading: I32,) -> (LowerExpr,):
     var done = out
     let expr = unit.ast.exprAt(id)
     if name == "print" && len(actuals) == 1 && leading < 0:
@@ -1389,7 +1389,7 @@ lowerPlainCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map
 
 ; 惰性引用构造：`LazyRef<T>(closure)` 只认一个初值闭包，返回 `T` 的句柄。
 ; 元素类型取自类型实参，初值闭包的返回须与它同型；不同型即缺口，不做隐式转换。
-lowerLazyRefConstruct|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
+lowerLazyRefConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
     var done = out
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
     if typeId < 0:
@@ -1422,7 +1422,7 @@ lowerLazyRefConstruct|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U
     return done
 
 ; 无主引用构造：实参先降，句柄类型取 `UnownedRef<实参类型>`；对象约束在检查面判过。
-lowerUnownedRefConstruct|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
+lowerUnownedRefConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
     var done = out
     let expr = unit.ast.exprAt(id)
     var argument = expr.kids[0]
@@ -1448,7 +1448,7 @@ lowerUnownedRefConstruct|func(out: LowerExpr, unit: CompilationUnit, bytes: Arra
 
 ; 等待：操作数一个子节点，形式记在 `op`（0 = await，1 = wait）；站点类型是结算后的 Result。
 ; 上下文按帧的异步位硬判：`await` 只在异步体，`wait` 只在同步体，闭包帧不继承外层。
-lowerJoin|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerJoin|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     var done = out
     let expr = unit.ast.exprAt(id)
     if len(expr.kids) != 1:
@@ -1481,7 +1481,7 @@ lowerJoin|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Typ
     return done
 
 ; 结果构造：载荷一个子节点，`op` 记标签（0 = ok，1 = err）；错误槽在发射期擦成一个机器字。
-lowerResultConstruct|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, isOk: Bool,) -> (LowerExpr,):
+lowerResultConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, isOk: Bool,) -> (LowerExpr,):
     var done = out
     let expr = unit.ast.exprAt(id)
     if len(expr.kids) != 2:
@@ -1505,7 +1505,7 @@ lowerResultConstruct|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8
 
 ; 间接调用：被调是函数值，首个子节点是值的读取；形参类型取自函数类型，返回取签名尾。
 ; 实参个数与签名不符即缺口 —— 后端按签名定型，少一个多一个都会错位。
-lowerIndirectCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, callId: I32, calleeId: I32, fnType: I32,) -> (LowerExpr,):
+lowerIndirectCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, callId: I32, calleeId: I32, fnType: I32,) -> (LowerExpr,):
     var done = out
     let calleeOne = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = calleeId)
     done.pool = calleeOne.pool
@@ -1535,7 +1535,7 @@ lowerIndirectCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, 
 
 ; 调用：被调先解析成 IR 名与形参序，再按源序降实参，最后按形参序归位。
 ; 方法名按「方法__类型」出符号；标签实参在这里解包，标签本身不进节点。
-lowerCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     if len(expr.kids) < 1:
         return missExpr(out = out, unit = unit, id = id, what = "空调用")
@@ -1554,7 +1554,7 @@ lowerCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Typ
         let member = unit.ast.exprAt(callee)
         if len(member.kids) < 1:
             return missExpr(out = done, unit = unit, id = id, what = "无接收者的成员被调")
-        let memberName = decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+        let memberName = semantics.decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
         let recvNode: I32 = member.kids[0]
         ; 限定用例构造：接收者是类型名时没有值可降，直接按 `类型.用例(载荷)` 处理。
         let qualifier = typeQualifierName(frame = done.frame, unit = unit, bytes = bytes, id = recvNode)
@@ -1612,7 +1612,7 @@ lowerCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Typ
                 receiver = -1
     elif unit.ast.isIdentifierExpr(callee):
         let calleeExpr = unit.ast.exprAt(callee)
-        let name = decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
+        let name = semantics.decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
         if name == "ok" || name == "err":
             return lowerResultConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, isOk = name == "ok")
         ; 省略类型实参的构造：元素类型取自初值闭包的返回。
@@ -1627,14 +1627,14 @@ lowerCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Typ
                 return lowerIndirectCall(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, callId = id, calleeId = callee, fnType = localType)
         resolved = calleeOfFunction(frame = done.frame, map = map, name = name)
         if !resolved.found && len(expr.kids) == 1:
-            let symbol = lookupTopByName(index = done.frame.world.symbols, name = name)
-            let ref = symbolDecl(world = done.frame.world, symbol = symbol)
+            let symbol = semantics.lookupTopByName(index = done.frame.world.symbols, name = name)
+            let ref = semantics.symbolDecl(world = done.frame.world, symbol = symbol)
             if ref.unit >= 0:
                 let decl = done.frame.world.units[ref.unit].ast.decls[ref.decl]
                 var isObject = false
-                if isObjectDeclCode(decl.kind):
+                if syntax.isObjectDeclCode(decl.kind):
                     isObject = true
-                if isStructDeclCode(decl.kind) || isObjectDeclCode(decl.kind) || isGivenDeclCode(decl.kind):
+                if syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind):
                     let typeId = zeroConstructType(map = map, name = name, isObject = isObject)
                     if typeId >= 0:
                         let shaped = lowerConstructDefaults(out = done, map = map, types = types, ref = ref, typeId = typeId)
@@ -1649,7 +1649,7 @@ lowerCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Typ
     elif unit.ast.isCaseExpr(callee):
         ; 前导点用例被调：可选与枚举都按用例构造走，构造不成才报缺口。
         let calleeExpr = unit.ast.exprAt(callee)
-        maybeCase = decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
+        maybeCase = semantics.decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
         qualifiedCase = true
     else:
         return missExpr(out = done, unit = unit, id = id, what = "被调表达式")
@@ -1661,7 +1661,7 @@ lowerCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Typ
         var label = ""
         if unit.ast.isLabeledArgument(kid):
             let labelNode = unit.ast.exprAt(kid)
-            label = decodeSpelling(bytes = bytes, start = labelNode.nameStart, end = labelNode.nameEnd)
+            label = semantics.decodeSpelling(bytes = bytes, start = labelNode.nameStart, end = labelNode.nameEnd)
             valueId = unit.ast.childOf(id = kid, index = 0)
         let one = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = valueId)
         done.pool = one.pool
@@ -1709,7 +1709,7 @@ isArrayMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Boo
 
 ; 数组成员：append 发「Array.append」命名调用（与宿主同形），slice 发切片节点，get 发宽容读节点。
 ; 结果类型取接收者；数目不符或名字不认识时照旧报「成员被调」，不猜。
-lowerArrayMember|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, member: String, receiver: I32, receiverType: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
+lowerArrayMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, member: String, receiver: I32, receiverType: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
     var done = out
     if member == "get" && len(actuals) == 1:
         let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
@@ -1784,7 +1784,7 @@ isStringMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bo
 ; 字符串成员：contains / split / substring / indexOf 各发专属节点，slice 发切片节点。
 ; upper/lower 共用大小写节点按 op 分上下，trimLeft/trimRight 各发专属节点。
 ; 结果类型取推导表；缺失时只补给字符串结果，切分不猜。
-lowerStringMember|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, member: String, receiver: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
+lowerStringMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, member: String, receiver: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
     var done = out
     var typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
     if typeId < 0:
@@ -1826,7 +1826,7 @@ lowerStringMember|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, 
     return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + member)
 
 ; 字符串成员节点：接收者在前，实参按源序排在其后。
-lowerStringNode|func(out: LowerExpr, unit: CompilationUnit, id: I32, kind: IrExprKind, typeId: I32, receiver: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
+lowerStringNode|func(out: LowerExpr, unit: module_loader.CompilationUnit, id: I32, kind: IrExprKind, typeId: I32, receiver: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
     var kids: Array<I32> = [receiver]
     var i = 0
     while i < len(actuals):
@@ -1880,13 +1880,13 @@ irUnownedRefElement|func(pool: IrTypePool, id: I32,) -> (I32,):
     return entry.kids[0]
 
 ; 成员读：接收者一个子节点，字段名驻留进文本池；方法值不走这条。
-lowerMember|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     if len(expr.kids) < 1:
         return missExpr(out = out, unit = unit, id = id, what = "无接收者的成员读")
     let qualifier = typeQualifierName(frame = out.frame, unit = unit, bytes = bytes, id = expr.kids[0])
     if len(qualifier) > 0:
-        let qualifiedName = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+        let qualifiedName = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
         if isCaseMember(frame = out.frame, owner = qualifier, name = qualifiedName):
             return lowerQualifiedCaseValue(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, owner = qualifier)
     let one = lowerExpr(pool = out.pool, texts = out.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = out.frame, id = expr.kids[0])
@@ -1899,7 +1899,7 @@ lowerMember|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: T
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
     if typeId < 0:
         return missType(out = done, unit = unit, id = id, bytes = bytes)
-    let fieldName = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    let fieldName = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     let receiverType = irNodeAt(pool = done.pool, id = one.id).typeId
     let element = irLazyRefElement(pool = map.pool, id = receiverType)
     if fieldName == "value" && element >= 0:
@@ -1946,7 +1946,7 @@ lowerMember|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: T
     return done
 
 ; 下标读：容器与下标两个子节点，安全断言读，越界由运行时陷阱承担。
-lowerSubscript|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerSubscript|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     if len(expr.kids) < 2:
         return missExpr(out = out, unit = unit, id = id, what = "缺下标的读取")
@@ -1972,21 +1972,21 @@ lowerSubscript|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map
 
 ; 类型限定名：值位写成 `枚举名.用例` 或 `Optional.some` 时，接收者不是值而是类型名。
 ; 局部同名先遮蔽；只有顶层枚举声明与内建的可选限定名答名字，别名与函数不在其列。
-typeQualifierName|func(frame: LowerFrame, unit: CompilationUnit, bytes: Array<U8>, id: I32,) -> (String,):
+typeQualifierName|func(frame: LowerFrame, unit: module_loader.CompilationUnit, bytes: Array<U8>, id: I32,) -> (String,):
     if !unit.ast.isIdentifierExpr(id):
         return ""
     let expr = unit.ast.exprAt(id)
-    let name = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    let name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     if name == "Optional":
         return name
     if findIrLocal(frame = frame, name = name) >= 0 || findOuterLocal(frame = frame, name = name) >= 0:
         return ""
-    let symbol = lookupTopByName(index = frame.world.symbols, name = name)
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = name)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return ""
     let decl = frame.world.units[ref.unit].ast.decls[ref.decl]
-    if !isEnumDeclCode(decl.kind):
+    if !syntax.isEnumDeclCode(decl.kind):
         return ""
     return name
 
@@ -2012,9 +2012,9 @@ makeOptionalConstruct|func(out: LowerExpr, typeId: I32, isSome: Bool, payload: I
     return done
 
 ; 限定用例值：`Optional.none` 与 `枚举.用例`；接收者是类型名，没有值可降。
-lowerQualifiedCaseValue|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, owner: String,) -> (LowerExpr,):
+lowerQualifiedCaseValue|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, owner: String,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
-    let caseName = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    let caseName = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
     if typeId < 0 || typeId >= irTypeCount(map.pool):
         return missType(out = out, unit = unit, id = id, bytes = bytes)
@@ -2040,19 +2040,19 @@ lowerQualifiedCaseValue|func(out: LowerExpr, unit: CompilationUnit, bytes: Array
 ; 用例声明序：枚举体里按声明顺序数，从 0 起，与宿主 tag 同一口径。
 ; 不按符号表下标数：符号登记还含方法，下标与声明序不等。
 enumCaseTag|func(frame: LowerFrame, owner: String, caseName: String,) -> (I32,):
-    let symbol = lookupTopByName(index = frame.world.symbols, name = owner)
-    let ref = symbolDecl(world = frame.world, symbol = symbol)
+    let symbol = semantics.lookupTopByName(index = frame.world.symbols, name = owner)
+    let ref = semantics.symbolDecl(world = frame.world, symbol = symbol)
     if ref.unit < 0:
         return -1
     let unit = frame.world.units[ref.unit]
     let decl = unit.ast.decls[ref.decl]
-    let bytes = unitBytes(unit)
+    let bytes = module_loader.unitBytes(unit)
     var tag = 0
     var i = 0
     while i < len(decl.kids):
         let child = unit.ast.decls[decl.kids[i]]
-        if isVariantDeclCode(child.kind):
-            let name = decodeSpelling(bytes = bytes, start = child.nameStart, end = child.nameEnd)
+        if syntax.isVariantDeclCode(child.kind):
+            let name = semantics.decodeSpelling(bytes = bytes, start = child.nameStart, end = child.nameEnd)
             if name == caseName:
                 return tag
             tag = tag + 1
@@ -2061,9 +2061,9 @@ enumCaseTag|func(frame: LowerFrame, owner: String, caseName: String,) -> (I32,):
 
 ; 前导点用例：期望类型是枚举就先按它定所有者；无类型信息才退回唯一候选。
 ; 用例是枚举的成员，知道所属枚举才知道类型 —— 前导点只是把枚举名写成糖。
-lowerCaseValue|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerCaseValue|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
-    let name = decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    let name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
     var owner = ""
     if typeId >= 0 && typeId < irTypeCount(map.pool):
@@ -2076,10 +2076,10 @@ lowerCaseValue|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map
         if irTypeTag(entry.kind) == irTypeTag(.irTypeEnumeration):
             owner = entry.name
     if len(owner) == 0:
-        let candidates = caseCandidateCount(index = out.frame.world.symbols, name = name)
+        let candidates = semantics.caseCandidateCount(index = out.frame.world.symbols, name = name)
         if candidates != 1:
-            return missNeed(out = out, unit = unit, id = id, what = "用例 ." + name + " 缺类型信息：候选枚举 " + countText(candidates) + " 个")
-        owner = caseCandidateOwner(index = out.frame.world.symbols, name = name, nth = 0)
+            return missNeed(out = out, unit = unit, id = id, what = "用例 ." + name + " 缺类型信息：候选枚举 " + semantics.countText(candidates) + " 个")
+        owner = semantics.caseCandidateOwner(index = out.frame.world.symbols, name = name, nth = 0)
     let tag = enumCaseTag(frame = out.frame, owner = owner, caseName = name)
     if tag < 0:
         return missNeed(out = out, unit = unit, id = id, what = "用例 ." + name + " 不在枚举 " + owner + " 的声明序里")
@@ -2098,7 +2098,7 @@ lowerCaseValue|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map
 
 ; 带载荷的用例构造：可选与枚举同节点类别，载荷按声明序作子节点。
 ; 名字不是该类型可构造的用例时答 id = -1，交回调用路径当普通调用（可能是外部函数）。
-lowerCaseConstruct|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, name: String, owner: String, actuals: Array<IrActual>,) -> (LowerExpr,):
+lowerCaseConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, name: String, owner: String, actuals: Array<IrActual>,) -> (LowerExpr,):
     var miss = out
     miss.id = -1
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
@@ -2182,10 +2182,10 @@ stringLiteralText|func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
         else:
             pieces = pieces.append(code)
             i = i + 1
-    return decodeSpelling(bytes = pieces, start = 0, end = len(pieces))
+    return semantics.decodeSpelling(bytes = pieces, start = 0, end = len(pieces))
 
 ; 字符串字面量：值驻留进文本池，类型取推导表给出的 string。
-lowerStringLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerStringLiteral|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
     if typeId < 0:
         return missType(out = out, unit = unit, id = id, bytes = bytes)
@@ -2202,7 +2202,7 @@ lowerStringLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>,
     return done
 
 ; 数组字面量：元素保序，类型取推导表；空字面量的元素类型由标注定型后同样落在表里。
-lowerArrayLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerArrayLiteral|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     var done = out
     var kids: Array<I32> = []
@@ -2225,7 +2225,7 @@ lowerArrayLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, 
     return done
 
 ; 字典字面量：条目在 kids 里按键、值交替平铺，顺序即源序；建句柄与写入由发射面做。
-lowerDictionaryLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerDictionaryLiteral|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     var done = out
     var kids: Array<I32> = []
@@ -2255,7 +2255,7 @@ lowerDictionaryLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<
     return done
 
 ; 集合字面量：元素按源序平铺进 kids，重复元素的去重由运行时写入负责。
-lowerSetLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerSetLiteral|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     var done = out
     var kids: Array<I32> = []
@@ -2278,7 +2278,7 @@ lowerSetLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, ma
     return done
 
 ; 元组字面量：元素按源序进 kids，标签只作名字不进节点。
-lowerTupleLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerTupleLiteral|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     var done = out
     var kids: Array<I32> = []
@@ -2304,7 +2304,7 @@ lowerTupleLiteral|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, 
     return done
 
 ; 显式转换：操作数一个子节点，目标类型取推导表；合法性由语义层挡。
-lowerCast|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerCast|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     if len(expr.kids) < 1:
         return missExpr(out = out, unit = unit, id = id, what = "转换缺操作数")
@@ -2324,7 +2324,7 @@ lowerCast|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Typ
     return done
 
 ; 空值：只接可选类型；类型来自标注或期望，推不出即缺口。
-lowerNil|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerNil|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
     if typeId < 0 || typeId >= irTypeCount(map.pool):
         return missType(out = out, unit = unit, id = id, bytes = bytes)
@@ -2342,7 +2342,7 @@ lowerNil|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: Type
 
 ; 插值串：段表按源序交替字面与代码；字面段造字符串常量，代码段取对应子节点。
 ; 段表由语法层随单元带出；子表达式个数与代码段不符即缺口，不拼半截串。
-lowerInterp|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+lowerInterp|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
     let expr = unit.ast.exprAt(id)
     if expr.body <= 0 || expr.op < 0 || expr.op + expr.body > len(unit.segments):
         return missExpr(out = out, unit = unit, id = id, what = "插值串缺段表")
@@ -2389,7 +2389,7 @@ lowerInterp|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: T
     return done
 
 ; 表达式入口：按类别分派；未知类别报缺口。
-lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: ExprTypes, unit: CompilationUnit, unitIndex: I32, bytes: Array<U8>, frame: LowerFrame, id: I32,) -> (LowerExpr,):
+lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: semantics.ExprTypes, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, frame: LowerFrame, id: I32,) -> (LowerExpr,):
     var out = LowerExpr()
     out.pool = pool
     out.texts = texts
@@ -2428,9 +2428,9 @@ lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: ExprTyp
         if typeId < 0:
             return missType(out = out, unit = unit, id = id, bytes = bytes)
         let expr = unit.ast.exprAt(id)
-        let spelling = decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
+        let spelling = semantics.decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
         var node = irMakeNode(kind = irExprTag(.irIntConst), typeId = typeId)
-        node.intValue = intSpellingValue(text = spelling)
+        node.intValue = support.intSpellingValue(text = spelling)
         let inserted = irAppendNode(pool = out.pool, node = node)
         out.pool = inserted.pool
         out.id = inserted.id
@@ -2440,7 +2440,7 @@ lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: ExprTyp
         if typeId < 0:
             return missType(out = out, unit = unit, id = id, bytes = bytes)
         let expr = unit.ast.exprAt(id)
-        let spelling = decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
+        let spelling = semantics.decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
         let value = unsafe pini_parse_double(spelling)
         var node = irMakeNode(kind = irExprTag(.irIntConst), typeId = typeId)
         if irTypeTag(irTypeAt(pool = map.pool, id = typeId).kind) == irTypeTag(.irTypeF64):
@@ -2473,7 +2473,7 @@ lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: ExprTyp
         return lowerClosure(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     if unit.ast.isGenericExpr(id):
         ; 泛型函数调用点先按实例表发实例调用；其次判用户泛型类型的零参构造；再次才是 `LazyRef<T>`。
-        let at = findGenericCall(calls = frame.generics.calls, unit = unitIndex, node = id)
+        let at = semantics.findGenericCall(calls = frame.generics.calls, unit = unitIndex, node = id)
         if at >= 0:
             return lowerGenericCall(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, instance = at)
         let ctorType = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = frame, bytes = bytes, id = id)
@@ -2484,9 +2484,9 @@ lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: ExprTyp
                 var ctorName = ""
                 if ctorNode.typeId >= 0 && ctorNode.typeId < unit.ast.typeCount():
                     let ctorTypeNode = unit.ast.typeAt(ctorNode.typeId)
-                    ctorName = decodeSpelling(bytes = bytes, start = ctorTypeNode.nameStart, end = ctorTypeNode.nameEnd)
-                let ctorSymbol = lookupTopByName(index = frame.world.symbols, name = ctorName)
-                let ctorRef = symbolDecl(world = frame.world, symbol = ctorSymbol)
+                    ctorName = semantics.decodeSpelling(bytes = bytes, start = ctorTypeNode.nameStart, end = ctorTypeNode.nameEnd)
+                let ctorSymbol = semantics.lookupTopByName(index = frame.world.symbols, name = ctorName)
+                let ctorRef = semantics.symbolDecl(world = frame.world, symbol = ctorSymbol)
                 if ctorRef.unit >= 0:
                     return lowerConstructDefaults(out = out, map = map, types = types, ref = ctorRef, typeId = ctorType)
         return lowerLazyRefConstruct(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = id)
@@ -2517,11 +2517,11 @@ lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: ExprTyp
     if unit.ast.isSubscriptExpr(id):
         return lowerSubscript(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     let node = unit.ast.exprAt(id)
-    return missExpr(out = out, unit = unit, id = id, what = exprKindName(node.kind))
+    return missExpr(out = out, unit = unit, id = id, what = syntax.exprKindName(node.kind))
 
 ; 泛型实例调用：实参逐个降载，标签留在记账里；顺序按模板形参归位，不按源序硬塞。
 ; 缺位即缺口：默认值与取用位在降载期不补，补出来是伪实现。
-lowerGenericCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, map: TypeMap, types: ExprTypes, unitIndex: I32, id: I32, instance: I32,) -> (LowerExpr,):
+lowerGenericCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, instance: I32,) -> (LowerExpr,):
     var done = out
     let inst = done.frame.generics.instances[instance]
     let typeId = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
@@ -2536,7 +2536,7 @@ lowerGenericCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, m
         var label = ""
         if unit.ast.isLabeledArgument(kid):
             let labelNode = unit.ast.exprAt(kid)
-            label = decodeSpelling(bytes = bytes, start = labelNode.nameStart, end = labelNode.nameEnd)
+            label = semantics.decodeSpelling(bytes = bytes, start = labelNode.nameStart, end = labelNode.nameEnd)
             valueId = unit.ast.childOf(id = kid, index = 0)
         let one = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = valueId)
         done.pool = one.pool
@@ -2549,10 +2549,10 @@ lowerGenericCall|func(out: LowerExpr, unit: CompilationUnit, bytes: Array<U8>, m
         actual.id = one.id
         actuals = actuals.append(actual)
         i = i + 1
-    var ref = DeclRef()
+    var ref = semantics.DeclRef()
     ref.unit = inst.unit
     ref.decl = inst.decl
-    let order = orderActuals(actuals = actuals, params = declParams(world = inst.world, ref = ref), requireLabel = false)
+    let order = orderActuals(actuals = actuals, params = semantics.declParams(world = inst.world, ref = ref), requireLabel = false)
     if order.failed:
         return missExpr(out = done, unit = unit, id = id, what = order.detail)
     if len(order.usingSlots) > 0:

@@ -1,8 +1,8 @@
 [c_header|import]
-_support = "../../../support"
-_semantics = "../../../semantics"
-_ir = "../../../ir"
-_backend_kit = "../../../backend-kit"
+support = "../../../support"
+semantics = "../../../semantics"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
 
 ; C 头通道：把 `|c` 导出面写成一份 C 声明，不产实现。
 ; 结构体只镜像给定块字段区，布局断言让错位在 C 编译期就红；错误码表未建模，本后端不发。
@@ -10,7 +10,7 @@ _backend_kit = "../../../backend-kit"
 
 ; 族声明：全族声明；本后端不按类别码分派，只按导出表印声明，故没有会漏的分支。
 cFamilies|func() -> (Array<I32>,):
-    return backendFamilyCodes()
+    return backend_kit.backendFamilyCodes()
 
 ; ASCII 大写：只折 a-z，其余原样；转义后的 C 名已是纯 ASCII。
 cUpperAscii|func(text: String,) -> (String,):
@@ -27,10 +27,10 @@ cUpperAscii|func(text: String,) -> (String,):
     return out
 
 ; 类型类别码：越界答 -1，调用方据此判不可表示。
-cTagOf|func(pool: IrTypePool, typeId: I32,) -> (I32,):
-    if typeId < 0 || typeId >= irTypeCount(pool):
+cTagOf|func(pool: ir.IrTypePool, typeId: I32,) -> (I32,):
+    if typeId < 0 || typeId >= ir.irTypeCount(pool):
         return -1
-    return irTypeTag(irTypeAt(pool = pool, id = typeId).kind)
+    return ir.irTypeTag(ir.irTypeAt(pool = pool, id = typeId).kind)
 
 ; 标量拼写：指针目标与字段共用；非标量答空串。
 cScalarOf|func(tag: I32,) -> (String,):
@@ -53,7 +53,7 @@ cScalarOf|func(tag: I32,) -> (String,):
     return ""
 
 ; 函数指针：返回位取自 ret，形参取自 kids；分量拼不出时退回 void*。
-cFunctionPointerOf|func(pool: IrTypePool, entry: IrTypeEntry,) -> (String,):
+cFunctionPointerOf|func(pool: ir.IrTypePool, entry: ir.IrTypeEntry,) -> (String,):
     var returned = "void"
     if entry.ret >= 0:
         returned = cTypeOf(pool = pool, typeId = entry.ret)
@@ -74,19 +74,19 @@ cFunctionPointerOf|func(pool: IrTypePool, entry: IrTypeEntry,) -> (String,):
     return returned + " (*)(" + inner + ")"
 
 ; 类型拼写：导出形参、返回与字段共用一份；未建模类别按 void* 收，不静默当标量。
-cTypeOf|func(pool: IrTypePool, typeId: I32,) -> (String,):
-    if typeId < 0 || typeId >= irTypeCount(pool):
+cTypeOf|func(pool: ir.IrTypePool, typeId: I32,) -> (String,):
+    if typeId < 0 || typeId >= ir.irTypeCount(pool):
         return "void"
-    let entry = irTypeAt(pool = pool, id = typeId)
-    let tag = irTypeTag(entry.kind)
+    let entry = ir.irTypeAt(pool = pool, id = typeId)
+    let tag = ir.irTypeTag(entry.kind)
     if tag == 8:
         return "const char*"
     if tag == 20 || tag == 22:
         return cFunctionPointerOf(pool = pool, entry = entry)
     if tag == 21:
         if len(entry.kids) == 1:
-            let inner = irTypeAt(pool = pool, id = entry.kids[0])
-            let spelling = cScalarOf(tag = irTypeTag(inner.kind))
+            let inner = ir.irTypeAt(pool = pool, id = entry.kids[0])
+            let spelling = cScalarOf(tag = ir.irTypeTag(inner.kind))
             if len(spelling) > 0:
                 return spelling + "*"
         return "void*"
@@ -98,7 +98,7 @@ cTypeOf|func(pool: IrTypePool, typeId: I32,) -> (String,):
     return "void*"
 
 ; 字段字节数：标量与指针按目标宽度，名义与枚举按箱指针；不可表示答 -1。
-cFieldSize|func(pool: IrTypePool, target: TargetProfile, typeId: I32,) -> (I32,):
+cFieldSize|func(pool: ir.IrTypePool, target: backend_kit.TargetProfile, typeId: I32,) -> (I32,):
     let tag = cTagOf(pool = pool, typeId = typeId)
     let scalar = cScalarOf(tag = tag)
     if len(scalar) > 0:
@@ -116,7 +116,7 @@ cFieldSize|func(pool: IrTypePool, target: TargetProfile, typeId: I32,) -> (I32,)
     return -1
 
 ; 字段对齐：标量按自身宽度但不超指针对齐；指针与箱按指针对齐。
-cFieldAlign|func(pool: IrTypePool, target: TargetProfile, typeId: I32,) -> (I32,):
+cFieldAlign|func(pool: ir.IrTypePool, target: backend_kit.TargetProfile, typeId: I32,) -> (I32,):
     let size = cFieldSize(pool = pool, target = target, typeId = typeId)
     if size < 0:
         return -1
@@ -125,7 +125,7 @@ cFieldAlign|func(pool: IrTypePool, target: TargetProfile, typeId: I32,) -> (I32,
     return size
 
 ; 结构体：字段区、总大小断言与逐字段偏移断言；任一字段不可表示答空串。
-cStorageText|func(module: IrModule, target: TargetProfile, storage: IrExportStorage,) -> (String,):
+cStorageText|func(module: ir.IrModule, target: backend_kit.TargetProfile, storage: ir.IrExportStorage,) -> (String,):
     var body: Array<String> = []
     var asserts: Array<String> = []
     var offset = 0
@@ -145,7 +145,7 @@ cStorageText|func(module: IrModule, target: TargetProfile, storage: IrExportStor
                 maxAlign = align
             body = body.append("    " + cTypeOf(pool = module.types, typeId = field.typeId) + " " + field.name + ";")
             let label = storage.cName + "_t"
-            asserts = asserts.append("_Static_assert(offsetof(" + label + ", " + field.name + ") == " + countText(at) + ", \"字段偏移与 Pini 布局不符\");")
+            asserts = asserts.append("_Static_assert(offsetof(" + label + ", " + field.name + ") == " + semantics.countText(at) + ", \"字段偏移与 Pini 布局不符\");")
         i = i + 1
     if broken:
         return ""
@@ -158,7 +158,7 @@ cStorageText|func(module: IrModule, target: TargetProfile, storage: IrExportStor
         out = out + body[b] + "\n"
         b = b + 1
     out = out + "} " + name + ";\n\n"
-    out = out + "_Static_assert(sizeof(" + name + ") == " + countText(total) + ", \"" + name + " 的大小与 Pini 布局不符\");\n"
+    out = out + "_Static_assert(sizeof(" + name + ") == " + semantics.countText(total) + ", \"" + name + " 的大小与 Pini 布局不符\");\n"
     var a = 0
     while a < len(asserts):
         out = out + asserts[a] + "\n"
@@ -167,20 +167,20 @@ cStorageText|func(module: IrModule, target: TargetProfile, storage: IrExportStor
     return out
 
 ; 结果载荷：空元组按无载荷处理，C 侧只剩状态码，不留出参。
-cPayloadOf|func(pool: IrTypePool, typeId: I32,) -> (I32,):
+cPayloadOf|func(pool: ir.IrTypePool, typeId: I32,) -> (I32,):
     if typeId < 0:
         return -1
-    let entry = irTypeAt(pool = pool, id = typeId)
+    let entry = ir.irTypeAt(pool = pool, id = typeId)
     if len(entry.kids) == 0:
         return -1
     let kid = entry.kids[0]
-    let payload = irTypeAt(pool = pool, id = kid)
-    if irTypeTag(payload.kind) == 19 && len(payload.kids) == 0:
+    let payload = ir.irTypeAt(pool = pool, id = kid)
+    if ir.irTypeTag(payload.kind) == 19 && len(payload.kids) == 0:
         return -1
     return kid
 
 ; 导出函数：取用位不进原型；`^T` 返回走状态码加出参，与发射侧的转发层同形。
-cFunctionText|func(module: IrModule, item: IrExportFunction,) -> (String,):
+cFunctionText|func(module: ir.IrModule, item: ir.IrExportFunction,) -> (String,):
     var params: Array<String> = []
     var p = 0
     while p < len(item.params):
@@ -211,7 +211,7 @@ cFunctionText|func(module: IrModule, item: IrExportFunction,) -> (String,):
     return out
 
 ; 是否碰到字符串句柄：形参与返回都算；只有真用了才发那段声明。
-cUsesStringHandle|func(module: IrModule, block: IrExportBlock,) -> (Bool,):
+cUsesStringHandle|func(module: ir.IrModule, block: ir.IrExportBlock,) -> (Bool,):
     var i = 0
     while i < len(block.functions):
         let item = block.functions[i]
@@ -249,13 +249,13 @@ cCountLines|func(text: String,) -> (I32,):
     return total
 
 ; 入口：没有导出面即失败，不产空头文件；任一给定块字段不可表示即整份拒发。
-cHeaderModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule,) -> (EmitResult,):
-    if backendOutputCode(entry.output) != backendOutputDumpCode():
-        return failedEmit(detail = "C 头后端不接受档次 " + backendOutputName(entry.output))
+cHeaderModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, module: ir.IrModule,) -> (backend_kit.EmitResult,):
+    if backend_kit.backendOutputCode(entry.output) != backend_kit.backendOutputDumpCode():
+        return backend_kit.failedEmit(detail = "C 头后端不接受档次 " + backend_kit.backendOutputName(entry.output))
     let block = module.cSurface
-    if !hasExportBlock(block = block):
-        return failedEmit(detail = "模块没有带 `|c` 条目的 export 块，头文件无内容")
-    let guardName = "PINI_" + cUpperAscii(text = cNameEscape(block.name)) + "_H"
+    if !ir.hasExportBlock(block = block):
+        return backend_kit.failedEmit(detail = "模块没有带 `|c` 条目的 export 块，头文件无内容")
+    let guardName = "PINI_" + cUpperAscii(text = support.cNameEscape(block.name)) + "_H"
     var out = "/* " + block.name + ".h —— 由 `pini emit --backend c` 生成，勿手改。 */\n"
     out = out + "#ifndef " + guardName + "\n#define " + guardName + "\n\n"
     out = out + "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"
@@ -265,7 +265,7 @@ cHeaderModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule,
     while i < len(block.storages):
         let one = cStorageText(module = module, target = target, storage = block.storages[i])
         if len(one) == 0:
-            return failedEmit(detail = "给定块 `" + block.storages[i].typeName + "` 有字段无法写成 C 类型")
+            return backend_kit.failedEmit(detail = "给定块 `" + block.storages[i].typeName + "` 有字段无法写成 C 类型")
         out = out + one
         i = i + 1
     i = 0
@@ -275,7 +275,7 @@ cHeaderModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule,
     out = out + "void " + block.initName + "(void);\n"
     out = out + "void " + block.shutdownName + "(void);\n\n"
     out = out + "#endif /* " + guardName + " */\n"
-    var result = EmitResult()
+    var result = backend_kit.EmitResult()
     result.text = out
     result.lines = cCountLines(text = out)
     result.detail = "c"

@@ -1,6 +1,6 @@
 [lifecycle|import]
-_syntax = "../../../syntax"
-_module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
 
 ; 生命周期成员：`deinit` 只挂在对象类型上，零形参、零返回、不同步，每类型至多一个。
 ; 形状不合格时释放胶水会按错的原型调用它，故在声明处拦下，不进 IR。
@@ -50,9 +50,9 @@ seen: Array<String> = []
 
 ; 名义声明：结构、对象、枚举与给定块同属「带成员的类型声明」。
 isNominalDecl|func(_code: I32,) -> (Bool,):
-    if isStructDeclCode(_code) || isObjectDeclCode(_code):
+    if syntax.isStructDeclCode(_code) || syntax.isObjectDeclCode(_code):
         return true
-    if isEnumDeclCode(_code) || isGivenDeclCode(_code):
+    if syntax.isEnumDeclCode(_code) || syntax.isGivenDeclCode(_code):
         return true
     return false
 
@@ -60,10 +60,10 @@ isNominalDecl|func(_code: I32,) -> (Bool,):
 hasLifecycleMembers|func(_code: I32,) -> (Bool,):
     if isNominalDecl(_code):
         return true
-    return isExtensionDeclCode(_code)
+    return syntax.isExtensionDeclCode(_code)
 
 ; 类型名表：顶层类型声明的名字与种类；扩展块头名按它查种类。
-ownerTableOf|func(unit: CompilationUnit, bytes: Array<U8>,) -> (Array<TypeOwner>,):
+ownerTableOf|func(unit: module_loader.CompilationUnit, bytes: Array<U8>,) -> (Array<TypeOwner>,):
     var out: Array<TypeOwner> = []
     var i = 0
     while i < len(unit.ast.items):
@@ -71,7 +71,7 @@ ownerTableOf|func(unit: CompilationUnit, bytes: Array<U8>,) -> (Array<TypeOwner>
         if isNominalDecl(decl.kind):
             var one = TypeOwner()
             one.name = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
-            one.isObject = isObjectDeclCode(decl.kind)
+            one.isObject = syntax.isObjectDeclCode(decl.kind)
             out = out.append(one)
         i = i + 1
     return out
@@ -86,16 +86,16 @@ ownerIsObject|func(owners: Array<TypeOwner>, name: String,) -> (Bool,):
     return false
 
 ; 空返回：没写箭头，或写成空元组。
-isEmptyReturn|func(types: Array<TypeNode>, id: I32,) -> (Bool,):
+isEmptyReturn|func(types: Array<syntax.TypeNode>, id: I32,) -> (Bool,):
     if id < 0:
         return true
     let node = types[id]
-    if isTupleTypeCode(node.kind) && len(node.kids) == 0:
+    if syntax.isTupleTypeCode(node.kind) && len(node.kids) == 0:
         return true
     return false
 
 ; 判一个成员：先看它是不是 `deinit`，再按 对象 → 形参 → 返回 → 异步 → 重复 的顺序判，命中即止。
-checkLifecycleMember|func(acc: LifecyclePass, unit: CompilationUnit, bytes: Array<U8>, member: DeclNode, owner: String, isObjectOwner: Bool,) -> (LifecyclePass,):
+checkLifecycleMember|func(acc: LifecyclePass, unit: module_loader.CompilationUnit, bytes: Array<U8>, member: syntax.DeclNode, owner: String, isObjectOwner: Bool,) -> (LifecyclePass,):
     var out = acc
     let name = decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
     if name != "deinit":
@@ -126,29 +126,29 @@ checkLifecycleMember|func(acc: LifecyclePass, unit: CompilationUnit, bytes: Arra
     return out
 
 ; 一个顶层声明：类型声明与扩展块逐个成员过一遍。
-checkLifecycleDecl|func(acc: LifecyclePass, unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, owners: Array<TypeOwner>,) -> (LifecyclePass,):
+checkLifecycleDecl|func(acc: LifecyclePass, unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode, owners: Array<TypeOwner>,) -> (LifecyclePass,):
     var out = acc
     if !hasLifecycleMembers(decl.kind):
         return out
     let owner = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
-    var isObjectOwner = isObjectDeclCode(decl.kind)
-    if isExtensionDeclCode(decl.kind):
+    var isObjectOwner = syntax.isObjectDeclCode(decl.kind)
+    if syntax.isExtensionDeclCode(decl.kind):
         isObjectOwner = ownerIsObject(owners = owners, name = owner)
     var i = 0
     while i < len(decl.kids):
         let member = unit.ast.decls[decl.kids[i]]
-        if isFunctionDeclCode(member.kind):
+        if syntax.isFunctionDeclCode(member.kind):
             out = checkLifecycleMember(acc = out, unit = unit, bytes = bytes, member = member, owner = owner, isObjectOwner = isObjectOwner)
         i = i + 1
     return out
 
 ; 入口：逐单元过；已见表跨单元累计，同一类型在别处再写一次 `deinit` 也算重复。
-checkLifecycleShapes|func(units: Array<CompilationUnit>,) -> (LifecycleCheck,):
+checkLifecycleShapes|func(units: Array<module_loader.CompilationUnit>,) -> (LifecycleCheck,):
     var acc = LifecyclePass()
     var u = 0
     while u < len(units):
         let unit = units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         let owners = ownerTableOf(unit = unit, bytes = bytes)
         var i = 0
         while i < len(unit.ast.items):
