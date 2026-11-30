@@ -77,6 +77,16 @@ nodes: Array<ir.IrNode> = []
     out.module.functions = [用例造函数(name = "加", params = [用例造形参(name = "a", slot = 0, typeId = out.i32Id), 用例造形参(name = "b", slot = 1, typeId = out.i32Id)], body = [back.id]), 用例造函数(name = "main", params = [], body = [alloc.id, statement.id, done.id])]
     return out
 
+; 追加分支节点：kids 为「条件 + 前段 + 后段」，tail 指到后段起点。
+用例追加分支|func(list: Array<ir.IrNode>, cond: I32, thenId: I32, elseId: I32,) -> (用例节点表,):
+    var node = ir.irMakeNode(kind = ir.irStmtTag(.irIfStmt), typeId = -1)
+    node.kids = [cond, thenId, elseId]
+    node.tail = 2
+    var out = 用例节点表()
+    out.list = list.append(node)
+    out.id = len(out.list) - 1
+    return out
+
 ; 造形参：名字、槽位与类型；本批不读名字，槽位是唯一寻址口径。
 用例造形参|func(name: String, slot: I32, typeId: I32,) -> (ir.IrParam,):
     var out = ir.IrParam()
@@ -116,11 +126,11 @@ nodes: Array<ir.IrNode> = []
     assert(result.code != 0, "缺入口必须答非零")
     assert(result.errorCode == "E5-007", "缺入口应报 E5-007")
 
-; 未实现类别：语句位放一个条件分支，翻译期必须报缺口并不出半份代码。
+; 未实现类别：语句位放一条遍历语句，翻译期必须报缺口并不出半份代码。
 未实现类别|test() -> ():
     var built = 用例加法()
     var list = built.nodes
-    let branch = 用例追加节点(list = list, kind = ir.irStmtTag(.irIfStmt), typeId = -1, op = 0, value = 0, text = -1, kids = [])
+    let branch = 用例追加节点(list = list, kind = ir.irStmtTag(.irForInStmt), typeId = -1, op = 0, value = 0, text = -1, kids = [])
     list = branch.list
     let done = 用例追加节点(list = list, kind = ir.irStmtTag(.irReturnStmt), typeId = -1, op = 0, value = 0, text = -1, kids = [])
     list = done.list
@@ -146,7 +156,7 @@ nodes: Array<ir.IrNode> = []
 ; 位宽：打包与拆字段互为逆运算，槽号与下标各自落在字段里。
 位宽|test() -> ():
     let word = evalPack(op = evalOpCode(.evalOpCall), dst = 7, a = 300, b = 2, extra = 65535)
-    assert(evalOpOf(word = word) == 128, "调用码应为一百二十八")
+    assert(evalOpOf(word = word) == evalOpCode(.evalOpCall), "取码应回调用码")
     assert(evalDstOf(word = word) == 7, "目标槽应为七")
     assert(evalAOf(word = word) == 300, "源槽甲应为三百")
     assert(evalBOf(word = word) == 2, "源槽乙应为二")
@@ -155,3 +165,43 @@ nodes: Array<ir.IrNode> = []
 ; 帧数上限：契约要求超限报可捕获错误，数值取一万。
 帧上限|test() -> ():
     assert(evalFrameLimit() == 10000, "帧数上限应为一万")
+
+; 分支择路：条件为真走前段、为假走后段，两段各自打印；这里只验前段。
+分支择路|test() -> ():
+    var out = 用例起手()
+    var list = out.nodes
+    let seven = 用例追加节点(list = list, kind = ir.irExprTag(.irIntConst), typeId = out.i32Id, op = 0, value = 7, text = -1, kids = [])
+    list = seven.list
+    let printSeven = 用例追加节点(list = list, kind = ir.irExprTag(.irPrintCall), typeId = -1, op = 0, value = 0, text = -1, kids = [seven.id])
+    list = printSeven.list
+    let thenStmt = 用例追加节点(list = list, kind = ir.irStmtTag(.irExprStmt), typeId = -1, op = 0, value = 0, text = -1, kids = [printSeven.id])
+    list = thenStmt.list
+    let eight = 用例追加节点(list = list, kind = ir.irExprTag(.irIntConst), typeId = out.i32Id, op = 0, value = 8, text = -1, kids = [])
+    list = eight.list
+    let printEight = 用例追加节点(list = list, kind = ir.irExprTag(.irPrintCall), typeId = -1, op = 0, value = 0, text = -1, kids = [eight.id])
+    list = printEight.list
+    let elseStmt = 用例追加节点(list = list, kind = ir.irStmtTag(.irExprStmt), typeId = -1, op = 0, value = 0, text = -1, kids = [printEight.id])
+    list = elseStmt.list
+    let yes = 用例追加节点(list = list, kind = ir.irExprTag(.irIntConst), typeId = out.i32Id, op = 0, value = 1, text = -1, kids = [])
+    list = yes.list
+    let branch = 用例追加分支(list = list, cond = yes.id, thenId = thenStmt.id, elseId = elseStmt.id)
+    list = branch.list
+    let done = 用例追加节点(list = list, kind = ir.irStmtTag(.irReturnStmt), typeId = -1, op = 0, value = 0, text = -1, kids = [])
+    list = done.list
+    var pool = ir.IrNodePool()
+    pool.nodes = list
+    out.module.nodes = pool
+    out.module.functions = [用例造函数(name = "main", params = [], body = [branch.id, done.id])]
+    let result = runModule(module = out.module, entry = "main")
+    assert(result.code == 0, "分支应跑完并答零")
+    assert(result.out == "7\n", "条件为真应只走了前段")
+
+; 回填保码：占位跳转回填后仍带原指令码与源槽位，只有余位指向新位置。
+回填保码|test() -> ():
+    var state = TState()
+    let word = evalPack(op = evalOpCode(.evalOpJumpIfFalse), dst = 0, a = 3, b = 0, extra = 0)
+    state = evalEmit(state = state, word = word)
+    state = evalPatch(state = state, index = 0, target = 9)
+    assert(evalOpOf(word = state.code[0]) == evalOpCode(.evalOpJumpIfFalse), "回填后应仍是条件跳转")
+    assert(evalAOf(word = state.code[0]) == 3, "回填应保住源槽位")
+    assert(evalExtraOf(word = state.code[0]) == 9, "回填应指向新位置")
