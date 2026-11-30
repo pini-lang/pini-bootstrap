@@ -1,7 +1,7 @@
 [lower|import]
-_syntax = "../../../syntax"
-_semantics = "../../../semantics"
-_module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+semantics = "../../../semantics"
+module_loader = "../../../module-loader"
 
 ; 降载入口：吃工作区世界与各张表，出一份 IR 模块。
 ; 函数表与语句体一并产出；语句或表达式降不了时整函数留空并逐函数报缺口。
@@ -9,12 +9,12 @@ _module_loader = "../../../module-loader"
 
 ; 降载入参：世界、表达式类型表、泛型实例表、解析表、形态表、槽布局与宏表；后三者本切片只带不改。
 (LowerWorld)
-world: MemberWorld = MemberWorld()
-types: ExprTypes = ExprTypes()
-generics: GenericFill = GenericFill()
-resolve: ResolveTable = ResolveTable()
-shapes: ShapeTable = ShapeTable()
-layouts: LayoutTable = LayoutTable()
+world: semantics.MemberWorld = MemberWorld()
+types: semantics.ExprTypes = ExprTypes()
+generics: semantics.GenericFill = GenericFill()
+resolve: semantics.ResolveTable = ResolveTable()
+shapes: semantics.ShapeTable = ShapeTable()
+layouts: semantics.LayoutTable = LayoutTable()
 macros: Array<IrMacro> = []
 ; 单元包名表与单元同序：读点按它查本包宏表，查不到包名时宏一律按缺计划处理。
 unitPackages: Array<String> = []
@@ -99,8 +99,8 @@ nodes: IrNodePool = IrNodePool()
 texts: IrTextPool = IrTextPool()
 functions: Array<IrFunction> = []
 errors: Array<LowerError> = []
-world: MemberWorld = MemberWorld()
-types: ExprTypes = ExprTypes()
+world: semantics.MemberWorld = MemberWorld()
+types: semantics.ExprTypes = ExprTypes()
 decls: IrDeclTable = IrDeclTable()
 slots: IrSlotTable = IrSlotTable()
 externData: Array<IrExternData> = []
@@ -111,37 +111,37 @@ unitPackages: Array<String> = []
 unitIndex: I32 = 0
 bytes: Array<U8> = []
 ; 泛型实例表：逐实例换世界与类型表后降载模板体，调用点按它查实例名。
-generics: GenericFill = GenericFill()
+generics: semantics.GenericFill = GenericFill()
 ; 闭包编号水位：跨单元、跨实例共用一格，逐闭包递增。
 closureSerial: I32 = 0
 ; 实例方法的 self 类型：语义层给的实例下标，模板方法留 -1 走按名查。
 selfType: I32 = -1
 
 ; 声明名：从源内区间解码，保留原始拼写。
-declName|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode,) -> (String,):
-    return decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+declName|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode,) -> (String,):
+    return semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
 
 ; 参数槽位：在函数帧里按拼写找参数局部，缺席答 -1。
-paramSlotOf|func(scope: ScopeStack, name: String,) -> (I32,):
+paramSlotOf|func(scope: semantics.ScopeStack, name: String,) -> (I32,):
     var i = 0
     while i < len(scope.locals):
         let local = scope.locals[i]
-        if isParamLocal(local.kind) && local.spelling == name:
+        if semantics.isParamLocal(local.kind) && local.spelling == name:
             return local.slot
         i = i + 1
     return -1
 
 ; 自身位：实例方法的 self 由语义层播种，局部表里至多一条。
-selfLocalIndex|func(scope: ScopeStack,) -> (I32,):
+selfLocalIndex|func(scope: semantics.ScopeStack,) -> (I32,):
     var i = 0
     while i < len(scope.locals):
-        if isSelfLocal(scope.locals[i].kind):
+        if semantics.isSelfLocal(scope.locals[i].kind):
             return i
         i = i + 1
     return -1
 
 ; 函数名：顶层函数用声明名，方法用「方法__类型」；本型方法另加 own 前缀。
-irFunctionName|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, owner: String,) -> (String,):
+irFunctionName|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode, owner: String,) -> (String,):
     let name = declName(unit = unit, bytes = bytes, decl = decl)
     if len(owner) == 0:
         return name
@@ -150,7 +150,7 @@ irFunctionName|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, own
     return instanceMethodName(method = name, owner = owner)
 
 ; 形参表：实例方法先放自身，再按声明序放参数；名字、类型、槽位与取用位一并落地。
-lowerParams|func(state: LowerState, unit: CompilationUnit, decl: DeclNode, scope: ScopeStack,) -> (Array<IrParam>,):
+lowerParams|func(state: LowerState, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, scope: semantics.ScopeStack,) -> (Array<IrParam>,):
     var out: Array<IrParam> = []
     let selfAt = selfLocalIndex(scope = scope)
     if selfAt >= 0:
@@ -163,7 +163,7 @@ lowerParams|func(state: LowerState, unit: CompilationUnit, decl: DeclNode, scope
     var i = 0
     while i < len(decl.kids):
         let kid: DeclNode = unit.ast.decls[decl.kids[i]]
-        if isParamDeclCode(kid.kind):
+        if syntax.isParamDeclCode(kid.kind):
             var param = IrParam()
             param.name = declName(unit = unit, bytes = state.bytes, decl = kid)
             let semanticId: I32 = state.world.types.typeOf(unit = state.unitIndex, decl = decl.kids[i])
@@ -177,10 +177,10 @@ lowerParams|func(state: LowerState, unit: CompilationUnit, decl: DeclNode, scope
 ; 单函数：播种函数帧取参数与返回类型，再降语句体；owner 非空即方法。
 ; overrideName 非空时覆盖声明名，泛型实例的符号因此与实例表同名。
 ; 体降不了就整函数留空并记一条缺口：半截体在发射期能跑却少了语句。
-lowerFunction|func(state: LowerState, unit: CompilationUnit, declId: I32, owner: String, overrideName: String,) -> (LowerState,):
+lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32, owner: String, overrideName: String,) -> (LowerState,):
     var out = state
     let decl: DeclNode = unit.ast.decls[declId]
-    let seed = seedFunctionScope(world = out.world, unitIndex = out.unitIndex, declId = declId, bytes = out.bytes, selfType = out.selfType)
+    let seed = semantics.seedFunctionScope(world = out.world, unitIndex = out.unitIndex, declId = declId, bytes = out.bytes, selfType = out.selfType)
     if !seed.valid:
         let name = irFunctionName(unit = unit, bytes = out.bytes, decl = decl, owner = owner)
         out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = decl.start, detail = name + "：函数帧播种失败"))
@@ -197,7 +197,7 @@ lowerFunction|func(state: LowerState, unit: CompilationUnit, declId: I32, owner:
     fn.isUnsafe = decl.isUnsafe
     fn.isAsync = decl.isAsync
     fn.sourceFile = unit.path
-    if !isVoidReturn(pool = out.world.types.pool, id = seed.returnType):
+    if !semantics.isVoidReturn(pool = out.world.types.pool, id = seed.returnType):
         fn.returnType = irIdOf(map = out.map, semanticId = seed.returnType)
     elif decl.isAsync:
         ; 空载荷异步体的声明面只给空元组，任务体签名要的是 Result<()>：就地驻留一层结果。
@@ -242,7 +242,7 @@ lowerFunction|func(state: LowerState, unit: CompilationUnit, declId: I32, owner:
 
 ; 给定块的初始化函数：零参、返回该类型，体是「字段初值展开」的构造。
 ; 取用点按约定名引用它，故名字进模块时不动；字段缺初值即缺口，不按零值编造实例。
-lowerGivenMaker|func(state: LowerState, unit: CompilationUnit, declId: I32,) -> (LowerState,):
+lowerGivenMaker|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
     var out = state
     let decl: DeclNode = unit.ast.decls[declId]
     let name = declName(unit = unit, bytes = out.bytes, decl = decl)
@@ -250,7 +250,7 @@ lowerGivenMaker|func(state: LowerState, unit: CompilationUnit, declId: I32,) -> 
     var d = 0
     while d < len(decl.kids):
         let child = unit.ast.decls[decl.kids[d]]
-        if isFieldDeclCode(child.kind) && len(child.kids) == 0:
+        if syntax.isFieldDeclCode(child.kind) && len(child.kids) == 0:
             missing = missing + 1
         d = d + 1
     if missing > 0:
@@ -260,13 +260,13 @@ lowerGivenMaker|func(state: LowerState, unit: CompilationUnit, declId: I32,) -> 
     if typeId < 0:
         out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = decl.start, detail = name + "：给定块类型未进池"))
         return out
-    var ref = DeclRef()
+    var ref = semantics.DeclRef()
     ref.unit = out.unitIndex
     ref.decl = declId
     var one = LowerExpr()
     one.pool = out.nodes
     one.texts = out.texts
-    one.frame = seedLowerFrame(scope = ScopeStack(), map = out.map, world = out.world, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
+    one.frame = seedLowerFrame(scope = semantics.ScopeStack(), map = out.map, world = out.world, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
     one.frame.closureSerial = out.closureSerial
     let built = lowerConstructDefaults(out = one, map = out.map, types = out.types, ref = ref, typeId = typeId)
     var fn = IrFunction()
@@ -285,32 +285,32 @@ lowerGivenMaker|func(state: LowerState, unit: CompilationUnit, declId: I32,) -> 
 
 ; 单声明：函数直接降；类型与扩展块下钻到成员函数，owner 取块名，顺序即声明序。
 ; 带类型形参的函数是模板，实例由实例表另降，这里不进函数表。
-lowerDeclBody|func(state: LowerState, unit: CompilationUnit, declId: I32,) -> (LowerState,):
+lowerDeclBody|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
     var out = state
     let decl: DeclNode = unit.ast.decls[declId]
-    if isFunctionDeclCode(decl.kind):
+    if syntax.isFunctionDeclCode(decl.kind):
         if len(decl.generic) > 0:
             return out
         return lowerFunction(state = out, unit = unit, declId = declId, owner = "", overrideName = "")
-    if isGivenDeclCode(decl.kind):
+    if syntax.isGivenDeclCode(decl.kind):
         return lowerGivenMaker(state = out, unit = unit, declId = declId)
-    if isTypeDecl(decl) || isExtensionDeclCode(decl.kind):
+    if semantics.isTypeDecl(decl) || syntax.isExtensionDeclCode(decl.kind):
         ; 带类型形参的类型块与扩展块是模板：成员体由实例表另降，这里不进函数表。
         if len(decl.generic) > 0:
             return out
         let owner = declName(unit = unit, bytes = out.bytes, decl = decl)
-        if isExtensionDeclCode(decl.kind) && isGenericTemplateOwner(world = out.world, name = owner):
+        if syntax.isExtensionDeclCode(decl.kind) && isGenericTemplateOwner(world = out.world, name = owner):
             return out
         var i = 0
         while i < len(decl.kids):
             let child: DeclNode = unit.ast.decls[decl.kids[i]]
-            if isFunctionDeclCode(child.kind) && len(child.generic) == 0:
+            if syntax.isFunctionDeclCode(child.kind) && len(child.generic) == 0:
                 out = lowerFunction(state = out, unit = unit, declId = decl.kids[i], owner = owner, overrideName = "")
             i = i + 1
     return out
 
 ; 单单元：按顶层声明序走；单元序由调用方给，降载不再排序。
-lowerUnit|func(state: LowerState, unit: CompilationUnit,) -> (LowerState,):
+lowerUnit|func(state: LowerState, unit: module_loader.CompilationUnit,) -> (LowerState,):
     var out = state
     var i = 0
     while i < len(unit.ast.items):
@@ -334,7 +334,7 @@ lowerWorkspace|func(input: LowerWorld,) -> (IrModule,):
     var u = 0
     while u < len(input.world.units):
         state.unitIndex = u
-        state.bytes = unitBytes(input.world.units[u])
+        state.bytes = module_loader.unitBytes(input.world.units[u])
         state = lowerUnit(state = state, unit = input.world.units[u])
         u = u + 1
     ; 实例体在模板单元上降；世界与类型表逐实例换，函数名取实例符号。
@@ -348,7 +348,7 @@ lowerWorkspace|func(input: LowerWorld,) -> (IrModule,):
         state.types = inst.types
         state.unitIndex = inst.unit
         state.selfType = inst.selfType
-        state.bytes = unitBytes(inst.world.units[inst.unit])
+        state.bytes = module_loader.unitBytes(inst.world.units[inst.unit])
         state = lowerFunction(state = state, unit = inst.world.units[inst.unit], declId = inst.decl, owner = "", overrideName = inst.name)
         state.world = savedWorld
         state.types = savedTypes
@@ -483,7 +483,7 @@ irTagName|func(tag: I32,) -> (String,):
         if table.entries[i].tag == tag:
             return table.entries[i].name
         i = i + 1
-    return "?" + countText(tag)
+    return "?" + semantics.countText(tag)
 
 ; 整张码到名表：下标即类别码，未登记为空串；转储一次取走，逐节点查表。
 ; 逐节点调 irTagName 会每次重建契约清单，全工作区转储的代价随节点数乘表长。
@@ -501,8 +501,8 @@ irTagNames|func() -> (Array<String>,):
     return out
 
 ; 扩展块宿主是泛型模板：成员只为实例降载，模板本身不发函数。
-isGenericTemplateOwner|func(world: MemberWorld, name: String,) -> (Bool,):
-    let ref = findNominalDecl(world = world, name = name)
+isGenericTemplateOwner|func(world: semantics.MemberWorld, name: String,) -> (Bool,):
+    let ref = semantics.findNominalDecl(world = world, name = name)
     if ref.unit < 0:
         return false
     let decl = world.units[ref.unit].ast.decls[ref.decl]

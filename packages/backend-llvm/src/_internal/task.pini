@@ -1,7 +1,6 @@
 [task|import]
-_semantics = "../../../semantics"
-_ir = "../../../ir"
-_backend_kit = "../../../backend-kit"
+semantics = "../../../semantics"
+ir = "../../../ir"
 
 ; 任务发射：派发、体包装、等待与分离四处；体包装按被调函数去重，跨函数共用一份登记。
 ; 帧头一个 i64 留给续跑点：运行时段分配时已清零，本后端不让出，故从不写它。
@@ -42,11 +41,11 @@ hasTaskBody|func(defs: TaskDefs, name: String,) -> (Bool,):
 
 ; 体包装名：一函数一份，名字由被调函数名加前缀得到。
 taskBodyName|func(fnName: String,) -> (String,):
-    return "__task_body_" + mangleName(name = fnName)
+    return "__task_body_" + ir.mangleName(name = fnName)
 
 ; 体包装：运行时要「一个 C 函数指针 + 一段实参缓冲」，被调方的 IR 签名是它自己的形参表。
 ; 这里拆缓冲、调体、把返回摊进三槽；体跑在别的线程，故实参一律按字宽搬运。
-ensureTaskBody|func(defs: TaskDefs, module: IrModule, target: I32,) -> (TaskDefs,):
+ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32,) -> (TaskDefs,):
     var out = defs
     if target < 0 || target >= len(module.functions):
         return out
@@ -56,8 +55,8 @@ ensureTaskBody|func(defs: TaskDefs, module: IrModule, target: I32,) -> (TaskDefs
         return out
     if callee.returnType < 0:
         return out
-    let retEntry = irTypeAt(pool = module.types, id = callee.returnType)
-    if irTypeTag(retEntry.kind) != irResultTypeTag() || len(retEntry.kids) != 1:
+    let retEntry = ir.irTypeAt(pool = module.types, id = callee.returnType)
+    if ir.irTypeTag(retEntry.kind) != ir.irResultTypeTag() || len(retEntry.kids) != 1:
         return out
     let retSpelling = llvmTypeName(pool = module.types, typeId = callee.returnType)
     let okSpelling = llvmTypeName(pool = module.types, typeId = retEntry.kids[0])
@@ -66,21 +65,21 @@ ensureTaskBody|func(defs: TaskDefs, module: IrModule, target: I32,) -> (TaskDefs
     var i = 0
     while i < len(callee.params):
         let spelling = llvmTypeName(pool = module.types, typeId = callee.params[i].typeId)
-        let at = "%f" + countText(i)
-        body = body + "  " + at + " = getelementptr i8, ptr %env, i64 " + countText(8 + i * 8) + "\n"
-        let word = "%w" + countText(i)
+        let at = "%f" + semantics.countText(i)
+        body = body + "  " + at + " = getelementptr i8, ptr %env, i64 " + semantics.countText(8 + i * 8) + "\n"
+        let word = "%w" + semantics.countText(i)
         body = body + "  " + word + " = load i64, ptr " + at + "\n"
         var value = word
         let op = narrowSpelling(name = spelling)
         if len(op) > 0:
-            value = "%a" + countText(i)
+            value = "%a" + semantics.countText(i)
             body = body + "  " + value + " = " + op + " i64 " + word + " to " + spelling + "\n"
         if i > 0:
             args = args + ", "
         args = args + spelling + " " + value
         i = i + 1
     let result = "%r"
-    body = body + "  " + result + " = call " + retSpelling + " @" + mangleName(name = callee.name) + "(" + args + ")\n"
+    body = body + "  " + result + " = call " + retSpelling + " @" + ir.mangleName(name = callee.name) + "(" + args + ")\n"
     let tag = "%tag"
     body = body + "  " + tag + " = extractvalue " + retSpelling + " " + result + ", 0\n"
     let ok = "%ok"
@@ -107,9 +106,9 @@ ensureTaskBody|func(defs: TaskDefs, module: IrModule, target: I32,) -> (TaskDefs
     return out
 
 ; 三槽 → Result 聚合：标签、ok 载荷、错误字各取一格，错误字恒为 i64。
-collectTaskResult|func(out: ExprOut, module: IrModule, typeId: I32, slot: String,) -> (ExprOut,):
+collectTaskResult|func(out: ExprOut, module: ir.IrModule, typeId: I32, slot: String,) -> (ExprOut,):
     var done = out
-    let entry = irTypeAt(pool = module.types, id = typeId)
+    let entry = ir.irTypeAt(pool = module.types, id = typeId)
     let spelling = llvmTypeName(pool = module.types, typeId = typeId)
     var okSpelling = "i64"
     if len(entry.kids) > 0:
@@ -141,7 +140,7 @@ collectTaskResult|func(out: ExprOut, module: IrModule, typeId: I32, slot: String
 
 ; 派发：建帧、实参按字宽写进帧、起任务；句柄即表达式的值。
 ; 实参交给任务所有，调用方不再持有那一份，故这里不做份额转手。
-emitTaskSpawn|func(out: ExprOut, module: IrModule, node: IrNode, target: I32,) -> (ExprOut,):
+emitTaskSpawn|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, target: I32,) -> (ExprOut,):
     var done = out
     let callee = module.functions[target]
     useExtern(use = done.ctx.externs, name = "pini_task_frame")
@@ -150,15 +149,15 @@ emitTaskSpawn|func(out: ExprOut, module: IrModule, node: IrNode, target: I32,) -
     let frameId = done.ctx.temp
     done.ctx.temp = frameId + 1
     let frame = tempName(index = frameId)
-    appendLine(sink = done.ctx.lines, text = "  " + frame + " = call ptr @pini_task_frame(i64 " + countText(8 + len(node.kids) * 8) + ")")
+    appendLine(sink = done.ctx.lines, text = "  " + frame + " = call ptr @pini_task_frame(i64 " + semantics.countText(8 + len(node.kids) * 8) + ")")
     var i = 0
     while i < len(node.kids):
         let one = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[i])
         done.ctx = one.ctx
-        var argType = irNodeAt(pool = module.nodes, id = node.kids[i]).typeId
+        var argType = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId
         if i < len(callee.params):
             argType = callee.params[i].typeId
-        let shaped = storeValue(ctx = done.ctx, module = module, text = one.text, fromType = irNodeAt(pool = module.nodes, id = node.kids[i]).typeId, toType = argType)
+        let shaped = storeValue(ctx = done.ctx, module = module, text = one.text, fromType = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId, toType = argType)
         done.ctx = shaped.ctx
         let spelling = llvmTypeName(pool = module.types, typeId = argType)
         var word = shaped.text
@@ -171,7 +170,7 @@ emitTaskSpawn|func(out: ExprOut, module: IrModule, node: IrNode, target: I32,) -
         let slotId = done.ctx.temp
         done.ctx.temp = slotId + 1
         let slot = tempName(index = slotId)
-        appendLine(sink = done.ctx.lines, text = "  " + slot + " = getelementptr i8, ptr " + frame + ", i64 " + countText(8 + i * 8))
+        appendLine(sink = done.ctx.lines, text = "  " + slot + " = getelementptr i8, ptr " + frame + ", i64 " + semantics.countText(8 + i * 8))
         appendLine(sink = done.ctx.lines, text = "  store i64 " + word + ", ptr " + slot)
         i = i + 1
     let handleId = done.ctx.temp
@@ -183,7 +182,7 @@ emitTaskSpawn|func(out: ExprOut, module: IrModule, node: IrNode, target: I32,) -
     return done
 
 ; 等待：三槽落栈交给运行时段归一化，再装配成 Result；本后端不让出，await 与 wait 同一条。
-emitTaskJoin|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
+emitTaskJoin|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done = out
     let one = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = one.ctx
@@ -192,11 +191,11 @@ emitTaskJoin|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
     done.ctx.temp = slotId + 1
     let slot = tempName(index = slotId)
     appendLine(sink = done.ctx.lines, text = "  " + slot + " = alloca { i64, i64, i64 }, align 8")
-    appendLine(sink = done.ctx.lines, text = "  %joinrc" + countText(slotId) + " = call i32 @pini_task_join(ptr " + one.text + ", ptr " + slot + ")")
+    appendLine(sink = done.ctx.lines, text = "  %joinrc" + semantics.countText(slotId) + " = call i32 @pini_task_join(ptr " + one.text + ", ptr " + slot + ")")
     return collectTaskResult(out = done, module = module, typeId = node.typeId, slot = slot)
 
 ; 分离：把任务从父剪枝，父返回时不再取消它；返回值丢弃。
-emitTaskDetach|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
+emitTaskDetach|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done = out
     let one = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = one.ctx
@@ -208,22 +207,22 @@ emitTaskDetach|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,)
     return done
 
 ; 结果构造：标签置位，载荷按自身类型入槽；错误槽擦成一个机器字。
-emitResultConstruct|func(out: ExprOut, module: IrModule, node: IrNode,) -> (ExprOut,):
+emitResultConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done = out
     let one = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = one.ctx
-    let entry = irTypeAt(pool = module.types, id = node.typeId)
+    let entry = ir.irTypeAt(pool = module.types, id = node.typeId)
     let spelling = llvmTypeName(pool = module.types, typeId = node.typeId)
     var okSpelling = "i64"
     if len(entry.kids) > 0:
         okSpelling = llvmTypeName(pool = module.types, typeId = entry.kids[0])
     let withTag = tempName(index = done.ctx.temp)
     done.ctx.temp = done.ctx.temp + 1
-    appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + spelling + " undef, i64 " + countText(node.op) + ", 0")
+    appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + spelling + " undef, i64 " + semantics.countText(node.op) + ", 0")
     let filled = tempName(index = done.ctx.temp)
     done.ctx.temp = done.ctx.temp + 1
     ; 载荷按自身类型入槽；ok 槽先对齐结果类型，err 槽一律擦成一个机器字。
-    let payloadType = irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let payloadType = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     let payloadSpelling = llvmTypeName(pool = module.types, typeId = payloadType)
     if node.op == 0:
         var value = one.text
@@ -232,7 +231,7 @@ emitResultConstruct|func(out: ExprOut, module: IrModule, node: IrNode,) -> (Expr
             done.ctx = shaped.ctx
             value = shaped.text
         ; 载荷由结果聚合持有：新份额移交，别名先留一份；否则聚合归还时会多减一次。
-        let effect = irShareEffectOf(pool = module.types, nodes = module.nodes, nodeId = node.kids[0])
+        let effect = ir.irShareEffectOf(pool = module.types, nodes = module.nodes, nodeId = node.kids[0])
         var adopt = 3
         if effect == 1:
             adopt = 1

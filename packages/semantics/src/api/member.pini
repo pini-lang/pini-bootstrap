@@ -1,6 +1,6 @@
 [member|import]
-_syntax = "../../../syntax"
-_module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
 
 ; 成员判定：先算接收者类型，再按类型类别分流到字段、方法、枚举项、元组与内建成员。
 ; 世界把单元、符号表、类型表与两张索引装在一起，建一次可查多次；池在建世界时补齐名义类型。
@@ -56,7 +56,7 @@ parents: Array<String> = []
 
 ; 成员世界：单元、符号表、类型表、两张索引、内建与函数表、组合表；池内含全部名义类型。
 (MemberWorld)
-units: Array<CompilationUnit> = []
+units: Array<module_loader.CompilationUnit> = []
 table: SymbolTable = SymbolTable()
 types: TypeTable = TypeTable()
 symbols: SymbolIndex = SymbolIndex()
@@ -139,11 +139,11 @@ memberAccess|func(receiver: I32, name: String, isTypeName: Bool, owner: String, 
 
 ; 名义类别：结构、对象与枚举三类，其余答无效。
 nominalClassOf|func(_code: I32,) -> (TypeClass,):
-    if isStructDeclCode(_code) || isGivenDeclCode(_code):
+    if syntax.isStructDeclCode(_code) || syntax.isGivenDeclCode(_code):
         return .typeClassStruct
-    if isObjectDeclCode(_code):
+    if syntax.isObjectDeclCode(_code):
         return .typeClassObject
-    if isEnumDeclCode(_code):
+    if syntax.isEnumDeclCode(_code):
         return .typeClassEnum
     return .typeClassInvalid
 
@@ -156,12 +156,12 @@ isNominalClass|func(_kind: TypeClass,) -> (Bool,):
     return isTypeClass(kind = _kind, expected = .typeClassEnum)
 
 ; 名义类型驻留：顶层类型声明逐个进池，未被引用的类型也有下标可查。
-internNominalTypes|func(units: Array<CompilationUnit>, pool: TypePool,) -> (TypePool,):
+internNominalTypes|func(units: Array<module_loader.CompilationUnit>, pool: TypePool,) -> (TypePool,):
     var working = pool
     var u = 0
     while u < len(units):
         let unit = units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var i = 0
         while i < len(unit.ast.items):
             let decl = unit.ast.decls[unit.ast.items[i]]
@@ -174,7 +174,7 @@ internNominalTypes|func(units: Array<CompilationUnit>, pool: TypePool,) -> (Type
     return working
 
 ; 建世界：索引与内建表建一次，池补齐全部名义类型；调用方先 sortedUnits，与其他表共用同一序。
-makeMemberWorld|func(units: Array<CompilationUnit>, table: SymbolTable, types: TypeTable,) -> (MemberWorld,):
+makeMemberWorld|func(units: Array<module_loader.CompilationUnit>, table: SymbolTable, types: TypeTable,) -> (MemberWorld,):
     var out = MemberWorld()
     out.units = units
     out.table = table
@@ -273,7 +273,7 @@ methodType|func(world: MemberWorld, ref: DeclRef,) -> (TypeInsert,):
     var i = 0
     while i < len(decl.kids):
         let kid = decl.kids[i]
-        if isParamDeclCode(unit.ast.decls[kid].kind):
+        if syntax.isParamDeclCode(unit.ast.decls[kid].kind):
             let paramType = world.types.typeOf(unit = ref.unit, decl = kid)
             if paramType < 0:
                 return hitType(pool = world.types.pool, id = -1)
@@ -292,7 +292,7 @@ variantType|func(world: MemberWorld, ref: DeclRef, enumId: I32,) -> (TypeInsert,
     var i = 0
     while i < len(decl.kids):
         let kid = decl.kids[i]
-        if isParamDeclCode(unit.ast.decls[kid].kind):
+        if syntax.isParamDeclCode(unit.ast.decls[kid].kind):
             let paramType = world.types.typeOf(unit = ref.unit, decl = kid)
             if paramType < 0:
                 return hitType(pool = world.types.pool, id = -1)
@@ -336,21 +336,21 @@ checkBuiltinMember|func(world: MemberWorld, out: MemberResult, owner: String, ki
     return done
 
 ; 组合表：结构体首行裸类型名记作组合字段，值是父类型名；没有嵌入的结构不入表。
-collectCompositions|func(units: Array<CompilationUnit>,) -> (Array<TypeComposition>,):
+collectCompositions|func(units: Array<module_loader.CompilationUnit>,) -> (Array<TypeComposition>,):
     var out: Array<TypeComposition> = []
     var u = 0
     while u < len(units):
         let unit = units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var i = 0
         while i < len(unit.ast.items):
             let decl = unit.ast.decls[unit.ast.items[i]]
-            if isStructDeclCode(decl.kind):
+            if syntax.isStructDeclCode(decl.kind):
                 var parents: Array<String> = []
                 var f = 0
                 while f < len(decl.kids):
                     let field = unit.ast.decls[decl.kids[f]]
-                    if isFieldDeclCode(field.kind) && field.composed:
+                    if syntax.isFieldDeclCode(field.kind) && field.composed:
                         parents = parents.append(decodeRange(bytes = bytes, start = field.nameStart, end = field.nameEnd))
                     f = f + 1
                 if len(parents) > 0:
@@ -410,16 +410,16 @@ checkNominalMember|func(world: MemberWorld, out: MemberResult, entry: TypeEntry,
         return deferMember(out = out, receiver = access.receiver)
     let decl = world.units[ref.unit].ast.decls[ref.decl]
     if isVisibility(level = symbol.visibility, expected = .visibilityPrivate) && access.owner != symbol.owner:
-        if isFieldDeclCode(decl.kind):
+        if syntax.isFieldDeclCode(decl.kind):
             return failMember(out = out, access = access, kind = .memberPrivate, typeName = owner)
         return failMember(out = out, access = access, kind = .memberInaccessible, typeName = owner)
     if isVisibility(level = symbol.visibility, expected = .visibilityInternal) && access.file != symbol.file:
         return failMember(out = out, access = access, kind = .memberInaccessible, typeName = owner)
-    if isFieldDeclCode(decl.kind):
+    if syntax.isFieldDeclCode(decl.kind):
         return checkFieldMember(world = ownerWorld, out = out, owner = owner, ref = ref, symbol = at, access = access)
-    if isFunctionDeclCode(decl.kind):
+    if syntax.isFunctionDeclCode(decl.kind):
         return checkMethodMember(world = ownerWorld, out = out, owner = owner, ref = ref, symbol = at, decl = decl, access = access)
-    if isVariantDeclCode(decl.kind):
+    if syntax.isVariantDeclCode(decl.kind):
         return checkVariantMember(world = ownerWorld, out = out, owner = owner, ref = ref, symbol = at, access = access)
     return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
 
@@ -437,7 +437,7 @@ checkFieldMember|func(world: MemberWorld, out: MemberResult, owner: String, ref:
     return done
 
 ; 方法成员：类型名位只认本型方法，值位两种都认。
-checkMethodMember|func(world: MemberWorld, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, decl: DeclNode, access: MemberAccess,) -> (MemberResult,):
+checkMethodMember|func(world: MemberWorld, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, decl: syntax.DeclNode, access: MemberAccess,) -> (MemberResult,):
     if access.isTypeName && !decl.isOwn:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
     let typed = methodType(world = world, ref = ref)

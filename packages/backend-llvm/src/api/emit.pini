@@ -1,7 +1,7 @@
 [emit|import]
-_semantics = "../../../semantics"
-_ir = "../../../ir"
-_backend_kit = "../../../backend-kit"
+semantics = "../../../semantics"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
 
 ; 发射入口：先类型声明，再逐函数；有体出定义，无体跳过，不编外部签名；有缺口整份不出。
 ; 收尾按函数补：未由返回收口的块补 void 或 main 的零返回，保证每块有终结指令。
@@ -45,30 +45,30 @@ llvmFamilies|func() -> (Array<I32>,):
 
 ; 外部数据声明：取址与读写都指向符号本身，声明随模块走。
 ; 字符串池与类型池同规：这里只出模块级声明，函数体内的用法由语句段登记。
-externDataDecls|func(module: IrModule,) -> (Array<String>,):
+externDataDecls|func(module: ir.IrModule,) -> (Array<String>,):
     var out: Array<String> = []
     var i = 0
     while i < len(module.externData):
         let row = module.externData[i]
-        out = out.append("@" + mangleName(name = row.name) + " = external global " + llvmTypeName(pool = module.types, typeId = row.typeId))
+        out = out.append("@" + ir.mangleName(name = row.name) + " = external global " + llvmTypeName(pool = module.types, typeId = row.typeId))
         i = i + 1
     return out
 
 ; 无体函数跳过：它是降载缺口，声明出来也只会在链接期报缺符号。
 ; 函数值适配器的体由发射期按目标签名拼，故同样算有体。
-needsBody|func(fn: IrFunction,) -> (Bool,):
+needsBody|func(fn: ir.IrFunction,) -> (Bool,):
     return len(fn.body) > 0 || len(fn.adapterTarget) > 0
 
 ; 适配器体：env 只占位不读，形参逐个转交；返回按目标声明类型出。
-adapterBody|func(sink: LineSink, pool: IrTypePool, fn: IrFunction,) -> ():
-    let target = "@" + mangleName(name = fn.adapterTarget)
+adapterBody|func(sink: LineSink, pool: ir.IrTypePool, fn: ir.IrFunction,) -> ():
+    let target = "@" + ir.mangleName(name = fn.adapterTarget)
     let ret = llvmTypeName(pool = pool, typeId = fn.returnType)
     var args = ""
     var i = 0
     while i < len(fn.params):
         if i > 0:
             args = args + ", "
-        args = args + llvmTypeName(pool = pool, typeId = fn.params[i].typeId) + " %p" + countText(i)
+        args = args + llvmTypeName(pool = pool, typeId = fn.params[i].typeId) + " %p" + semantics.countText(i)
         i = i + 1
     if ret == "void":
         appendLine(sink = sink, text = "  call void " + target + "(" + args + ")")
@@ -80,7 +80,7 @@ adapterBody|func(sink: LineSink, pool: IrTypePool, fn: IrFunction,) -> ():
 
 ; 收尾补返回：已收口的不补；main 补零，其余按声明返回类型补零值。
 ;  行不通  一律补 ret void：非空返回的函数会在校验期被判类型不符。
-closeFunction|func(ctx: BodyCtx, module: IrModule,) -> (BodyCtx,):
+closeFunction|func(ctx: BodyCtx, module: ir.IrModule,) -> (BodyCtx,):
     var out = ctx
     if out.closed:
         return out
@@ -108,26 +108,26 @@ alreadyEmitted|func(names: Array<String>, name: String,) -> (Bool,):
 ; 参数落槽：形参按各自槽位出 alloca 与 store，值名按位置编号。
 ; 形参份额由调用方交出，槽是这一份的持有者，出口要还；析构的 self 是借出，不登记。
 ; 闭包的捕获槽只登记名字、不开 alloca：槽名指向外层变量地址，读与写都经它转发。
-seedParams|func(ctx: BodyCtx, module: IrModule, fn: IrFunction,) -> (BodyCtx,):
+seedParams|func(ctx: BodyCtx, module: ir.IrModule, fn: ir.IrFunction,) -> (BodyCtx,):
     var out = ctx
     var i = 0
     while i < len(fn.params):
         let slot = fn.params[i].slot
         let ty = llvmTypeName(pool = module.types, typeId = fn.params[i].typeId)
         appendLine(sink = out.lines, text = "  " + slotName(slot = slot) + " = alloca " + ty)
-        appendLine(sink = out.lines, text = "  store " + ty + " %p" + countText(i) + ", ptr " + slotName(slot = slot))
+        appendLine(sink = out.lines, text = "  store " + ty + " %p" + semantics.countText(i) + ", ptr " + slotName(slot = slot))
         let borrowedSelf = i == 0 && isDeinitFunction(name = fn.name)
-        if irHoldsShare(pool = module.types, typeId = fn.params[i].typeId) && !borrowedSelf:
+        if ir.irHoldsShare(pool = module.types, typeId = fn.params[i].typeId) && !borrowedSelf:
             out.ownedSlots = out.ownedSlots.append(slotName(slot = slot))
             out.ownedTypes = out.ownedTypes.append(fn.params[i].typeId)
         i = i + 1
     if fn.isClosure && len(fn.captures) > 0:
-        let envType = "%__closure_env_" + countText(fn.closureId)
+        let envType = "%__closure_env_" + semantics.countText(fn.closureId)
         var j = 0
         while j < len(fn.captures):
-            let field = "%envf" + countText(fn.closureId) + "_" + countText(j)
-            appendLine(sink = out.lines, text = "  " + field + " = getelementptr " + envType + ", ptr %env, i32 0, i32 " + countText(j))
-            let loaded = "%envv" + countText(fn.closureId) + "_" + countText(j)
+            let field = "%envf" + semantics.countText(fn.closureId) + "_" + semantics.countText(j)
+            appendLine(sink = out.lines, text = "  " + field + " = getelementptr " + envType + ", ptr %env, i32 0, i32 " + semantics.countText(j))
+            let loaded = "%envv" + semantics.countText(fn.closureId) + "_" + semantics.countText(j)
             appendLine(sink = out.lines, text = "  " + loaded + " = load ptr, ptr " + field)
             out = setSlotName(ctx = out, slot = fn.captures[j].localSlot, name = loaded)
             j = j + 1
@@ -153,7 +153,7 @@ mergeGap|func(gaps: Array<String>, gap: String,) -> (Array<String>,):
 
 ; 重名定义：整图发射只留首个同名定义，第二份会被静默跳过，调用点便接到错的体。
 ; 有体重名即拒发并指出后一处；测试助手跨包重名靠这条在发射期显形。
-duplicateDefinition|func(module: IrModule,) -> (String,):
+duplicateDefinition|func(module: ir.IrModule,) -> (String,):
     var seen: Array<String> = []
     var i = 0
     while i < len(module.functions):
@@ -178,7 +178,7 @@ divDefs: Array<String> = []
 divDone: Array<String> = []
 
 ; 闭包环境声明：捕获表非空的闭包各一份，字段全是 ptr，按捕获序排。
-closureEnvDecls|func(module: IrModule,) -> (Array<String>,):
+closureEnvDecls|func(module: ir.IrModule,) -> (Array<String>,):
     var out: Array<String> = []
     var f = 0
     while f < len(module.functions):
@@ -191,7 +191,7 @@ closureEnvDecls|func(module: IrModule,) -> (Array<String>,):
                     body = body + ", "
                 body = body + "ptr"
                 j = j + 1
-            out = out.append("%__closure_env_" + countText(fn.closureId) + " = type { " + body + " }")
+            out = out.append("%__closure_env_" + semantics.countText(fn.closureId) + " = type { " + body + " }")
         f = f + 1
     return out
 
@@ -212,8 +212,8 @@ emitLazyWrappers|func(sink: LineSink, bundle: EmitPass,) -> ():
     return
 
 ; 函数段：逐函数出定义；owned 非空只发该名单，测试模式跳过非测试 main 并给测试函数打开早退面。
-emitFunctions|func(sink: LineSink, module: IrModule, entry: BackendEntry, target: TargetProfile, testMode: Bool, bundle: EmitPass, owned: Array<String>, onlyOwned: Bool, plan: EmitTestPlan,) -> ():
-    let families = irContractFamilies()
+emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, testMode: Bool, bundle: EmitPass, owned: Array<String>, onlyOwned: Bool, plan: EmitTestPlan,) -> ():
+    let families = ir.irContractFamilies()
     let builtins = builtinTable()
     var i = 0
     while i < len(module.functions):
@@ -285,11 +285,11 @@ emitGivenDefs|func(sink: LineSink, bundle: EmitPass,) -> ():
     return
 
 ; 外部声明段：模块登记的按签名出，内建表按名字抄；按首次调用序逐条出。
-emitExterns|func(sink: LineSink, bundle: EmitPass, module: IrModule,) -> ():
+emitExterns|func(sink: LineSink, bundle: EmitPass, module: ir.IrModule,) -> ():
     var i = 0
     while i < externUseCount(use = bundle.externs):
         let name = bundle.externs.names[i]
-        let at = findExternFunction(module = module, name = name)
+        let at = ir.findExternFunction(module = module, name = name)
         if at >= 0:
             appendLine(sink = sink, text = llvmExternSignature(pool = module.types, fn = module.externs[at]))
         else:
@@ -315,12 +315,12 @@ emitConstants|func(sink: LineSink, extra: Array<String>, bundle: EmitPass,) -> (
     return
 
 ; 发射：档次不是本机码即拒；缺口按类别去重，决定是否出文本。
-emitModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule,) -> (EmitResult,):
-    if backendOutputCode(entry.output) != backendOutputNativeCode():
-        return failedEmit(detail = "LLVM 后端不接受档次 " + backendOutputName(entry.output))
+emitModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, module: ir.IrModule,) -> (backend_kit.EmitResult,):
+    if backend_kit.backendOutputCode(entry.output) != backend_kit.backendOutputNativeCode():
+        return backend_kit.failedEmit(detail = "LLVM 后端不接受档次 " + backend_kit.backendOutputName(entry.output))
     let duplicate = duplicateDefinition(module = module)
     if len(duplicate) > 0:
-        return failedEmit(detail = "同名函数重复定义：" + duplicate)
+        return backend_kit.failedEmit(detail = "同名函数重复定义：" + duplicate)
     var sink = LineSink()
     let head = llvmHeader(entry = entry, target = target)
     var i = 0
@@ -382,7 +382,7 @@ emitModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule,) -
     emitLazyWrappers(sink = sink, bundle = bundle)
     emitExterns(sink = sink, bundle = bundle, module = module)
     emitConstants(sink = sink, extra = [], bundle = bundle)
-    var result = EmitResult()
+    var result = backend_kit.EmitResult()
     result.detail = "llvm"
     result.gaps = bundle.gaps
     if len(bundle.gaps) > 0:
@@ -393,19 +393,19 @@ emitModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule,) -
     return result
 
 ; 测试发射：与普通发射同一条骨架，差别只在跳过非测试 main、追加跑器与报告常量。
-emitTestModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule, plan: EmitTestPlan,) -> (EmitResult,):
-    if backendOutputCode(entry.output) != backendOutputNativeCode():
-        return failedEmit(detail = "LLVM 后端不接受档次 " + backendOutputName(entry.output))
+emitTestModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, module: ir.IrModule, plan: EmitTestPlan,) -> (backend_kit.EmitResult,):
+    if backend_kit.backendOutputCode(entry.output) != backend_kit.backendOutputNativeCode():
+        return backend_kit.failedEmit(detail = "LLVM 后端不接受档次 " + backend_kit.backendOutputName(entry.output))
     let duplicate = duplicateDefinition(module = module)
     if len(duplicate) > 0:
-        return failedEmit(detail = "同名函数重复定义：" + duplicate)
+        return backend_kit.failedEmit(detail = "同名函数重复定义：" + duplicate)
     if len(plan.selection) == 0:
-        return failedEmit(detail = "测试清单为空")
+        return backend_kit.failedEmit(detail = "测试清单为空")
     if len(plan.fmtGroup) == 0 || len(plan.fmtFail) == 0 || len(plan.fmtResult) == 0:
-        return failedEmit(detail = "测试报告格式缺失")
+        return backend_kit.failedEmit(detail = "测试报告格式缺失")
     let planError = testPlanError(module = module, plan = plan)
     if len(planError) > 0:
-        return failedEmit(detail = planError)
+        return backend_kit.failedEmit(detail = planError)
     var sink = LineSink()
     let head = llvmHeader(entry = entry, target = target)
     var i = 0
@@ -464,7 +464,7 @@ emitTestModule|func(entry: BackendEntry, target: TargetProfile, module: IrModule
     let extra = emitTestDriver(sink = sink, module = module, plan = plan, bundle = bundle)
     emitExterns(sink = sink, bundle = bundle, module = module)
     emitConstants(sink = sink, extra = extra, bundle = bundle)
-    var result = EmitResult()
+    var result = backend_kit.EmitResult()
     result.detail = "llvm"
     result.gaps = bundle.gaps
     if len(bundle.gaps) > 0:
@@ -484,7 +484,7 @@ hasOwned|func(names: Array<String>, name: String,) -> (Bool,):
     return false
 
 ; 声明段：非本包但有体的函数各出一行，供本包跨包调用。
-emitDeclares|func(sink: LineSink, module: IrModule, owned: Array<String>,) -> ():
+emitDeclares|func(sink: LineSink, module: ir.IrModule, owned: Array<String>,) -> ():
     var i = 0
     while i < len(module.functions):
         let fn = module.functions[i]
@@ -494,7 +494,7 @@ emitDeclares|func(sink: LineSink, module: IrModule, owned: Array<String>,) -> ()
     return
 
 ; 胶水行改 linkonce_odr：同一类型在多份包里各出一份，链接时任取其一。
-partitionGlues|func(module: IrModule,) -> (Array<String>,):
+partitionGlues|func(module: ir.IrModule,) -> (Array<String>,):
     var lines = llvmReleaseGlues(module = module)
     let 拷贝胶水 = llvmCopyGlues(module = module)
     var c = 0
@@ -519,12 +519,12 @@ partitionGlues|func(module: IrModule,) -> (Array<String>,):
     return out
 
 ; 分区发射：只出 owned 名单内的定义，其余有体函数出声明；胶水带 linkonce 以便分份链接。
-emitPartition|func(entry: BackendEntry, target: TargetProfile, module: IrModule, owned: Array<String>,) -> (EmitResult,):
-    if backendOutputCode(entry.output) != backendOutputNativeCode():
-        return failedEmit(detail = "LLVM 后端不接受档次 " + backendOutputName(entry.output))
+emitPartition|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, module: ir.IrModule, owned: Array<String>,) -> (backend_kit.EmitResult,):
+    if backend_kit.backendOutputCode(entry.output) != backend_kit.backendOutputNativeCode():
+        return backend_kit.failedEmit(detail = "LLVM 后端不接受档次 " + backend_kit.backendOutputName(entry.output))
     let duplicate = duplicateDefinition(module = module)
     if len(duplicate) > 0:
-        return failedEmit(detail = "同名函数重复定义：" + duplicate)
+        return backend_kit.failedEmit(detail = "同名函数重复定义：" + duplicate)
     var sink = LineSink()
     let head = llvmHeader(entry = entry, target = target)
     var i = 0
@@ -572,7 +572,7 @@ emitPartition|func(entry: BackendEntry, target: TargetProfile, module: IrModule,
     emitLazyWrappers(sink = sink, bundle = bundle)
     emitExterns(sink = sink, bundle = bundle, module = module)
     emitConstants(sink = sink, extra = [], bundle = bundle)
-    var result = EmitResult()
+    var result = backend_kit.EmitResult()
     result.detail = "llvm"
     result.gaps = bundle.gaps
     if len(bundle.gaps) > 0:

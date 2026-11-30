@@ -1,14 +1,12 @@
 [commands|import]
-_support = "../../../support"
-_semantics = "../../../semantics"
-_ir = "../../../ir"
-_backend_kit = "../../../backend-kit"
-_backend_c = "../../../backend-c"
-_backend_dump = "../../../backend-dump"
-_backend_json = "../../../backend-json"
-_backend_llvm = "../../../backend-llvm"
-_package = "../../../package"
-_hostproc = "../../../hostproc"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
+backend_c = "../../../backend-c"
+backend_dump = "../../../backend-dump"
+backend_json = "../../../backend-json"
+backend_llvm = "../../../backend-llvm"
+package = "../../../package"
+hostproc = "../../../hostproc"
 
 ; 构建执行组：run-llvm、test-llvm 与 build / emit 的开关都落在这一文件。
 ; 通道选择、临时文件与外部工具只在这里出现；装配与降载仍走 降载工作区，命令层不另立一条链。
@@ -26,10 +24,10 @@ entryPathOf|func(raw: String,) -> (String,):
 ; 链接参数：clang 在前，运行时库存在时补 -L / -l / rpath，最后是产物与输入。
 ; 顺序照宿主：链接参数在前、`-o` 与输入在后，clang 对两者的位置敏感。
 linkArgs|func(irPath: String, binPath: String,) -> (Array<String>,):
-    var out: Array<String> = [toolPath(tool = "clang")]
-    let lib = runtimeLibrary()
+    var out: Array<String> = [hostproc.toolPath(tool = "clang")]
+    let lib = hostproc.runtimeLibrary()
     if len(lib) > 0:
-        let dir = lib.slice(0, processLastSlash(text = lib))
+        let dir = lib.slice(0, hostproc.processLastSlash(text = lib))
         out = out.append("-L" + dir)
         out = out.append("-lPiniRuntime")
         out = out.append("-Wl,-rpath," + dir)
@@ -42,11 +40,11 @@ linkArgs|func(irPath: String, binPath: String,) -> (Array<String>,):
 ; 发一个注定加载不了的库比不发更难排查，故这里不做「找不到就省掉参数」的降级。
 sharedLinkArgs|func(irPath: String, libPath: String,) -> (Array<String>,):
     var empty: Array<String> = []
-    let lib = runtimeLibrary()
+    let lib = hostproc.runtimeLibrary()
     if len(lib) == 0:
         return empty
-    let dir = lib.slice(0, processLastSlash(text = lib))
-    var out: Array<String> = [toolPath(tool = "clang"), "-shared", "-o", libPath, irPath]
+    let dir = lib.slice(0, hostproc.processLastSlash(text = lib))
+    var out: Array<String> = [hostproc.toolPath(tool = "clang"), "-shared", "-o", libPath, irPath]
     out = out.append("-L" + dir)
     out = out.append("-lPiniRuntime")
     out = out.append("-Wl,-rpath," + dir)
@@ -78,32 +76,32 @@ sharedLibraryPath|func(outputPath: String, blockName: String,) -> (String,):
     return outputPath
 
 ; 后端记录：llvm 走原生码，c 头、dump 与 json 走结构转储；未知名答空名，调用方据此报错。
-backendEntryFor|func(_name: String,) -> (BackendEntry,):
+backendEntryFor|func(_name: String,) -> (backend_kit.BackendEntry,):
     if _name == "dump":
-        return makeBackendOf(name = "dump", outputCode = backendOutputDumpCode(), families = backendFamilyCodes(), entry = 1)
+        return backend_kit.makeBackendOf(name = "dump", outputCode = backend_kit.backendOutputDumpCode(), families = backend_kit.backendFamilyCodes(), entry = 1)
     if _name == "json":
-        return makeBackendOf(name = "json", outputCode = backendOutputDumpCode(), families = backendFamilyCodes(), entry = 4)
+        return backend_kit.makeBackendOf(name = "json", outputCode = backend_kit.backendOutputDumpCode(), families = backend_kit.backendFamilyCodes(), entry = 4)
     if _name == "c":
-        return makeBackendOf(name = "c", outputCode = backendOutputDumpCode(), families = cFamilies(), entry = 5)
+        return backend_kit.makeBackendOf(name = "c", outputCode = backend_kit.backendOutputDumpCode(), families = backend_c.cFamilies(), entry = 5)
     if _name == "llvm":
-        return makeBackendOf(name = "llvm", outputCode = backendOutputNativeCode(), families = llvmFamilies(), entry = 2)
-    return BackendEntry()
+        return backend_kit.makeBackendOf(name = "llvm", outputCode = backend_kit.backendOutputNativeCode(), families = backend_llvm.llvmFamilies(), entry = 2)
+    return backend_kit.BackendEntry()
 
 ; 发射：四条腿返回同一形状，按记录名分派；调用点不再各自判后端。
-emitByBackend|func(entry: BackendEntry, module: IrModule,) -> (EmitResult,):
+emitByBackend|func(entry: backend_kit.BackendEntry, module: ir.IrModule,) -> (backend_kit.EmitResult,):
     if entry.name == "dump":
-        return dumpModule(entry = entry, target = defaultTarget(), module = module)
+        return backend_dump.dumpModule(entry = entry, target = backend_kit.defaultTarget(), module = module)
     if entry.name == "json":
-        return jsonModule(entry = entry, target = defaultTarget(), module = module)
+        return backend_json.jsonModule(entry = entry, target = backend_kit.defaultTarget(), module = module)
     if entry.name == "c":
-        return cHeaderModule(entry = entry, target = defaultTarget(), module = module)
-    return emitModule(entry = entry, target = defaultTarget(), module = module)
+        return backend_c.cHeaderModule(entry = entry, target = backend_kit.defaultTarget(), module = module)
+    return backend_llvm.emitModule(entry = entry, target = backend_kit.defaultTarget(), module = module)
 
 ; 入口基准目录：目录取自身，文件取所在目录；`[ffi].search_paths` 相对它解析。
 entryBaseOf|func(path: String,) -> (String,):
     if isDir(path):
         return path
-    let cut = processLastSlash(text = path)
+    let cut = hostproc.processLastSlash(text = path)
     if cut <= 0:
         return "."
     return path.slice(0, cut)
@@ -128,7 +126,7 @@ foreignLibraryPath|func(name: String, searchPaths: Array<String>, base: String,)
 
 ; 外部库清单：按计划各包的 `[ffi]` 收集可定位的库文件，顺序照包序与库序。
 ; 定位不到的跳过：清单与磁盘不一致时由 lli 的缺符号报错接手，不在这里抢先判死。
-foreignDylibs|func(plan: BuildPlan, base: String,) -> (Array<String>,):
+foreignDylibs|func(plan: package.BuildPlan, base: String,) -> (Array<String>,):
     var out: Array<String> = []
     var i = 0
     while i < plan.packageCount():
@@ -144,8 +142,8 @@ foreignDylibs|func(plan: BuildPlan, base: String,) -> (Array<String>,):
 
 ; lli 参数：运行时段与 `[ffi]` 的库都先 --dlopen，再给 IR 路径；lli 没有链接期。
 lliArgs|func(irPath: String, dylibs: Array<String>,) -> (Array<String>,):
-    var out: Array<String> = [toolPath(tool = "lli")]
-    let lib = runtimeLibrary()
+    var out: Array<String> = [hostproc.toolPath(tool = "lli")]
+    let lib = hostproc.runtimeLibrary()
     if len(lib) > 0:
         out = out.append("--dlopen=" + lib)
     var i = 0
@@ -179,14 +177,14 @@ runLLI|func(path: String, stdlib: StdlibOption,) -> ():
     let entry = backendEntryFor("llvm")
     let emitted = emitByBackend(entry = entry, module = lowered.module)
     if emitted.failed:
-        print("run-llvm-gaps", emitGapCount(result = emitted), emitted.detail)
+        print("run-llvm-gaps", backend_kit.emitGapCount(result = emitted), emitted.detail)
         assert(false, "发射有缺口")
         return
-    let irPath = tempPath(tag = "run-llvm", suffix = ".ll")
+    let irPath = hostproc.tempPath(tag = "run-llvm", suffix = ".ll")
     writeFile(irPath, emitted.text)
     let dylibs = foreignDylibs(plan = lowered.plan, base = entryBaseOf(path = path))
-    let ran = runProcess(argv = lliArgs(irPath = irPath, dylibs = dylibs), keepOutput = false)
-    removeFile(path = irPath)
+    let ran = hostproc.runProcess(argv = lliArgs(irPath = irPath, dylibs = dylibs), keepOutput = false)
+    hostproc.removeFile(path = irPath)
     if ran.code != 0:
         assert(false, "程序以非零码退出")
         return
@@ -198,18 +196,18 @@ runTestNative|func(root: String, filter: String, skips: Array<String>, targetFil
     let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = false, stdlib = stdlib)
     if len(text) == 0:
         return
-    let irPath = tempPath(tag = "test-llvm", suffix = ".ll")
-    let binPath = tempPath(tag = "test-llvm", suffix = "")
+    let irPath = hostproc.tempPath(tag = "test-llvm", suffix = ".ll")
+    let binPath = hostproc.tempPath(tag = "test-llvm", suffix = "")
     writeFile(irPath, text)
-    let linked = runProcess(argv = linkArgs(irPath = irPath, binPath = binPath), keepOutput = true)
-    removeFile(path = irPath)
+    let linked = hostproc.runProcess(argv = linkArgs(irPath = irPath, binPath = binPath), keepOutput = true)
+    hostproc.removeFile(path = irPath)
     if linked.code != 0:
         print("test-llvm-failed", linked.code)
         print(linked.stderrText)
         assert(false, "clang 链接失败")
         return
-    let ran = runProcess(argv = [binPath], keepOutput = false)
-    removeFile(path = binPath)
+    let ran = hostproc.runProcess(argv = [binPath], keepOutput = false)
+    hostproc.removeFile(path = binPath)
     if ran.code != 0:
         assert(false, "测试未通过")
         return
@@ -231,30 +229,30 @@ runBuildShared|func(path: String, outputPath: String, stdlib: StdlibOption,) -> 
         print("build-shared-blocked", len(lowered.check.errors))
         assert(false, "结构校验未通过")
         return
-    if !hasExportBlock(block = lowered.module.cSurface):
+    if !ir.hasExportBlock(block = lowered.module.cSurface):
         print("build-shared-no-export")
         assert(false, "模块没有带 |c 条目的导出块")
         return
     let entry = backendEntryFor("llvm")
     let emitted = emitByBackend(entry = entry, module = lowered.module)
     if emitted.failed:
-        print("build-shared-gaps", emitGapCount(result = emitted), emitted.detail)
+        print("build-shared-gaps", backend_kit.emitGapCount(result = emitted), emitted.detail)
         assert(false, "发射有缺口")
         return
     let libPath = sharedLibraryPath(outputPath = outputPath, blockName = lowered.module.cSurface.name)
-    let parent = libPath.slice(0, processLastSlash(text = libPath))
+    let parent = libPath.slice(0, hostproc.processLastSlash(text = libPath))
     if len(parent) > 0:
         ensureDir(parent)
-    let irPath = tempPath(tag = "shared", suffix = ".ll")
+    let irPath = hostproc.tempPath(tag = "shared", suffix = ".ll")
     writeFile(irPath, emitted.text)
     let argv = sharedLinkArgs(irPath = irPath, libPath = libPath)
     if len(argv) == 0:
-        removeFile(path = irPath)
+        hostproc.removeFile(path = irPath)
         print("build-shared-no-runtime")
         assert(false, "找不到运行时库")
         return
-    let linked = runProcess(argv = argv, keepOutput = true)
-    removeFile(path = irPath)
+    let linked = hostproc.runProcess(argv = argv, keepOutput = true)
+    hostproc.removeFile(path = irPath)
     if linked.code != 0:
         print("build-shared-failed", linked.code)
         print(linked.stderrText)
@@ -268,14 +266,14 @@ printBuildPlan|func(path: String,) -> ():
     if !isDir(path):
         print(path + " 不是包或工作区，没有构建计划")
         return
-    let plan = planEntry(path)
+    let plan = package.planEntry(path)
     if !plan.isOK():
         print("build-plan-failed", plan.errorCount())
         var i = 0
         while i < len(plan.errors):
-            print("计划错误", manifestErrorKindName(plan.errors[i].kind), plan.errors[i].path, plan.errors[i].detail)
+            print("计划错误", package.manifestErrorKindName(plan.errors[i].kind), plan.errors[i].path, plan.errors[i].detail)
             i = i + 1
         assert(false, "构建计划未通过")
         return
-    print(planFileText(plan))
+    print(package.planFileText(plan))
     return

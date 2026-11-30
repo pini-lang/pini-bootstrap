@@ -1,6 +1,6 @@
 [pattern|import]
-_syntax = "../../../syntax"
-_module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
 
 ; 匹配模式判定：先按语法树认模式形态，再按被匹配值的类型解析枚举项、判绑定数与穷尽性。
 ; 模式名按被匹配值的枚举解析，跨枚举同名不全局反查；被匹配值类型判不出时整条 match 按待定放过。
@@ -138,13 +138,13 @@ makeMatchError|func(kind: MatchErrorKind, file: String, offset: I32, caseName: S
     return out
 
 ; 追加错误：结果其余字段原样保留。
-appendMatchError|func(out: MatchResult, unit: CompilationUnit, offset: I32, kind: MatchErrorKind, caseName: String, detail: String,) -> (MatchResult,):
+appendMatchError|func(out: MatchResult, unit: module_loader.CompilationUnit, offset: I32, kind: MatchErrorKind, caseName: String, detail: String,) -> (MatchResult,):
     var done = out
     done.errors = done.errors.append(makeMatchError(kind = kind, file = unit.path, offset = offset, caseName = caseName, detail = detail))
     return done
 
 ; 追加穷尽性错误：缺项随错误一起带走，渲染与测试从错误自身取，不回查语句。
-appendExhaustiveError|func(out: MatchResult, unit: CompilationUnit, offset: I32, detail: String,) -> (MatchResult,):
+appendExhaustiveError|func(out: MatchResult, unit: module_loader.CompilationUnit, offset: I32, detail: String,) -> (MatchResult,):
     var error = makeMatchError(kind = .matchNotExhaustive, file = unit.path, offset = offset, caseName = "", detail = detail)
     error.missing = out.missing
     var done = out
@@ -197,12 +197,12 @@ findEnumDecl|func(world: MemberWorld, name: String,) -> (DeclRef,):
     var u = 0
     while u < len(world.units):
         let unit = world.units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var i = 0
         while i < len(unit.ast.items):
             let id = unit.ast.items[i]
             let decl = unit.ast.decls[id]
-            if isEnumDeclCode(decl.kind) && decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd) == name:
+            if syntax.isEnumDeclCode(decl.kind) && decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd) == name:
                 out.unit = u
                 out.decl = id
                 return out
@@ -219,7 +219,7 @@ enumVariantNames|func(world: MemberWorld, enumName: String,) -> (Array<String>,)
     if ref.unit < 0:
         return out
     let unit = world.units[ref.unit]
-    let bytes = unitBytes(unit)
+    let bytes = module_loader.unitBytes(unit)
     let decl = unit.ast.decls[ref.decl]
     var i = 0
     while i < len(decl.kids):
@@ -235,7 +235,7 @@ findVariant|func(world: MemberWorld, enumName: String, caseName: String,) -> (De
     if ref.unit < 0:
         return out
     let unit = world.units[ref.unit]
-    let bytes = unitBytes(unit)
+    let bytes = module_loader.unitBytes(unit)
     let decl = unit.ast.decls[ref.decl]
     var i = 0
     while i < len(decl.kids):
@@ -257,7 +257,7 @@ variantSlotCount|func(world: MemberWorld, enumName: String, caseName: String,) -
     var total = 0
     var i = 0
     while i < len(decl.kids):
-        if isParamDeclCode(unit.ast.decls[decl.kids[i]].kind):
+        if syntax.isParamDeclCode(unit.ast.decls[decl.kids[i]].kind):
             total = total + 1
         i = i + 1
     return total
@@ -273,13 +273,13 @@ variantParamTypes|func(world: MemberWorld, enumName: String, caseName: String,) 
     var i = 0
     while i < len(decl.kids):
         let kid = decl.kids[i]
-        if isParamDeclCode(unit.ast.decls[kid].kind):
+        if syntax.isParamDeclCode(unit.ast.decls[kid].kind):
             out = out.append(world.types.typeOf(unit = ref.unit, decl = kid))
         i = i + 1
     return out
 
 ; 绑定名：调用节点的实参逐位读成名字；非标识符的位留空串，调用方按坏模式处理。
-bindingNames|func(ast: Ast, bytes: Array<U8>, first: I32, node: I32,) -> (Array<String>,):
+bindingNames|func(ast: syntax.Ast, bytes: Array<U8>, first: I32, node: I32,) -> (Array<String>,):
     var out: Array<String> = []
     let kids = ast.exprAt(node).kids
     var i = first
@@ -294,13 +294,13 @@ bindingNames|func(ast: Ast, bytes: Array<U8>, first: I32, node: I32,) -> (Array<
     return out
 
 ; 模式识别：按语法树形态分流；点号推断走枚举项节点，限定名走成员与调用。
-classifyPattern|func(unit: CompilationUnit, node: I32,) -> (PatternInfo,):
+classifyPattern|func(unit: module_loader.CompilationUnit, node: I32,) -> (PatternInfo,):
     var out = PatternInfo()
     if node < 0 || node >= unit.ast.exprCount():
         return out
     let ast = unit.ast
     let expr = ast.exprAt(node)
-    let bytes = unitBytes(unit)
+    let bytes = module_loader.unitBytes(unit)
     out.offset = expr.start
     out.name = decodeRange(bytes = bytes, start = expr.start, end = expr.end)
     if ast.isIdentifierExpr(node):
@@ -397,7 +397,7 @@ missingCases|func(all: Array<String>, covered: Array<String>,) -> (Array<String>
 ; 单臂判定：按主体类别分流，返回累积后的结果；错误不中断后续臂。
 ; 结果主体：臂名只认 ok / err，载荷各一格；省略括号按绑定数不符报，不按未知用例放过。
 ; 与枚举带参变体同规：限定名写明所有者时须是 Result，其余所有者按未知用例处理。
-checkOneArm|func(world: MemberWorld, unit: CompilationUnit, enumName: String, subjectType: I32, info: PatternInfo, out: MatchResult,) -> (MatchResult,):
+checkOneArm|func(world: MemberWorld, unit: module_loader.CompilationUnit, enumName: String, subjectType: I32, info: PatternInfo, out: MatchResult,) -> (MatchResult,):
     if isPatternForm(form = info.form, expected = .patternWildcard):
         var wild = out
         wild.hasWildcard = true
@@ -450,7 +450,7 @@ checkOneArm|func(world: MemberWorld, unit: CompilationUnit, enumName: String, su
     return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = typeText(pool = world.types.pool, id = subjectType))
 
 ; 判定入口：主体类型未定即待定；枚举与结果主体在收尾处补穷尽性。
-checkMatch|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmt: I32, types: ExprTypes,) -> (MatchResult,):
+checkMatch|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmt: I32, types: ExprTypes,) -> (MatchResult,):
     var out = MatchResult()
     if stmt < 0 || stmt >= unit.ast.stmtCount():
         return out
@@ -481,7 +481,7 @@ checkMatch|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, stmt:
     return out
 
 ; 绑定入臂：进匹配臂帧后逐位声明，`_` 与空位不占局部，类型取变体形参。
-bindArm|func(world: MemberWorld, unit: CompilationUnit, subjectType: I32, patternNode: I32, scope: ScopeStack,) -> (ArmBinding,):
+bindArm|func(world: MemberWorld, unit: module_loader.CompilationUnit, subjectType: I32, patternNode: I32, scope: ScopeStack,) -> (ArmBinding,):
     var out = ArmBinding()
     let info = classifyPattern(unit = unit, node = patternNode)
     out.scope = enterScope(stack = scope, kind = .scopeArm, file = unit.path, offset = info.offset)

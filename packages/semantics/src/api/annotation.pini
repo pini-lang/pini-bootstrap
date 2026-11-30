@@ -1,6 +1,6 @@
 [annotation|import]
-_syntax = "../../../syntax"
-_module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
 
 ; 类型形参绑定：实例化后把形参名对到具体类型的池下标，模板解析期为空。
 (GenericBinding)
@@ -13,13 +13,13 @@ pool: TypePool = TypePool()
 bindings: Array<GenericBinding> = []
 
 ; 收集形参：逐单元扫泛型声明，形参名各驻留一条不透明类型；已驻留的按名字复用。
-collectTypeParams|func(units: Array<CompilationUnit>, pool: TypePool,) -> (TypeParams,):
+collectTypeParams|func(units: Array<module_loader.CompilationUnit>, pool: TypePool,) -> (TypeParams,):
     var out = TypeParams()
     out.pool = pool
     var u = 0
     while u < len(units):
         let unit = units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var d = 0
         while d < len(unit.ast.decls):
             let decl = unit.ast.decls[d]
@@ -56,7 +56,7 @@ collectTypeParams|func(units: Array<CompilationUnit>, pool: TypePool,) -> (TypeP
 ; 类型世界：全部编译单元与符号表；具名类型查声明、字段环查成员体都从这里取。
 ; `genericBindings` 非空时解析器先认类型形参名。
 (TypeWorld)
-units: Array<CompilationUnit> = []
+units: Array<module_loader.CompilationUnit> = []
 table: SymbolTable = SymbolTable()
 genericBindings: Array<GenericBinding> = []
 
@@ -79,7 +79,7 @@ types: Array<I32> = []
 (TypeCursor)
 world: TypeWorld = TypeWorld()
 file: String = ""
-ast: Ast = Ast()
+ast: syntax.Ast = Ast()
 bytes: Array<U8> = []
 foreignFace: Bool = false
 
@@ -254,26 +254,26 @@ resolveNode|func(cursor: TypeCursor, pool: TypePool, typeId: I32,) -> (TypeResol
     if typeId < 0 || typeId >= len(cursor.ast.types):
         return out
     let node = cursor.ast.typeAt(typeId)
-    if isArrayTypeCode(node.kind):
+    if syntax.isArrayTypeCode(node.kind):
         return resolveContainerType(cursor = cursor, pool = pool, node = node, name = "Array")
-    if isSetTypeCode(node.kind):
+    if syntax.isSetTypeCode(node.kind):
         return resolveContainerType(cursor = cursor, pool = pool, node = node, name = "Set")
-    if isDictionaryTypeCode(node.kind):
+    if syntax.isDictionaryTypeCode(node.kind):
         return resolveContainerType(cursor = cursor, pool = pool, node = node, name = "Dictionary")
-    if isResultTypeCode(node.kind):
+    if syntax.isResultTypeCode(node.kind):
         return resolveContainerType(cursor = cursor, pool = pool, node = node, name = "Result")
-    if isOptionalTypeCode(node.kind):
+    if syntax.isOptionalTypeCode(node.kind):
         return wrapResolved(cursor = cursor, pool = pool, kind = .typeClassOptional, name = "", child = cursor.ast.typeChild(id = typeId, index = 0))
-    if isPointerTypeCode(node.kind):
+    if syntax.isPointerTypeCode(node.kind):
         return wrapResolved(cursor = cursor, pool = pool, kind = .typeClassPointer, name = "", child = cursor.ast.typeChild(id = typeId, index = 0))
-    if isTupleTypeCode(node.kind):
+    if syntax.isTupleTypeCode(node.kind):
         return resolveTuple(cursor = cursor, pool = pool, node = node)
-    if isFunctionTypeCode(node.kind):
+    if syntax.isFunctionTypeCode(node.kind):
         return resolveFunction(cursor = cursor, pool = pool, node = node)
     let name = decodeRange(bytes = cursor.bytes, start = node.nameStart, end = node.nameEnd)
-    if isGenericTypeCode(node.kind):
+    if syntax.isGenericTypeCode(node.kind):
         return resolveGeneric(cursor = cursor, pool = pool, node = node, name = name)
-    if isNamedTypeCode(node.kind):
+    if syntax.isNamedTypeCode(node.kind):
         return resolveNamed(cursor = cursor, pool = pool, node = node, name = name)
     return out
 
@@ -293,7 +293,7 @@ wrapResolved|func(cursor: TypeCursor, pool: TypePool, kind: TypeClass, name: Str
 
 ; 容器写法糖：`[T,]`、`{T,}`、`{K: V,}`、`^T` 四类各自的组件逐个解析，
 ; 再按容器名驻留；结果类的错误实参在驻留时补内建 `Error`。
-resolveContainerType|func(cursor: TypeCursor, pool: TypePool, node: TypeNode, name: String,) -> (TypeResolution,):
+resolveContainerType|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, name: String,) -> (TypeResolution,):
     var out = TypeResolution()
     var ids: Array<I32> = []
     var failed = false
@@ -320,7 +320,7 @@ resolveContainerType|func(cursor: TypeCursor, pool: TypePool, node: TypeNode, na
     return out
 
 ; 元组：逐个解析分量，空表即 `()`；分量标签取自类型节点的标签串。
-resolveTuple|func(cursor: TypeCursor, pool: TypePool, node: TypeNode,) -> (TypeResolution,):
+resolveTuple|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode,) -> (TypeResolution,):
     var out = TypeResolution()
     var ids: Array<I32> = []
     var failed = false
@@ -343,7 +343,7 @@ resolveTuple|func(cursor: TypeCursor, pool: TypePool, node: TypeNode,) -> (TypeR
     return out
 
 ; 函数类型：形参逐个解析，返回类型单独解析；返回缺失按失败收尾。
-resolveFunction|func(cursor: TypeCursor, pool: TypePool, node: TypeNode,) -> (TypeResolution,):
+resolveFunction|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode,) -> (TypeResolution,):
     var out = TypeResolution()
     var ids: Array<I32> = []
     var failed = false
@@ -384,7 +384,7 @@ bareTypeName|func(name: String,) -> (String,):
 ; 具名类型：内建表、容器名、符号表依次判；容器不带实参即报个数不符。
 ; `StringHandle` 只在不透明句柄面上成立：外部符号走这一路，`|c` 条目待导出面接入同一个开关。
 ; 普通声明走到这里即报「名字只在外部面成立」，不静默放行。
-resolveNamed|func(cursor: TypeCursor, pool: TypePool, node: TypeNode, name: String,) -> (TypeResolution,):
+resolveNamed|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, name: String,) -> (TypeResolution,):
     var out = TypeResolution()
     out.pool = pool
     ; 限定名按末段查表：前缀只标来源，符号身份与内建名判定都只看末段。
@@ -414,12 +414,12 @@ resolveNamed|func(cursor: TypeCursor, pool: TypePool, node: TypeNode, name: Stri
         return out
     let symbol = cursor.world.table.symbolAt(at)
     let code = declKindOf(world = cursor.world, file = symbol.file, offset = symbol.offset)
-    if isStructDeclCode(code) || isGivenDeclCode(code):
-        return internNamed(pool = pool, kind = .typeClassStruct, name = name)
-    if isObjectDeclCode(code):
-        return internNamed(pool = pool, kind = .typeClassObject, name = name)
-    if isEnumDeclCode(code):
-        return internNamed(pool = pool, kind = .typeClassEnum, name = name)
+    if syntax.isStructDeclCode(code) || syntax.isGivenDeclCode(code):
+        return internNamed(pool = pool, kind = .typeClassStruct, name = base)
+    if syntax.isObjectDeclCode(code):
+        return internNamed(pool = pool, kind = .typeClassObject, name = base)
+    if syntax.isEnumDeclCode(code):
+        return internNamed(pool = pool, kind = .typeClassEnum, name = base)
     out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorNotTypeName, file = cursor.file, offset = node.start, name = name))
     return out
 
@@ -432,7 +432,7 @@ internNamed|func(pool: TypePool, kind: TypeClass, name: String,) -> (TypeResolut
     return out
 
 ; 泛型实例：容器按实参个数与约束判定，内建与用户类型在本批都不带实参。
-resolveGeneric|func(cursor: TypeCursor, pool: TypePool, node: TypeNode, name: String,) -> (TypeResolution,):
+resolveGeneric|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, name: String,) -> (TypeResolution,):
     var out = TypeResolution()
     var ids: Array<I32> = []
     var failed = false
@@ -479,7 +479,7 @@ resolveUnit|func(stage: TypePass, world: TypeWorld, unitIndex: I32,) -> (TypePas
     cursor.world = world
     cursor.file = unit.path
     cursor.ast = unit.ast
-    cursor.bytes = unitBytes(unit)
+    cursor.bytes = module_loader.unitBytes(unit)
     var out = stage
     var i = 0
     while i < len(unit.ast.items):
@@ -495,18 +495,18 @@ resolveDecl|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, declId: I3
         let owner = decodeRange(bytes = cursor.bytes, start = decl.nameStart, end = decl.nameEnd)
         out = openMember(stage = out, owner = owner, form = decl.kind, file = cursor.file, offset = decl.start)
         return resolveNominalMembers(stage = out, cursor = cursor, unitIndex = unitIndex, decl = decl, owner = owner)
-    if isFunctionDeclCode(decl.kind):
+    if syntax.isFunctionDeclCode(decl.kind):
         if len(decl.generic) > 0:
             return out
         out = resolveOne(stage = out, cursor = cursor, unitIndex = unitIndex, declId = declId, typeId = decl.typeId)
         return resolveSignature(stage = out, cursor = cursor, unitIndex = unitIndex, decl = decl)
-    if isForeignDeclCode(decl.kind):
+    if syntax.isForeignDeclCode(decl.kind):
         return resolveForeignBlock(stage = out, cursor = cursor, unitIndex = unitIndex, decl = decl)
-    if isExtensionDeclCode(decl.kind):
+    if syntax.isExtensionDeclCode(decl.kind):
         var i = 0
         while i < len(decl.kids):
             let member = cursor.ast.decls[decl.kids[i]]
-            if isFunctionDeclCode(member.kind):
+            if syntax.isFunctionDeclCode(member.kind):
                 out = resolveOne(stage = out, cursor = cursor, unitIndex = unitIndex, declId = decl.kids[i], typeId = member.typeId)
                 out = resolveSignature(stage = out, cursor = cursor, unitIndex = unitIndex, decl = member)
             i = i + 1
@@ -514,14 +514,14 @@ resolveDecl|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, declId: I3
     return out
 
 ; 外部块：逐条解析符号类型；这一路放开句柄类型，条目按声明序留绑定。
-resolveForeignBlock|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, decl: DeclNode,) -> (TypePass,):
+resolveForeignBlock|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, decl: syntax.DeclNode,) -> (TypePass,):
     var out = stage
     var inner = cursor
     inner.foreignFace = true
     var i = 0
     while i < len(decl.kids):
         let symbol = cursor.ast.decls[decl.kids[i]]
-        if isForeignSymbolCode(symbol.kind):
+        if syntax.isForeignSymbolCode(symbol.kind):
             out = resolveOne(stage = out, cursor = inner, unitIndex = unitIndex, declId = decl.kids[i], typeId = symbol.typeId)
         i = i + 1
     return out
@@ -539,41 +539,41 @@ openMember|func(stage: TypePass, owner: String, form: I32, file: String, offset:
     return out
 
 ; 名义类型的成员：字段与枚举载荷进成员表，方法只走签名。
-resolveNominalMembers|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, decl: DeclNode, owner: String,) -> (TypePass,):
+resolveNominalMembers|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, decl: syntax.DeclNode, owner: String,) -> (TypePass,):
     var out = stage
     var i = 0
     while i < len(decl.kids):
         let member = cursor.ast.decls[decl.kids[i]]
-        if isFieldDeclCode(member.kind):
+        if syntax.isFieldDeclCode(member.kind):
             out = resolveOne(stage = out, cursor = cursor, unitIndex = unitIndex, declId = decl.kids[i], typeId = member.typeId)
             out = appendMemberType(stage = out, owner = owner, typeId = out.last)
-        if isVariantDeclCode(member.kind):
+        if syntax.isVariantDeclCode(member.kind):
             out = resolveVariantTypes(stage = out, cursor = cursor, unitIndex = unitIndex, variant = member, owner = owner)
-        if isFunctionDeclCode(member.kind):
+        if syntax.isFunctionDeclCode(member.kind):
             out = resolveOne(stage = out, cursor = cursor, unitIndex = unitIndex, declId = decl.kids[i], typeId = member.typeId)
             out = resolveSignature(stage = out, cursor = cursor, unitIndex = unitIndex, decl = member)
         i = i + 1
     return out
 
 ; 枚举载荷：每个参数的类型都算存储成员，参与环检测。
-resolveVariantTypes|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, variant: DeclNode, owner: String,) -> (TypePass,):
+resolveVariantTypes|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, variant: syntax.DeclNode, owner: String,) -> (TypePass,):
     var out = stage
     var i = 0
     while i < len(variant.kids):
         let param = cursor.ast.decls[variant.kids[i]]
-        if isParamDeclCode(param.kind):
+        if syntax.isParamDeclCode(param.kind):
             out = resolveOne(stage = out, cursor = cursor, unitIndex = unitIndex, declId = variant.kids[i], typeId = param.typeId)
             out = appendMemberType(stage = out, owner = owner, typeId = out.last)
         i = i + 1
     return out
 
 ; 函数签名：返回类型与各参数类型各留一条绑定。
-resolveSignature|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, decl: DeclNode,) -> (TypePass,):
+resolveSignature|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, decl: syntax.DeclNode,) -> (TypePass,):
     var out = stage
     var i = 0
     while i < len(decl.kids):
         let param = cursor.ast.decls[decl.kids[i]]
-        if isParamDeclCode(param.kind):
+        if syntax.isParamDeclCode(param.kind):
             out = resolveOne(stage = out, cursor = cursor, unitIndex = unitIndex, declId = decl.kids[i], typeId = param.typeId)
         i = i + 1
     return out
@@ -611,7 +611,7 @@ resolveOne|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, declId: I32
     return out
 
 ; 解析一个包：单元按路径排序后逐条解析，最后判字段环。
-resolvePackage|func(units: Array<CompilationUnit>, table: SymbolTable,) -> (TypeTable,):
+resolvePackage|func(units: Array<module_loader.CompilationUnit>, table: SymbolTable,) -> (TypeTable,):
     var world = TypeWorld()
     world.units = sortedUnits(units)
     world.table = table
@@ -637,7 +637,7 @@ checkTypeCycles|func(_stage: TypePass,) -> (TypePass,):
     var i = 0
     while i < len(out.members):
         let member = out.members[i]
-        if isStructDeclCode(member.form) || isEnumDeclCode(member.form):
+        if syntax.isStructDeclCode(member.form) || syntax.isEnumDeclCode(member.form):
             out = checkDirectCycle(stage = out, member = member)
         i = i + 1
     if !out.pool.isOK():
@@ -650,7 +650,7 @@ checkTypeCycles|func(_stage: TypePass,) -> (TypePass,):
     var j = 0
     while j < len(out.members):
         let member = out.members[j]
-        if isStructDeclCode(member.form) || isEnumDeclCode(member.form):
+        if syntax.isStructDeclCode(member.form) || syntax.isEnumDeclCode(member.form):
             var k = 0
             while k < len(member.types):
                 let walked = walkAggregate(pool = out.pool, members = out.members, id = member.types[k], state = state)
@@ -749,7 +749,7 @@ findDeclIn|func(world: TypeWorld, name: String,) -> (DeclRef,):
     var u = 0
     while u < len(world.units):
         let unit = world.units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var i = 0
         while i < len(unit.ast.items):
             let id = unit.ast.items[i]
@@ -763,19 +763,20 @@ findDeclIn|func(world: TypeWorld, name: String,) -> (DeclRef,):
     return out
 
 ; 声明类别到类型类别：对象归对象，枚举归枚举，结构与给定归结构。
-nominalClassOfDecl|func(_decl: DeclNode,) -> (TypeClass,):
-    if isObjectDeclCode(_decl.kind):
+nominalClassOfDecl|func(_decl: syntax.DeclNode,) -> (TypeClass,):
+    if syntax.isObjectDeclCode(_decl.kind):
         return .typeClassObject
-    if isEnumDeclCode(_decl.kind):
+    if syntax.isEnumDeclCode(_decl.kind):
         return .typeClassEnum
     return .typeClassStruct
 
 ; 用户泛型实例：实参个数须与模板形参表一致；结果驻留成带实参的名义条目。
 ; 字段与方法签名的替换不进解析期，由实例表在装配前一次算好。
-resolveUserGeneric|func(cursor: TypeCursor, pool: TypePool, node: TypeNode, name: String, ids: Array<I32>,) -> (TypeResolution,):
+resolveUserGeneric|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, name: String, ids: Array<I32>,) -> (TypeResolution,):
     var out = TypeResolution()
     out.pool = pool
-    let ref = findDeclIn(world = cursor.world, name = name)
+    let base = bareTypeName(name = name)
+    let ref = findDeclIn(world = cursor.world, name = base)
     if ref.unit < 0:
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorUnknownName, file = cursor.file, offset = node.start, name = name))
         return out
@@ -783,7 +784,7 @@ resolveUserGeneric|func(cursor: TypeCursor, pool: TypePool, node: TypeNode, name
     if len(decl.generic) != len(ids):
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorArityMismatch, file = cursor.file, offset = node.start, name = name))
         return out
-    let inserted = intern(pool = pool, kind = nominalClassOfDecl(decl), name = name, kids = ids, ret = -1)
+    let inserted = intern(pool = pool, kind = nominalClassOfDecl(decl), name = base, kids = ids, ret = -1)
     out.pool = inserted.pool
     out.root = inserted.id
     return out

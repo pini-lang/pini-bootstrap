@@ -1,6 +1,6 @@
 [shape|import]
-_syntax = "../../../syntax"
-_module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
 
 ; 形态表：把结构、对象、枚举的字段名、类型与声明序从语法树搬进可查的表。
 ; 成员表按名字答「有没有、什么类型」，这里按位置答「第几格、叫什么、什么类型」；布局只读这张表。
@@ -82,9 +82,9 @@ shapeKindCode|func(kind: ShapeKind,) -> (I32,):
 
 ; 名义声明：结构、对象与枚举三类，其余不算。
 isNominalDeclCode|func(_code: I32,) -> (Bool,):
-    if isStructDeclCode(_code) || isObjectDeclCode(_code) || isGivenDeclCode(_code):
+    if syntax.isStructDeclCode(_code) || syntax.isObjectDeclCode(_code) || syntax.isGivenDeclCode(_code):
         return true
-    return isEnumDeclCode(_code)
+    return syntax.isEnumDeclCode(_code)
 
 ; 名义声明查找：按名字在全部单元里找顶层声明；未命中答空引用。
 findNominalDecl|func(world: MemberWorld, name: String,) -> (DeclRef,):
@@ -92,7 +92,7 @@ findNominalDecl|func(world: MemberWorld, name: String,) -> (DeclRef,):
     var u = 0
     while u < len(world.units):
         let unit = world.units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var i = 0
         while i < len(unit.ast.items):
             let id = unit.ast.items[i]
@@ -106,12 +106,12 @@ findNominalDecl|func(world: MemberWorld, name: String,) -> (DeclRef,):
     return out
 
 ; 用例载荷：形参按声明序回类型表，缺项留 -1 占位。
-variantPayload|func(world: MemberWorld, unitIndex: I32, decl: DeclNode,) -> (Array<I32>,):
+variantPayload|func(world: MemberWorld, unitIndex: I32, decl: syntax.DeclNode,) -> (Array<I32>,):
     var out: Array<I32> = []
     var i = 0
     while i < len(decl.kids):
         let kid = decl.kids[i]
-        if isParamDeclCode(world.units[unitIndex].ast.decls[kid].kind):
+        if syntax.isParamDeclCode(world.units[unitIndex].ast.decls[kid].kind):
             out = out.append(world.types.typeOf(unit = unitIndex, decl = kid))
         i = i + 1
     return out
@@ -122,10 +122,10 @@ shapeOfDecl|func(world: MemberWorld, ref: DeclRef, typeId: I32,) -> (ShapeEntry,
     out.typeId = typeId
     let unit = world.units[ref.unit]
     let decl = unit.ast.decls[ref.decl]
-    let bytes = unitBytes(unit)
-    if isStructDeclCode(decl.kind) || isGivenDeclCode(decl.kind):
+    let bytes = module_loader.unitBytes(unit)
+    if syntax.isStructDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind):
         out.kind = .shapeStruct
-    elif isObjectDeclCode(decl.kind):
+    elif syntax.isObjectDeclCode(decl.kind):
         out.kind = .shapeObject
     else:
         out.kind = .shapeEnum
@@ -133,12 +133,12 @@ shapeOfDecl|func(world: MemberWorld, ref: DeclRef, typeId: I32,) -> (ShapeEntry,
     while i < len(decl.kids):
         let kid = decl.kids[i]
         let child = unit.ast.decls[kid]
-        if isFieldDeclCode(child.kind):
+        if syntax.isFieldDeclCode(child.kind):
             var field = ShapeField()
             field.name = decodeRange(bytes = bytes, start = child.nameStart, end = child.nameEnd)
             field.typeId = world.types.typeOf(unit = ref.unit, decl = kid)
             out.fields = out.fields.append(field)
-        elif isVariantDeclCode(child.kind):
+        elif syntax.isVariantDeclCode(child.kind):
             var variant = ShapeCase()
             variant.name = decodeRange(bytes = bytes, start = child.nameStart, end = child.nameEnd)
             variant.payload = variantPayload(world = world, unitIndex = ref.unit, decl = child)
@@ -193,10 +193,10 @@ shapeAt|func(table: ShapeTable, typeId: I32,) -> (ShapeEntry,):
     return table.entries[at]
 
 ; 实例绑定：模板形参名对到实参类型；只在实例内生效，不改全局绑定。
-instanceBinds|func(world: MemberWorld, ref: DeclRef, decl: DeclNode, argIds: Array<I32>,) -> (Array<GenericBinding>,):
+instanceBinds|func(world: MemberWorld, ref: DeclRef, decl: syntax.DeclNode, argIds: Array<I32>,) -> (Array<GenericBinding>,):
     var out: Array<GenericBinding> = []
     let unit = world.units[ref.unit]
-    let bytes = unitBytes(unit)
+    let bytes = module_loader.unitBytes(unit)
     var g = 0
     while g < len(decl.generic) && g < len(argIds):
         let param = unit.ast.decls[decl.generic[g]]
@@ -252,7 +252,7 @@ substituteType|func(pool: TypePool, id: I32, binds: Array<GenericBinding>,) -> (
     return inserted
 
 ; 逐声明替换：先取该声明的全局绑定，再按实例绑定递归替换；没绑定的声明跳过。
-addDeclOverrides|func(stage: TypeOverridePass, table: TypeTable, units: Array<CompilationUnit>, unitIndex: I32, declId: I32, binds: Array<GenericBinding>,) -> (TypeOverridePass,):
+addDeclOverrides|func(stage: TypeOverridePass, table: TypeTable, units: Array<module_loader.CompilationUnit>, unitIndex: I32, declId: I32, binds: Array<GenericBinding>,) -> (TypeOverridePass,):
     var out = stage
     let declared = table.typeOf(unit = unitIndex, decl = declId)
     if declared >= 0:
@@ -273,16 +273,16 @@ addDeclOverrides|func(stage: TypeOverridePass, table: TypeTable, units: Array<Co
     return out
 
 ; 扩展块：同名块整块记一条实例类型，块内成员的类型同批替换；方法体的 self 因此是实例。
-addOwnerBlockOverrides|func(stage: TypeOverridePass, table: TypeTable, units: Array<CompilationUnit>, binds: Array<GenericBinding>, typeId: I32, owner: String,) -> (TypeOverridePass,):
+addOwnerBlockOverrides|func(stage: TypeOverridePass, table: TypeTable, units: Array<module_loader.CompilationUnit>, binds: Array<GenericBinding>, typeId: I32, owner: String,) -> (TypeOverridePass,):
     var out = stage
     var u = 0
     while u < len(units):
         let unit = units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var d = 0
         while d < unit.ast.declCount():
             let decl = unit.ast.decls[d]
-            if isExtensionDeclCode(decl.kind):
+            if syntax.isExtensionDeclCode(decl.kind):
                 let blockName = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
                 if blockName == owner:
                     var bind = TypeBinding()
@@ -355,11 +355,11 @@ preinternTypeInstances|func(world: MemberWorld,) -> (MemberWorld,):
     var u = 0
     while u < len(out.units):
         let unit = out.units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var t = 0
         while t < unit.ast.typeCount():
             let node = unit.ast.typeAt(t)
-            if isGenericTypeCode(node.kind):
+            if syntax.isGenericTypeCode(node.kind):
                 let name = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
                 if containerMinArity(name) < 0:
                     out = preinternOne(world = out, unit = unit, unitIndex = u, bytes = bytes, node = node, name = name)
@@ -368,7 +368,7 @@ preinternTypeInstances|func(world: MemberWorld,) -> (MemberWorld,):
     return out
 
 ; 单条预驻留：实参先解析，名字命中用户泛型声明才驻留；任一步不成立即留给推导期报错。
-preinternOne|func(world: MemberWorld, unit: CompilationUnit, unitIndex: I32, bytes: Array<U8>, node: TypeNode, name: String,) -> (MemberWorld,):
+preinternOne|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, node: syntax.TypeNode, name: String,) -> (MemberWorld,):
     var out = world
     var types = TypeWorld()
     types.units = out.units

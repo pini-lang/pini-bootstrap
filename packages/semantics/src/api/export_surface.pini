@@ -1,7 +1,7 @@
 [export_surface|import]
-_support = "../../../support"
-_syntax = "../../../syntax"
-_module_loader = "../../../module-loader"
+support = "../../../support"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
 
 ; 导出面：`[文件|export]` 里 `|c` 条目的静态判据。
 ; 只认本模块的自由函数与给定块；名字转写后不得撞车、不得落进 C 保留区。
@@ -77,21 +77,21 @@ makeExportError|func(kind: ExportErrorKind, file: String, offset: I32, name: Str
     return out
 
 ; 追加错误：其余字段原样保留。
-appendExportError|func(out: ExportCheck, unit: CompilationUnit, offset: I32, kind: ExportErrorKind, name: String, detail: String,) -> (ExportCheck,):
+appendExportError|func(out: ExportCheck, unit: module_loader.CompilationUnit, offset: I32, kind: ExportErrorKind, name: String, detail: String,) -> (ExportCheck,):
     var done = out
     done.errors = done.errors.append(makeExportError(kind = kind, file = unit.path, offset = offset, name = name, detail = detail))
     return done
 
 ; 错误次序：先按文件字节序，再按偏移，最后按类别名。
 compareExportErrors|func(first: ExportError, second: ExportError,) -> (I32,):
-    let order = compareSourcePaths(first = first.file, second = second.file)
+    let order = module_loader.compareSourcePaths(first = first.file, second = second.file)
     if order != 0:
         return order
     if first.offset < second.offset:
         return -1
     if first.offset > second.offset:
         return 1
-    return compareSourcePaths(first = exportErrorName(first.kind), second = exportErrorName(second.kind))
+    return module_loader.compareSourcePaths(first = exportErrorName(first.kind), second = exportErrorName(second.kind))
 
 ; 取前段：左闭右开。
 takeExportErrors|func(values: Array<ExportError>, from: I32, to: I32,) -> (Array<ExportError>,):
@@ -148,54 +148,54 @@ isCExportScalar|func(_name: String,) -> (Bool,):
     return _name == "Bool"
 
 ; 标注的名字：非具名类型答空串。
-typeNameOf|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (String,):
+typeNameOf|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (String,):
     if typeId < 0:
         return ""
     let node = unit.ast.types[typeId]
-    if !isNamedTypeCode(node.kind):
+    if !syntax.isNamedTypeCode(node.kind):
         return ""
     return decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
 
 ; 标注形态名：诊断里指明是哪一类写法。
-typeShapeName|func(typeId: I32, unit: CompilationUnit,) -> (String,):
+typeShapeName|func(typeId: I32, unit: module_loader.CompilationUnit,) -> (String,):
     if typeId < 0:
         return "无标注"
     let node = unit.ast.types[typeId]
-    if isNamedTypeCode(node.kind):
+    if syntax.isNamedTypeCode(node.kind):
         return "具名类型"
-    if isGenericTypeCode(node.kind):
+    if syntax.isGenericTypeCode(node.kind):
         return "泛型类型"
-    if isOptionalTypeCode(node.kind):
+    if syntax.isOptionalTypeCode(node.kind):
         return "可选类型"
-    if isPointerTypeCode(node.kind):
+    if syntax.isPointerTypeCode(node.kind):
         return "指针类型"
-    if isTupleTypeCode(node.kind):
+    if syntax.isTupleTypeCode(node.kind):
         return "元组类型"
-    if isFunctionTypeCode(node.kind):
+    if syntax.isFunctionTypeCode(node.kind):
         return "函数类型"
-    if isResultTypeCode(node.kind):
+    if syntax.isResultTypeCode(node.kind):
         return "结果类型"
-    if isArrayTypeCode(node.kind):
+    if syntax.isArrayTypeCode(node.kind):
         return "数组类型"
-    if isSetTypeCode(node.kind):
+    if syntax.isSetTypeCode(node.kind):
         return "集合类型"
-    if isDictionaryTypeCode(node.kind):
+    if syntax.isDictionaryTypeCode(node.kind):
         return "字典类型"
     return "未知标注"
 
 ; 回调元素：参数与返回都只收标量与标量指针；Bool 单列一条，i1 与 _Bool 约定不同。
-callbackElementRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (String,):
+callbackElementRejection|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (String,):
     if typeId < 0:
         return ""
     let node = unit.ast.types[typeId]
-    if isNamedTypeCode(node.kind):
+    if syntax.isNamedTypeCode(node.kind):
         let name = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
         if name == "Bool":
             return "不能是 Bool：`i1` 与 `_Bool` 的约定不同，改用 I32"
         if isCExportScalar(name):
             return ""
         return "`" + name + "` 不是 C 兼容标量"
-    if isPointerTypeCode(node.kind):
+    if syntax.isPointerTypeCode(node.kind):
         if len(node.kids) == 0:
             return "指针缺元素类型"
         let element = typeNameOf(unit = unit, bytes = bytes, typeId = node.kids[0])
@@ -206,11 +206,11 @@ callbackElementRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I
 
 ; 一种标注能否写成 C 类型：空串表示可以，否则给一句原因。
 ; 位置是判据的一部分：`String` 只在形参位成立，`^T` 只在返回位成立。
-cExportRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32, position: CExportPosition,) -> (String,):
+cExportRejection|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, typeId: I32, position: CExportPosition,) -> (String,):
     if typeId < 0:
         return ""
     let node = unit.ast.types[typeId]
-    if isNamedTypeCode(node.kind):
+    if syntax.isNamedTypeCode(node.kind):
         let name = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
         if name == "StringHandle":
             if isCExportPosition(position = position, expected = .cExportField):
@@ -225,7 +225,7 @@ cExportRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32, posi
         return "`" + name + "` 不是 C 兼容标量"
     ; `Result<T, E>` 只在返回位成立：状态码由 T 的有无决定，E 进错误集、不走 C 类型。
     ; E 自身写不成声明由错误码表判 E4-027，与这里分开，免得同一处报两条。
-    if isGenericTypeCode(node.kind):
+    if syntax.isGenericTypeCode(node.kind):
         let head = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
         if head != "Result":
             return "`" + head + "` 是不可跨越 C 边界的泛型类型"
@@ -237,14 +237,14 @@ cExportRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32, posi
         if !isCExportScalar(payload):
             return "`Result` 的载荷须是 C 兼容标量"
         return ""
-    if isPointerTypeCode(node.kind):
+    if syntax.isPointerTypeCode(node.kind):
         if len(node.kids) == 0:
             return "指针缺元素类型"
         let element = typeNameOf(unit = unit, bytes = bytes, typeId = node.kids[0])
         if isCExportScalar(element):
             return ""
         return "指针目标不是 C 标量；导出头文件只写得出标量指针"
-    if isResultTypeCode(node.kind):
+    if syntax.isResultTypeCode(node.kind):
         if !isCExportPosition(position = position, expected = .cExportResult):
             return "`^T` 只能作返回类型"
         if len(node.kids) == 0:
@@ -253,11 +253,11 @@ cExportRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32, posi
         if isCExportScalar(payload):
             return ""
         return "`^T` 的载荷须是 C 兼容标量"
-    if isTupleTypeCode(node.kind):
+    if syntax.isTupleTypeCode(node.kind):
         if len(node.kids) == 0:
             return ""
         return "元组不可跨越 C 边界"
-    if isFunctionTypeCode(node.kind):
+    if syntax.isFunctionTypeCode(node.kind):
         if !isCExportPosition(position = position, expected = .cExportParam):
             return "函数类型只作导出函数的形参：返回位没有可承载它的 C 形状"
         var i = 0
@@ -270,7 +270,7 @@ cExportRejection|func(unit: CompilationUnit, bytes: Array<U8>, typeId: I32, posi
         if len(retWhy) > 0:
             return "回调返回" + retWhy
         return ""
-    if isGenericTypeCode(node.kind):
+    if syntax.isGenericTypeCode(node.kind):
         let name = typeNameOf(unit = unit, bytes = bytes, typeId = typeId)
         if len(name) == 0:
             return "泛型类型不可跨越 C 边界"
@@ -293,16 +293,16 @@ cExportPositionName|func(position: CExportPosition,) -> (String,):
     return "param"
 
 ; 名字形态：与转义同形、落进保留区、转写后首字符非法，三条都拒。
-checkExportNameShape|func(unit: CompilationUnit, offset: I32, name: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportNameShape|func(unit: module_loader.CompilationUnit, offset: I32, name: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
-    if cNameCollidesWithEscape(name):
+    if support.cNameCollidesWithEscape(name):
         done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detail = "含与转义输出同形的 `_u` 加 6 位十六进制")
         return done
-    let escaped = cNameEscape(name)
-    if !cNameIsIdentifier(escaped):
+    let escaped = support.cNameEscape(name)
+    if !support.cNameIsIdentifier(escaped):
         done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detail = "转写后是 `" + escaped + "`，不是合法 C 标识符")
         return done
-    if cNameIsReserved(escaped):
+    if support.cNameIsReserved(escaped):
         done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detail = "转写后是 `" + escaped + "`，落在 C 保留区")
     return done
 
@@ -326,7 +326,7 @@ foreignNameTaken|func(world: MemberWorld, name: String,) -> (Bool,):
     return false
 
 ; 函数项判据：本模块自由函数、无泛型、非异步、非 main / |test，形参与返回都能写成 C 类型。
-checkExportFunction|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportFunction|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
     let offset = decl.start
     if name == "main":
@@ -339,12 +339,12 @@ checkExportFunction|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode
         done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "异步函数不进 C 面")
     if decl.typeId >= 0:
         let ret = unit.ast.types[decl.typeId]
-        if isTupleTypeCode(ret.kind) && len(ret.kids) > 1:
+        if syntax.isTupleTypeCode(ret.kind) && len(ret.kids) > 1:
             done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "多返回值不跨 C 边界：" + countText(len(ret.kids)) + " 个返回位")
     var i = 0
     while i < len(decl.kids):
         let param = unit.ast.decls[decl.kids[i]]
-        if isParamDeclCode(param.kind) && !param.isUsing:
+        if syntax.isParamDeclCode(param.kind) && !param.isUsing:
             if param.typeId < 0:
                 let paramName = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
                 done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detail = "形参 `" + paramName + "` 缺类型标注，无法写出 C 原型")
@@ -362,20 +362,20 @@ checkExportFunction|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode
 
 ; 错误位准入：`Result<T, E>` 的 E 必须声明为实现 `错误` 特征的类型。
 ; 类型层不知道 C 面，放行了任意实参；这一层才判得出谁是错误类型。
-checkErrorAdmissionOf|func(world: MemberWorld, unit: CompilationUnit, decl: DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
+checkErrorAdmissionOf|func(world: MemberWorld, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
     let ret = decl.typeId
     if ret < 0 || ret >= len(unit.ast.types):
         return done
     let node = unit.ast.types[ret]
-    if !isGenericTypeCode(node.kind) || len(node.kids) < 2:
+    if !syntax.isGenericTypeCode(node.kind) || len(node.kids) < 2:
         return done
-    let bytes = unitBytes(unit)
+    let bytes = module_loader.unitBytes(unit)
     let head = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
     if head != "Result":
         return done
     let second = unit.ast.types[node.kids[1]]
-    if !isNamedTypeCode(second.kind):
+    if !syntax.isNamedTypeCode(second.kind):
         return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detail = "返回位：`Result` 的错误位须是实现 `错误` 特征的类型")
     let errorName = decodeRange(bytes = bytes, start = second.nameStart, end = second.nameEnd)
     if errorName == "Error" || isErrorTraitType(world = world, name = errorName):
@@ -393,11 +393,11 @@ isErrorTraitType|func(world: MemberWorld, name: String,) -> (Bool,):
     let decl = world.units[ref.unit].ast.decls[ref.decl]
     if !isTypeDecl(decl):
         return false
-    let traits = implementsOf(unit = world.units[ref.unit], decl = decl, bytes = unitBytes(world.units[ref.unit]))
+    let traits = implementsOf(unit = world.units[ref.unit], decl = decl, bytes = module_loader.unitBytes(world.units[ref.unit]))
     return hasTextIn(items = traits, value = "错误")
 
 ; 给定块项判据：字段非空、非泛型，字段名与类型全部合格；有一个不合格即整块拒。
-checkExportGiven|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportGiven|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
     let offset = decl.start
     if len(decl.kids) == 0:
@@ -408,10 +408,10 @@ checkExportGiven|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, n
     var i = 0
     while i < len(decl.kids):
         let field = unit.ast.decls[decl.kids[i]]
-        if isFieldDeclCode(field.kind):
+        if syntax.isFieldDeclCode(field.kind):
             let fieldName = decodeRange(bytes = bytes, start = field.nameStart, end = field.nameEnd)
             done = checkExportNameShape(unit = unit, offset = offset, name = fieldName, out = done)
-            let escaped = cNameEscape(fieldName)
+            let escaped = support.cNameEscape(fieldName)
             if hasCName(seen = seen, name = escaped):
                 done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameCollision, name = fieldName, detail = "字段转写后同为 `" + escaped + "`")
             seen = seen.append(escaped)
@@ -422,7 +422,7 @@ checkExportGiven|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode, n
     return done
 
 ; 目标项分派：先按符号找声明，自由函数与给定块各走一条判据，其余给出能落地的下一步。
-checkExportTarget|func(unit: CompilationUnit, bytes: Array<U8>, world: MemberWorld, offset: I32, symbolName: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportTarget|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, world: MemberWorld, offset: I32, symbolName: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
     let symbolAt = lookupTop(index = world.symbols, key = keyOfText(symbolName))
     if symbolAt < 0:
@@ -432,17 +432,17 @@ checkExportTarget|func(unit: CompilationUnit, bytes: Array<U8>, world: MemberWor
     if ref.unit < 0 || ref.decl < 0:
         return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = "声明定位失败")
     let target = world.units[ref.unit].ast.decls[ref.decl]
-    let targetBytes = unitBytes(world.units[ref.unit])
-    if isFunctionDeclCode(target.kind):
+    let targetBytes = module_loader.unitBytes(world.units[ref.unit])
+    if syntax.isFunctionDeclCode(target.kind):
         let done = checkExportFunction(unit = world.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = out)
         return checkErrorAdmissionOf(world = world, unit = world.units[ref.unit], decl = target, name = symbolName, out = done)
-    if isGivenDeclCode(target.kind):
+    if syntax.isGivenDeclCode(target.kind):
         return checkExportGiven(unit = world.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = done)
     let detail = "它是" + symbolKindName(symbol.kind) + "；C 面只收自由函数与给定块"
     return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = detail)
 
 ; 条目：右端名字取标识符节点，`|c` 目标只认字面 `c`。
-checkExportEntry|func(unit: CompilationUnit, bytes: Array<U8>, world: MemberWorld, entry: DeclNode, blockCName: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportEntry|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, world: MemberWorld, entry: syntax.DeclNode, blockCName: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
     let cName = decodeRange(bytes = bytes, start = entry.nameStart, end = entry.nameEnd)
     let offset = entry.start
@@ -460,15 +460,15 @@ checkExportEntry|func(unit: CompilationUnit, bytes: Array<U8>, world: MemberWorl
     return checkExportTarget(unit = unit, bytes = bytes, world = world, offset = offset, symbolName = symbolName, out = done)
 
 ; 导出块：先挑出 `|c` 条目，再逐条判；块名转写后同时是生命周期符号的前缀。
-checkExportBlock|func(unit: CompilationUnit, bytes: Array<U8>, world: MemberWorld, decl: DeclNode, firstSurface: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportBlock|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, world: MemberWorld, decl: syntax.DeclNode, firstSurface: String, out: ExportCheck,) -> (ExportCheck,):
     var done = out
     var entries: Array<I32> = []
     var i = 0
     while i < len(decl.kids):
         let entry = unit.ast.decls[decl.kids[i]]
-        if isExportEntryCode(entry.kind) && len(entry.kids) > 1:
+        if syntax.isExportEntryCode(entry.kind) && len(entry.kids) > 1:
             let target = unit.ast.decls[entry.kids[1]]
-            if isExportTargetCode(target.kind):
+            if syntax.isExportTargetCode(target.kind):
                 let text = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
                 if text == "c":
                     entries = entries.append(decl.kids[i])
@@ -479,13 +479,13 @@ checkExportBlock|func(unit: CompilationUnit, bytes: Array<U8>, world: MemberWorl
     if len(firstSurface) > 0:
         done = appendExportError(out = done, unit = unit, offset = decl.start, kind = .exportSurfaceDuplicated, name = blockName, detail = "`" + firstSurface + "` 与 `" + unit.path + "` 都带 `|c` 条目；一个模块只出一个 C 面")
     done = checkExportNameShape(unit = unit, offset = decl.start, name = blockName, out = done)
-    let blockCName = cNameEscape(blockName)
+    let blockCName = support.cNameEscape(blockName)
     var seen: Array<String> = []
     var k = 0
     while k < len(entries):
         let entry = unit.ast.decls[entries[k]]
         let cName = decodeRange(bytes = bytes, start = entry.nameStart, end = entry.nameEnd)
-        let escaped = cNameEscape(cName)
+        let escaped = support.cNameEscape(cName)
         if hasCName(seen = seen, name = escaped):
             done = appendExportError(out = done, unit = unit, offset = entry.start, kind = .exportNameCollision, name = cName, detail = "转写后同为 C 名 `" + escaped + "`")
         seen = seen.append(escaped)
@@ -500,11 +500,11 @@ checkExportSurface|func(world: MemberWorld,) -> (ExportCheck,):
     var u = 0
     while u < len(world.units):
         let unit = world.units[u]
-        let bytes = unitBytes(unit)
+        let bytes = module_loader.unitBytes(unit)
         var i = 0
         while i < len(unit.ast.items):
             let decl = unit.ast.decls[unit.ast.items[i]]
-            if isExportBlockCode(decl.kind) && hasCSurface(unit = unit, bytes = bytes, decl = decl):
+            if syntax.isExportBlockCode(decl.kind) && hasCSurface(unit = unit, bytes = bytes, decl = decl):
                 out = checkExportBlock(unit = unit, bytes = bytes, world = world, decl = decl, firstSurface = firstSurface, out = out)
                 if len(firstSurface) == 0:
                     firstSurface = unit.path
@@ -515,13 +515,13 @@ checkExportSurface|func(world: MemberWorld,) -> (ExportCheck,):
     return out
 
 ; 该块是否带 `|c` 条目：第一次登记 C 面文件时用，避免把纯 `|pini` 块算进去。
-hasCSurface|func(unit: CompilationUnit, bytes: Array<U8>, decl: DeclNode,) -> (Bool,):
+hasCSurface|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode,) -> (Bool,):
     var i = 0
     while i < len(decl.kids):
         let entry = unit.ast.decls[decl.kids[i]]
-        if isExportEntryCode(entry.kind) && len(entry.kids) > 1:
+        if syntax.isExportEntryCode(entry.kind) && len(entry.kids) > 1:
             let target = unit.ast.decls[entry.kids[1]]
-            if isExportTargetCode(target.kind):
+            if syntax.isExportTargetCode(target.kind):
                 let text = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
                 if text == "c":
                     return true
