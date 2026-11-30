@@ -1052,6 +1052,19 @@ calleeOfAlias|func(frame: LowerFrame, map: TypeMap, unit: module_loader.Compilat
         return out
     return calleeOfFunction(frame = frame, map = map, name = memberName)
 
+; 导入别名判定：本文件有这条导入且同名的局部量不在作用域里，接收者才按别名解释。
+; 局部量优先：别名表按合并后的包建，别的文件的同名别名会顶掉本包的局部变量。
+isImportAliasName|func(frame: LowerFrame, unit: module_loader.CompilationUnit, bytes: Array<U8>, recvNode: I32,) -> (Bool,):
+    if !unit.ast.isIdentifierExpr(recvNode):
+        return false
+    let node = unit.ast.exprAt(recvNode)
+    let name = semantics.decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+    if findIrLocal(frame = frame, name = name) >= 0:
+        return false
+    if findOuterLocal(frame = frame, name = name) >= 0:
+        return false
+    return semantics.lookupImportByName(index = frame.world.symbols, file = unit.path, name = name) >= 0
+
 ; 零参构造类型：按名字与对象位查类型池里的名义条目；池里没有答 -1。
 ; 降载期不新增池条目：新条目传不回模块池，节点会指向不存在的类型。
 zeroConstructType|func(map: TypeMap, name: String, isObject: Bool,) -> (I32,):
@@ -1566,6 +1579,25 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
             resolved = calleeOfOwnType(frame = done.frame, unit = unit, bytes = bytes, recvNode = recvNode, memberName = memberName)
         if len(qualifier) == 0 && !resolved.found:
             resolved = calleeOfAlias(frame = done.frame, map = map, unit = unit, bytes = bytes, recvNode = recvNode, memberName = memberName)
+        ; 别名限定的零参构造 `别名.类型()`：别名不是值，成员是另一模块的类型名；
+        ; 与裸名构造同一条路，缺这一条会把别名当变量降载并报「未声明」。
+        if !resolved.found && !qualifiedCase && len(expr.kids) == 1 && isImportAliasName(frame = done.frame, unit = unit, bytes = bytes, recvNode = recvNode):
+            let symbol = semantics.lookupTopByName(index = done.frame.world.symbols, name = memberName)
+            let ref = semantics.symbolDecl(world = done.frame.world, symbol = symbol)
+            if ref.unit >= 0:
+                let decl = done.frame.world.units[ref.unit].ast.decls[ref.decl]
+                var isObject = false
+                if syntax.isObjectDeclCode(decl.kind):
+                    isObject = true
+                if syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind):
+                    let typeId = zeroConstructType(map = map, name = memberName, isObject = isObject)
+                    if typeId >= 0:
+                        let shaped = lowerConstructDefaults(out = done, map = map, types = types, ref = ref, typeId = typeId)
+                        done.pool = shaped.pool
+                        done.texts = shaped.texts
+                        done.frame = shaped.frame
+                        done.id = shaped.id
+                        return done
         if resolved.found || qualifiedCase:
             receiver = -1
         else:
