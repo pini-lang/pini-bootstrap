@@ -3,12 +3,13 @@ ir = "../../../ir"
 backend_kit = "../../../backend-kit"
 backend_c = "../../../backend-c"
 backend_dump = "../../../backend-dump"
+backend_eval = "../../../backend-eval"
 backend_json = "../../../backend-json"
 backend_llvm = "../../../backend-llvm"
 package = "../../../package"
 hostproc = "../../../hostproc"
 
-; 构建执行组：run-llvm、test-llvm 与 build / emit 的开关都落在这一文件。
+; 构建执行组：run、run-llvm、test-llvm 与 build / emit 的开关都落在这一文件。
 ; 通道选择、临时文件与外部工具只在这里出现；装配与降载仍走 降载工作区，命令层不另立一条链。
 ; 链接参数与 compile 共用一份：两处各写一条，clang 的参数位置迟早会分叉。
 
@@ -276,4 +277,36 @@ printBuildPlan|func(path: String,) -> ():
         assert(false, "构建计划未通过")
         return
     print(package.planFileText(plan))
+    return
+
+; run：走解释通道即时执行，不落磁盘产物、不开外部链接器。
+; 输出按字节照抄程序的标准输出；末尾那个换行先剥掉再交给 print，否则会多出一行。
+runEval|func(path: String, stdlib: StdlibOption,) -> ():
+    let report = checkWorkspace(root = path, stdlib = stdlib)
+    if report.errorCount > 0 || report.exitCode != 0:
+        if len(report.text) > 0:
+            print(report.text)
+        print("run-eval-blocked", report.errorCount)
+        assert(false, "检查未通过")
+        return
+    let lowered = 降载工作区(root = path, stdlib = stdlib)
+    if lowered.packages == 0:
+        return
+    if len(lowered.check.errors) > 0:
+        print("run-eval-blocked", len(lowered.check.errors))
+        assert(false, "结构校验未通过")
+        return
+    if len(lowered.module.errors) > 0:
+        printGapSummary(module = lowered.module)
+        assert(false, "降载有缺口")
+        return
+    let result = backend_eval.runModule(module = lowered.module, entry = "main")
+    var shown = result.out
+    if len(shown) > 0 && ord(shown[len(shown) - 1]) == 10:
+        shown = shown.substring(0, len(shown) - 1)
+    if len(shown) > 0:
+        print(shown)
+    if result.code != 0:
+        print("run-eval-failed", result.errorCode, result.message)
+        assert(false, result.message)
     return

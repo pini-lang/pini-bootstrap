@@ -7,10 +7,11 @@ semantics = "../../../semantics"
 ir = "../../../ir"
 backend_kit = "../../../backend-kit"
 backend_llvm = "../../../backend-llvm"
+backend_eval = "../../../backend-eval"
 testkit = "../../../testkit"
 
-; 测试入口两条命令：`test` 出测试模块交脚本链接执行，`test-llvm` 发射原生程序再跑。
-; 报告措辞共用 testkit 模板，字节序各自复刻，两侧对照门禁钉住。
+; 测试入口三条命令：`test` 出测试模块交脚本链接执行，`test-llvm` 发射原生程序再跑，
+; `test --backend=eval` 走解释通道；报告措辞共用 testkit 模板，三侧对照门禁钉住。
 
 ; 测试目标：从包计划取每个 [[test]] 的源码前缀与包根；归属按前缀算。
 testTargetsOf|func(plan: package.BuildPlan,) -> (Array<testkit.TestTarget>,):
@@ -119,6 +120,7 @@ root: String = ""
 filter: String = ""
 skips: Array<String> = []
 targetFilter: String = ""
+backend: String = ""
 listOnly: Bool = false
 
 ; 参数解析：`--filter` / `--skip` / `--target` 收两种写法且可重复，`--list` 只列不跑。
@@ -145,6 +147,12 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
             cursor = cursor + 2
         elif arg.indexOf("--target=") == 0:
             out.targetFilter = arg.slice(9, len(arg))
+            cursor = cursor + 1
+        elif arg == "--backend" && cursor + 1 < len(args):
+            out.backend = args[cursor + 1]
+            cursor = cursor + 2
+        elif arg.indexOf("--backend=") == 0:
+            out.backend = arg.slice(10, len(arg))
             cursor = cursor + 1
         elif arg == "--list":
             out.listOnly = true
@@ -218,8 +226,80 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetF
     return emitted.text
 
 ; 主流程：出测试模块，文本交脚本落盘链接执行。
-runTest|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
+; 名字带 Emit：解释通道与发射通道各有一个入口，这里只管出文本那一侧。
+runTestEmit|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
     let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = listOnly, stdlib = stdlib)
     if len(text) > 0:
         print(text)
+    return
+
+; 失败行：位置取错误偏移换行列，取不到答「无位置」，与解释器的口径一致。
+; 措辞照 testkit 的失败模板：名字、括号里的位置、冒号后的消息，三段不缺。
+failLine|func(units: Array<module_loader.CompilationUnit>, name: String, result: backend_eval.RunResult,) -> (String,):
+    var 位置 = "无位置"
+    if len(result.file) > 0 && result.offset >= 0:
+        let text = sourceTextOf(units = units, path = result.file)
+        if text.byteLength() > 0:
+            let at = diagnosticsModule.locationOf(text = text, offset = result.offset)
+            位置 = result.file + ":" + semantics.countText(at.line) + ":" + semantics.countText(at.column)
+    return " ✗ " + name + "（" + 位置 + "）: " + result.message
+
+; 解释通道测试：与发射通道同一份选中清单、同一套措辞，只把发射换成交给解释器跑。
+; 清单错与结构错在这里同样当场报；报告按组出，组内逐例判，汇总取两组之和。
+runTestEval|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
+    let plan = package.planEntry(root)
+    if !plan.isOK():
+        print("workspace-plan-failed", plan.errorCount())
+        assert(false, "工作区清单未通过")
+        return
+    let 产物 = 降载工作区(root = root, stdlib = stdlib)
+    if 产物.packages == 0:
+        assert(false, "工作区装配失败")
+        return
+    if len(产物.check.errors) > 0:
+        print("test-blocked", len(产物.check.errors))
+        assert(false, "结构校验未通过")
+        return
+    let targets = filterTargets(targets = testTargetsOf(plan = plan), want = targetFilter)
+    let refs = keepAttributed(refs = testkit.discoverTests(module = 产物.module, targets = targets), want = targetFilter)
+    let selection = testkit.selectTests(refs = refs, targets = targets, filter = filter, skips = skips)
+    if selection.failed:
+        print("test-error", selection.errorText)
+        assert(false, selection.errorText)
+        return
+    if listOnly:
+        printTestList(rootLabel = root, selection = selection)
+        return
+    let units = collectWorkspaceUnits(产物.units)
+    print(testkit.testHeaderLine(rootLabel = root, targetCount = len(selection.groups)))
+    var passed = 0
+    var failed = 0
+    var g = 0
+    while g < len(selection.groups):
+        let group = selection.groups[g]
+        if group.skipped:
+            print("包 " + group.label + "（" + testkit.kitCountText(value = group.collected) + " 个测试，--skip 全数排除）")
+        else:
+            var groupPass = 0
+            var lines: Array<String> = []
+            var r = group.firstTest
+            while r < group.firstTest + group.count:
+                let one = backend_eval.runTest(module = 产物.module, name = selection.refs[r].name)
+                if one.code == 0:
+                    groupPass = groupPass + 1
+                else:
+                    lines = lines.append(failLine(units = units, name = selection.refs[r].name, result = one))
+                r = r + 1
+            let head = "包 " + group.label + "（" + testkit.kitCountText(value = group.count) + " 个测试，"
+            print(head + testkit.kitCountText(value = groupPass) + " 通过）")
+            var l = 0
+            while l < len(lines):
+                print(lines[l])
+                l = l + 1
+            passed = passed + groupPass
+            failed = failed + group.count - groupPass
+        g = g + 1
+    print("结果: " + testkit.kitCountText(value = passed) + " 通过, " + testkit.kitCountText(value = failed) + " 失败")
+    if failed > 0:
+        assert(false, "解释通道测试失败 " + testkit.kitCountText(value = failed) + " 例")
     return

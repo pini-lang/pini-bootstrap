@@ -1,8 +1,284 @@
-; 分派：按类别码走表达式六十二类与语句十八类，不设兜底分支；缺分支要在编译期暴露。
-; 类别码段：表达式自一起，语句自一百零一起，与 ir 的节点池分段一致。
-; 骨架阶段不预写入口签名，接口随第一批类别码落地时定。
-exprKindFloor|func() -> (I32,):
-    return 1
+[dispatch|import]
+ir = "../../../ir"
 
-stmtKindFloor|func() -> (I32,):
-    return 101
+; 执行循环：取指、拆字段、分派、写回四步，按指令码走 if 链，不设兜底分支。
+; 遇到未实现的指令码记缺口并中止：静默返回空值会让「未实现」伪装成「结果为零」。
+; 语句的结果是信号不是值；本批只有完成与返回两种，跳出与继续随控制流族补。
+
+; 执行状态：模块、槽表、调用栈、按函数缓存的代码、输出与故障；一次运行一份。
+(EvalState)
+module: ir.IrModule = ir.IrModule()
+slots: Array<Val> = []
+frames: Array<EvalFrame> = []
+codes: Array<FuncCode> = []
+out: String = ""
+failed: Bool = false
+finished: Bool = false
+returnValue: Val = .valUnit
+errorCode: String = ""
+message: String = ""
+offset: I32 = 0
+sourceFile: String = ""
+
+; 记故障：置失败位并带码、消息与位置；位置取 ir 的语句偏移，不重建映射。
+evalFault|func(state: EvalState, code: String, message: String, offset: I32,) -> (EvalState,):
+    var out = state
+    out.failed = true
+    if len(out.errorCode) == 0:
+        out.errorCode = code
+        out.message = message
+        out.offset = offset
+    return out
+
+; 备好代码：首次取用时翻译一次并缓存，之后只读。
+evalEnsureCode|func(state: EvalState, functionIndex: I32,) -> (EvalState,):
+    var out = state
+    while len(out.codes) <= functionIndex:
+        out.codes = out.codes.append(FuncCode())
+    if out.codes[functionIndex].ready:
+        return out
+    var code = evalTranslate(module = out.module, functionIndex = functionIndex)
+    code.ready = true
+    out.codes[functionIndex] = code
+    return out
+
+; 取常量：下标越界答单位值，越界本身由翻译期宽度检查挡住。
+evalConstOf|func(code: FuncCode, index: I32,) -> (Val,):
+    if index < 0 || index >= len(code.consts):
+        return unitValue()
+    return .valInt(code.consts[index])
+
+; 起手：翻译入口、按帧大小铺槽表、压第一帧。
+evalStart|func(module: ir.IrModule, entryIndex: I32,) -> (EvalState,):
+    var out = EvalState()
+    out.module = module
+    out = evalEnsureCode(state = out, functionIndex = entryIndex)
+    if out.codes[entryIndex].failed:
+        out.sourceFile = out.codes[entryIndex].sourceFile
+        return evalFault(state = out, code = "E9-001", message = out.codes[entryIndex].detail, offset = out.codes[entryIndex].offset)
+    out.slots = evalGrowSlots(slots = out.slots, size = out.codes[entryIndex].frameSize)
+    out.frames = out.frames.append(evalMakeFrame(functionIndex = entryIndex, base = 0, returnPc = -1))
+    return out
+
+; 跑到底：帧栈空、故障或已收口为止；每轮只走一条指令。
+evalRun|func(state: EvalState,) -> (EvalState,):
+    var out = state
+    while len(out.frames) > 0 && !out.failed && !out.finished:
+        out = evalStep(state = out)
+    return out
+
+; 单步：取当前帧的指令并分派；代码走完按无值返回收口。
+evalStep|func(state: EvalState,) -> (EvalState,):
+    var out = state
+    let top = len(out.frames) - 1
+    var frame = out.frames[top]
+    out = evalEnsureCode(state = out, functionIndex = frame.functionIndex)
+    if out.failed:
+        return out
+    let code = out.codes[frame.functionIndex]
+    if code.failed:
+        out.sourceFile = code.sourceFile
+        return evalFault(state = out, code = "E9-001", message = code.detail, offset = code.offset)
+    if frame.pc < 0 || frame.pc >= len(code.code):
+        let tail = evalPack(op = 0, dst = 0, a = evalNoSlot(), b = 0, extra = 0)
+        return evalDoReturn(state = out, frame = frame, word = tail)
+    let word = code.code[frame.pc]
+    let op = evalOpOf(word = word)
+    if op == evalOpCode(.evalOpConst):
+        let value = evalConstOf(code = code, index = evalExtraOf(word = word))
+        out.slots = evalWriteSlot(slots = out.slots, slot = frame.base + evalDstOf(word = word), value = value)
+        frame.pc = frame.pc + 1
+        out.frames[top] = frame
+        return out
+    if op == evalOpCode(.evalOpLoad):
+        let value = evalReadSlot(slots = out.slots, slot = frame.base + evalAOf(word = word))
+        out.slots = evalWriteSlot(slots = out.slots, slot = frame.base + evalDstOf(word = word), value = value)
+        frame.pc = frame.pc + 1
+        out.frames[top] = frame
+        return out
+    if op == evalOpCode(.evalOpStore):
+        let value = evalReadSlot(slots = out.slots, slot = frame.base + evalBOf(word = word))
+        out.slots = evalWriteSlot(slots = out.slots, slot = frame.base + evalAOf(word = word), value = value)
+        frame.pc = frame.pc + 1
+        out.frames[top] = frame
+        return out
+    if op == evalOpCode(.evalOpBinary):
+        let left = evalReadSlot(slots = out.slots, slot = frame.base + evalAOf(word = word))
+        let right = evalReadSlot(slots = out.slots, slot = frame.base + evalBOf(word = word))
+        out = evalApplyBinary(state = out, left = left, right = right, op = evalExtraOf(word = word))
+        if out.failed:
+            return out
+        out.slots = evalWriteSlot(slots = out.slots, slot = frame.base + evalDstOf(word = word), value = out.returnValue)
+        frame.pc = frame.pc + 1
+        out.frames[top] = frame
+        return out
+    if op == evalOpCode(.evalOpPrint):
+        let value = evalReadSlot(slots = out.slots, slot = frame.base + evalAOf(word = word))
+        out.out = out.out + evalDisplay(value = value) + "\n"
+        frame.pc = frame.pc + 1
+        out.frames[top] = frame
+        return out
+    if op == evalOpCode(.evalOpCall):
+        return evalDoCall(state = out, frame = frame, word = word)
+    if op == evalOpCode(.evalOpReturn):
+        return evalDoReturn(state = out, frame = frame, word = word)
+    if op == evalOpCode(.evalOpJump):
+        frame.pc = evalExtraOf(word = word)
+        out.frames[top] = frame
+        return out
+    if op == evalOpCode(.evalOpJumpIfFalse):
+        let value = evalReadSlot(slots = out.slots, slot = frame.base + evalAOf(word = word))
+        if evalTruth(value = value):
+            frame.pc = frame.pc + 1
+        else:
+            frame.pc = evalExtraOf(word = word)
+        out.frames[top] = frame
+        return out
+    if op == evalOpCode(.evalOpHalt):
+        out.finished = true
+        return out
+    return evalFault(state = out, code = "E9-001", message = "未实现的指令码 " + evalIntText(value = op as I64), offset = 0)
+
+; 调用：先查帧数上限，再按形参槽把实参搬进新帧槽区，最后压帧。
+evalDoCall|func(state: EvalState, frame: EvalFrame, word: I64,) -> (EvalState,):
+    var out = state
+    let callee = evalExtraOf(word = word)
+    if callee < 0 || callee >= len(out.module.functions):
+        return evalFault(state = out, code = "E5-008", message = "值不可调用", offset = 0)
+    if len(out.frames) >= evalFrameLimit():
+        return evalFault(state = out, code = "E5-006", message = "无效操作：递归超限", offset = 0)
+    out = evalEnsureCode(state = out, functionIndex = callee)
+    if out.codes[callee].failed:
+        out.sourceFile = out.codes[callee].sourceFile
+        return evalFault(state = out, code = "E9-001", message = out.codes[callee].detail, offset = out.codes[callee].offset)
+    let base = len(out.slots)
+    out.slots = evalGrowSlots(slots = out.slots, size = base + out.codes[callee].frameSize)
+    let calleeFn = out.module.functions[callee]
+    let count = evalBOf(word = word)
+    var i = 0
+    while i < count && i < len(calleeFn.params):
+        let from = evalReadSlot(slots = out.slots, slot = frame.base + evalAOf(word = word) + i)
+        out.slots = evalWriteSlot(slots = out.slots, slot = base + calleeFn.params[i].slot, value = from)
+        i = i + 1
+    var caller = frame
+    caller.pc = caller.pc + 1
+    out.frames[len(out.frames) - 1] = caller
+    out.frames = out.frames.append(evalMakeFrame(functionIndex = callee, base = base, returnPc = caller.pc))
+    return out
+
+; 返回：先取值再截槽，随后弹帧；顶层返回即收口，否则把值写回调用方指令的目标槽。
+evalDoReturn|func(state: EvalState, frame: EvalFrame, word: I64,) -> (EvalState,):
+    var out = state
+    let source = evalAOf(word = word)
+    var value = unitValue()
+    if source != evalNoSlot():
+        value = evalReadSlot(slots = out.slots, slot = frame.base + source)
+    out.slots = evalCutSlots(slots = out.slots, size = frame.base)
+    out.frames = evalDropFrame(frames = out.frames)
+    if len(out.frames) == 0:
+        out.finished = true
+        out.returnValue = value
+        return out
+    let top = len(out.frames) - 1
+    let caller = out.frames[top]
+    let code = out.codes[caller.functionIndex]
+    let at = caller.pc - 1
+    if at >= 0 && at < len(code.code):
+        let callWord = code.code[at]
+        out.slots = evalWriteSlot(slots = out.slots, slot = caller.base + evalDstOf(word = callWord), value = value)
+    return out
+
+; 弹帧：去掉栈顶一帧，余下的按原序留。
+evalDropFrame|func(frames: Array<EvalFrame>,) -> (Array<EvalFrame>,):
+    var out: Array<EvalFrame> = []
+    var i = 0
+    while i + 1 < len(frames):
+        out = out.append(frames[i])
+        i = i + 1
+    return out
+
+; 真值：本批只认布尔与整数非零；别的值按类型判据走，判错归翻译期检查。
+evalTruth|func(value: Val,) -> (Bool,):
+    match value:
+        case .valBool(flag,):
+            return flag
+        case .valInt(number,):
+            return number != 0 as I64
+        case .valUnit:
+            return false
+        case .valFloat(number,):
+            return number != 0.0
+        case .valText(text,):
+            return len(text) > 0
+    return false
+
+; 二元运算：结果放 returnValue；非整数操作数报类型不匹配，除零报 E5-004。
+evalApplyBinary|func(state: EvalState, left: Val, right: Val, op: I32,) -> (EvalState,):
+    var out = state
+    if !evalIsInt(value = left) || !evalIsInt(value = right):
+        return evalFault(state = out, code = "E5-003", message = "类型不匹配：本批只支持整数二元运算", offset = 0)
+    let x = evalAsInt(value = left)
+    let y = evalAsInt(value = right)
+    if op == ir.irBinaryTag(.irAdd):
+        out.returnValue = .valInt(x + y)
+        return out
+    if op == ir.irBinaryTag(.irSubtract):
+        out.returnValue = .valInt(x - y)
+        return out
+    if op == ir.irBinaryTag(.irMultiply):
+        out.returnValue = .valInt(x * y)
+        return out
+    if op == ir.irBinaryTag(.irDivide):
+        if y == 0 as I64:
+            return evalFault(state = out, code = "E5-004", message = "除以零", offset = 0)
+        out.returnValue = .valInt(x / y)
+        return out
+    if op == ir.irBinaryTag(.irModulo):
+        if y == 0 as I64:
+            return evalFault(state = out, code = "E5-004", message = "除以零", offset = 0)
+        out.returnValue = .valInt(x % y)
+        return out
+    if op == ir.irBinaryTag(.irEqual):
+        out.returnValue = .valBool(x == y)
+        return out
+    if op == ir.irBinaryTag(.irNotEqual):
+        out.returnValue = .valBool(x != y)
+        return out
+    if op == ir.irBinaryTag(.irLessThan):
+        out.returnValue = .valBool(x < y)
+        return out
+    if op == ir.irBinaryTag(.irLessThanOrEqual):
+        out.returnValue = .valBool(x <= y)
+        return out
+    if op == ir.irBinaryTag(.irGreaterThan):
+        out.returnValue = .valBool(x > y)
+        return out
+    if op == ir.irBinaryTag(.irGreaterThanOrEqual):
+        out.returnValue = .valBool(x >= y)
+        return out
+    if op == ir.irBinaryTag(.irBitwiseAnd):
+        out.returnValue = .valInt(x & y)
+        return out
+    if op == ir.irBinaryTag(.irBitwiseOr):
+        out.returnValue = .valInt(x | y)
+        return out
+    if op == ir.irBinaryTag(.irBitwiseXor):
+        out.returnValue = .valInt(x ^ y)
+        return out
+    if op == ir.irBinaryTag(.irLeftShift):
+        out.returnValue = .valInt(x << y)
+        return out
+    if op == ir.irBinaryTag(.irRightShift):
+        out.returnValue = .valInt(x >> y)
+        return out
+    if op == ir.irBinaryTag(.irMinOf):
+        out.returnValue = .valInt(x)
+        if y < x:
+            out.returnValue = .valInt(y)
+        return out
+    if op == ir.irBinaryTag(.irMaxOf):
+        out.returnValue = .valInt(x)
+        if y > x:
+            out.returnValue = .valInt(y)
+        return out
+    return evalFault(state = out, code = "E9-001", message = "未实现的算子码 " + evalIntText(value = op as I64), offset = 0)

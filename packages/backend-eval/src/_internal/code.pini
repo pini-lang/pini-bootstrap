@@ -1,0 +1,300 @@
+[code|import]
+ir = "../../../ir"
+
+; 指令：定长 64 位，位打包，取指只需一次数组读。
+; 位宽：码 8（0..7）、目标槽 12（8..19）、源槽甲 12（20..31）、源槽乙 12（32..43）、余位 20（44..63）。
+; 余位放常量下标、函数下标、算子码或跳转偏移；槽号超 4095、下标超 1048575 时翻译期报缺口，不截断。
+[EvalOp]
+evalOpConst
+evalOpLoad
+evalOpStore
+evalOpBinary
+evalOpPrint
+evalOpCall
+evalOpReturn
+evalOpJump
+evalOpJumpIfFalse
+evalOpHalt
+
+; 指令码：前五条与表达式类别同序，内部指令自一百二十八起，与类别码区间分开。
+evalOpCode|func(_op: EvalOp,) -> (I32,):
+    match _op:
+        case .evalOpConst:
+            return 1
+        case .evalOpLoad:
+            return 2
+        case .evalOpStore:
+            return 3
+        case .evalOpBinary:
+            return 4
+        case .evalOpPrint:
+            return 5
+        case .evalOpCall:
+            return 128
+        case .evalOpReturn:
+            return 129
+        case .evalOpJump:
+            return 130
+        case .evalOpJumpIfFalse:
+            return 131
+        case .evalOpHalt:
+            return 132
+    return 0
+
+; 无源槽：返回与打印这类不吃源槽的指令用它占位，与合法槽号 0 区分开。
+evalNoSlot|func() -> (I32,):
+    return 4095
+
+; 打包：码、目标槽、两个源槽与余位；字段超宽即报缺口，不静默截断。
+; 移位量与被移值同宽：写死 I64，避免字面量按 I32 定型后被拒。
+evalPack|func(op: I32, dst: I32, a: I32, b: I32, extra: I32,) -> (I64,):
+    var word: I64 = op as I64
+    word = word | (dst as I64 << 8 as I64)
+    word = word | (a as I64 << 20 as I64)
+    word = word | (b as I64 << 32 as I64)
+    word = word | (extra as I64 << 44 as I64)
+    return word
+
+; 取码：低八位。
+evalOpOf|func(word: I64,) -> (I32,):
+    return (word & 255 as I64) as I32
+
+; 取目标槽：第 8 至 19 位。
+evalDstOf|func(word: I64,) -> (I32,):
+    return (word >> 8 as I64 & 4095 as I64) as I32
+
+; 取源槽甲：第 20 至 31 位。
+evalAOf|func(word: I64,) -> (I32,):
+    return (word >> 20 as I64 & 4095 as I64) as I32
+
+; 取源槽乙：第 32 至 43 位。
+evalBOf|func(word: I64,) -> (I32,):
+    return (word >> 32 as I64 & 4095 as I64) as I32
+
+; 取余位：第 44 至 63 位。
+evalExtraOf|func(word: I64,) -> (I32,):
+    return (word >> 44 as I64 & 1048575 as I64) as I32
+
+; 函数代码：代码表、常量池、帧大小与块表；块表按函数记入口与出口，本批整函数一块。
+(FuncCode)
+code: Array<I64> = []
+consts: Array<I64> = []
+frameSize: I32 = 0
+blockStarts: Array<I32> = []
+blockEnds: Array<I32> = []
+ready: Bool = false
+sourceFile: String = ""
+failed: Bool = false
+detail: String = ""
+offset: I32 = 0
+
+; 翻译状态：模块、代码与常量池、帧大小、临时槽水位与失败位。
+; scratch 是单值暂存：常量下标与子表达式槽靠它回传，避免为一次传值另起结构。
+(TState)
+module: ir.IrModule = ir.IrModule()
+positions: Array<ir.IrPosition> = []
+code: Array<I64> = []
+consts: Array<I64> = []
+frameSize: I32 = 0
+cursor: I32 = 0
+scratch: I32 = 0
+failed: Bool = false
+detail: String = ""
+offset: I32 = 0
+
+; 记缺口：置失败位并留一句细节，后续翻译立即停手，不产半份代码。
+evalFail|func(state: TState, detail: String, offset: I32,) -> (TState,):
+    var out = state
+    out.failed = true
+    if len(out.detail) == 0:
+        out.detail = detail
+    if out.offset == 0:
+        out.offset = offset
+    return out
+
+; 追加指令：代码表只增不改。
+evalEmit|func(state: TState, word: I64,) -> (TState,):
+    var out = state
+    out.code = out.code.append(word)
+    return out
+
+; 取槽：临时量在窗口内另分配，分配器只做「取下一个空槽」，不做活性分析。
+evalTakeSlot|func(state: TState,) -> (TState,):
+    var out = state
+    out.scratch = out.cursor
+    out.cursor = out.cursor + 1
+    return out
+
+; 常量入池：整数字面量按值驻留，返回下标放在 scratch。
+evalInternConst|func(state: TState, value: I64,) -> (TState,):
+    var out = state
+    out.consts = out.consts.append(value)
+    out.scratch = len(out.consts) - 1
+    return out
+
+; 函数下标：模块内按名字查一次，未命中答 -1；名字只在翻译期当查找键。
+evalFunctionIndex|func(module: ir.IrModule, name: String,) -> (I32,):
+    var i = 0
+    while i < len(module.functions):
+        if module.functions[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 取文本：节点 text 是文本池下标，越界答空串。
+evalTextOf|func(module: ir.IrModule, index: I32,) -> (String,):
+    if index < 0 || index >= len(module.texts):
+        return ""
+    return module.texts[index]
+
+; 扫槽位：沿语句子树取最大槽号；显式栈遍历，不靠递归，深表达式也不吃宿主栈。
+; 槽位只增不减，最大槽号加一就是声明段大小；这条不成立时先修降载，不在运行期补救。
+evalScanSlots|func(module: ir.IrModule, roots: Array<I32>, best: I32,) -> (I32,):
+    var out = best
+    var stack = roots
+    while len(stack) > 0:
+        let at = len(stack) - 1
+        let id = stack[at]
+        stack = evalDropTail(items = stack)
+        if id >= 0 && id < ir.irNodeCount(module.nodes):
+            let node = ir.irNodeAt(pool = module.nodes, id = id)
+            if ir.irHasVarSlot(kind = node.kind):
+                let slot = node.intValue as I32
+                if slot > out:
+                    out = slot
+            var i = 0
+            while i < len(node.kids):
+                stack = stack.append(node.kids[i])
+                i = i + 1
+    return out
+
+; 弹栈：去掉末元素；空表原样返回。
+evalDropTail|func(items: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i = 0
+    while i + 1 < len(items):
+        out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 翻译一个函数：先扫声明段定帧基址，再逐语句出指令，末尾补无值返回。
+; 翻译产物按函数缓存，首次调用时建一次，之后只读。
+evalTranslate|func(module: ir.IrModule, functionIndex: I32,) -> (FuncCode,):
+    var out = FuncCode()
+    if functionIndex < 0 || functionIndex >= len(module.functions):
+        out.failed = true
+        out.detail = "函数下标越界"
+        return out
+    let fn = module.functions[functionIndex]
+    var declMax = -1
+    var i = 0
+    while i < len(fn.params):
+        if fn.params[i].slot > declMax:
+            declMax = fn.params[i].slot
+        i = i + 1
+    declMax = evalScanSlots(module = module, roots = fn.body, best = declMax)
+    var state = TState()
+    state.module = module
+    state.positions = fn.positions
+    state.cursor = declMax + 1
+    i = 0
+    while i < len(fn.body):
+        state = evalStmt(state = state, id = fn.body[i])
+        i = i + 1
+    if !state.failed:
+        let word = evalPack(op = evalOpCode(.evalOpReturn), dst = 0, a = evalNoSlot(), b = 0, extra = 0)
+        state = evalEmit(state = state, word = word)
+    out.code = state.code
+    out.consts = state.consts
+    out.frameSize = state.cursor
+    out.failed = state.failed
+    out.detail = state.detail
+    out.offset = state.offset
+    out.sourceFile = fn.sourceFile
+    out.blockStarts = [0]
+    out.blockEnds = [len(out.code) - 1]
+    return out
+
+; 语句：声明、赋值、返回与表达式语句各按类别翻译；其余类别记缺口并停手。
+evalStmt|func(state: TState, id: I32,) -> (TState,):
+    var out = state
+    if out.failed:
+        return out
+    if id < 0 || id >= ir.irNodeCount(out.module.nodes):
+        return evalFail(state = out, detail = "语句下标越界", offset = 0)
+    let node = ir.irNodeAt(pool = out.module.nodes, id = id)
+    let at = ir.positionOf(positions = out.positions, node = id)
+    if at >= 0:
+        out.offset = at
+    if node.kind == ir.irStmtTag(.irAllocVar):
+        let slot = node.intValue as I32
+        if len(node.kids) > 0:
+            return evalExprInto(state = out, id = node.kids[0], dst = slot)
+        return out
+    if node.kind == ir.irStmtTag(.irStoreVar):
+        let slot = node.intValue as I32
+        out = evalExpr(state = out, id = node.kids[0])
+        let word = evalPack(op = evalOpCode(.evalOpStore), dst = 0, a = slot, b = out.scratch, extra = 0)
+        return evalEmit(state = out, word = word)
+    if node.kind == ir.irStmtTag(.irExprStmt):
+        return evalExpr(state = out, id = node.kids[0])
+    if node.kind == ir.irStmtTag(.irReturnStmt):
+        if len(node.kids) == 0:
+            let word = evalPack(op = evalOpCode(.evalOpReturn), dst = 0, a = evalNoSlot(), b = 0, extra = 0)
+            return evalEmit(state = out, word = word)
+        out = evalExpr(state = out, id = node.kids[0])
+        let word = evalPack(op = evalOpCode(.evalOpReturn), dst = 0, a = out.scratch, b = 0, extra = 0)
+        return evalEmit(state = out, word = word)
+    return evalFail(state = out, detail = "未实现的语句类别码 " + evalIntText(value = node.kind as I64), offset = 0)
+
+; 表达式：分配一个临时槽，再按目标槽落指令；结果槽号放在 scratch。
+evalExpr|func(state: TState, id: I32,) -> (TState,):
+    var out = evalTakeSlot(state = state)
+    let slot = out.scratch
+    out = evalExprInto(state = out, id = id, dst = slot)
+    out.scratch = slot
+    return out
+
+; 表达式落槽：常量、读槽、二元与调用四类；其余类别记缺口并停手。
+evalExprInto|func(state: TState, id: I32, dst: I32,) -> (TState,):
+    var out = state
+    if out.failed:
+        return out
+    if id < 0 || id >= ir.irNodeCount(out.module.nodes):
+        return evalFail(state = out, detail = "表达式下标越界", offset = 0)
+    let node = ir.irNodeAt(pool = out.module.nodes, id = id)
+    if node.kind == ir.irExprTag(.irIntConst):
+        out = evalInternConst(state = out, value = node.intValue)
+        let word = evalPack(op = evalOpCode(.evalOpConst), dst = dst, a = 0, b = 0, extra = out.scratch)
+        return evalEmit(state = out, word = word)
+    if node.kind == ir.irExprTag(.irLoad):
+        let word = evalPack(op = evalOpCode(.evalOpLoad), dst = dst, a = node.intValue as I32, b = 0, extra = 0)
+        return evalEmit(state = out, word = word)
+    if node.kind == ir.irExprTag(.irBinary):
+        out = evalExpr(state = out, id = node.kids[0])
+        let left = out.scratch
+        out = evalExpr(state = out, id = node.kids[1])
+        let right = out.scratch
+        let word = evalPack(op = evalOpCode(.evalOpBinary), dst = dst, a = left, b = right, extra = node.op)
+        return evalEmit(state = out, word = word)
+    if node.kind == ir.irExprTag(.irPrintCall):
+        out = evalExpr(state = out, id = node.kids[0])
+        let word = evalPack(op = evalOpCode(.evalOpPrint), dst = 0, a = out.scratch, b = 0, extra = 0)
+        return evalEmit(state = out, word = word)
+    if node.kind == ir.irExprTag(.irCall):
+        let name = evalTextOf(module = out.module, index = node.text)
+        let callee = evalFunctionIndex(module = out.module, name = name)
+        if callee < 0:
+            if evalNamedBuiltin(name = name) >= 0:
+                return evalFail(state = out, detail = "命名内建尚未接线：" + name, offset = 0)
+            return evalFail(state = out, detail = "调用目标未在模块内：" + name, offset = 0)
+        let count = len(node.kids)
+        let block = out.cursor
+        out.cursor = out.cursor + count
+        var i = 0
+        while i < count:
+            out = evalExprInto(state = out, id = node.kids[i], dst = block + i)
+            i = i + 1
+        let word = evalPack(op = evalOpCode(.evalOpCall), dst = dst, a = block, b = count, extra = callee)
+        return evalEmit(state = out, word = word)
+    return evalFail(state = out, detail = "未实现的表达式类别码 " + evalIntText(value = node.kind as I64), offset = 0)

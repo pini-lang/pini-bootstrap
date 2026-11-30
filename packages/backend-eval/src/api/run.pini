@@ -2,8 +2,10 @@
 ir = "../../../ir"
 
 ; 执行入口：消费 IrModule，回码、输出、错误码、消息与源位置。
-; 骨架阶段不执行任何语句，一律答未实现，避免被当成可用后端。
-; 换实现时只改本文件的三个入口，调用方与后端记录都不动。
+; 语义全部来自 ir：名字、类型、槽位与内建归类在降载期定死，本包只翻译函数体、取指与维护帧。
+; 看不见 AST，就不可能重建语义——这条比任何注释纪律都硬。
+
+; 运行结果：退出码为零即跑完；非零带错误码、消息与偏移，file 是入口函数所在源文件。
 (RunResult)
 code: I32 = 0
 out: String = ""
@@ -12,21 +14,42 @@ message: String = ""
 offset: I32 = 0
 file: String = ""
 
-; 未实现：唯一出口，骨架阶段不允许出现假成功。
-notImplemented|func(what: String,) -> (RunResult,):
+; 未找到入口：码取 E5-007，与宿主同口径。
+evalEntryMiss|func() -> (RunResult,):
     var out = RunResult()
     out.code = 1
-    out.message = "解释后端尚未实现：" + what
+    out.errorCode = "E5-007"
+    out.message = "未找到 main 函数"
     return out
 
-; 跑一个模块：骨架阶段只回未实现。
+; 收尾：把执行状态折成结果；失败时带上码、消息、偏移与源文件。
+evalFinish|func(state: EvalState, module: ir.IrModule, entryIndex: I32,) -> (RunResult,):
+    var out = RunResult()
+    out.out = state.out
+    if state.failed:
+        out.code = 1
+        out.errorCode = state.errorCode
+        out.message = state.message
+        out.offset = state.offset
+        if len(state.sourceFile) > 0:
+            out.file = state.sourceFile
+        elif entryIndex >= 0 && entryIndex < len(module.functions):
+            out.file = module.functions[entryIndex].sourceFile
+    return out
+
+; 跑一个模块：按名字找入口，起手、跑到底、折结果。
 runModule|func(module: ir.IrModule, entry: String,) -> (RunResult,):
-    return notImplemented(what = entry)
+    let index = evalFunctionIndex(module = module, name = entry)
+    if index < 0:
+        return evalEntryMiss()
+    var state = evalStart(module = module, entryIndex = index)
+    state = evalRun(state = state)
+    return evalFinish(state = state, module = module, entryIndex = index)
 
-; 调试入口：与运行同路，另收命令串；骨架阶段只回未实现。
+; 调试入口：与运行同路；断点与单步尚未接，本入口只跑完并回同一份结果。
 runModuleDebug|func(module: ir.IrModule, entry: String, script: Array<String>,) -> (RunResult,):
-    return notImplemented(what = entry)
+    return runModule(module = module, entry = entry)
 
-; 测试入口：跑标记为测试的那一个；骨架阶段只回未实现。
-runTestModule|func(module: ir.IrModule, name: String,) -> (RunResult,):
-    return notImplemented(what = name)
+; 测试入口：跑标记为测试的那一个，判定与运行同一路；断言节点随填族接上。
+runTest|func(module: ir.IrModule, name: String,) -> (RunResult,):
+    return runModule(module = module, entry = name)
