@@ -127,6 +127,16 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoCall(machine = out, word = word)
     if op == evalOpReturn():
         return evalDoReturnWord(machine = out, word = word)
+    if op == evalOpTagGet():
+        return evalDoTagGet(machine = out, word = word)
+    if op == evalOpPayloadGet():
+        return evalDoPayloadGet(machine = out, word = word)
+    if op == evalOpConstruct():
+        return evalDoConstruct(machine = out, word = word)
+    if op == evalOpPanic():
+        return evalDoPanic(machine = out, word = word)
+    if op == evalOpBoolConst():
+        return evalDoBoolConst(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -211,6 +221,59 @@ evalDoJumpIf|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var frame = out.frames[top]
     frame.pc = evalDOf(word = word)
     out.frames[top] = frame
+    return out
+
+; 取标签：带标签的值答标签，其余报无效操作；不静默答零。
+evalDoTagGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let tag = evalTagOf(value = source)
+    if tag < 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：取标签的值不是带标签的值")
+        return out
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = int64(tag as I64))
+
+; 取载荷：越界报索引越界，不拿空值顶上。
+evalDoPayloadGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let picked = evalPayloadOf(value = source, index = evalCOf(word = word))
+    if picked.failed:
+        out.failed = true
+        out.error = evalError(code = "E5-005", message = "索引越界")
+        return out
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = picked.value)
+
+; 构造：按需字段非零时取载荷，装成带标签的值写目标槽；不带载荷即空载荷表。
+evalDoConstruct|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    var payload: Array<EvalValue> = []
+    if evalDOf(word = word) != 0:
+        let address = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+        payload = payload.append(evalGetSlot(machine = out, address = address))
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalBOf(word = word), payload = payload))
+
+; 布尔常量：非零即真；写进目标槽的是布尔值，不是整数。
+evalDoBoolConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = boolean(evalBOf(word = word) != 0))
+
+; 陷阱：取函数文本表里的消息，按无效操作失败；匹配兜底真正走到这里时即此出口。
+evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let top = len(out.frames) - 1
+    let code = out.program.codes[out.frames[top].function]
+    let index = evalDOf(word = word)
+    var message = "match 未穷尽"
+    if index >= 0 && index < len(code.texts):
+        message = code.texts[index]
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = message)
     return out
 
 ; 调用：压新帧，实参按被调函数的形参槽位搬运；帧数或槽表不足报递归太深。

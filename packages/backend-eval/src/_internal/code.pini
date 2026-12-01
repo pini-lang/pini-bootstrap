@@ -6,9 +6,11 @@ ir = "../../../ir"
 ; 常量表与跳转目标都落在十四位内；扩展字随聚合族补，届时按溢出判据拼接。
 
 ; 翻译产物：一个函数一份，首次调用时建，之后只读。
+; 文本表只放陷阱消息：值里的文本随值走，不在这里另存一份。
 (EvalFunctionCode)
 words: Array<I64> = []
 constants: Array<I64> = []
+texts: Array<String> = []
 frameSize: I32 = 0
 ready: Bool = false
 
@@ -80,6 +82,26 @@ evalOpCall|func() -> (I32,):
 
 evalOpReturn|func() -> (I32,):
     return 131
+
+; 取标签：目标槽取标签，源槽是带标签的值。
+evalOpTagGet|func() -> (I32,):
+    return 132
+
+; 取载荷：目标槽取载荷第 c 项，源槽是带标签的值。
+evalOpPayloadGet|func() -> (I32,):
+    return 133
+
+; 构造带标签的值：目标是目标槽，b 是标签，c 是载荷槽，d 表示有没有载荷。
+evalOpConstruct|func() -> (I32,):
+    return 134
+
+; 陷阱：按需字段是消息在函数文本表里的下标；执行到此即失败。
+evalOpPanic|func() -> (I32,):
+    return 135
+
+; 布尔常量：b 为一即真；真值判定只认布尔，故不能拿整数顶上。
+evalOpBoolConst|func() -> (I32,):
+    return 136
 
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
@@ -173,6 +195,11 @@ evalEmitStatement|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -> (Ev
         return evalEmitJumpOut(node = node, isBreak = true, emit = out)
     if tag == ir.irStmtTag(.irContinueStmt):
         return evalEmitJumpOut(node = node, isBreak = false, emit = out)
+    if tag == ir.irStmtTag(.irReleaseVar):
+        ; 份额未落：释放按空动作，既不还值也不清槽，等计数族统一定义。
+        return out
+    if tag == ir.irStmtTag(.irPanicStmt):
+        return evalEmitPanic(module = module, node = node, emit = out)
     if tag == ir.irStmtTag(.irReturnStmt):
         return evalEmitReturn(module = module, node = node, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
@@ -315,6 +342,8 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
     let tag = node.kind
     if tag == ir.irExprTag(.irIntConst):
         return evalEmitInt(node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irBoolConst):
+        return evalEmitBool(node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irLoad):
         return evalEmitLoad(node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irBinary):
@@ -323,6 +352,14 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitPrint(module = module, node = node, emit = out)
     if tag == ir.irExprTag(.irCall):
         return evalEmitCall(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irUnary):
+        return evalEmitUnary(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irResultConstruct) || tag == ir.irExprTag(.irOptionalConstruct):
+        return evalEmitConstruct(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irEnumTagGet):
+        return evalEmitTagGet(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irEnumPayloadGet):
+        return evalEmitPayloadGet(module = module, node = node, target = target, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
 
 ; 整数常量：值进常量表，指令里存表下标；一条指令算完一个常量。
@@ -331,6 +368,13 @@ evalEmitInt|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     let index = len(out.code.constants)
     out.code.constants = out.code.constants.append(node.intValue)
     return evalAppend(emit = out, word = evalInstruction(op = 1, a = target, b = 0, c = 0, d = index))
+
+; 布尔常量：标志直接进字段，不进常量表；真在 intValue 里记一，其余记零。
+evalEmitBool|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var flag = 0
+    if node.intValue != 0 as I64:
+        flag = 1
+    return evalAppend(emit = emit, word = evalInstruction(op = evalOpBoolConst(), a = target, b = flag, c = 0, d = 0))
 
 ; 读槽：整值复制到目标槽；文本不可变，复制即共享同一份。
 evalEmitLoad|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
@@ -367,7 +411,7 @@ evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
     let name = ir.textAt(module = module, id = node.text)
     let callee = evalFindFunction(module = module, name = name)
     if callee < 0:
-        return evalFail(emit = out, error = evalError(code = "E5-008", message = "值不可调用"))
+        return evalFail(emit = out, error = evalError(code = "E5-008", message = "值不可调用：" + name))
     let base = out.nextTemp
     let argc = len(node.kids)
     out.nextTemp = base + argc
@@ -387,3 +431,73 @@ evalFindFunction|func(module: ir.IrModule, name: String,) -> (I32,):
             return i
         i = i + 1
     return -1
+
+; 一元：只认转成可选这一种，其余算子另有族；未登记即缺口，不静默透传。
+evalEmitUnary|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if node.op != ir.irUnaryTag(.irCast):
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    return evalEmitCast(module = module, node = node, target = target, emit = out)
+
+; 转换：目标可选而操作数不是可选时才包一层；其余按恒等，整数宽度不进值模型。
+; 两侧都是可选就不包：再包一层会多出一个标签，匹配时两支互换。
+evalEmitCast|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return out
+    let operand = node.kids[0]
+    let sourceType = ir.irNodeAt(pool = module.nodes, id = operand).typeId
+    if !evalIsOptionalType(module = module, id = node.typeId) || evalIsOptionalType(module = module, id = sourceType):
+        return evalEmitExpr(module = module, nodeId = operand, target = target, emit = out)
+    let payload = out.nextTemp
+    out.nextTemp = payload + 1
+    out = evalEmitExpr(module = module, nodeId = operand, target = payload, emit = out)
+    out.nextTemp = payload
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpConstruct(), a = target, b = 0, c = payload, d = 1))
+
+; 可选判定：类型池里类别为可选的才答真，越界答假。
+evalIsOptionalType|func(module: ir.IrModule, id: I32,) -> (Bool,):
+    if id < 0 || id >= ir.irTypeCount(module.types):
+        return false
+    let entry = ir.irTypeAt(pool = module.types, id = id)
+    return ir.irTypeTag(entry.kind) == ir.irTypeTag(.irTypeOptional)
+
+; 构造：标签取节点 op；带载荷时载荷是唯一子节点，算进临时槽后随指令走。
+evalEmitConstruct|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalAppend(emit = out, word = evalInstruction(op = evalOpConstruct(), a = target, b = node.op, c = 0, d = 0))
+    let payload = out.nextTemp
+    out.nextTemp = payload + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = payload, emit = out)
+    out.nextTemp = payload
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpConstruct(), a = target, b = node.op, c = payload, d = 1))
+
+; 取标签：源值先算进临时槽，再取标签；标签是整数，匹配面据此比较。
+evalEmitTagGet|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let source = out.nextTemp
+    out.nextTemp = source + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
+    out.nextTemp = source
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpTagGet(), a = target, b = source, c = 0, d = 0))
+
+; 取载荷：载荷序取节点 op，按序取第几项由执行期判越界。
+evalEmitPayloadGet|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let source = out.nextTemp
+    out.nextTemp = source + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
+    out.nextTemp = source
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpPayloadGet(), a = target, b = source, c = node.op, d = 0))
+
+; 陷阱：消息进函数文本表，执行到才失败；不可达的兜底分支因此不影响翻译。
+evalEmitPanic|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let index = len(out.code.texts)
+    out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpPanic(), a = 0, b = 0, c = 0, d = index))
