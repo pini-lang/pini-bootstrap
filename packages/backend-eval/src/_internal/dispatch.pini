@@ -384,7 +384,11 @@ evalDoSubscript|func(state: EvalState, base: Val, index: Val, dst: I32, offset: 
             out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = items[at])
             return out
         case .valText(text,):
-            return evalFault(state = out, code = "E9-001", message = "文本下标尚未接线：取字符要 Char 类型", offset = offset)
+            let parts = chars(text)
+            if at < 0 || at >= len(parts):
+                return evalFault(state = out, code = "E5-005", message = "索引越界", offset = offset)
+            out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valText("\(parts[at])"))
+            return out
         case .valUnit:
             return evalFault(state = out, code = "E5-003", message = "类型不匹配：值不可下标", offset = offset)
         case .valInt(number,):
@@ -688,7 +692,90 @@ evalDoBuiltin|func(state: EvalState, base: I32, count: I32, dst: I32, code: I32,
     var out = state
     if code == 1:
         return evalAppendValue(state = out, base = base, dst = dst, offset = offset)
+    if code == 2:
+        return evalUtf8Bytes(state = out, base = base, dst = dst, offset = offset)
+    if code == 3:
+        return evalByteToInt(state = out, base = base, dst = dst, offset = offset)
+    if code == 4:
+        return evalIntToByte(state = out, base = base, dst = dst, offset = offset)
+    if code == 5:
+        return evalCharsOf(state = out, base = base, dst = dst, offset = offset)
+    if code == 6:
+        return evalOrdOf(state = out, base = base, dst = dst, offset = offset)
+    if code == 7:
+        return evalChrOf(state = out, base = base, dst = dst, offset = offset)
     return evalFault(state = out, code = "E9-001", message = "未实现的命名内建 " + evalNamedBuiltinName(code = code), offset = offset)
+
+; 字节表：文本按 UTF-8 编码逐个取无符号字节，元素是零到二百五十五的整数。
+; 临时桥：字节文本模型直接持有缓冲区后，这个名字随之移除。
+evalUtf8Bytes|func(state: EvalState, base: I32, dst: I32, offset: I32,) -> (EvalState,):
+    var out = state
+    let text = evalArgText(state = out, base = base, index = 0)
+    let raw = tempUtf8Bytes(text)
+    var items: Array<Val> = []
+    var i = 0
+    while i < len(raw):
+        items = items.append(.valInt(tempByteToInt(raw[i]) as I64))
+        i = i + 1
+    out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valArray(items))
+    return out
+
+; 字节取整：零扩展成零到二百五十五，负的位模式不按补码带符号。
+evalByteToInt|func(state: EvalState, base: I32, dst: I32, offset: I32,) -> (EvalState,):
+    var out = state
+    let value = evalReadSlot(slots = out.slots, slot = base)
+    if !evalIsInt(value = value):
+        return evalFault(state = out, code = "E5-003", message = "类型不匹配：字节取整要整数", offset = offset)
+    let code = tempByteToInt(tempIntToByte(evalAsInt(value = value) as I32)) as I64
+    out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valInt(code))
+    return out
+
+; 整数取字节：截到低八位，按无符号给出零到二百五十五；负值按补码截断。
+evalIntToByte|func(state: EvalState, base: I32, dst: I32, offset: I32,) -> (EvalState,):
+    var out = state
+    let value = evalReadSlot(slots = out.slots, slot = base)
+    if !evalIsInt(value = value):
+        return evalFault(state = out, code = "E5-003", message = "类型不匹配：取字节要整数", offset = offset)
+    let code = tempByteToInt(tempIntToByte(evalAsInt(value = value) as I32)) as I64
+    out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valInt(code))
+    return out
+
+; 按字素簇切分：每个元素是一个字符，与发射通道的 `pini_chars` 同口径。
+; 字符值直接用文本载荷：语言面能对字符做的操作全是串操作，区分只在检查面。
+evalCharsOf|func(state: EvalState, base: I32, dst: I32, offset: I32,) -> (EvalState,):
+    var out = state
+    let text = evalArgText(state = out, base = base, index = 0)
+    let parts = chars(text)
+    var items: Array<Val> = []
+    var i = 0
+    while i < len(parts):
+        items = items.append(.valText("\(parts[i])"))
+        i = i + 1
+    out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valArray(items))
+    return out
+
+; 取码点：一个字符的首个 Unicode 标量；空字符答负一，与发射通道一致。
+evalOrdOf|func(state: EvalState, base: I32, dst: I32, offset: I32,) -> (EvalState,):
+    var out = state
+    let text = evalArgText(state = out, base = base, index = 0)
+    let parts = chars(text)
+    if len(parts) == 0:
+        out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valInt((-1) as I64))
+        return out
+    out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valInt(ord(parts[0]) as I64))
+    return out
+
+; 码点取字符：负数、超上界与代理区报运行期错误，与发射通道 panic 同口径，不回哨兵值。
+evalChrOf|func(state: EvalState, base: I32, dst: I32, offset: I32,) -> (EvalState,):
+    var out = state
+    let value = evalReadSlot(slots = out.slots, slot = base)
+    if !evalIsInt(value = value):
+        return evalFault(state = out, code = "E5-003", message = "类型不匹配：取字符要整数码点", offset = offset)
+    let code = evalAsInt(value = value)
+    if code < 0 as I64 || code > 1114111 as I64 || code >= 55296 as I64 && code <= 57343 as I64:
+        return evalFault(state = out, code = "E5-011", message = "chr 的参数超出 Unicode 标量范围（" + evalIntText(value = code) + "）", offset = offset)
+    out.slots = evalWriteSlot(slots = out.slots, slot = dst, value = .valText("\(chr(code as I32))"))
+    return out
 
 ; 数组追加：抄一份再在末尾接一个元素，原数组不动；接收者非数组报类型不匹配。
 evalAppendValue|func(state: EvalState, base: I32, dst: I32, offset: I32,) -> (EvalState,):
