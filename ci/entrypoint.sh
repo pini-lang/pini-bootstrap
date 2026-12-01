@@ -205,6 +205,10 @@ swift --version
 printf 'clang: %s\n' "$(command -v clang || echo 缺失)"
 printf 'lli:   %s\n' "$(command -v lli || echo 缺失)"
 printf 'python3: %s\n' "$(python3 --version 2>&1)"
+# 缺 LLVM 即失败：本地缺了可跳过，CI 缺了会让「全绿」与「这批根本没跑」长得一样。
+export PINI_REQUIRE_TOOLCHAIN=1
+# 版本自检：声明件与镜像装到的 LLVM 须同支线，补丁号只打印；不符即停在这里。
+python3 tools/llvm-version-check.py
 step_end
 
 step_begin "取种"

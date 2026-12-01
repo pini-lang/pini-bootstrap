@@ -15,9 +15,10 @@ if [ ! -x "$gen1" ]; then
     exit 1
 fi
 
-clang_bin="$(command -v clang || true)"
+# 链接走声明支线的 clang：与发射端同一版，换一版解析同一份文本不可比。
+clang_bin="$(python3 "$root/tools/llvm_toolchain.py" clang || true)"
 if [ -z "$clang_bin" ]; then
-    echo " 行不通  [自洽] 未找到 clang —— 链接无法执行，不等于通过" >&2
+    echo " 行不通  [自洽] 未找到声明版本的 clang —— 链接无法执行，不等于通过" >&2
     exit 1
 fi
 
