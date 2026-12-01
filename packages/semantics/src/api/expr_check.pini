@@ -172,6 +172,41 @@ checkMemberNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, by
         return out
     return appendExprError(out = out, unit = unit, offset = member.start, kind = .exprMemberFailed, name = memberName, detail = recvName + " 上没有该成员", code = memberErrorCode(result.error.kind))
 
+; 别名限定调用：接收者是导入别名而不是值，类型推不出，成员按裸名到顶层符号表查。
+; 命中函数声明时走与裸名调用同一条判定，标签、个数与实参类型都按声明校验；
+; 命中类型或枚举项时不动——构造路径的标签面另一套（`IDENT = 值`），由降载判。
+checkQualifiedCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, types: ExprTypes, node: I32, callee: I32, out: ExprCheck,) -> (ExprCheck,):
+    let member = unit.ast.exprAt(callee)
+    if len(member.kids) < 1:
+        return out
+    let recvNode: I32 = member.kids[0]
+    if !unit.ast.isIdentifierExpr(recvNode):
+        return out
+    let recvExpr = unit.ast.exprAt(recvNode)
+    let recvName = decodeRange(bytes = bytes, start = recvExpr.nameStart, end = recvExpr.nameEnd)
+    if hasName(items = shadow, value = recvName):
+        return out
+    let memberName = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+    let symbol = lookupTopByName(index = world.symbols, name = memberName)
+    if symbol < 0:
+        return out
+    let ref = symbolDecl(world = world, symbol = symbol)
+    if ref.unit < 0:
+        return out
+    if !syntax.isFunctionDeclCode(world.units[ref.unit].ast.decls[ref.decl].kind):
+        return out
+    var site = CallSite()
+    site.name = memberName
+    site.file = unit.path
+    site.offset = unit.ast.exprAt(node).start
+    site.unit = unitIndex
+    site.args = callArguments(unit = unit, unitIndex = unitIndex, node = node, types = types)
+    site.symbol = symbol
+    let checked = checkCall(world = world, site = site)
+    if !checked.failed:
+        return out
+    return appendExprError(out = out, unit = unit, offset = site.offset, kind = .exprCallFailed, name = memberName, detail = callErrorName(checked.error.kind), code = callErrorCode(checked.error.kind))
+
 ; 成员被调：接收者定型后按成员面判方法、内建与函数值；私有成员在无归属时放过。
 ; 成员不存在与调用形状仍按专用码报；类型错的比对归调用面。
 checkMemberCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
@@ -195,7 +230,7 @@ checkMemberCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
     if receiverType < 0:
         receiverType = exprTypeAt(table = types, unit = unitIndex, node = recvNode)
     if receiverType < 0:
-        return out
+        return checkQualifiedCall(world = world, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, types = types, node = node, callee = callee, out = out)
     let memberName = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
     ; 惰性引用的 `.value` 是内建读，不在名义成员表里。
     if memberName == "value" && isLazyRefType(pool = world.types.pool, id = receiverType):
