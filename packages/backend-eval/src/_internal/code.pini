@@ -12,12 +12,19 @@ constants: Array<I64> = []
 frameSize: I32 = 0
 ready: Bool = false
 
+; 循环上下文：跳出与继续的待回填下标；继续指向本层 step 入口，出层时才知道。
+(EvalLoop)
+breaks: Array<I32> = []
+continues: Array<I32> = []
+
 ; 翻译状态：代码、临时槽水位、失败位与错误；整份随函数走，不跨函数复用。
+; 循环栈随嵌套进出：每层记本层待回填的跳出与继续位置，出层时一并回填。
 (EvalEmit)
 code: EvalFunctionCode = EvalFunctionCode()
 nextTemp: I32 = 0
 failed: Bool = false
 error: EvalError = EvalError()
+loops: Array<EvalLoop> = []
 
 ; 翻译结果：代码与失败面分开交回，调用方据此决定是执行还是报缺口。
 (EvalTranslation)
@@ -160,6 +167,12 @@ evalEmitStatement|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -> (Ev
         return evalEmitExpr(module = module, nodeId = node.kids[0], target = 0, emit = out)
     if tag == ir.irStmtTag(.irIfStmt):
         return evalEmitIf(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irWhileStmt):
+        return evalEmitWhile(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irBreakStmt):
+        return evalEmitJumpOut(node = node, isBreak = true, emit = out)
+    if tag == ir.irStmtTag(.irContinueStmt):
+        return evalEmitJumpOut(node = node, isBreak = false, emit = out)
     if tag == ir.irStmtTag(.irReturnStmt):
         return evalEmitReturn(module = module, node = node, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
@@ -223,6 +236,72 @@ evalPatchJump|func(emit: EvalEmit, at: I32, target: I32,) -> (EvalEmit,):
     let b = evalBOf(word = word)
     let c = evalCOf(word = word)
     out.code.words[at] = evalInstruction(op = op, a = a, b = b, c = c, d = target)
+    return out
+
+; 循环：条件在前、体居中、step 在尾；跳出与继续先占位，出循环时统一回填。
+; 继续指向 step 入口：没有 step 时该处正是回跳指令，效果等同回到条件。
+evalEmitWhile|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return out
+    var split = node.tail
+    if split < 0 || split > len(node.kids):
+        split = len(node.kids)
+    out.loops = out.loops.append(EvalLoop())
+    let condAt = len(out.code.words)
+    let condSlot = out.nextTemp
+    out.nextTemp = condSlot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = condSlot, emit = out)
+    let exitAt = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJumpIf(), a = condSlot, b = 0, c = 0, d = 0))
+    out = evalEmitRange(module = module, items = node.kids, first = 1, last = split, emit = out)
+    let stepAt = len(out.code.words)
+    out = evalEmitRange(module = module, items = node.kids, first = split, last = len(node.kids), emit = out)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJump(), a = 0, b = 0, c = 0, d = condAt))
+    let endAt = len(out.code.words)
+    out.nextTemp = condSlot
+    out = evalPatchJump(emit = out, at = exitAt, target = endAt)
+    return evalCloseLoop(emit = out, stepAt = stepAt, endAt = endAt)
+
+; 跳出与继续：层号从一数，一即最内层；先占位，由所属循环出层时回填。
+; 层号越界即缺口：降载期本应折好层号，这里兜底但不静默跳。
+evalEmitJumpOut|func(node: ir.IrNode, isBreak: Bool, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let depth = node.op
+    if depth < 1 || depth > len(out.loops):
+        return evalFail(emit = out, error = evalJumpDepthError(depth = depth, loops = len(out.loops)))
+    let at = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJump(), a = 0, b = 0, c = 0, d = 0))
+    let index = len(out.loops) - depth
+    var frame = out.loops[index]
+    if isBreak:
+        frame.breaks = frame.breaks.append(at)
+    else:
+        frame.continues = frame.continues.append(at)
+    out.loops[index] = frame
+    return out
+
+; 出循环：继续指向 step 入口，跳出指向循环之后；回填完再弹层。
+evalCloseLoop|func(emit: EvalEmit, stepAt: I32, endAt: I32,) -> (EvalEmit,):
+    var out = emit
+    if len(out.loops) == 0:
+        return out
+    let index = len(out.loops) - 1
+    let frame = out.loops[index]
+    var i = 0
+    while i < len(frame.continues):
+        out = evalPatchJump(emit = out, at = frame.continues[i], target = stepAt)
+        i = i + 1
+    i = 0
+    while i < len(frame.breaks):
+        out = evalPatchJump(emit = out, at = frame.breaks[i], target = endAt)
+        i = i + 1
+    var kept: Array<EvalLoop> = []
+    i = 0
+    while i < index:
+        kept = kept.append(out.loops[i])
+        i = i + 1
+    out.loops = kept
     return out
 
 ; 表达式：值算进目标槽；打印与调用不产出值，目标槽被忽略。
