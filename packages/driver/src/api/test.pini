@@ -7,6 +7,7 @@ semantics = "../../../semantics"
 ir = "../../../ir"
 backend_kit = "../../../backend-kit"
 backend_llvm = "../../../backend-llvm"
+backend_eval = "../../../backend-eval"
 testkit = "../../../testkit"
 
 ; 测试入口两条命令：`test` 出测试模块交脚本链接执行，`test-llvm` 发射原生程序再跑。
@@ -113,15 +114,16 @@ printTestList|func(rootLabel: String, selection: testkit.TestSelection,) -> ():
     print(testkit.testListSummaryLine(selection = selection))
     return
 
-; 测试调用参数：根、筛选、跳过、目标包与只列开关；两条命令共用一份解析。
+; 测试调用参数：根、筛选、跳过、目标包、通道与只列开关；两条命令共用一份解析。
 (TestInvocation)
 root: String = ""
 filter: String = ""
 skips: Array<String> = []
 targetFilter: String = ""
+backend: String = "llvm"
 listOnly: Bool = false
 
-; 参数解析：`--filter` / `--skip` / `--target` 收两种写法且可重复，`--list` 只列不跑。
+; 参数解析：`--filter` / `--skip` / `--target` / `--backend` 收两种写法且可重复，`--list` 只列不跑。
 parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocation,):
     var out = TestInvocation()
     out.root = fallbackRoot
@@ -146,11 +148,17 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
         elif arg.indexOf("--target=") == 0:
             out.targetFilter = arg.slice(9, len(arg))
             cursor = cursor + 1
+        elif arg == "--backend" && cursor + 1 < len(args):
+            out.backend = args[cursor + 1]
+            cursor = cursor + 2
+        elif arg.indexOf("--backend=") == 0:
+            out.backend = arg.slice(10, len(arg))
+            cursor = cursor + 1
         elif arg == "--list":
             out.listOnly = true
             cursor = cursor + 1
         elif arg.indexOf("--") == 0:
-            print("Error: 未知选项 '" + arg + "'；--interpret、--jobs 与 --shard 随解释通道取消")
+            print("Error: 未知选项 '" + arg + "'；--jobs 与 --shard 没有对应实现")
             assert(false, "")
             cursor = len(args)
         else:
@@ -183,8 +191,8 @@ keepAttributed|func(refs: Array<testkit.TestRef>, want: String,) -> (Array<testk
     return out
 
 ; 测试发射：装配、发现、选择、发射四段；清单错与结构错都当场报并断言。
-; 列出清单时打印后答空串，调用方据此不再发射；成功交出整份 LLVM 文本。
-prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> (String,):
+; 列出清单时打印后答空串，调用方据此不再发射；解释通道直接执行，同样答空串。
+prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, backend: String, stdlib: module_loader.StdlibOption,) -> (String,):
     let plan = package.planEntry(root)
     if !plan.isOK():
         print("workspace-plan-failed", plan.errorCount())
@@ -208,6 +216,8 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetF
     if listOnly:
         printTestList(rootLabel = root, selection = selection)
         return ""
+    if backend == "eval":
+        return runEvalChannel(module = 产物.module, selection = selection)
     let entry = backend_kit.makeBackendOf(name = "llvm", outputCode = backend_kit.backendOutputNativeCode(), families = backend_llvm.llvmFamilies(), entry = 3)
     let 发射计划 = testEmitPlan(rootLabel = root, selection = selection, module = 产物.module, units = collectWorkspaceUnits(产物.units))
     let emitted = backend_llvm.emitTestModule(entry = entry, target = backend_kit.defaultTarget(), module = 产物.module, plan = 发射计划)
@@ -217,9 +227,23 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetF
         return ""
     return emitted.text
 
-; 主流程：出测试模块，文本交脚本落盘链接执行。
-runTest|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
-    let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = listOnly, stdlib = stdlib)
+; 解释通道：直接执行，输出直出；失败即断言，驱动退出码非零。
+; 不产文本，调用方拿空串即不再落盘链接；选中哪些测试由选择面给，不在这里重筛。
+runEvalChannel|func(module: ir.IrModule, selection: testkit.TestSelection,) -> (String,):
+    var names: Array<String> = []
+    var i = 0
+    while i < len(selection.refs):
+        names = names.append(selection.refs[i].name)
+        i = i + 1
+    let outcome = backend_eval.evalRunTest(module = module, names = names)
+    if outcome.failed:
+        print("test-error", outcome.detail)
+        assert(false, outcome.detail)
+    return ""
+
+; 主流程：出测试模块，文本交脚本落盘链接执行；解释通道已执行完，只回空串。
+runTest|func(root: String, filter: String, skips: Array<String>, targetFilter: String, backend: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
+    let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = listOnly, backend = backend, stdlib = stdlib)
     if len(text) > 0:
         print(text)
     return

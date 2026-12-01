@@ -80,6 +80,10 @@ run_body() {
         python3 tools/test-shard-check.py --self-test
         python3 tools/test-shard-check.py
         ;;
+    "依赖面门禁")
+        # 受限包的直接依赖不得越过语义层；按直接依赖判，闭包上带进来的不算违约。
+        python3 tests/architecture/check-deps.py
+        ;;
     "格式门禁")
         # 语料已是规范形；豁免表在 tools/fmt-exempt.tsv，拒绝态与语法标本两类都受检，过期即红。
         PINI_BIN="$PINI_HOST_BIN" python3 tools/fmt-gate.py
@@ -218,7 +222,7 @@ seed_ensure
 printf '种子提交 %s\n' "$(git -C "$PINI_SEED_ROOT" rev-parse HEAD)"
 step_end
 
-step_begin "静态门禁（6 项并发）"
+step_begin "静态门禁（7 项并发）"
 static_tasks=(
     "注释门禁"
     "构建口径门禁"
@@ -226,8 +230,9 @@ static_tasks=(
     "IR 契约清单门禁"
     "Unicode 数据门禁"
     "测试分片门禁"
+    "依赖面门禁"
 )
-if ! run_pool 6 "${static_tasks[@]}"; then
+if ! run_pool 7 "${static_tasks[@]}"; then
     step_end
     echo " 行不通  [流水线] 静态门禁未通过，构建不再开始" >&2
     exit 1

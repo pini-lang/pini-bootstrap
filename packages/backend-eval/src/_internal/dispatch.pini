@@ -1,0 +1,383 @@
+[dispatch|import]
+ir = "../../../ir"
+
+; 执行循环：取指、拆字段、分派、写回；未登记的指令码记缺口并中止，不静默返回空值。
+; 控制流不靠返回值传播：跳转目标在翻译期已定，循环只管改程序计数器。
+
+; 程序：每个函数一份译好的代码，与模块函数表同序；首次调用时按函数建。
+(EvalProgram)
+codes: Array<EvalFunctionCode> = []
+ready: Bool = false
+
+; 计算结论：值与失败面分开，调用方据此写槽或中止。
+(EvalComputed)
+value: EvalValue = EvalValue.none
+failed: Bool = false
+error: EvalError = EvalError()
+
+; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
+(EvalMachine)
+module: ir.IrModule = ir.IrModule()
+program: EvalProgram = EvalProgram()
+slots: Array<EvalValue> = []
+frames: Array<EvalFrame> = []
+failed: Bool = false
+error: EvalError = EvalError()
+halted: Bool = false
+result: EvalValue = EvalValue.none
+
+; 铺槽：按需扩到目标长度，已够即原样返回。
+evalReserve|func(slots: Array<EvalValue>, want: I32,) -> (Array<EvalValue>,):
+    var out = slots
+    var have = len(out)
+    while have < want:
+        out = out.append(EvalValue.none)
+        have = have + 1
+    return out
+
+; 建程序：按函数表长度铺占位，翻译留到首次调用；一函数一份，之后只读。
+evalBuildProgram|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out = machine
+    var codes: Array<EvalFunctionCode> = []
+    var i = 0
+    while i < len(out.module.functions):
+        codes = codes.append(EvalFunctionCode())
+        i = i + 1
+    var program = EvalProgram()
+    program.codes = codes
+    program.ready = true
+    out.program = program
+    return out
+
+; 按需翻译：首次调用时建这一份，失败即记缺口；已就绪的原样返回。
+evalEnsureTranslated|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
+    var out = machine
+    if functionIndex < 0 || functionIndex >= len(out.program.codes):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        return out
+    if out.program.codes[functionIndex].ready:
+        return out
+    let translated = evalTranslate(module = out.module, functionIndex = functionIndex)
+    if translated.failed:
+        out.failed = true
+        out.error = translated.error
+        return out
+    out.program.codes[functionIndex] = translated.code
+    return out
+
+; 执行一个函数：按需翻译、压入口帧、跑到停机；帧数或槽表不足即报递归太深。
+evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
+    var out = machine
+    if out.failed:
+        return out
+    if !out.program.ready:
+        out = evalBuildProgram(machine = out)
+        if out.failed:
+            return out
+    out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
+    if out.failed:
+        return out
+    let size = out.program.codes[functionIndex].frameSize
+    if len(out.frames) >= evalFrameLimit() || size > evalSlotCapacity():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out.slots = evalReserve(slots = out.slots, want = size)
+    out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = 0, cleanBase = 0))
+    return evalLoop(machine = out)
+
+; 主循环：帧表空即停机；每步先自增程序计数器，再交分派。
+evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out = machine
+    while !out.halted && !out.failed:
+        if len(out.frames) == 0:
+            out.halted = true
+            return out
+        let top = len(out.frames) - 1
+        let frame = out.frames[top]
+        let code = out.program.codes[frame.function]
+        if frame.pc < 0 || frame.pc >= len(code.words):
+            out = evalDoReturn(machine = out, value = EvalValue.none)
+            continue
+        let word = code.words[frame.pc]
+        var advanced = frame
+        advanced.pc = frame.pc + 1
+        out.frames[top] = advanced
+        out = evalStep(machine = out, word = word)
+    return out
+
+; 分派：按指令码走 if 链，没有兜底分支；未登记的码即缺口。
+evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let op = evalOpOf(word = word)
+    if op == 1:
+        return evalDoConst(machine = out, word = word)
+    if op == 5:
+        return evalDoLoad(machine = out, word = word)
+    if op == 6:
+        return evalDoBinary(machine = out, word = word)
+    if op == 9:
+        return evalDoPrint(machine = out, word = word)
+    if op == evalOpJump():
+        return evalDoJump(machine = out, word = word)
+    if op == evalOpJumpIf():
+        return evalDoJumpIf(machine = out, word = word)
+    if op == evalOpCall():
+        return evalDoCall(machine = out, word = word)
+    if op == evalOpReturn():
+        return evalDoReturnWord(machine = out, word = word)
+    out.failed = true
+    out.error = evalGap(kindCode = op, offset = -1)
+    return out
+
+; 槽址：帧基址加帧内偏移；同一偏移在不同帧上落在不同槽。
+evalSlotAddress|func(machine: EvalMachine, offset: I32,) -> (I32,):
+    if len(machine.frames) == 0:
+        return offset
+    return machine.frames[len(machine.frames) - 1].slotBase + offset
+
+; 写槽：先扩表再写回，越界由容量判据在调用前拦住。
+evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (EvalMachine,):
+    var out = machine
+    out.slots = evalReserve(slots = out.slots, want = address + 1)
+    out.slots[address] = value
+    return out
+
+; 读槽：越界答空值，不猜。
+evalGetSlot|func(machine: EvalMachine, address: I32,) -> (EvalValue,):
+    if address < 0 || address >= len(machine.slots):
+        return EvalValue.none
+    return machine.slots[address]
+
+; 装常量：按需字段是常量表下标，越界即缺口。
+evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let top = len(out.frames) - 1
+    let code = out.program.codes[out.frames[top].function]
+    let index = evalDOf(word = word)
+    if index < 0 || index >= len(code.constants):
+        out.failed = true
+        out.error = evalGap(kindCode = 1, offset = -1)
+        return out
+    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = address, value = int64(code.constants[index]))
+
+; 读槽：整值复制到目标槽；文本不可变，复制即共享同一份。
+evalDoLoad|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let source = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = evalGetSlot(machine = out, address = source))
+
+; 二元：两源读出后按算子码算，结果写目标槽；算子码取自 ir 的 op。
+evalDoBinary|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let leftAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let rightAt = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let left = evalGetSlot(machine = out, address = leftAt)
+    let right = evalGetSlot(machine = out, address = rightAt)
+    let computed = evalCompute(op = evalDOf(word = word), left = left, right = right)
+    if computed.failed:
+        out.failed = true
+        out.error = computed.error
+        return out
+    return evalSetSlot(machine = out, address = target, value = computed.value)
+
+; 打印：值按拼写直出后跟一个行终止符；这是输出，不是返回值。
+evalDoPrint|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    print(evalTextOf(value = evalGetSlot(machine = out, address = address)))
+    return out
+
+; 跳转：目标写进程序计数器；跳转目标在翻译期已回填。
+evalDoJump|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let top = len(out.frames) - 1
+    var frame = out.frames[top]
+    frame.pc = evalDOf(word = word)
+    out.frames[top] = frame
+    return out
+
+; 条件跳转：条件为假即跳，为真顺序执行；条件不是布尔时按假处理。
+evalDoJumpIf|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    if evalTruthOf(value = evalGetSlot(machine = out, address = address)):
+        return out
+    let top = len(out.frames) - 1
+    var frame = out.frames[top]
+    frame.pc = evalDOf(word = word)
+    out.frames[top] = frame
+    return out
+
+; 调用：压新帧，实参按被调函数的形参槽位搬运；帧数或槽表不足报递归太深。
+evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let callee = evalDOf(word = word)
+    let base = evalBOf(word = word)
+    let argc = evalCOf(word = word)
+    let target = evalAOf(word = word)
+    if callee < 0 || callee >= len(out.program.codes):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        return out
+    if len(out.frames) >= evalFrameLimit():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out = evalEnsureTranslated(machine = out, functionIndex = callee)
+    if out.failed:
+        return out
+    let size = out.program.codes[callee].frameSize
+    let baseAddress = len(out.slots)
+    if baseAddress + size > evalSlotCapacity():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    let callerAddress = evalSlotAddress(machine = out, offset = 0)
+    out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    let params = out.module.functions[callee].params
+    var i = 0
+    while i < argc && i < len(params):
+        let sourceAddress = callerAddress + base + i
+        let targetAddress = baseAddress + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = targetAddress + 1)
+        out.slots[targetAddress] = evalGetSlot(machine = out, address = sourceAddress)
+        i = i + 1
+    let top = len(out.frames) - 1
+    let resumeAt = out.frames[top].pc
+    var fresh = evalFrame(function = callee, returnSlot = target, slotBase = baseAddress, cleanBase = 0)
+    fresh.returnPc = resumeAt
+    out.frames = out.frames.append(fresh)
+    return out
+
+; 返回指令：按被调函数的返回类型决定要不要取值；空返回不带值。
+evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    if len(out.frames) == 0:
+        out.halted = true
+        return out
+    let function = out.module.functions[out.frames[len(out.frames) - 1].function]
+    if function.returnType < 0:
+        return evalDoReturn(machine = out, value = EvalValue.none)
+    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalDoReturn(machine = out, value = evalGetSlot(machine = out, address = address))
+
+; 返回：值写回调用方返回槽、截回槽表、恢复程序计数器；帧空即停机。
+evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
+    var out = machine
+    if len(out.frames) == 0:
+        out.halted = true
+        return out
+    let top = len(out.frames) - 1
+    let done = out.frames[top]
+    var kept: Array<EvalFrame> = []
+    var i = 0
+    while i < top:
+        kept = kept.append(out.frames[i])
+        i = i + 1
+    out.frames = kept
+    if len(out.frames) == 0:
+        out.result = value
+        out.halted = true
+        return out
+    var trimmed: Array<EvalValue> = []
+    var at = 0
+    while at < done.slotBase:
+        trimmed = trimmed.append(out.slots[at])
+        at = at + 1
+    out.slots = trimmed
+    let callerTop = len(out.frames) - 1
+    var caller = out.frames[callerTop]
+    caller.pc = done.returnPc
+    out.frames[callerTop] = caller
+    if done.returnSlot >= 0:
+        out = evalSetSlot(machine = out, address = caller.slotBase + done.returnSlot, value = value)
+    return out
+
+; 二元求值：算术与比较两族；其余算子随位运算族补，未登记即缺口。
+evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    if op >= 1 && op <= 5:
+        return evalArithmetic(op = op, left = left, right = right)
+    if op >= 6 && op <= 11:
+        return evalCompare(op = op, left = left, right = right)
+    var out = EvalComputed()
+    out.failed = true
+    out.error = evalGap(kindCode = op, offset = -1)
+    return out
+
+; 算术：整数加减乘除余；除零报 E5-004，与发射通道同码。
+evalArithmetic|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out = EvalComputed()
+    let lhs = evalIntOf(value = left)
+    let rhs = evalIntOf(value = right)
+    if op == 1:
+        out.value = int64(lhs + rhs)
+        return out
+    if op == 2:
+        out.value = int64(lhs - rhs)
+        return out
+    if op == 3:
+        out.value = int64(lhs * rhs)
+        return out
+    if rhs == 0 as I64:
+        out.failed = true
+        out.error = evalError(code = "E5-004", message = "除以零")
+        return out
+    if op == 4:
+        out.value = int64(lhs / rhs)
+        return out
+    out.value = int64(lhs % rhs)
+    return out
+
+; 比较：整数按有符号比，结果恒为布尔；字符串面随字符串族补。
+evalCompare|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out = EvalComputed()
+    let lhs = evalIntOf(value = left)
+    let rhs = evalIntOf(value = right)
+    var flag = false
+    if op == 6:
+        flag = lhs == rhs
+    if op == 7:
+        flag = lhs != rhs
+    if op == 8:
+        flag = lhs < rhs
+    if op == 9:
+        flag = lhs <= rhs
+    if op == 10:
+        flag = lhs > rhs
+    if op == 11:
+        flag = lhs >= rhs
+    out.value = boolean(flag)
+    return out
+
+; 取整数：非整数值答零；类型在降载期已定，这里不推类型。
+evalIntOf|func(value: EvalValue,) -> (I64,):
+    match value:
+        case .int64(number,):
+            return number
+        case .boolean(flag,):
+            if flag:
+                return 1 as I64
+            return 0 as I64
+    return 0 as I64
+
+; 真值：只有布尔真算真；其余形态答假，类型在降载期已定。
+evalTruthOf|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .boolean(flag,):
+            return flag
+    return false
+
+; 结论换算：失败带码与消息，成功答零；输出已在执行中直出。
+evalOutcomeOf|func(machine: EvalMachine,) -> (EvalOutcome,):
+    var out = EvalOutcome()
+    if machine.failed:
+        out.exitCode = 1
+        out.failed = true
+        out.detail = machine.error.code + " " + machine.error.message
+        return out
+    return out

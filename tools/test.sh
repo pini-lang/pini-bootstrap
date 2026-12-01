@@ -26,6 +26,23 @@ if [ "$workspace" = "$root" ]; then
     set -- --no-stdlib "$@"
 fi
 
+# 解释通道：执行即出口，不落盘也不链接；退出码由驱动给，脚本只透传。
+backend="llvm"
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--backend" ]; then
+        backend="$arg"
+    fi
+    case "$arg" in
+        --backend=*) backend="${arg#--backend=}" ;;
+    esac
+    prev="$arg"
+done
+if [ "$backend" = "eval" ]; then
+    "$pini" test "$workspace" "$@"
+    exit $?
+fi
+
 # 链接走声明支线的 clang：与发射端同一版，换一版解析同一份文本不可比。
 clang_bin="$(python3 "$root/tools/llvm_toolchain.py" clang || true)"
 if [ -z "$clang_bin" ]; then

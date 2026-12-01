@@ -1,0 +1,310 @@
+[code|import]
+ir = "../../../ir"
+
+; 指令字：码八位、三个槽各十四位、按需字段十四位，共六十四位，取指一次数组读。
+; 槽号是帧内偏移，实际位置由帧基址加偏移算出，故字段宽度只定单帧上限。
+; 常量表与跳转目标都落在十四位内；扩展字随聚合族补，届时按溢出判据拼接。
+
+; 翻译产物：一个函数一份，首次调用时建，之后只读。
+(EvalFunctionCode)
+words: Array<I64> = []
+constants: Array<I64> = []
+frameSize: I32 = 0
+ready: Bool = false
+
+; 翻译状态：代码、临时槽水位、失败位与错误；整份随函数走，不跨函数复用。
+(EvalEmit)
+code: EvalFunctionCode = EvalFunctionCode()
+nextTemp: I32 = 0
+failed: Bool = false
+error: EvalError = EvalError()
+
+; 翻译结果：代码与失败面分开交回，调用方据此决定是执行还是报缺口。
+(EvalTranslation)
+code: EvalFunctionCode = EvalFunctionCode()
+failed: Bool = false
+error: EvalError = EvalError()
+
+; 字段掩码：十四位。
+evalFieldMask|func() -> (I64,):
+    return 16383 as I64
+
+; 指令码掩码：八位。
+evalOpMask|func() -> (I64,):
+    return 255 as I64
+
+; 装一条指令：码与四个字段按位拼接；第五字段按指令码决定装什么。
+evalInstruction|func(op: I32, a: I32, b: I32, c: I32, d: I32,) -> (I64,):
+    let mask = evalFieldMask()
+    let low = op as I64 & evalOpMask() | (a as I64 & mask << 8 as I64)
+    let mid = b as I64 & mask << 22 as I64 | (c as I64 & mask << 36 as I64)
+    let high = d as I64 & mask << 50 as I64
+    return low | mid | high
+
+; 取指令码。
+evalOpOf|func(word: I64,) -> (I32,):
+    return (word & evalOpMask()) as I32
+
+; 取目标槽。
+evalAOf|func(word: I64,) -> (I32,):
+    return (word >> 8 as I64 & evalFieldMask()) as I32
+
+; 取源槽甲。
+evalBOf|func(word: I64,) -> (I32,):
+    return (word >> 22 as I64 & evalFieldMask()) as I32
+
+; 取源槽乙。
+evalCOf|func(word: I64,) -> (I32,):
+    return (word >> 36 as I64 & evalFieldMask()) as I32
+
+; 取按需字段。
+evalDOf|func(word: I64,) -> (I32,):
+    return (word >> 50 as I64 & evalFieldMask()) as I32
+
+; 内部指令码：从一百二十八起排，与 ir 的类别码区间分开，一眼看出不是类别码。
+evalOpJump|func() -> (I32,):
+    return 128
+
+evalOpJumpIf|func() -> (I32,):
+    return 129
+
+evalOpCall|func() -> (I32,):
+    return 130
+
+evalOpReturn|func() -> (I32,):
+    return 131
+
+; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
+evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
+    var out = emit
+    if out.failed:
+        return out
+    out.code.words = out.code.words.append(word)
+    return out
+
+; 记缺口：置失败位并留错误，后续语句不再翻译。
+evalFail|func(emit: EvalEmit, error: EvalError,) -> (EvalEmit,):
+    var out = emit
+    out.failed = true
+    out.error = error
+    return out
+
+; 翻译一个函数：扫帧大小、逐语句出指令、末尾补返回；跳转在翻译期回填。
+evalTranslate|func(module: ir.IrModule, functionIndex: I32,) -> (EvalTranslation,):
+    let function = module.functions[functionIndex]
+    var emit = EvalEmit()
+    emit.code.frameSize = evalFrameSize(module = module, functionIndex = functionIndex)
+    emit.nextTemp = emit.code.frameSize
+    emit = evalEmitRange(module = module, items = function.body, first = 0, last = len(function.body), emit = emit)
+    emit = evalAppend(emit = emit, word = evalInstruction(op = evalOpReturn(), a = 0, b = 0, c = 0, d = 0))
+    var out = EvalTranslation()
+    out.code = emit.code
+    out.code.ready = !emit.failed
+    out.failed = emit.failed
+    out.error = emit.error
+    return out
+
+; 帧大小：函数体内最大槽号加一；槽位只增不减、槽号等于声明序，最大值即帧大小。
+evalFrameSize|func(module: ir.IrModule, functionIndex: I32,) -> (I32,):
+    let function = module.functions[functionIndex]
+    var top = 0
+    var i = 0
+    while i < len(function.params):
+        let at = function.params[i].slot + 1
+        if at > top:
+            top = at
+        i = i + 1
+    i = 0
+    while i < len(function.body):
+        top = evalMaxSlot(module = module, nodeId = function.body[i], top = top)
+        i = i + 1
+    return top
+
+; 最大槽号：只认三类带槽位的节点，其余递归子节点；到叶子答当前上界。
+evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32,) -> (I32,):
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return top
+    let node = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    var out = top
+    if ir.irHasVarSlot(kind = node.kind):
+        let slot = node.intValue as I32
+        if slot + 1 > out:
+            out = slot + 1
+    var i = 0
+    while i < len(node.kids):
+        out = evalMaxSlot(module = module, nodeId = node.kids[i], top = out)
+        i = i + 1
+    return out
+
+; 一段语句：逐个翻译，任一条失败即停；空段答原状态。
+evalEmitRange|func(module: ir.IrModule, items: Array<I32>, first: I32, last: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    var i = first
+    while i < last && !out.failed:
+        out = evalEmitStatement(module = module, nodeId = items[i], emit = out)
+        i = i + 1
+    return out
+
+; 单条语句：按类别码分派；未支持的类别记缺口并中止，不静默跳过。
+evalEmitStatement|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return out
+    let node = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    let tag = node.kind
+    if tag == ir.irStmtTag(.irAllocVar):
+        return evalEmitAlloc(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irStoreVar):
+        return evalEmitStore(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irExprStmt) && len(node.kids) > 0:
+        return evalEmitExpr(module = module, nodeId = node.kids[0], target = 0, emit = out)
+    if tag == ir.irStmtTag(.irIfStmt):
+        return evalEmitIf(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irReturnStmt):
+        return evalEmitReturn(module = module, node = node, emit = out)
+    return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
+
+; 返回：有值先算进临时槽，空返回直接交指令；返回类型的判定留给执行期。
+evalEmitReturn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalAppend(emit = out, word = evalInstruction(op = evalOpReturn(), a = 0, b = 0, c = 0, d = 0))
+    let slot = out.nextTemp
+    out.nextTemp = slot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = out)
+    out.nextTemp = slot
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpReturn(), a = slot, b = 0, c = 0, d = 0))
+
+; 声明变量：有初值就先算进该槽；无初值只占槽，值留空。
+evalEmitAlloc|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    if len(node.kids) == 0:
+        return emit
+    let slot = node.intValue as I32
+    return evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = emit)
+
+; 写变量：值算进目标槽；首批无计数族，旧值不还，份额动作随该族补。
+evalEmitStore|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    if len(node.kids) == 0:
+        return emit
+    let slot = node.intValue as I32
+    return evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = emit)
+
+; 条件分支：条件算进临时槽，先放条件跳转占位，两段体各成一块，末尾回填。
+evalEmitIf|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return out
+    let condSlot = out.nextTemp
+    out.nextTemp = condSlot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = condSlot, emit = out)
+    var split = node.tail
+    if split < 0:
+        split = len(node.kids)
+    let jumpIfAt = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJumpIf(), a = condSlot, b = 0, c = 0, d = 0))
+    out = evalEmitRange(module = module, items = node.kids, first = 1, last = split, emit = out)
+    let jumpEndAt = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJump(), a = 0, b = 0, c = 0, d = 0))
+    let elseAt = len(out.code.words)
+    out = evalEmitRange(module = module, items = node.kids, first = split, last = len(node.kids), emit = out)
+    let endAt = len(out.code.words)
+    out.nextTemp = condSlot
+    out = evalPatchJump(emit = out, at = jumpIfAt, target = elseAt)
+    return evalPatchJump(emit = out, at = jumpEndAt, target = endAt)
+
+; 回填跳转：目标写进按需字段，其余字段原样保留；下标越界即原样返回。
+evalPatchJump|func(emit: EvalEmit, at: I32, target: I32,) -> (EvalEmit,):
+    var out = emit
+    if at < 0 || at >= len(out.code.words):
+        return out
+    let word = out.code.words[at]
+    let op = evalOpOf(word = word)
+    let a = evalAOf(word = word)
+    let b = evalBOf(word = word)
+    let c = evalCOf(word = word)
+    out.code.words[at] = evalInstruction(op = op, a = a, b = b, c = c, d = target)
+    return out
+
+; 表达式：值算进目标槽；打印与调用不产出值，目标槽被忽略。
+evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if out.failed:
+        return out
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return out
+    let node = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    let tag = node.kind
+    if tag == ir.irExprTag(.irIntConst):
+        return evalEmitInt(node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irLoad):
+        return evalEmitLoad(node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irBinary):
+        return evalEmitBinary(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irPrintCall):
+        return evalEmitPrint(module = module, node = node, emit = out)
+    if tag == ir.irExprTag(.irCall):
+        return evalEmitCall(module = module, node = node, target = target, emit = out)
+    return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
+
+; 整数常量：值进常量表，指令里存表下标；一条指令算完一个常量。
+evalEmitInt|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let index = len(out.code.constants)
+    out.code.constants = out.code.constants.append(node.intValue)
+    return evalAppend(emit = out, word = evalInstruction(op = 1, a = target, b = 0, c = 0, d = index))
+
+; 读槽：整值复制到目标槽；文本不可变，复制即共享同一份。
+evalEmitLoad|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    let slot = node.intValue as I32
+    return evalAppend(emit = emit, word = evalInstruction(op = 5, a = target, b = slot, c = 0, d = 0))
+
+; 二元运算：两源各占一个临时槽，求值后水位回退，帧大小不随表达式总数增长。
+evalEmitBinary|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let left = out.nextTemp
+    out.nextTemp = left + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = left, emit = out)
+    let right = out.nextTemp
+    out.nextTemp = right + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = right, emit = out)
+    out.nextTemp = left
+    let word = evalInstruction(op = 6, a = target, b = left, c = right, d = node.op)
+    return evalAppend(emit = out, word = word)
+
+; 打印：实参算进临时槽后交打印指令；单参一码，多参在填族时另立。
+evalEmitPrint|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return out
+    let slot = out.nextTemp
+    out.nextTemp = slot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = out)
+    out.nextTemp = slot
+    return evalAppend(emit = out, word = evalInstruction(op = 9, a = slot, b = 0, c = 0, d = 0))
+
+; 直接调用：实参算进连续临时槽，指令带起始槽、个数与目标函数下标。
+evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let name = ir.textAt(module = module, id = node.text)
+    let callee = evalFindFunction(module = module, name = name)
+    if callee < 0:
+        return evalFail(emit = out, error = evalError(code = "E5-008", message = "值不可调用"))
+    let base = out.nextTemp
+    let argc = len(node.kids)
+    out.nextTemp = base + argc
+    var i = 0
+    while i < argc:
+        out = evalEmitExpr(module = module, nodeId = node.kids[i], target = base + i, emit = out)
+        i = i + 1
+    out.nextTemp = base
+    let word = evalInstruction(op = evalOpCall(), a = target, b = base, c = argc, d = callee)
+    return evalAppend(emit = out, word = word)
+
+; 按名找函数：与函数表同序，未命中答 -1；名字只在翻译期查，指令里存下标。
+evalFindFunction|func(module: ir.IrModule, name: String,) -> (I32,):
+    var i = 0
+    while i < len(module.functions):
+        if module.functions[i].name == name:
+            return i
+        i = i + 1
+    return -1
