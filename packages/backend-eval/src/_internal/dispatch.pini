@@ -55,7 +55,7 @@ ready: Bool = false
 value: EvalValue = EvalValue.none
 
 ; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
-; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；新鲜表记本语句造出的份额。
+; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；调试档随机器走，关闭时只多一次短路。
 (EvalMachine)
 module: ir.IrModule = ir.IrModule()
 program: EvalProgram = EvalProgram()
@@ -75,6 +75,8 @@ freshBases: Array<I32> = []
 failed: Bool = false
 error: EvalError = EvalError()
 halted: Bool = false
+debug: EvalDebug = EvalDebug()
+breakpoints: Array<I32> = []
 result: EvalValue = EvalValue.none
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
@@ -468,8 +470,8 @@ evalEnsureTranslated|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMac
     out.program.codes[functionIndex] = translated.code
     return out
 
-; 执行一个函数：按需翻译、压入口帧、跑到停机；帧数或槽表不足即报递归太深。
-evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
+; 进入函数：按需翻译、查帧数与槽表预算、压入口帧；不跑循环，调试入口据此先停再续。
+evalEnterFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
     var out = machine
     if out.failed:
         return out
@@ -487,6 +489,13 @@ evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,
         return out
     out.slots = evalReserve(slots = out.slots, want = size)
     out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = 0, cleanBase = 0))
+    return out
+
+; 执行一个函数：进帧后跑到停机；帧数或槽表不足即报递归太深。
+evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
+    var out = evalEnterFunction(machine = machine, functionIndex = functionIndex)
+    if out.failed:
+        return out
     return evalLoop(machine = out)
 
 ; 主循环：跑到帧表清空为止；析构体与普通调用共用下一层，区别只在停在哪一深度。
@@ -494,6 +503,7 @@ evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
     return evalRunUntil(machine = machine, depth = 0)
 
 ; 跑到帧数回到下限：每步先自增程序计数器，再交分派；帧数不足即停，不视为停机。
+; 调试档打开时先问停点：命中即原样返回，程序计数器留在本条，续跑靠跳过位越过它。
 evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out = machine
     while !out.halted && !out.failed && len(out.frames) > depth:
@@ -503,6 +513,15 @@ evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
         if frame.pc < 0 || frame.pc >= len(code.words):
             out = evalDoReturn(machine = out, value = EvalValue.none)
             continue
+        if out.debug.enabled:
+            let checked = evalCheckStop(debug = out.debug, points = out.breakpoints, code = code, pc = frame.pc, depth = len(out.frames))
+            out.debug = checked.debug
+            if checked.reason != 0:
+                out.debug.paused = true
+                out.debug.reason = checked.reason
+                out.debug.stopPc = frame.pc
+                out.debug.stopDepth = len(out.frames)
+                return out
         let word = code.words[frame.pc]
         var advanced = frame
         advanced.pc = frame.pc + 1
@@ -586,6 +605,10 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoPrintMulti(machine = out, word = word)
     if op == evalOpUnary():
         return evalDoUnary(machine = out, word = word)
+    if op == evalOpBuiltin():
+        return evalBuiltinCall(machine = out, word = word)
+    if op == evalOpFloatConst():
+        return evalDoFloatConst(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -621,6 +644,19 @@ evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = address, value = int64(code.constants[index]))
+
+; 浮点常量：取浮点常量表下标，写浮点值；越界即缺口，不拿整数常量顶上。
+evalDoFloatConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let top = len(out.frames) - 1
+    let code = out.program.codes[out.frames[top].function]
+    let index = evalDOf(word = word)
+    if index < 0 || index >= len(code.floats):
+        out.failed = true
+        out.error = evalGap(kindCode = evalOpFloatConst(), offset = -1)
+        return out
+    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = address, value = EvalValue.f64(code.floats[index]))
 
 ; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
 evalCaptureCellOf|func(machine: EvalMachine, offset: I32,) -> (I32,):
@@ -671,7 +707,13 @@ evalDoBinary|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 evalDoPrint|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
-    print(evalTextOf(value = evalGetSlot(machine = out, address = address)))
+    let held = evalGetSlot(machine = out, address = address)
+    if evalIsFloatValue(value = held):
+        ; 浮点拼写归运行时段那一份，本包不拿近似写法凑：打印先报缺口。
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = "解释后端尚不支持打印浮点")
+        return out
+    print(evalTextOf(value = held))
     return out
 
 ; 跳转：目标写进程序计数器；跳转目标在翻译期已回填。
@@ -683,11 +725,12 @@ evalDoJump|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.frames[top] = frame
     return out
 
-; 条件跳转：条件为假即跳，为真顺序执行；条件不是布尔时按假处理。
+; 条件跳转：极性为零是假才跳，为一则真才跳；条件不是布尔时按假处理。
 evalDoJumpIf|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
-    if evalTruthOf(value = evalGetSlot(machine = out, address = address)):
+    let truth = evalTruthOf(value = evalGetSlot(machine = out, address = address))
+    if truth != (evalBOf(word = word) != 0):
         return out
     let top = len(out.frames) - 1
     var frame = out.frames[top]
@@ -760,6 +803,11 @@ evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let typeId = evalBOf(word = word)
     let kind = evalCOf(word = word)
     let decl = ir.declAt(table = out.module.decls, typeId = typeId)
+    if decl.typeId != typeId:
+        ; 缺声明就报缺口：造一张零字段的记录会让后续字段读写落到不存在的槽上。
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = "名义类型不在声明表里：" + evalTextOfInt(value = typeId as I64))
+        return out
     var fields: Array<EvalValue> = []
     var i = 0
     while i < len(decl.fields):
@@ -811,10 +859,16 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.error = evalError(code = "E5-005", message = "字段号越界")
         return out
     let decl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
-    if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
-        out = evalReleaseValue(machine = out, value = rec.fields[field])
+    let adopt = evalDOf(word = word)
+    if adopt != evalAdoptKeepOld():
+        if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
+            out = evalReleaseValue(machine = out, value = rec.fields[field])
+    var code = adopt
+    if adopt == evalAdoptKeepOld():
+        ; 写回与存槽同口径：不还旧、保留新，旧容器的成员份额随新值接着持有。
+        code = 0
     let sourceAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
-    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = sourceAt), adopt = evalDOf(word = word), sourceAddress = sourceAt)
+    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = sourceAt), adopt = code, sourceAddress = sourceAt)
     out = adopted.machine
     var written = out.records[id]
     written.fields[field] = adopted.value
@@ -1287,7 +1341,7 @@ evalCaptureFrameOf|func(machine: EvalMachine, closureId: I32, callee: I32,) -> (
         i = i + 1
     return cap
 
-; 一元运算：取负、逻辑非、按位取反、绝对值；按位取反用「负一再减」表达，避免借宿主位运算。
+; 一元运算：取负、逻辑非、按位取反、绝对值、数值转换；按位取反用「负一再减」表达，避免借宿主位运算。
 evalDoUnary|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -1296,6 +1350,23 @@ evalDoUnary|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if sub == 2:
         let truth = evalTruthOf(value = source)
         return evalSetSlot(machine = out, address = target, value = boolean(!truth))
+    if sub == 5:
+        ; 数值转换：按需字段定目标面，一 浮点、二 整数；其余形态原样搬运。
+        let toFloat = evalDOf(word = word) == 1
+        if toFloat:
+            return evalSetSlot(machine = out, address = target, value = EvalValue.f64(evalFloatOf(value = source)))
+        return evalSetSlot(machine = out, address = target, value = int64(evalFloatOf(value = source) as I64))
+    if evalIsFloatValue(value = source):
+        let number = evalFloatOf(value = source)
+        if sub == 1:
+            return evalSetSlot(machine = out, address = target, value = EvalValue.f64(0.0 - number))
+        if sub == 4:
+            if number < 0.0:
+                return evalSetSlot(machine = out, address = target, value = EvalValue.f64(0.0 - number))
+            return evalSetSlot(machine = out, address = target, value = EvalValue.f64(number))
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：浮点一元运算")
+        return out
     let number = evalIntOf(value = source)
     if sub == 1:
         return evalSetSlot(machine = out, address = target, value = int64(0 as I64 - number))
@@ -1317,9 +1388,14 @@ evalDoPrintMulti|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var line = ""
     var i = 0
     while i < total:
+        let held = evalGetSlot(machine = out, address = base + i)
+        if evalIsFloatValue(value = held):
+            out.failed = true
+            out.error = evalError(code = "E5-011", message = "解释后端尚不支持打印浮点")
+            return out
         if i > 0:
             line = line + " "
-        line = line + evalTextOf(value = evalGetSlot(machine = out, address = base + i))
+        line = line + evalTextOf(value = held)
         i = i + 1
     print(line)
     return out
@@ -1653,6 +1729,8 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
 evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
     if evalHeldTextOf(value = left) >= 0 || evalHeldTextOf(value = right) >= 0:
         return evalTextBinary(op = op, left = left, right = right)
+    if evalIsFloatValue(value = left) || evalIsFloatValue(value = right):
+        return evalFloatCompute(op = op, left = left, right = right)
     if op >= 1 && op <= 5:
         return evalArithmetic(op = op, left = left, right = right)
     if op >= 6 && op <= 11:
@@ -1660,6 +1738,44 @@ evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,)
     var out = EvalComputed()
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
+    return out
+
+; 浮点运算：四则按 IEEE，除零得无穷不报错；取余不在浮点面，报缺口。
+; 比较结果恒为布尔，NaN 按 IEEE 判等为假。
+evalFloatCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out = EvalComputed()
+    let lhs = evalFloatOf(value = left)
+    let rhs = evalFloatOf(value = right)
+    if op == 1:
+        out.value = EvalValue.f64(lhs + rhs)
+        return out
+    if op == 2:
+        out.value = EvalValue.f64(lhs - rhs)
+        return out
+    if op == 3:
+        out.value = EvalValue.f64(lhs * rhs)
+        return out
+    if op == 4:
+        out.value = EvalValue.f64(lhs / rhs)
+        return out
+    if op == 5:
+        out.failed = true
+        out.error = evalGap(kindCode = op, offset = -1)
+        return out
+    var flag = false
+    if op == 6:
+        flag = lhs == rhs
+    if op == 7:
+        flag = lhs != rhs
+    if op == 8:
+        flag = lhs < rhs
+    if op == 9:
+        flag = lhs <= rhs
+    if op == 10:
+        flag = lhs > rhs
+    if op == 11:
+        flag = lhs >= rhs
+    out.value = boolean(flag)
     return out
 
 ; 文本探测：是文本答 1，不是答 -1；只用于判走哪一族，不取值。
