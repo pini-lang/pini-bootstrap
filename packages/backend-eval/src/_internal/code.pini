@@ -289,6 +289,13 @@ evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32, depth: I32,) -> (I3
         let slot = node.intValue as I32
         if slot + 1 > out:
             out = slot + 1
+    if node.kind == ir.irStmtTag(.irTryStmt):
+        let okAt = node.intValue as I32
+        if okAt + 1 > out:
+            out = okAt + 1
+        let errAt = node.adopt
+        if errAt + 1 > out:
+            out = errAt + 1
     if node.kind == ir.irStmtTag(.irForInStmt):
         let first = node.intValue as I32
         if first + 1 > out:
@@ -381,6 +388,8 @@ evalEmitStatementInner|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -
         return evalEmitFieldStore(module = module, node = node, emit = out)
     if tag == ir.irStmtTag(.irPanicStmt):
         return evalEmitPanic(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irTryStmt):
+        return evalEmitTry(module = module, node = node, emit = out)
     if tag == ir.irStmtTag(.irDeferStmt):
         out.deferIds = out.deferIds.append(nodeId)
         return out
@@ -975,6 +984,49 @@ evalEmitWeakValue|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: 
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
     out.nextTemp = source
     return evalAppend(emit = out, word = evalInstruction(op = evalOpWeakValue(), a = target, b = source, c = 0, d = 0))
+
+; 错误处理：操作数算进临时槽，取标签比零分流；失败支把载荷写进错误槽再跑 handler，
+; 成功支按节点的成功槽落值，没给成功槽就丢弃——丢弃份额由临时槽的新鲜账在句末归还。
+evalEmitTry|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) < 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let operand = out.nextTemp
+    out.nextTemp = operand + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = operand, emit = out)
+    let tag = out.nextTemp
+    out.nextTemp = tag + 1
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpTagGet(), a = tag, b = operand, c = 0, d = 0))
+    let zero = out.nextTemp
+    out.nextTemp = zero + 1
+    let constAt = len(out.code.constants)
+    out.code.constants = out.code.constants.append(0 as I64)
+    out = evalAppend(emit = out, word = evalInstruction(op = 1, a = zero, b = 0, c = 0, d = constAt))
+    let flag = out.nextTemp
+    out.nextTemp = flag + 1
+    out = evalAppend(emit = out, word = evalInstruction(op = 6, a = flag, b = tag, c = zero, d = 6))
+    ; 条件跳转是「假才跳」：成功支直落，标签不为零时跳到错误支。
+    let errJump = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJumpIf(), a = flag, b = 0, c = 0, d = 0))
+    let target = node.intValue as I32
+    if target >= 0:
+        let okPayload = out.nextTemp
+        out.nextTemp = okPayload + 1
+        out = evalAppend(emit = out, word = evalInstruction(op = evalOpPayloadGet(), a = okPayload, b = operand, c = 0, d = 0))
+        out = evalAppend(emit = out, word = evalInstruction(op = evalOpStore(), a = target, b = okPayload, c = 0, d = 3))
+    let okJump = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJump(), a = 0, b = 0, c = 0, d = 0))
+    let errAt = len(out.code.words)
+    out = evalPatchJump(emit = out, at = errJump, target = errAt)
+    let errPayload = out.nextTemp
+    out.nextTemp = errPayload + 1
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpPayloadGet(), a = errPayload, b = operand, c = 0, d = 0))
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpStore(), a = node.adopt, b = errPayload, c = 0, d = 3))
+    out.nextTemp = errPayload
+    out = evalEmitRange(module = module, items = node.kids, first = 1, last = len(node.kids), emit = out)
+    out.nextTemp = operand
+    let endAt = len(out.code.words)
+    return evalPatchJump(emit = out, at = okJump, target = endAt)
 
 ; 多参打印：实参按源序算进连续临时槽，拼写与分隔留给执行期，这里只定槽与个数。
 ; 零个实参也走这条：拼出来是空串，输出一行空行。
