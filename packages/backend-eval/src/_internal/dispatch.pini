@@ -137,6 +137,18 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoPanic(machine = out, word = word)
     if op == evalOpBoolConst():
         return evalDoBoolConst(machine = out, word = word)
+    if op == evalOpCollection():
+        return evalDoCollection(machine = out, word = word)
+    if op == evalOpLen():
+        return evalDoLen(machine = out, word = word)
+    if op == evalOpItem():
+        return evalDoItem(machine = out, word = word)
+    if op == evalOpPos():
+        return evalDoPos(machine = out, word = word)
+    if op == evalOpItemSet():
+        return evalDoItemSet(machine = out, word = word)
+    if op == evalOpTextConst():
+        return evalDoTextConst(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -274,6 +286,164 @@ evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         message = code.texts[index]
     out.failed = true
     out.error = evalError(code = "E5-006", message = message)
+    return out
+
+; 文本常量：取函数文本表里的串写目标槽；下标越界即缺口，不拿空串顶上。
+evalDoTextConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let top = len(out.frames) - 1
+    let code = out.program.codes[out.frames[top].function]
+    let index = evalDOf(word = word)
+    if index < 0 || index >= len(code.texts):
+        out.failed = true
+        out.error = evalGap(kindCode = evalOpTextConst(), offset = -1)
+        return out
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = EvalValue.text(code.texts[index]))
+
+; 造容器：按种类与条目数从连续槽收集；集合在构造时去重，顺序即源序。
+evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let kind = evalDOf(word = word)
+    let base = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    var total = evalCOf(word = word)
+    if kind == evalKindDict():
+        total = total * 2
+    var items: Array<EvalValue> = []
+    var i = 0
+    while i < total:
+        let one = evalGetSlot(machine = out, address = base + i)
+        if kind == evalKindSet():
+            items = evalInsertUnique(items = items, value = one)
+        else:
+            items = items.append(one)
+        i = i + 1
+    return evalSetSlot(machine = out, address = target, value = collection(kind, items))
+
+; 取长：字典条目占两格，故长度折半；字符串长度要按字素算，属字符串族，此处报缺口。
+evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    match source:
+        case .collection(kind, items,):
+            var count = len(items)
+            if kind == evalKindDict():
+                count = count / 2
+            return evalSetSlot(machine = out, address = target, value = int64(count as I64))
+        case .text(_,):
+            out.failed = true
+            out.error = evalError(code = "E5-011", message = "解释后端尚不支持字符串长度")
+            return out
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：取长的不是容器")
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = "无效操作：取长的不是容器")
+    return out
+
+; 下标读：数组按序、字典按键；越界与缺键同码，与运行时的 panic 口径一致。
+; 集合没有下标读，类型检查本应拦下；走到这里即报无效操作，不按序兜底。
+evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let key = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
+    match container:
+        case .collection(kind, items,):
+            if kind == evalKindList():
+                let index = evalIntOf(value = key) as I32
+                if index < 0 || index >= len(items):
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = "数组下标越界")
+                    return out
+                return evalSetSlot(machine = out, address = target, value = items[index])
+            if kind == evalKindDict():
+                var i = 0
+                while i + 1 < len(items):
+                    if evalSameValue(left = items[i], right = key):
+                        return evalSetSlot(machine = out, address = target, value = items[i + 1])
+                    i = i + 2
+                out.failed = true
+                out.error = evalError(code = "E5-005", message = "字典缺键")
+                return out
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标读")
+            return out
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：下标读的不是容器")
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = "无效操作：下标读的不是容器")
+    return out
+
+; 按位置取项：数组与集合取元素，字典按 d 取键或值；遍历语句每轮调一次或两次。
+evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let position = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
+    match container:
+        case .collection(kind, items,):
+            var at = position
+            if kind == evalKindDict():
+                at = position * 2 + evalDOf(word = word)
+            if at < 0 || at >= len(items):
+                out.failed = true
+                out.error = evalError(code = "E5-005", message = "遍历位置越界")
+                return out
+            return evalSetSlot(machine = out, address = target, value = items[at])
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：遍历目标不是容器")
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = "无效操作：遍历目标不是容器")
+    return out
+
+; 下标写：值写回容器所在槽；数组按序、字典按键，缺键即追加到末尾。
+; 容器值取出来改再写回，共享存储按写时复制分裂，别的槽仍看旧值。
+evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let at = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let key = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
+    let container = evalGetSlot(machine = out, address = at)
+    match container:
+        case .collection(kind, items,):
+            if kind == evalKindList():
+                let index = evalIntOf(value = key) as I32
+                if index < 0 || index >= len(items):
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = "数组下标越界")
+                    return out
+                var next = items
+                next[index] = value
+                return evalSetSlot(machine = out, address = at, value = collection(kind, next))
+            if kind == evalKindDict():
+                var i = 0
+                while i + 1 < len(items):
+                    if evalSameValue(left = items[i], right = key):
+                        var replaced = items
+                        replaced[i + 1] = value
+                        return evalSetSlot(machine = out, address = at, value = collection(kind, replaced))
+                    i = i + 2
+                var grown = items
+                grown = grown.append(key)
+                grown = grown.append(value)
+                return evalSetSlot(machine = out, address = at, value = collection(kind, grown))
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标写")
+            return out
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：下标写的不是容器")
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = "无效操作：下标写的不是容器")
     return out
 
 ; 调用：压新帧，实参按被调函数的形参槽位搬运；帧数或槽表不足报递归太深。

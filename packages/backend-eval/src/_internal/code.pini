@@ -103,6 +103,30 @@ evalOpPanic|func() -> (I32,):
 evalOpBoolConst|func() -> (I32,):
     return 136
 
+; 造容器：b 起连续槽是条目，c 是条目数，d 是种类码；字典每条目占两槽。
+evalOpCollection|func() -> (I32,):
+    return 137
+
+; 取长：b 是容器，长度写目标槽；字符串长度不在此列。
+evalOpLen|func() -> (I32,):
+    return 138
+
+; 取元素：b 是容器，c 是下标或键；数组按序、字典按键。
+evalOpItem|func() -> (I32,):
+    return 139
+
+; 按位置取项：b 是容器，c 是位置，d 为零取元素或键、为一取值；遍历字典时两者各取一次。
+evalOpPos|func() -> (I32,):
+    return 140
+
+; 写元素：a 是容器槽，b 是下标或键，c 是值；数组按序、字典按键，缺键即追加。
+evalOpItemSet|func() -> (I32,):
+    return 141
+
+; 文本常量：按需字段是文本在函数文本表里的下标；字典键与要打印的串都靠它。
+evalOpTextConst|func() -> (I32,):
+    return 142
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out = emit
@@ -149,7 +173,7 @@ evalFrameSize|func(module: ir.IrModule, functionIndex: I32,) -> (I32,):
         i = i + 1
     return top
 
-; 最大槽号：只认三类带槽位的节点，其余递归子节点；到叶子答当前上界。
+; 最大槽号：只认四类带槽位的节点，其余递归子节点；到叶子答当前上界。
 evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32,) -> (I32,):
     if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
         return top
@@ -159,6 +183,14 @@ evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32,) -> (I32,):
         let slot = node.intValue as I32
         if slot + 1 > out:
             out = slot + 1
+    if node.kind == ir.irStmtTag(.irForInStmt):
+        let first = node.intValue as I32
+        if first + 1 > out:
+            out = first + 1
+        if node.op == evalKindDict():
+            let second = node.adopt
+            if second + 1 > out:
+                out = second + 1
     var i = 0
     while i < len(node.kids):
         out = evalMaxSlot(module = module, nodeId = node.kids[i], top = out)
@@ -191,6 +223,10 @@ evalEmitStatement|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -> (Ev
         return evalEmitIf(module = module, node = node, emit = out)
     if tag == ir.irStmtTag(.irWhileStmt):
         return evalEmitWhile(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irForInStmt):
+        return evalEmitForIn(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irSubscriptStore):
+        return evalEmitSubscriptStore(module = module, node = node, emit = out)
     if tag == ir.irStmtTag(.irBreakStmt):
         return evalEmitJumpOut(node = node, isBreak = true, emit = out)
     if tag == ir.irStmtTag(.irContinueStmt):
@@ -342,6 +378,8 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
     let tag = node.kind
     if tag == ir.irExprTag(.irIntConst):
         return evalEmitInt(node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irStringConst):
+        return evalEmitText(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irBoolConst):
         return evalEmitBool(node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irLoad):
@@ -360,6 +398,12 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitTagGet(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irEnumPayloadGet):
         return evalEmitPayloadGet(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irArrayLiteral) || tag == ir.irExprTag(.irDictLiteral) || tag == ir.irExprTag(.irSetLiteral):
+        return evalEmitCollection(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irSubscriptGet):
+        return evalEmitSubscript(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irLenCall):
+        return evalEmitLen(module = module, node = node, target = target, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
 
 ; 整数常量：值进常量表，指令里存表下标；一条指令算完一个常量。
@@ -368,6 +412,13 @@ evalEmitInt|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     let index = len(out.code.constants)
     out.code.constants = out.code.constants.append(node.intValue)
     return evalAppend(emit = out, word = evalInstruction(op = 1, a = target, b = 0, c = 0, d = index))
+
+; 文本常量：串进函数文本表，指令里存表下标；文本不可变，各处共享同一份。
+evalEmitText|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let index = len(out.code.texts)
+    out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpTextConst(), a = target, b = 0, c = 0, d = index))
 
 ; 布尔常量：标志直接进字段，不进常量表；真在 intValue 里记一，其余记零。
 evalEmitBool|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
@@ -501,3 +552,116 @@ evalEmitPanic|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     let index = len(out.code.texts)
     out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
     return evalAppend(emit = out, word = evalInstruction(op = evalOpPanic(), a = 0, b = 0, c = 0, d = index))
+
+; 容器字面量：条目算进连续临时槽，指令带起始槽、条目数与种类；字典每项占两槽。
+; 空字面量没有条目，仍发一条构造指令，空容器因此是实值而不是空槽。
+evalEmitCollection|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    var kind = evalKindList()
+    if node.kind == ir.irExprTag(.irDictLiteral):
+        kind = evalKindDict()
+    if node.kind == ir.irExprTag(.irSetLiteral):
+        kind = evalKindSet()
+    let base = out.nextTemp
+    let total = len(node.kids)
+    out.nextTemp = base + total
+    var i = 0
+    while i < total:
+        out = evalEmitExpr(module = module, nodeId = node.kids[i], target = base + i, emit = out)
+        i = i + 1
+    out.nextTemp = base
+    var count = total
+    if kind == evalKindDict():
+        count = total / 2
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpCollection(), a = target, b = base, c = count, d = kind))
+
+; 下标读：容器与下标各占一个临时槽，按哪种容器取由执行期看值的种类。
+evalEmitSubscript|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) < 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let container = out.nextTemp
+    out.nextTemp = container + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = container, emit = out)
+    let index = out.nextTemp
+    out.nextTemp = index + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = index, emit = out)
+    out.nextTemp = container
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpItem(), a = target, b = container, c = index, d = 0))
+
+; 取长：源值算进临时槽，长度由执行期按容器种类算；空容器答零。
+evalEmitLen|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let source = out.nextTemp
+    out.nextTemp = source + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
+    out.nextTemp = source
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpLen(), a = target, b = source, c = 0, d = 0))
+
+; 下标写：目标须是变量槽，写回落在该槽上；其余形态（嵌套容器、字段里的容器）随名义族补。
+; 下标与值各算进一个临时槽，指令只带三个槽号，不把容器值搬进临时槽再丢。
+evalEmitSubscriptStore|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) < 3:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let holder = ir.irNodeAt(pool = module.nodes, id = node.kids[0])
+    if holder.kind != ir.irExprTag(.irLoad):
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = "解释后端尚不支持嵌套容器的下标写"))
+    let slot = holder.intValue as I32
+    let index = out.nextTemp
+    out.nextTemp = index + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = index, emit = out)
+    let value = out.nextTemp
+    out.nextTemp = value + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[2], target = value, emit = out)
+    out.nextTemp = index
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpItemSet(), a = slot, b = index, c = value, d = 0))
+
+; 遍历：容器只算一次，长度在进循环前取一次，按下标逐轮取项写进绑定槽。
+; 形状与 while 同：条件在前、体居中、step 在尾，继续指 step 入口，跳出指循环之后。
+; 字典每轮取两次：位置取键、位置取值；模式里的两槽由降载期写进节点的两个槽号。
+evalEmitForIn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) < 2:
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = "遍历缺目标或体"))
+    let kind = node.op
+    let iterSlot = out.nextTemp
+    out.nextTemp = iterSlot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = iterSlot, emit = out)
+    let idxSlot = out.nextTemp
+    out.nextTemp = idxSlot + 1
+    let zeroAt = len(out.code.constants)
+    out.code.constants = out.code.constants.append(0 as I64)
+    out = evalAppend(emit = out, word = evalInstruction(op = 1, a = idxSlot, b = 0, c = 0, d = zeroAt))
+    let lenSlot = out.nextTemp
+    out.nextTemp = lenSlot + 1
+    let condSlot = out.nextTemp
+    out.nextTemp = condSlot + 1
+    let oneSlot = out.nextTemp
+    out.nextTemp = oneSlot + 1
+    let oneAt = len(out.code.constants)
+    out.code.constants = out.code.constants.append(1 as I64)
+    out = evalAppend(emit = out, word = evalInstruction(op = 1, a = oneSlot, b = 0, c = 0, d = oneAt))
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpLen(), a = lenSlot, b = iterSlot, c = 0, d = 0))
+    out.loops = out.loops.append(EvalLoop())
+    let headAt = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = 6, a = condSlot, b = idxSlot, c = lenSlot, d = ir.irBinaryTag(.irLessThan)))
+    let exitAt = len(out.code.words)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJumpIf(), a = condSlot, b = 0, c = 0, d = 0))
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpPos(), a = node.intValue as I32, b = iterSlot, c = idxSlot, d = 0))
+    if kind == evalKindDict():
+        out = evalAppend(emit = out, word = evalInstruction(op = evalOpPos(), a = node.adopt, b = iterSlot, c = idxSlot, d = 1))
+    var split = node.tail
+    if split < 0 || split > len(node.kids):
+        split = len(node.kids)
+    out = evalEmitRange(module = module, items = node.kids, first = 1, last = split, emit = out)
+    let stepAt = len(out.code.words)
+    out = evalEmitRange(module = module, items = node.kids, first = split, last = len(node.kids), emit = out)
+    out = evalAppend(emit = out, word = evalInstruction(op = 6, a = idxSlot, b = idxSlot, c = oneSlot, d = ir.irBinaryTag(.irAdd)))
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpJump(), a = 0, b = 0, c = 0, d = headAt))
+    let endAt = len(out.code.words)
+    out.nextTemp = iterSlot
+    out = evalPatchJump(emit = out, at = exitAt, target = endAt)
+    return evalCloseLoop(emit = out, stepAt = stepAt, endAt = endAt)
