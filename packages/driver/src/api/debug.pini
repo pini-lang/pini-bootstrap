@@ -1,0 +1,80 @@
+[debug|import]
+ir = "../../../ir"
+module_loader = "../../../module-loader"
+backend_eval = "../../../backend-eval"
+
+; 调试命令：装配工作区、在入口停住，再逐行读标准输入的单步与继续。
+; 现场只打公开把手给的读数——函数名、偏移、帧深与栈深；机器与断点不进命令行。
+; 命令表只有五个字母，输入一次一行；读到空行或 q 即收尾，行尾多余空白不算数。
+
+; 停一行：位置与栈形；变量非空时另起一行逐个打印，带两个空格前缀以免与停行混淆。
+printStop|func(event: backend_eval.EvalStopEvent,) -> ():
+    print("停", event.functionName, "偏移", event.offset, "帧深", event.depth)
+    var i = 0
+    while i < len(event.variables):
+        print("  " + event.variables[i])
+        i = i + 1
+    return
+
+; 收尾码：读到空行或 q 都算收尾，与未知命令（负一）分开。
+debugModeQuit|func() -> (I32,):
+    return -2
+
+; 命令解码：只认首字一个字母，行尾另有字符不影响；不认识的答负一。
+debugModeOf|func(line: String,) -> (I32,):
+    if len(line) == 0:
+        return debugModeQuit()
+    let 命令 = line[0]
+    if 命令 == "q":
+        return debugModeQuit()
+    if 命令 == "s":
+        return backend_eval.debugStepInto()
+    if 命令 == "n":
+        return backend_eval.debugStepOver()
+    if 命令 == "o":
+        return backend_eval.debugStepOut()
+    if 命令 == "c":
+        return backend_eval.debugContinue()
+    return -1
+
+; 命令入口：装配失败按检查口径报错；缺入口单列一句话，不与未知命令混。
+runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
+    let 产物 = 降载工作区(root = root, stdlib = stdlib)
+    if 产物.packages == 0:
+        assert(false, "工作区装配失败")
+        return
+    if len(产物.check.errors) > 0:
+        print("workspace-check-failed", len(产物.check.errors))
+        assert(false, "工作区检查未通过")
+        return
+    let at = backend_eval.debugEntryOf(module = 产物.module)
+    if at < 0:
+        print("Error: debug 找不到入口 main")
+        assert(false, "调试缺入口")
+        return
+    var 会话 = backend_eval.debugOpen(module = 产物.module, functionIndex = at)
+    if 会话.failed:
+        print("调试失败")
+        assert(false, "调试在入口就失败")
+        return
+    if 会话.finished:
+        print("调试结束")
+        return
+    printStop(event = 会话.event)
+    while true:
+        let mode = debugModeOf(line = readLine())
+        if mode == debugModeQuit():
+            print("调试结束")
+            return
+        if mode < 0:
+            print("命令只有 s 单步、n 跳过、o 跳出、c 继续、q 退出")
+            continue
+        会话 = backend_eval.debugRun(session = 会话, mode = mode)
+        if 会话.failed:
+            print("调试失败")
+            assert(false, "调试过程失败")
+            return
+        if 会话.finished:
+            print("调试结束")
+            return
+        printStop(event = 会话.event)
