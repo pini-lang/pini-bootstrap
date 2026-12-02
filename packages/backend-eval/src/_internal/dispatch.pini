@@ -15,16 +15,320 @@ value: EvalValue = EvalValue.none
 failed: Bool = false
 error: EvalError = EvalError()
 
+; 名义记录：类型下标、种类码、引用计数与字段表；计数归零后置回收位。
+; 种类码一对象、二结构体：对象归零投递析构，结构体归零直接扫字段。
+(EvalRecord)
+typeId: I32 = -1
+kind: I32 = 0
+refs: I32 = 0
+fields: Array<EvalValue> = []
+dead: Bool = false
+
 ; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
+; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；新鲜表记本语句造出的份额。
 (EvalMachine)
 module: ir.IrModule = ir.IrModule()
 program: EvalProgram = EvalProgram()
 slots: Array<EvalValue> = []
 frames: Array<EvalFrame> = []
+records: Array<EvalRecord> = []
+dtors: Array<I32> = []
+freshSlots: Array<I32> = []
+freshIds: Array<I32> = []
+freshBases: Array<I32> = []
 failed: Bool = false
 error: EvalError = EvalError()
 halted: Bool = false
 result: EvalValue = EvalValue.none
+
+; 记录种类码：一对象、二结构体；零表示不是名义类型。
+evalRecordObject|func() -> (I32,):
+    return 1
+
+evalRecordStruct|func() -> (I32,):
+    return 2
+
+; 名义判定：值语义箱是结构体，计数族里的名义类型是对象；其余答零。
+evalRecordKindOf|func(module: ir.IrModule, typeId: I32,) -> (I32,):
+    if typeId < 0 || typeId >= ir.irTypeCount(module.types):
+        return 0
+    let classTag = ir.irShareClassOf(pool = module.types, typeId = typeId)
+    if classTag == 3:
+        return evalRecordStruct()
+    if classTag != 4:
+        return 0
+    let entry = ir.irTypeAt(pool = module.types, id = typeId)
+    if ir.irTypeTag(entry.kind) == ir.irTypeTag(.irTypeNominal):
+        return evalRecordObject()
+    return 0
+
+; 接收动作结论：动作后的机器与值；值可能是拷贝出来的新箱，调用点必须用这里的值。
+(EvalAdopted)
+machine: EvalMachine = EvalMachine()
+value: EvalValue = EvalValue.none
+
+; 深拷贝结论：拷出的新记录下标。
+(EvalCopied)
+machine: EvalMachine = EvalMachine()
+id: I32 = -1
+
+; 保留：名义记录加一；其余值不参与计数。已回收或已归零的记录不再加。
+evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
+    var out = machine
+    match value:
+        case .record(id,):
+            if id >= 0 && id < len(out.records):
+                var rec = out.records[id]
+                if !rec.dead && rec.refs > 0:
+                    rec.refs = rec.refs + 1
+                    out.records[id] = rec
+        case _:
+            return out
+    return out
+
+; 归还：计数减一；对象归零入析构队列，结构体归零立刻扫字段；已回收或已入队即空操作。
+evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
+    var out = machine
+    match value:
+        case .record(id,):
+            if id < 0 || id >= len(out.records):
+                return out
+            var rec = out.records[id]
+            if rec.dead || rec.refs <= 0:
+                return out
+            rec.refs = rec.refs - 1
+            out.records[id] = rec
+            if rec.refs == 0:
+                if rec.kind == evalRecordObject():
+                    rec.refs = -1
+                    out.records[id] = rec
+                    out.dtors = out.dtors.append(id)
+                    return out
+                return evalSweepRecord(machine = out, id = id)
+        case _:
+            return out
+    return out
+
+; 扫字段：逐个归还字段份额后置回收位；对象由析构排空在跑完 deinit 之后调它。
+evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
+    var out = machine
+    if id < 0 || id >= len(out.records):
+        return out
+    let rec = out.records[id]
+    var i = 0
+    while i < len(rec.fields):
+        out = evalReleaseValue(machine = out, value = rec.fields[i])
+        i = i + 1
+    var done = out.records[id]
+    let lifted: Array<EvalValue> = []
+    done.fields = lifted
+    done.dead = true
+    out.records[id] = done
+    return out
+
+; 结构体拷贝：逐字段深拷，结构体字段递归、对象字段保留原箱；对象本身只加计数。
+evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
+    var built = EvalCopied()
+    built.machine = machine
+    if id < 0 || id >= len(built.machine.records):
+        return built
+    let rec = built.machine.records[id]
+    if rec.kind != evalRecordStruct():
+        built.machine = evalRetainValue(machine = built.machine, value = record(id))
+        built.id = id
+        return built
+    var fields: Array<EvalValue> = []
+    var i = 0
+    while i < len(rec.fields):
+        let one = rec.fields[i]
+        match one:
+            case .record(fieldId,):
+                let copied = evalCopyRecord(machine = built.machine, id = fieldId)
+                built.machine = copied.machine
+                fields = fields.append(record(copied.id))
+            case _:
+                fields = fields.append(one)
+        i = i + 1
+    var fresh = EvalRecord()
+    fresh.typeId = rec.typeId
+    fresh.kind = evalRecordStruct()
+    fresh.refs = 1
+    fresh.fields = fields
+    built.machine.records = built.machine.records.append(fresh)
+    built.id = len(built.machine.records) - 1
+    return built
+
+; 接收动作：移交只对本语句造出的份额生效，否则退为保留；拷贝只对结构体生效。
+evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAddress: I32,) -> (EvalAdopted,):
+    var built = EvalAdopted()
+    built.machine = machine
+    built.value = value
+    if adopt == 0:
+        return built
+    match value:
+        case .record(id,):
+            if id < 0 || id >= len(built.machine.records):
+                return built
+            if adopt == 1:
+                let at = evalFreshIndex(machine = built.machine, address = sourceAddress, id = id)
+                if at >= 0:
+                    built.machine = evalDropFresh(machine = built.machine, index = at)
+                    return built
+                built.machine = evalRetainValue(machine = built.machine, value = value)
+                return built
+            if adopt == 2:
+                let copied = evalCopyRecord(machine = built.machine, id = id)
+                built.machine = copied.machine
+                built.value = record(copied.id)
+                return built
+            built.machine = evalRetainValue(machine = built.machine, value = value)
+            return built
+        case _:
+            return built
+    return built
+
+; 记新鲜份额：槽址、记录下标与所属帧基址；声明槽不进账，只有临时槽会被自动归还。
+evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine,):
+    var out = machine
+    if len(out.frames) == 0 || id < 0:
+        return out
+    let frame = out.frames[len(out.frames) - 1]
+    let size = out.program.codes[frame.function].frameSize
+    if address < frame.slotBase + size:
+        return out
+    out.freshSlots = out.freshSlots.append(address)
+    out.freshIds = out.freshIds.append(id)
+    out.freshBases = out.freshBases.append(frame.slotBase)
+    return out
+
+; 查新鲜份额：槽址与下标都对上才算，答表内位置，未命中答 -1。
+evalFreshIndex|func(machine: EvalMachine, address: I32, id: I32,) -> (I32,):
+    var i = len(machine.freshSlots) - 1
+    while i >= 0:
+        if machine.freshSlots[i] == address && machine.freshIds[i] == id:
+            return i
+        i = i - 1
+    return -1
+
+; 销一条新鲜份额：按位置重建三张表，账上不再留这一条。
+evalDropFresh|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
+    var out = machine
+    if index < 0 || index >= len(out.freshSlots):
+        return out
+    var slots: Array<I32> = []
+    var ids: Array<I32> = []
+    var bases: Array<I32> = []
+    var i = 0
+    while i < len(out.freshSlots):
+        if i != index:
+            slots = slots.append(out.freshSlots[i])
+            ids = ids.append(out.freshIds[i])
+            bases = bases.append(out.freshBases[i])
+        i = i + 1
+    out.freshSlots = slots
+    out.freshIds = ids
+    out.freshBases = bases
+    return out
+
+; 槽里记录的箱下标：不是名义记录答 -1，供新鲜份额核对身份。
+evalHeldIdOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .record(id,):
+            return id
+        case _:
+            return -1
+    return -1
+
+; 清账：语句边界或帧出口，把本帧还没交出去的份额逐条归还；槽里已不是那只箱即跳过。
+evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
+    var out = machine
+    var slots: Array<I32> = []
+    var ids: Array<I32> = []
+    var bases: Array<I32> = []
+    var i = 0
+    while i < len(out.freshSlots):
+        if out.freshBases[i] == base:
+            let held = evalGetSlot(machine = out, address = out.freshSlots[i])
+            if evalHeldIdOf(value = held) == out.freshIds[i]:
+                out = evalReleaseValue(machine = out, value = held)
+        else:
+            slots = slots.append(out.freshSlots[i])
+            ids = ids.append(out.freshIds[i])
+            bases = bases.append(out.freshBases[i])
+        i = i + 1
+    out.freshSlots = slots
+    out.freshIds = ids
+    out.freshBases = bases
+    return out
+
+; 排空析构：逐条弹出，先跑 deinit 再扫字段；deinit 里新投递的条目在同一轮继续跑。
+evalDrainDtors|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out = machine
+    while len(out.dtors) > 0:
+        let last = len(out.dtors) - 1
+        let id = out.dtors[last]
+        var kept: Array<I32> = []
+        var i = 0
+        while i < last:
+            kept = kept.append(out.dtors[i])
+            i = i + 1
+        out.dtors = kept
+        if id >= 0 && id < len(out.records):
+            let rec = out.records[id]
+            if !rec.dead && rec.refs < 0:
+                let decl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+                let symbol = ir.instanceMethodName(method = "deinit", owner = decl.name)
+                let fn = evalFindFunction(module = out.module, name = symbol)
+                if fn >= 0:
+                    let selfArg: Array<EvalValue> = [record(id)]
+                    out = evalCallDirect(machine = out, functionIndex = fn, args = selfArg, retainArgs = false)
+                out = evalSweepRecord(machine = out, id = id)
+    return out
+
+; 直接调用：按实参逐位绑定形参槽，跑到调用前深度回到原值为止；析构体走不保留的一路。
+evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>, retainArgs: Bool,) -> (EvalMachine,):
+    var out = machine
+    if functionIndex < 0 || functionIndex >= len(out.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        return out
+    out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
+    if out.failed:
+        return out
+    let size = out.program.codes[functionIndex].frameSize
+    let base = len(out.slots)
+    if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out.slots = evalReserve(slots = out.slots, want = base + size)
+    let params = out.module.functions[functionIndex].params
+    var i = 0
+    while i < len(args) && i < len(params):
+        let at = base + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = at + 1)
+        out.slots[at] = args[i]
+        if retainArgs:
+            out = evalRetainValue(machine = out, value = args[i])
+        i = i + 1
+    let depth = len(out.frames)
+    var fresh = evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0)
+    if depth > 0:
+        fresh.returnPc = out.frames[depth - 1].pc
+    out.frames = out.frames.append(fresh)
+    return evalRunUntil(machine = out, depth = depth)
+
+; 帧出口归还：只还本帧的声明槽与形参，临时槽不在此列，故被搬走的值不会二次归还。
+evalReleaseFrame|func(machine: EvalMachine, functionIndex: I32, base: I32,) -> (EvalMachine,):
+    var out = machine
+    let size = out.program.codes[functionIndex].frameSize
+    var i = 0
+    while i < size:
+        let at = base + i
+        if at >= 0 && at < len(out.slots):
+            out = evalReleaseValue(machine = out, value = out.slots[at])
+        i = i + 1
+    return out
 
 ; 铺槽：按需扩到目标长度，已够即原样返回。
 evalReserve|func(slots: Array<EvalValue>, want: I32,) -> (Array<EvalValue>,):
@@ -87,13 +391,14 @@ evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,
     out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = 0, cleanBase = 0))
     return evalLoop(machine = out)
 
-; 主循环：帧表空即停机；每步先自增程序计数器，再交分派。
+; 主循环：跑到帧表清空为止；析构体与普通调用共用下一层，区别只在停在哪一深度。
 evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
+    return evalRunUntil(machine = machine, depth = 0)
+
+; 跑到帧数回到下限：每步先自增程序计数器，再交分派；帧数不足即停，不视为停机。
+evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out = machine
-    while !out.halted && !out.failed:
-        if len(out.frames) == 0:
-            out.halted = true
-            return out
+    while !out.halted && !out.failed && len(out.frames) > depth:
         let top = len(out.frames) - 1
         let frame = out.frames[top]
         let code = out.program.codes[frame.function]
@@ -149,6 +454,18 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoItemSet(machine = out, word = word)
     if op == evalOpTextConst():
         return evalDoTextConst(machine = out, word = word)
+    if op == evalOpNewRecord():
+        return evalDoNewRecord(machine = out, word = word)
+    if op == evalOpFieldGet():
+        return evalDoFieldGet(machine = out, word = word)
+    if op == evalOpFieldSet():
+        return evalDoFieldSet(machine = out, word = word)
+    if op == evalOpStore():
+        return evalDoStore(machine = out, word = word)
+    if op == evalOpReleaseSlot():
+        return evalDoReleaseSlot(machine = out, word = word)
+    if op == evalOpStmtEnd():
+        return evalDoStmtEnd(machine = out)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -287,6 +604,99 @@ evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.failed = true
     out.error = evalError(code = "E5-006", message = message)
     return out
+
+; 造记录：按声明的字段数铺空字段，写目标槽并记一条新鲜份额；种类由类型池定。
+evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let typeId = evalBOf(word = word)
+    let kind = evalCOf(word = word)
+    let decl = ir.declAt(table = out.module.decls, typeId = typeId)
+    var fields: Array<EvalValue> = []
+    var i = 0
+    while i < len(decl.fields):
+        fields = fields.append(EvalValue.none)
+        i = i + 1
+    var rec = EvalRecord()
+    rec.typeId = typeId
+    rec.kind = kind
+    rec.refs = 1
+    rec.fields = fields
+    out.records = out.records.append(rec)
+    let id = len(out.records) - 1
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    out = evalSetSlot(machine = out, address = target, value = record(id))
+    return evalMarkFresh(machine = out, address = target, id = id)
+
+; 字段读：接收者必须是名义记录；字段号越界即索引越界，不拿空值顶上。
+evalDoFieldGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let receiver = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let id = evalHeldIdOf(value = receiver)
+    if id < 0 || id >= len(out.records):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：字段读的接收者不是名义实例")
+        return out
+    let rec = out.records[id]
+    let field = evalCOf(word = word)
+    if field < 0 || field >= len(rec.fields):
+        out.failed = true
+        out.error = evalError(code = "E5-005", message = "字段号越界")
+        return out
+    return evalSetSlot(machine = out, address = target, value = rec.fields[field])
+
+; 字段写：字段类型握份额时先还旧值，再按接收动作写新值；接收者必须是名义记录。
+evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let receiverAt = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let receiver = evalGetSlot(machine = out, address = receiverAt)
+    let id = evalHeldIdOf(value = receiver)
+    if id < 0 || id >= len(out.records):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：字段写的接收者不是名义实例")
+        return out
+    let field = evalCOf(word = word)
+    let rec = out.records[id]
+    if field < 0 || field >= len(rec.fields):
+        out.failed = true
+        out.error = evalError(code = "E5-005", message = "字段号越界")
+        return out
+    let decl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+    if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
+        out = evalReleaseValue(machine = out, value = rec.fields[field])
+    let sourceAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = sourceAt), adopt = evalDOf(word = word), sourceAddress = sourceAt)
+    out = adopted.machine
+    var written = out.records[id]
+    written.fields[field] = adopted.value
+    out.records[id] = written
+    return out
+
+; 写槽：先把新值算进源槽；覆盖前按需还旧值，再按接收动作落到目标槽。
+evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    if evalCOf(word = word) != 0 && target != source:
+        out = evalReleaseValue(machine = out, value = evalGetSlot(machine = out, address = target))
+    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
+    out = adopted.machine
+    return evalSetSlot(machine = out, address = target, value = adopted.value)
+
+; 还槽：归还后把槽清空，重复执行同一句不会二次归还。
+evalDoReleaseSlot|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let at = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    out = evalReleaseValue(machine = out, value = evalGetSlot(machine = out, address = at))
+    return evalSetSlot(machine = out, address = at, value = EvalValue.none)
+
+; 语句边界：先清本帧没交出去的临时份额，再排空析构队列；deinit 的输出因此与语句对齐。
+evalDoStmtEnd|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out = machine
+    if len(out.frames) == 0:
+        return out
+    out = evalFlushFresh(machine = out, base = out.frames[len(out.frames) - 1].slotBase)
+    return evalDrainDtors(machine = out)
 
 ; 文本常量：取函数文本表里的串写目标槽；下标越界即缺口，不拿空串顶上。
 evalDoTextConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -478,7 +888,10 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         let sourceAddress = callerAddress + base + i
         let targetAddress = baseAddress + params[i].slot
         out.slots = evalReserve(slots = out.slots, want = targetAddress + 1)
-        out.slots[targetAddress] = evalGetSlot(machine = out, address = sourceAddress)
+        let argValue = evalGetSlot(machine = out, address = sourceAddress)
+        out.slots[targetAddress] = argValue
+        ; 形参各持一份份额：结构体与对象都是箱，实参借出、被调方出口归还。
+        out = evalRetainValue(machine = out, value = argValue)
         i = i + 1
     let top = len(out.frames) - 1
     let resumeAt = out.frames[top].pc
@@ -488,6 +901,7 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return out
 
 ; 返回指令：按被调函数的返回类型决定要不要取值；空返回不带值。
+; 返回值的接收动作写在按需字段里：移交、保留或拷一份，确保帧拆掉后调用方仍握得住。
 evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     if len(out.frames) == 0:
@@ -496,10 +910,12 @@ evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let function = out.module.functions[out.frames[len(out.frames) - 1].function]
     if function.returnType < 0:
         return evalDoReturn(machine = out, value = EvalValue.none)
-    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
-    return evalDoReturn(machine = out, value = evalGetSlot(machine = out, address = address))
+    let source = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalBOf(word = word), sourceAddress = source)
+    return evalDoReturn(machine = adopted.machine, value = adopted.value)
 
-; 返回：值写回调用方返回槽、截回槽表、恢复程序计数器；帧空即停机。
+; 返回：先还本帧声明槽、清本帧新鲜账，再拆帧、排空析构；最后把值写回调用方返回槽。
+; 顺序不可换：析构输出要在调用方继续之前出现，返回值则已按接收动作握在调用方名下。
 evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     var out = machine
     if len(out.frames) == 0:
@@ -507,28 +923,33 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
         return out
     let top = len(out.frames) - 1
     let done = out.frames[top]
+    out = evalReleaseFrame(machine = out, functionIndex = done.function, base = done.slotBase)
+    out = evalFlushFresh(machine = out, base = done.slotBase)
     var kept: Array<EvalFrame> = []
     var i = 0
     while i < top:
         kept = kept.append(out.frames[i])
         i = i + 1
     out.frames = kept
-    if len(out.frames) == 0:
-        out.result = value
-        out.halted = true
-        return out
     var trimmed: Array<EvalValue> = []
     var at = 0
     while at < done.slotBase:
         trimmed = trimmed.append(out.slots[at])
         at = at + 1
     out.slots = trimmed
+    out = evalDrainDtors(machine = out)
+    if len(out.frames) == 0:
+        out.result = value
+        out.halted = true
+        return out
     let callerTop = len(out.frames) - 1
     var caller = out.frames[callerTop]
     caller.pc = done.returnPc
     out.frames[callerTop] = caller
     if done.returnSlot >= 0:
-        out = evalSetSlot(machine = out, address = caller.slotBase + done.returnSlot, value = value)
+        let target = caller.slotBase + done.returnSlot
+        out = evalSetSlot(machine = out, address = target, value = value)
+        out = evalMarkFresh(machine = out, address = target, id = evalHeldIdOf(value = value))
     return out
 
 ; 二元求值：算术与比较两族；其余算子随位运算族补，未登记即缺口。
