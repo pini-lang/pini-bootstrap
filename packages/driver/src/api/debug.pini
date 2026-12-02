@@ -1,5 +1,6 @@
 [debug|import]
 ir = "../../../ir"
+support = "../../../support"
 module_loader = "../../../module-loader"
 backend_eval = "../../../backend-eval"
 
@@ -20,6 +21,10 @@ printStop|func(event: backend_eval.EvalStopEvent,) -> ():
 debugModeQuit|func() -> (I32,):
     return -2
 
+; 断点码：b 要带行号，翻不成节点就不动会话，与单步档另路。
+debugModeBreak|func() -> (I32,):
+    return -3
+
 ; 命令解码：只认首字一个字母，行尾另有字符不影响；不认识的答负一。
 debugModeOf|func(line: String,) -> (I32,):
     if len(line) == 0:
@@ -27,6 +32,8 @@ debugModeOf|func(line: String,) -> (I32,):
     let 命令 = line[0]
     if 命令 == "q":
         return debugModeQuit()
+    if 命令 == "b":
+        return debugModeBreak()
     if 命令 == "s":
         return backend_eval.debugStepInto()
     if 命令 == "n":
@@ -36,6 +43,50 @@ debugModeOf|func(line: String,) -> (I32,):
     if 命令 == "c":
         return backend_eval.debugContinue()
     return -1
+
+; 行号取数：跳过命令字母与空白，取第一段十进制；一个数字都没有则答负一。
+debugNumberIn|func(line: String,) -> (I32,):
+    let 字们 = chars(line)
+    var value = 0
+    var seen = false
+    var i = 0
+    while i < len(字们):
+        let code = ord(字们[i])
+        if code >= 48 && code <= 57:
+            value = value * 10 + (code - 48)
+            seen = true
+        elif seen:
+            return value
+        i = i + 1
+    if !seen:
+        return -1
+    return value
+
+; 行号到节点：在当前停点那个源文件里，取偏移不小于该行行首的第一条语句；翻不出答负一。
+; 行表由 support 建，与本仓别处的行号换算同源；偏移比节点更细，故按偏移比、答节点。
+debugNodeAtLine|func(module: ir.IrModule, file: String, line: I32,) -> (I32,):
+    if line < 1:
+        return -1
+    let src = support.makeSourceText(readFile(file))
+    if line > src.lineCount():
+        return -1
+    let 目标 = src.lineStart(line - 1)
+    var best = -1
+    var bestOffset = -1
+    var i = 0
+    while i < len(module.functions):
+        let 函数 = module.functions[i]
+        if 函数.sourceFile == file:
+            var k = 0
+            while k < len(函数.positions):
+                let 位置 = 函数.positions[k]
+                if 位置.offset >= 目标:
+                    if bestOffset < 0 || 位置.offset < bestOffset:
+                        bestOffset = 位置.offset
+                        best = 位置.node
+                k = k + 1
+        i = i + 1
+    return best
 
 ; 命令入口：装配失败按检查口径报错；缺入口单列一句话，不与未知命令混。
 runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
@@ -62,12 +113,25 @@ runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
         return
     printStop(event = 会话.event)
     while true:
-        let mode = debugModeOf(line = readLine())
+        let line = readLine()
+        let mode = debugModeOf(line = line)
         if mode == debugModeQuit():
             print("调试结束")
             return
+        if mode == debugModeBreak():
+            let 行 = debugNumberIn(line = line)
+            if 行 < 1:
+                print("用法：b <行号>")
+                continue
+            let at = debugNodeAtLine(module = 产物.module, file = 会话.event.sourceFile, line = 行)
+            if at < 0:
+                print("该行没有语句", 行)
+                continue
+            会话 = backend_eval.debugSetBreak(session = 会话, node = at)
+            print("断点", 行, "节点", at)
+            continue
         if mode < 0:
-            print("命令只有 s 单步、n 跳过、o 跳出、c 继续、q 退出")
+            print("命令只有 s 单步、n 跳过、o 跳出、c 继续、b 断点、q 退出")
             continue
         会话 = backend_eval.debugRun(session = 会话, mode = mode)
         if 会话.failed:
