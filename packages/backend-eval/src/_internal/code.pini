@@ -151,6 +151,47 @@ evalOpReleaseSlot|func() -> (I32,):
 evalOpStmtEnd|func() -> (I32,):
     return 148
 
+; 文本运算：b 起连续槽是操作数，c 是个数，d 是子码；算法按子码在执行期分派。
+evalOpText|func() -> (I32,):
+    return 149
+
+; 文本子码：大小写、包含、切分、查找、子串、裁剪、连接、切片、插值、错误值。
+evalTextSubUpper|func() -> (I32,):
+    return 1
+
+evalTextSubLower|func() -> (I32,):
+    return 2
+
+evalTextSubContains|func() -> (I32,):
+    return 3
+
+evalTextSubSplit|func() -> (I32,):
+    return 4
+
+evalTextSubIndexOf|func() -> (I32,):
+    return 5
+
+evalTextSubSubstring|func() -> (I32,):
+    return 6
+
+evalTextSubTrimLeft|func() -> (I32,):
+    return 7
+
+evalTextSubTrimRight|func() -> (I32,):
+    return 8
+
+evalTextSubJoin|func() -> (I32,):
+    return 9
+
+evalTextSubSlice|func() -> (I32,):
+    return 10
+
+evalTextSubInterp|func() -> (I32,):
+    return 11
+
+evalTextSubErrorMessage|func() -> (I32,):
+    return 12
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out = emit
@@ -456,6 +497,28 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitSubscript(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irLenCall):
         return evalEmitLen(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irStringCase):
+        if node.op == 1:
+            return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubUpper(), emit = out)
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubLower(), emit = out)
+    if tag == ir.irExprTag(.irStringContains):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubContains(), emit = out)
+    if tag == ir.irExprTag(.irStringSplit):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubSplit(), emit = out)
+    if tag == ir.irExprTag(.irStringIndexOf):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubIndexOf(), emit = out)
+    if tag == ir.irExprTag(.irStringSubstring):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubSubstring(), emit = out)
+    if tag == ir.irExprTag(.irStringTrimLeft):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubTrimLeft(), emit = out)
+    if tag == ir.irExprTag(.irStringTrimRight):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubTrimRight(), emit = out)
+    if tag == ir.irExprTag(.irArrayJoin):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubJoin(), emit = out)
+    if tag == ir.irExprTag(.irSliceCall):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubSlice(), emit = out)
+    if tag == ir.irExprTag(.irInterpString):
+        return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubInterp(), emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
 
 ; 整数常量：值进常量表，指令里存表下标；一条指令算完一个常量。
@@ -509,9 +572,14 @@ evalEmitPrint|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     return evalAppend(emit = out, word = evalInstruction(op = 9, a = slot, b = 0, c = 0, d = 0))
 
 ; 直接调用：实参算进连续临时槽，指令带起始槽、个数与目标函数下标。
+; 三个运行期名字先按内建落：错误构造与错误消息在本包里都按文本持有，不出堆句柄。
 evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     var out = emit
     let name = ir.textAt(module = module, id = node.text)
+    if name == "Error" || name == "CancelError" || name == "pini_error_message":
+        if len(node.kids) == 1:
+            return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubErrorMessage(), emit = out)
+        return evalFail(emit = out, error = evalError(code = "E5-008", message = "值不可调用：" + name))
     let callee = evalFindFunction(module = module, name = name)
     if callee < 0:
         return evalFail(emit = out, error = evalError(code = "E5-008", message = "值不可调用：" + name))
@@ -651,6 +719,20 @@ evalEmitLen|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEm
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
     out.nextTemp = source
     return evalAppend(emit = out, word = evalInstruction(op = evalOpLen(), a = target, b = source, c = 0, d = 0))
+
+; 文本运算：操作数按源序算进连续临时槽，指令带起始槽、个数与子码；算法一律交给执行期。
+; 子串与切片的三元同形：接收者、起、止；切分与包含的二元同形：接收者、实参。
+evalEmitTextOp|func(module: ir.IrModule, node: ir.IrNode, target: I32, sub: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let base = out.nextTemp
+    let total = len(node.kids)
+    out.nextTemp = base + total
+    var i = 0
+    while i < total:
+        out = evalEmitExpr(module = module, nodeId = node.kids[i], target = base + i, emit = out)
+        i = i + 1
+    out.nextTemp = base
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpText(), a = target, b = base, c = total, d = sub))
 
 ; 下标写：容器链从变量槽起，逐层读、改、写回；链底不是变量即报缺口，不静默丢写。
 ; 一层时直接改容器再写回槽：字典缺键的写入要能新增条目，不能先按读去取一遍。

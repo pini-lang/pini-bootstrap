@@ -466,6 +466,8 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoReleaseSlot(machine = out, word = word)
     if op == evalOpStmtEnd():
         return evalDoStmtEnd(machine = out)
+    if op == evalOpText():
+        return evalDoText(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -731,7 +733,123 @@ evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         i = i + 1
     return evalSetSlot(machine = out, address = target, value = collection(kind, items))
 
-; 取长：字典条目占两格，故长度折半；字符串长度要按字素算，属字符串族，此处报缺口。
+; 文本值：不是文本答空串；类型在降载期已定，这里只防形态走岔。
+evalTextBodyOf|func(value: EvalValue,) -> (String,):
+    match value:
+        case .text(body,):
+            return body
+        case _:
+            return ""
+    return ""
+
+; 文本运算：按子码分派；字符串一律交给同名的 Pini 内建，字素切分因此只有运行时段那一份。
+; 操作数个数不足或形态不对即报无效操作，不拿空串冒充结果。
+evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let sub = evalDOf(word = word)
+    let base = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let count = evalCOf(word = word)
+    var ops: Array<EvalValue> = []
+    var i = 0
+    while i < count:
+        ops = ops.append(evalGetSlot(machine = out, address = base + i))
+        i = i + 1
+    if len(ops) == 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：文本运算缺操作数")
+        return out
+    let first = evalTextBodyOf(value = ops[0])
+    if sub == evalTextSubUpper():
+        return evalSetSlot(machine = out, address = target, value = EvalValue.text(first.upper()))
+    if sub == evalTextSubLower():
+        return evalSetSlot(machine = out, address = target, value = EvalValue.text(first.lower()))
+    if sub == evalTextSubTrimLeft():
+        return evalSetSlot(machine = out, address = target, value = EvalValue.text(first.trimLeft()))
+    if sub == evalTextSubTrimRight():
+        return evalSetSlot(machine = out, address = target, value = EvalValue.text(first.trimRight()))
+    if sub == evalTextSubInterp():
+        var joined = ""
+        var k = 0
+        while k < len(ops):
+            joined = joined + evalTextOf(value = ops[k])
+            k = k + 1
+        return evalSetSlot(machine = out, address = target, value = EvalValue.text(joined))
+    if sub == evalTextSubErrorMessage():
+        return evalSetSlot(machine = out, address = target, value = EvalValue.text(first))
+    if len(ops) < 2:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：文本运算缺实参")
+        return out
+    let second = evalTextBodyOf(value = ops[1])
+    if sub == evalTextSubContains():
+        return evalSetSlot(machine = out, address = target, value = boolean(first.contains(second)))
+    if sub == evalTextSubIndexOf():
+        let at = first.indexOf(second)
+        return evalSetSlot(machine = out, address = target, value = int64(at as I64))
+    if sub == evalTextSubSplit():
+        let parts = first.split(second)
+        var items: Array<EvalValue> = []
+        var k = 0
+        while k < len(parts):
+            items = items.append(EvalValue.text(parts[k]))
+            k = k + 1
+        return evalSetSlot(machine = out, address = target, value = collection(evalKindList(), items))
+    if sub == evalTextSubJoin():
+        match ops[0]:
+            case .collection(_, items,):
+                var parts: Array<String> = []
+                var k = 0
+                while k < len(items):
+                    parts = parts.append(evalTextBodyOf(value = items[k]))
+                    k = k + 1
+                return evalSetSlot(machine = out, address = target, value = EvalValue.text(parts.join(second)))
+            case _:
+                out.failed = true
+                out.error = evalError(code = "E5-006", message = "无效操作：连接的目标不是数组")
+                return out
+    if sub == evalTextSubSubstring() || sub == evalTextSubSlice():
+        if len(ops) < 3:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：切片缺边界")
+            return out
+        let lo = evalIntOf(value = ops[1]) as I32
+        let hi = evalIntOf(value = ops[2]) as I32
+        match ops[0]:
+            case .text(body,):
+                if sub == evalTextSubSlice():
+                    return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.slice(lo, hi)))
+                return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.substring(lo, hi)))
+            case .collection(_, items,):
+                var from = lo
+                var to = hi
+                if from < 0:
+                    from = len(items) + from
+                if to < 0:
+                    to = len(items) + to
+                if from < 0:
+                    from = 0
+                if from > len(items):
+                    from = len(items)
+                if to < 0:
+                    to = 0
+                if to > len(items):
+                    to = len(items)
+                var kept: Array<EvalValue> = []
+                var k = from
+                while k < to:
+                    kept = kept.append(items[k])
+                    k = k + 1
+                return evalSetSlot(machine = out, address = target, value = collection(evalKindList(), kept))
+            case _:
+                out.failed = true
+                out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
+                return out
+    out.failed = true
+    out.error = evalGap(kindCode = sub, offset = -1)
+    return out
+
+; 取长：字典条目占两格，故长度折半；文本按字素计，交给同名内建。
 evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -742,10 +860,8 @@ evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             if kind == evalKindDict():
                 count = count / 2
             return evalSetSlot(machine = out, address = target, value = int64(count as I64))
-        case .text(_,):
-            out.failed = true
-            out.error = evalError(code = "E5-011", message = "解释后端尚不支持字符串长度")
-            return out
+        case .text(body,):
+            return evalSetSlot(machine = out, address = target, value = int64(len(body) as I64))
         case _:
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：取长的不是容器")
@@ -952,8 +1068,10 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
         out = evalMarkFresh(machine = out, address = target, id = evalHeldIdOf(value = value))
     return out
 
-; 二元求值：算术与比较两族；其余算子随位运算族补，未登记即缺口。
+; 二元求值：文本先走串面（拼接与比较），其余按算术与比较两族；未登记即缺口。
 evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    if evalHeldTextOf(value = left) >= 0 || evalHeldTextOf(value = right) >= 0:
+        return evalTextBinary(op = op, left = left, right = right)
     if op >= 1 && op <= 5:
         return evalArithmetic(op = op, left = left, right = right)
     if op >= 6 && op <= 11:
@@ -961,6 +1079,57 @@ evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,)
     var out = EvalComputed()
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
+    return out
+
+; 文本探测：是文本答 1，不是答 -1；只用于判走哪一族，不取值。
+evalHeldTextOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .text(_,):
+            return 1
+        case _:
+            return -1
+    return -1
+
+; 文本二元：拼接接加号，比较按字典序；两侧都要是文本，混类型即无效操作。
+evalTextBinary|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out = EvalComputed()
+    var first = ""
+    var second = ""
+    match left:
+        case .text(body,):
+            first = body
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：文本二元混入非文本")
+            return out
+    match right:
+        case .text(body,):
+            second = body
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：文本二元混入非文本")
+            return out
+    if op == 1:
+        out.value = EvalValue.text(first + second)
+        return out
+    var flag = false
+    if op == 6:
+        flag = first == second
+    if op == 7:
+        flag = first != second
+    if op == 8:
+        flag = first < second
+    if op == 9:
+        flag = first <= second
+    if op == 10:
+        flag = first > second
+    if op == 11:
+        flag = first >= second
+    if op < 6 || op > 11:
+        out.failed = true
+        out.error = evalGap(kindCode = op, offset = -1)
+        return out
+    out.value = boolean(flag)
     return out
 
 ; 算术：整数加减乘除余；除零报 E5-004，与发射通道同码。
