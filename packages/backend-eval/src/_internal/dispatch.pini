@@ -205,13 +205,9 @@ evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
     var i = 0
     while i < len(rec.fields):
         let one = rec.fields[i]
-        match one:
-            case .record(fieldId,):
-                let copied = evalCopyRecord(machine = built.machine, id = fieldId)
-                built.machine = copied.machine
-                fields = fields.append(record(copied.id))
-            case _:
-                fields = fields.append(one)
+        let copied = evalCopyValue(machine = built.machine, value = one)
+        built.machine = copied.machine
+        fields = fields.append(copied.value)
         i = i + 1
     var fresh = EvalRecord()
     fresh.typeId = rec.typeId
@@ -221,6 +217,42 @@ evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
     built.machine.records = built.machine.records.append(fresh)
     built.id = len(built.machine.records) - 1
     return built
+
+; 值拷贝：记录整份复制，容器与标签逐项复制元素；标量与文本按值，复制即得独立一份。
+; 容器元素的份额随新容器走，故复制之后两份互不牵连，释放任一份都不动另一份的元素。
+(EvalCopiedValue)
+machine: EvalMachine = EvalMachine()
+value: EvalValue = EvalValue.none
+
+evalCopyValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalCopiedValue,):
+    var out = EvalCopiedValue()
+    out.machine = machine
+    match value:
+        case .record(id,):
+            let copied = evalCopyRecord(machine = out.machine, id = id)
+            out.machine = copied.machine
+            out.value = record(copied.id)
+        case .collection(kind, items,):
+            var next: Array<EvalValue> = []
+            var i = 0
+            while i < len(items):
+                let one = evalCopyValue(machine = out.machine, value = items[i])
+                out.machine = one.machine
+                next = next.append(one.value)
+                i = i + 1
+            out.value = collection(kind, next)
+        case .tagged(tag, payload,):
+            var next: Array<EvalValue> = []
+            var i = 0
+            while i < len(payload):
+                let one = evalCopyValue(machine = out.machine, value = payload[i])
+                out.machine = one.machine
+                next = next.append(one.value)
+                i = i + 1
+            out.value = evalMakeTagged(tag = tag, payload = next)
+        case _:
+            out.value = value
+    return out
 
 ; 接收动作：移交只对本语句造出的份额生效，否则退为保留；拷贝只对结构体生效。
 evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAddress: I32,) -> (EvalAdopted,):
