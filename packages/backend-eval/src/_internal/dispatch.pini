@@ -584,6 +584,8 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoLazyValue(machine = out, word = word)
     if op == evalOpPrintMulti():
         return evalDoPrintMulti(machine = out, word = word)
+    if op == evalOpUnary():
+        return evalDoUnary(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -1085,6 +1087,17 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标读")
             return out
+        case .text(body,):
+            ; 字串下标按字素簇：负值尾计数，越界 panic；取一个字的子串即一个 Char。
+            let total = len(body)
+            var index = evalIntOf(value = key) as I32
+            if index < 0:
+                index = index + total
+            if index < 0 || index >= total:
+                out.failed = true
+                out.error = evalError(code = "E5-005", message = "字符串下标越界")
+                return out
+            return evalSetSlot(machine = out, address = target, value = text(body.slice(index, index + 1)))
         case _:
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：下标读的不是容器")
@@ -1273,6 +1286,28 @@ evalCaptureFrameOf|func(machine: EvalMachine, closureId: I32, callee: I32,) -> (
         cap.cells = cap.cells.append(entry.captureCells[i])
         i = i + 1
     return cap
+
+; 一元运算：取负、逻辑非、按位取反、绝对值；按位取反用「负一再减」表达，避免借宿主位运算。
+evalDoUnary|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let sub = evalCOf(word = word)
+    if sub == 2:
+        let truth = evalTruthOf(value = source)
+        return evalSetSlot(machine = out, address = target, value = boolean(!truth))
+    let number = evalIntOf(value = source)
+    if sub == 1:
+        return evalSetSlot(machine = out, address = target, value = int64(0 as I64 - number))
+    if sub == 3:
+        return evalSetSlot(machine = out, address = target, value = int64(0 as I64 - (number + 1 as I64)))
+    if sub == 4:
+        if number < 0 as I64:
+            return evalSetSlot(machine = out, address = target, value = int64(0 as I64 - number))
+        return evalSetSlot(machine = out, address = target, value = int64(number))
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = "无效操作：未知一元运算")
+    return out
 
 ; 多参打印：逐个取拼写，单空格相接后整行输出；零个实参即空行。
 evalDoPrintMulti|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
