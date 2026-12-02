@@ -18,6 +18,7 @@ ready: Bool = false
 (EvalLoop)
 breaks: Array<I32> = []
 continues: Array<I32> = []
+deferMark: I32 = 0
 
 ; 翻译状态：代码、临时槽水位、失败位与错误；整份随函数走，不跨函数复用。
 ; 循环栈随嵌套进出：每层记本层待回填的跳出与继续位置，出层时一并回填。
@@ -27,6 +28,7 @@ nextTemp: I32 = 0
 failed: Bool = false
 error: EvalError = EvalError()
 loops: Array<EvalLoop> = []
+deferIds: Array<I32> = []
 
 ; 翻译结果：代码与失败面分开交回，调用方据此决定是执行还是报缺口。
 (EvalTranslation)
@@ -301,19 +303,49 @@ evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32, depth: I32,) -> (I3
         i = i + 1
     return out
 
+; 跑延迟体：把 mark 之后的登记倒序内联；remove 为真时同时截断清单。
+; 跳出与返回不截断：同一份登记还要留给块尾那条路径，重复内联的是不可达代码。
+evalRunDefers|func(emit: EvalEmit, module: ir.IrModule, mark: I32, remove: Bool,) -> (EvalEmit,):
+    var out = emit
+    if mark < 0 || mark > len(out.deferIds):
+        return out
+    var pending: Array<I32> = []
+    var i = mark
+    while i < len(out.deferIds):
+        pending = pending.append(out.deferIds[i])
+        i = i + 1
+    if remove:
+        var kept: Array<I32> = []
+        i = 0
+        while i < mark:
+            kept = kept.append(out.deferIds[i])
+            i = i + 1
+        out.deferIds = kept
+    var k = len(pending) - 1
+    while k >= 0 && !out.failed:
+        let node = ir.irNodeAt(pool = module.nodes, id = pending[k])
+        out = evalEmitRange(module = module, items = node.kids, first = 0, last = len(node.kids), emit = out)
+        k = k - 1
+    return out
+
 ; 一段语句：逐个翻译，任一条失败即停；空段答原状态。
 evalEmitRange|func(module: ir.IrModule, items: Array<I32>, first: I32, last: I32, emit: EvalEmit,) -> (EvalEmit,):
     var out = emit
+    let mark = len(out.deferIds)
     var i = first
     while i < last && !out.failed:
         out = evalEmitStatement(module = module, nodeId = items[i], emit = out)
         i = i + 1
-    return out
+    if out.failed:
+        return out
+    return evalRunDefers(emit = out, module = module, mark = mark, remove = true)
 
 ; 单条语句：翻译完再补一条语句边界指令；新鲜份额与析构都在这条指令上收尾。
 evalEmitStatement|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -> (EvalEmit,):
     let out = evalEmitStatementInner(module = module, nodeId = nodeId, emit = emit)
     if out.failed:
+        return out
+    if nodeId >= 0 && nodeId < ir.irNodeCount(module.nodes) && ir.irNodeAt(pool = module.nodes, id = nodeId).kind == ir.irStmtTag(.irDeferStmt):
         return out
     return evalAppend(emit = out, word = evalInstruction(op = evalOpStmtEnd(), a = 0, b = 0, c = 0, d = 0))
 
@@ -340,15 +372,18 @@ evalEmitStatementInner|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -
     if tag == ir.irStmtTag(.irSubscriptStore):
         return evalEmitSubscriptStore(module = module, node = node, emit = out)
     if tag == ir.irStmtTag(.irBreakStmt):
-        return evalEmitJumpOut(node = node, isBreak = true, emit = out)
+        return evalEmitJumpOut(module = module, node = node, isBreak = true, emit = out)
     if tag == ir.irStmtTag(.irContinueStmt):
-        return evalEmitJumpOut(node = node, isBreak = false, emit = out)
+        return evalEmitJumpOut(module = module, node = node, isBreak = false, emit = out)
     if tag == ir.irStmtTag(.irReleaseVar):
         return evalAppend(emit = out, word = evalInstruction(op = evalOpReleaseSlot(), a = node.intValue as I32, b = 0, c = 0, d = 0))
     if tag == ir.irStmtTag(.irFieldStore):
         return evalEmitFieldStore(module = module, node = node, emit = out)
     if tag == ir.irStmtTag(.irPanicStmt):
         return evalEmitPanic(module = module, node = node, emit = out)
+    if tag == ir.irStmtTag(.irDeferStmt):
+        out.deferIds = out.deferIds.append(nodeId)
+        return out
     if tag == ir.irStmtTag(.irReturnStmt):
         return evalEmitReturn(module = module, node = node, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
@@ -357,10 +392,13 @@ evalEmitStatementInner|func(module: ir.IrModule, nodeId: I32, emit: EvalEmit,) -
 evalEmitReturn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
     var out = emit
     if len(node.kids) == 0:
+        out = evalRunDefers(emit = out, module = module, mark = 0, remove = false)
         return evalAppend(emit = out, word = evalInstruction(op = evalOpReturn(), a = 0, b = 0, c = 0, d = 0))
     let slot = out.nextTemp
     out.nextTemp = slot + 1
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = out)
+    ; 返回值留在槽里，延迟体从它之上取临时槽，跑完再收回水位。
+    out = evalRunDefers(emit = out, module = module, mark = 0, remove = false)
     out.nextTemp = slot
     return evalAppend(emit = out, word = evalInstruction(op = evalOpReturn(), a = slot, b = node.adopt, c = 0, d = 0))
 
@@ -438,7 +476,9 @@ evalEmitWhile|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     var split = node.tail
     if split < 0 || split > len(node.kids):
         split = len(node.kids)
-    out.loops = out.loops.append(EvalLoop())
+    var frame = EvalLoop()
+    frame.deferMark = len(out.deferIds)
+    out.loops = out.loops.append(frame)
     let condAt = len(out.code.words)
     let condSlot = out.nextTemp
     out.nextTemp = condSlot + 1
@@ -456,14 +496,15 @@ evalEmitWhile|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
 
 ; 跳出与继续：层号从一数，一即最内层；先占位，由所属循环出层时回填。
 ; 层号越界即缺口：降载期本应折好层号，这里兜底但不静默跳。
-evalEmitJumpOut|func(node: ir.IrNode, isBreak: Bool, emit: EvalEmit,) -> (EvalEmit,):
+evalEmitJumpOut|func(module: ir.IrModule, node: ir.IrNode, isBreak: Bool, emit: EvalEmit,) -> (EvalEmit,):
     var out = emit
     let depth = node.op
     if depth < 1 || depth > len(out.loops):
         return evalFail(emit = out, error = evalJumpDepthError(depth = depth, loops = len(out.loops)))
+    let index = len(out.loops) - depth
+    out = evalRunDefers(emit = out, module = module, mark = out.loops[index].deferMark, remove = false)
     let at = len(out.code.words)
     out = evalAppend(emit = out, word = evalInstruction(op = evalOpJump(), a = 0, b = 0, c = 0, d = 0))
-    let index = len(out.loops) - depth
     var frame = out.loops[index]
     if isBreak:
         frame.breaks = frame.breaks.append(at)
@@ -1042,7 +1083,9 @@ evalEmitForIn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     out.code.constants = out.code.constants.append(1 as I64)
     out = evalAppend(emit = out, word = evalInstruction(op = 1, a = oneSlot, b = 0, c = 0, d = oneAt))
     out = evalAppend(emit = out, word = evalInstruction(op = evalOpLen(), a = lenSlot, b = iterSlot, c = 0, d = 0))
-    out.loops = out.loops.append(EvalLoop())
+    var frame = EvalLoop()
+    frame.deferMark = len(out.deferIds)
+    out.loops = out.loops.append(frame)
     let headAt = len(out.code.words)
     out = evalAppend(emit = out, word = evalInstruction(op = 6, a = condSlot, b = idxSlot, c = lenSlot, d = ir.irBinaryTag(.irLessThan)))
     let exitAt = len(out.code.words)
