@@ -33,6 +33,27 @@ value: EvalValue = EvalValue.none
 (EvalWeak)
 target: I32 = -1
 
+; 闭包：目标函数下标与捕获槽号、捕获盒下标两张对照表；两张表同长、按下标对齐。
+(EvalClosure)
+functionIndex: I32 = -1
+captureSlots: Array<I32> = []
+captureCells: Array<I32> = []
+
+; 捕获盒：一格值；外层槽存引用时两侧读写都落在这里，闭包逃逸也不悬垂。
+(EvalCell)
+value: EvalValue = EvalValue.none
+
+; 捕获栈条目：一次闭包调用的槽号与盒下标；帧退出即弹，嵌套调用各自一条。
+(EvalCaptureFrame)
+slots: Array<I32> = []
+cells: Array<I32> = []
+
+; 惰性引用：闭包下标、是否已求值与缓存值；复制共享同一条目，故只求值一次。
+(EvalLazyRef)
+closureId: I32 = -1
+ready: Bool = false
+value: EvalValue = EvalValue.none
+
 ; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
 ; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；新鲜表记本语句造出的份额。
 (EvalMachine)
@@ -43,6 +64,10 @@ frames: Array<EvalFrame> = []
 records: Array<EvalRecord> = []
 givens: Array<EvalGiven> = []
 weaks: Array<EvalWeak> = []
+closures: Array<EvalClosure> = []
+cells: Array<EvalCell> = []
+lazyRefs: Array<EvalLazyRef> = []
+captureStack: Array<EvalCaptureFrame> = []
 dtors: Array<I32> = []
 freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
@@ -490,6 +515,18 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoWeakRef(machine = out, word = word)
     if op == evalOpWeakValue():
         return evalDoWeakValue(machine = out, word = word)
+    if op == evalOpClosure():
+        return evalDoClosure(machine = out, word = word)
+    if op == evalOpCapture():
+        return evalDoCapture(machine = out, word = word)
+    if op == evalOpCallClosure():
+        return evalDoCallClosure(machine = out, word = word)
+    if op == evalOpLazyRef():
+        return evalDoLazyRef(machine = out, word = word)
+    if op == evalOpLazyValue():
+        return evalDoLazyValue(machine = out, word = word)
+    if op == evalOpPrintMulti():
+        return evalDoPrintMulti(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -526,12 +563,35 @@ evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = address, value = int64(code.constants[index]))
 
-; 读槽：整值复制到目标槽；文本不可变，复制即共享同一份。
+; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
+evalCaptureCellOf|func(machine: EvalMachine, offset: I32,) -> (I32,):
+    if len(machine.frames) == 0:
+        return -1
+    let at = machine.frames[len(machine.frames) - 1].captureAt
+    if at < 0 || at >= len(machine.captureStack):
+        return -1
+    let cap = machine.captureStack[at]
+    var i = 0
+    while i < len(cap.slots):
+        if cap.slots[i] == offset:
+            return cap.cells[i]
+        i = i + 1
+    return -1
+
+; 读槽：整值复制到目标槽；文本不可变，复制即共享同一份。捕获槽改读盒里的值。
 evalDoLoad|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
-    let source = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let offset = evalBOf(word = word)
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
-    return evalSetSlot(machine = out, address = target, value = evalGetSlot(machine = out, address = source))
+    let cell = evalCaptureCellOf(machine = out, offset = offset)
+    if cell >= 0 && cell < len(out.cells):
+        return evalSetSlot(machine = out, address = target, value = out.cells[cell].value)
+    let source = evalSlotAddress(machine = out, offset = offset)
+    let held = evalGetSlot(machine = out, address = source)
+    let boxed = evalHeldSlotRefOf(value = held)
+    if boxed >= 0 && boxed < len(out.cells):
+        return evalSetSlot(machine = out, address = target, value = out.cells[boxed].value)
+    return evalSetSlot(machine = out, address = target, value = held)
 
 ; 二元：两源读出后按算子码算，结果写目标槽；算子码取自 ir 的 op。
 evalDoBinary|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -699,8 +759,29 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 写槽：先把新值算进源槽；覆盖前按需还旧值，再按接收动作落到目标槽。
 evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
-    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let offset = evalAOf(word = word)
     let source = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let cell = evalCaptureCellOf(machine = out, offset = offset)
+    if cell >= 0 && cell < len(out.cells):
+        if evalCOf(word = word) != 0:
+            out = evalReleaseValue(machine = out, value = out.cells[cell].value)
+        let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
+        out = adopted.machine
+        var box = out.cells[cell]
+        box.value = adopted.value
+        out.cells[cell] = box
+        return out
+    let target = evalSlotAddress(machine = out, offset = offset)
+    let boxed = evalHeldSlotRefOf(value = evalGetSlot(machine = out, address = target))
+    if boxed >= 0 && boxed < len(out.cells):
+        if evalCOf(word = word) != 0:
+            out = evalReleaseValue(machine = out, value = out.cells[boxed].value)
+        let anchored = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
+        out = anchored.machine
+        var box = out.cells[boxed]
+        box.value = anchored.value
+        out.cells[boxed] = box
+        return out
     if evalCOf(word = word) != 0 && target != source:
         out = evalReleaseValue(machine = out, value = evalGetSlot(machine = out, address = target))
     let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
@@ -710,8 +791,24 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 还槽：归还后把槽清空，重复执行同一句不会二次归还。
 evalDoReleaseSlot|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
-    let at = evalSlotAddress(machine = out, offset = evalAOf(word = word))
-    out = evalReleaseValue(machine = out, value = evalGetSlot(machine = out, address = at))
+    let offset = evalAOf(word = word)
+    let cell = evalCaptureCellOf(machine = out, offset = offset)
+    if cell >= 0 && cell < len(out.cells):
+        out = evalReleaseValue(machine = out, value = out.cells[cell].value)
+        var box = out.cells[cell]
+        box.value = EvalValue.none
+        out.cells[cell] = box
+        return out
+    let at = evalSlotAddress(machine = out, offset = offset)
+    let held = evalGetSlot(machine = out, address = at)
+    let boxed = evalHeldSlotRefOf(value = held)
+    if boxed >= 0 && boxed < len(out.cells):
+        out = evalReleaseValue(machine = out, value = out.cells[boxed].value)
+        var box = out.cells[boxed]
+        box.value = EvalValue.none
+        out.cells[boxed] = box
+        return out
+    out = evalReleaseValue(machine = out, value = held)
     return evalSetSlot(machine = out, address = at, value = EvalValue.none)
 
 ; 语句边界：先清本帧没交出去的临时份额，再排空析构队列；deinit 的输出因此与语句对齐。
@@ -1063,6 +1160,237 @@ evalDoWeakValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.error = evalError(code = "E5-006", message = "无效操作：取值的不是弱引用")
     return out
 
+; 值里的闭包、捕获引用与惰性引用下标：不是该形态一律答 -1，供三族各自核对身份。
+evalHeldClosureOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .closure(id,):
+            return id
+        case _:
+            return -1
+    return -1
+
+evalHeldSlotRefOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .slotRef(id,):
+            return id
+        case _:
+            return -1
+    return -1
+
+evalHeldLazyOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .lazyRef(id,):
+            return id
+        case _:
+            return -1
+    return -1
+
+; 捕获帧：函数条目给体内槽号，闭包条目给盒下标，两张表按捕获序对齐。
+; 创建点记的是外层槽号，体内读的是自己的槽号；不按这条配对就会读错格子。
+evalCaptureFrameOf|func(machine: EvalMachine, closureId: I32, callee: I32,) -> (EvalCaptureFrame,):
+    var cap = EvalCaptureFrame()
+    let fnCaptures = machine.module.functions[callee].captures
+    let entry = machine.closures[closureId]
+    var i = 0
+    while i < len(fnCaptures) && i < len(entry.captureCells):
+        cap.slots = cap.slots.append(fnCaptures[i].localSlot)
+        cap.cells = cap.cells.append(entry.captureCells[i])
+        i = i + 1
+    return cap
+
+; 多参打印：逐个取拼写，单空格相接后整行输出；零个实参即空行。
+evalDoPrintMulti|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let base = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let total = evalBOf(word = word)
+    var line = ""
+    var i = 0
+    while i < total:
+        if i > 0:
+            line = line + " "
+        line = line + evalTextOf(value = evalGetSlot(machine = out, address = base + i))
+        i = i + 1
+    print(line)
+    return out
+
+; 闭包：先建空捕获表，再由逐条捕获指令装箱；函数下标取自降载期的合成函数。
+evalDoClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let functionIndex = evalBOf(word = word)
+    if functionIndex < 0 || functionIndex >= len(out.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        return out
+    var entry = EvalClosure()
+    entry.functionIndex = functionIndex
+    out.closures = out.closures.append(entry)
+    return evalSetSlot(machine = out, address = target, value = closure(len(out.closures) - 1))
+
+; 捕获：外层槽存引用盒（已是引用就复用），并在闭包条目里记下槽号与盒下标。
+; 先装箱再记表：外层槽此后的读写都穿透到盒里，闭包与外层共享同一格，逃逸也不悬垂。
+evalDoCapture|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let holder = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let closureId = evalHeldClosureOf(value = evalGetSlot(machine = out, address = holder))
+    if closureId < 0 || closureId >= len(out.closures):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：捕获的目标不是闭包")
+        return out
+    if len(out.frames) == 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：捕获不在帧内")
+        return out
+    let slot = evalBOf(word = word)
+    let address = out.frames[len(out.frames) - 1].slotBase + slot
+    let current = evalGetSlot(machine = out, address = address)
+    var cell = evalHeldSlotRefOf(value = current)
+    if cell < 0:
+        var box = EvalCell()
+        box.value = current
+        out.cells = out.cells.append(box)
+        cell = len(out.cells) - 1
+        out = evalSetSlot(machine = out, address = address, value = slotRef(cell))
+    var entry = out.closures[closureId]
+    entry.captureSlots = entry.captureSlots.append(slot)
+    entry.captureCells = entry.captureCells.append(cell)
+    out.closures[closureId] = entry
+    return out
+
+; 间接调用：被调方是闭包值；压帧后按捕获表建立读穿，实参从 c 起连续槽。
+evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalAOf(word = word)
+    let calleeAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let argsBase = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    let argc = evalDOf(word = word)
+    let closureId = evalHeldClosureOf(value = evalGetSlot(machine = out, address = calleeAt))
+    if closureId < 0 || closureId >= len(out.closures):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        return out
+    let callee = out.closures[closureId].functionIndex
+    if callee < 0 || callee >= len(out.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        return out
+    if len(out.frames) >= evalFrameLimit():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out = evalEnsureTranslated(machine = out, functionIndex = callee)
+    if out.failed:
+        return out
+    let size = out.program.codes[callee].frameSize
+    let baseAddress = len(out.slots)
+    if baseAddress + size > evalSlotCapacity():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    let params = out.module.functions[callee].params
+    var i = 0
+    while i < argc && i < len(params):
+        let at = baseAddress + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = at + 1)
+        let argValue = evalGetSlot(machine = out, address = argsBase + i)
+        out.slots[at] = argValue
+        out = evalRetainValue(machine = out, value = argValue)
+        i = i + 1
+    out.captureStack = out.captureStack.append(evalCaptureFrameOf(machine = out, closureId = closureId, callee = callee))
+    let top = len(out.frames) - 1
+    let resumeAt = out.frames[top].pc
+    var fresh = evalFrame(function = callee, returnSlot = target, slotBase = baseAddress, cleanBase = 0)
+    fresh.returnPc = resumeAt
+    fresh.captureAt = len(out.captureStack) - 1
+    out.frames = out.frames.append(fresh)
+    return out
+
+; 惰性引用：构造只包闭包，不求值；复制共享同一条目。
+evalDoLazyRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let closureId = evalHeldClosureOf(value = source)
+    if closureId < 0 || closureId >= len(out.closures):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：惰性引用的初值不是闭包")
+        return out
+    var entry = EvalLazyRef()
+    entry.closureId = closureId
+    out.lazyRefs = out.lazyRefs.append(entry)
+    return evalSetSlot(machine = out, address = target, value = lazyRef(len(out.lazyRefs) - 1))
+
+; 惰性取值：首访跑闭包并缓存，此后直接交缓存；每次取值都另留一份份额给调用方。
+evalDoLazyValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let id = evalHeldLazyOf(value = source)
+    if id < 0 || id >= len(out.lazyRefs):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：取值的不是惰性引用")
+        return out
+    if !out.lazyRefs[id].ready:
+        let empty: Array<EvalValue> = []
+        let called = evalCallClosureReturning(machine = out, closureId = out.lazyRefs[id].closureId, args = empty)
+        out = called.machine
+        if out.failed:
+            return out
+        var entry = out.lazyRefs[id]
+        entry.value = called.value
+        entry.ready = true
+        out.lazyRefs[id] = entry
+    let cached = out.lazyRefs[id].value
+    out = evalRetainValue(machine = out, value = cached)
+    return evalSetSlot(machine = out, address = target, value = cached)
+
+; 闭包调用取值：压帧跑完，返回值从回传位取；捕获条目由返回处按帧弹出。
+evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<EvalValue>,) -> (EvalCalled,):
+    var built = EvalCalled()
+    var out = machine
+    if closureId < 0 || closureId >= len(out.closures):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        built.machine = out
+        return built
+    let callee = out.closures[closureId].functionIndex
+    if callee < 0 || callee >= len(out.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        built.machine = out
+        return built
+    out = evalEnsureTranslated(machine = out, functionIndex = callee)
+    if out.failed:
+        built.machine = out
+        return built
+    let size = out.program.codes[callee].frameSize
+    let baseAddress = len(out.slots)
+    if len(out.frames) >= evalFrameLimit() || baseAddress + size > evalSlotCapacity():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        built.machine = out
+        return built
+    out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    let params = out.module.functions[callee].params
+    var i = 0
+    while i < len(args) && i < len(params):
+        let at = baseAddress + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = at + 1)
+        out.slots[at] = args[i]
+        i = i + 1
+    out.captureStack = out.captureStack.append(evalCaptureFrameOf(machine = out, closureId = closureId, callee = callee))
+    let depth = len(out.frames)
+    var fresh = evalFrame(function = callee, returnSlot = -1, slotBase = baseAddress, cleanBase = 0)
+    if depth > 0:
+        fresh.returnPc = out.frames[depth - 1].pc
+    fresh.captureAt = len(out.captureStack) - 1
+    out.frames = out.frames.append(fresh)
+    out = evalRunUntil(machine = out, depth = depth)
+    built.machine = out
+    built.value = out.result
+    return built
+
 ; 取值调用：压帧跑到原深度，返回值从机器回传位取；调用点自己不持帧、不写返回槽。
 evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>,) -> (EvalCalled,):
     var built = EvalCalled()
@@ -1180,6 +1508,13 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
         kept = kept.append(out.frames[i])
         i = i + 1
     out.frames = kept
+    if done.captureAt >= 0:
+        var keptCap: Array<EvalCaptureFrame> = []
+        var c = 0
+        while c < done.captureAt:
+            keptCap = keptCap.append(out.captureStack[c])
+            c = c + 1
+        out.captureStack = keptCap
     var trimmed: Array<EvalValue> = []
     var at = 0
     while at < done.slotBase:
@@ -1321,6 +1656,8 @@ evalIntOf|func(value: EvalValue,) -> (I64,):
             if flag:
                 return 1 as I64
             return 0 as I64
+        case _:
+            return 0 as I64
     return 0 as I64
 
 ; 真值：只有布尔真算真；其余形态答假，类型在降载期已定。
@@ -1328,6 +1665,8 @@ evalTruthOf|func(value: EvalValue,) -> (Bool,):
     match value:
         case .boolean(flag,):
             return flag
+        case _:
+            return false
     return false
 
 ; 结论换算：失败带码与消息，成功答零；输出已在执行中直出。

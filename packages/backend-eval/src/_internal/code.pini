@@ -204,6 +204,30 @@ evalOpWeakRef|func() -> (I32,):
 evalOpWeakValue|func() -> (I32,):
     return 152
 
+; 建闭包：b 是目标函数下标；捕获表先空，由后续捕获指令逐条装。
+evalOpClosure|func() -> (I32,):
+    return 153
+
+; 捕获一条：a 是闭包槽，b 是外层槽号；外层槽存引用盒，读写穿透到盒里。
+evalOpCapture|func() -> (I32,):
+    return 154
+
+; 间接调用：b 是被调闭包槽，c 起连续槽是实参，d 是实参个数，a 是结果槽。
+evalOpCallClosure|func() -> (I32,):
+    return 155
+
+; 惰性引用构造：b 是闭包槽；只包不跑。
+evalOpLazyRef|func() -> (I32,):
+    return 156
+
+; 惰性取值：b 是惰性引用槽；首访跑闭包并缓存。
+evalOpLazyValue|func() -> (I32,):
+    return 157
+
+; 多参打印：a 起连续槽是实参，b 是个数；逐个按值拼写、以单空格相接后整行输出。
+evalOpPrintMulti|func() -> (I32,):
+    return 158
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out = emit
@@ -540,6 +564,18 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitWeakRef(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irWeakRefValue):
         return evalEmitWeakValue(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irPrintMulti):
+        return evalEmitPrintMulti(module = module, node = node, emit = out)
+    if tag == ir.irExprTag(.irClosureLiteral):
+        return evalEmitClosureLiteral(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irFunctionValue):
+        return evalEmitFunctionValue(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irIndirectCall):
+        return evalEmitIndirectCall(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irLazyRefConstruct):
+        return evalEmitLazyRef(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irLazyRefValue):
+        return evalEmitLazyValue(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irUnownedRefConstruct) || tag == ir.irExprTag(.irUnownedRefValue):
         ; 无主引用不产生指令：构造与解引用都只是同一个对象指针的搬运，与发射通道同口径。
         if len(node.kids) == 0:
@@ -894,6 +930,87 @@ evalEmitWeakValue|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: 
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
     out.nextTemp = source
     return evalAppend(emit = out, word = evalInstruction(op = evalOpWeakValue(), a = target, b = source, c = 0, d = 0))
+
+; 多参打印：实参按源序算进连续临时槽，拼写与分隔留给执行期，这里只定槽与个数。
+; 零个实参也走这条：拼出来是空串，输出一行空行。
+evalEmitPrintMulti|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let base = out.nextTemp
+    let total = len(node.kids)
+    out.nextTemp = base + total
+    var i = 0
+    while i < total:
+        out = evalEmitExpr(module = module, nodeId = node.kids[i], target = base + i, emit = out)
+        i = i + 1
+    out.nextTemp = base
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpPrintMulti(), a = base, b = total, c = 0, d = 0))
+
+; 闭包字面量：先建闭包，再逐条捕获；捕获槽号来自外层帧，捕获后外层槽变成引用盒。
+evalEmitClosureLiteral|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let name = ir.textAt(module = module, id = node.text)
+    let fn = evalFindFunction(module = module, name = name)
+    if fn < 0:
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = "闭包缺合成函数：" + name))
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpClosure(), a = target, b = fn, c = 0, d = 0))
+    var i = 0
+    while i < len(node.captureSlots):
+        out = evalAppend(emit = out, word = evalInstruction(op = evalOpCapture(), a = target, b = node.captureSlots[i], c = 0, d = 0))
+        i = i + 1
+    return out
+
+; 函数值：适配函数名剥前缀找原函数；适配体由发射通道生成，本包直接调原名。
+evalEmitFunctionValue|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    let name = ir.textAt(module = module, id = node.text)
+    var fn = -1
+    if len(name) > 10 && name.slice(0, 10) == "__adapter_":
+        fn = evalFindFunction(module = module, name = name.slice(10, len(name)))
+    if fn < 0:
+        fn = evalFindFunction(module = module, name = name)
+    if fn < 0:
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = "函数值缺目标函数：" + name))
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpClosure(), a = target, b = fn, c = 0, d = 0))
+
+; 间接调用：被调方与实参各算进连续临时槽，指令带起始槽与个数。
+evalEmitIndirectCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) < 1:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let callee = out.nextTemp
+    out.nextTemp = callee + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = callee, emit = out)
+    let argc = len(node.kids) - 1
+    let argsBase = out.nextTemp
+    out.nextTemp = argsBase + argc
+    var i = 0
+    while i < argc:
+        out = evalEmitExpr(module = module, nodeId = node.kids[i + 1], target = argsBase + i, emit = out)
+        i = i + 1
+    out.nextTemp = callee
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpCallClosure(), a = target, b = callee, c = argsBase, d = argc))
+
+; 惰性引用构造：初值算进临时槽，只包不跑。
+evalEmitLazyRef|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let source = out.nextTemp
+    out.nextTemp = source + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
+    out.nextTemp = source
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpLazyRef(), a = target, b = source, c = 0, d = 0))
+
+; 惰性取值：源算进临时槽，首访的求值由执行期做。
+evalEmitLazyValue|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let source = out.nextTemp
+    out.nextTemp = source + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
+    out.nextTemp = source
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpLazyValue(), a = target, b = source, c = 0, d = 0))
 
 ; 遍历：容器只算一次，长度在进循环前取一次，按下标逐轮取项写进绑定槽。
 ; 形状与 while 同：条件在前、体居中、step 在尾，继续指 step 入口，跳出指循环之后。
