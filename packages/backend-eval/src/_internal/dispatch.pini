@@ -123,6 +123,17 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
                 if !rec.dead && rec.refs > 0:
                     rec.refs = rec.refs + 1
                     out.records[id] = rec
+        case .collection(_, items,):
+            ; 每个容器值各持一份元素份额：容器值多一份，元素计数就多一份。
+            var i = 0
+            while i < len(items):
+                out = evalRetainValue(machine = out, value = items[i])
+                i = i + 1
+        case .tagged(_, payload,):
+            var i = 0
+            while i < len(payload):
+                out = evalRetainValue(machine = out, value = payload[i])
+                i = i + 1
         case _:
             return out
     return out
@@ -146,6 +157,16 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
                     out.dtors = out.dtors.append(id)
                     return out
                 return evalSweepRecord(machine = out, id = id)
+        case .collection(_, items,):
+            var i = len(items) - 1
+            while i >= 0:
+                out = evalReleaseValue(machine = out, value = items[i])
+                i = i - 1
+        case .tagged(_, payload,):
+            var i = len(payload) - 1
+            while i >= 0:
+                out = evalReleaseValue(machine = out, value = payload[i])
+                i = i - 1
         case _:
             return out
     return out
@@ -224,14 +245,47 @@ evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAd
                 return built
             built.machine = evalRetainValue(machine = built.machine, value = value)
             return built
+        case .collection(_, _,):
+            if adopt == 1:
+                let at = evalFreshIndex(machine = built.machine, address = sourceAddress, id = evalFreshAggregateId())
+                if at >= 0:
+                    built.machine = evalDropFresh(machine = built.machine, index = at)
+                    return built
+            built.machine = evalRetainValue(machine = built.machine, value = value)
+            return built
+        case .tagged(_, _,):
+            if adopt == 1:
+                let at = evalFreshIndex(machine = built.machine, address = sourceAddress, id = evalFreshAggregateId())
+                if at >= 0:
+                    built.machine = evalDropFresh(machine = built.machine, index = at)
+                    return built
+            built.machine = evalRetainValue(machine = built.machine, value = value)
+            return built
         case _:
             return built
     return built
 
+; 聚合的新鲜哨兵：容器与标签没有自己的计数，账上记这个值，语句边界按值释放元素份额。
+evalFreshAggregateId|func() -> (I32,):
+    return -2
+
+; 新鲜标签：记录答下标，容器与标签答哨兵，其余答 -1（不记账）。
+evalFreshTagOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .record(id,):
+            return id
+        case .collection(_, _,):
+            return evalFreshAggregateId()
+        case .tagged(_, _,):
+            return evalFreshAggregateId()
+        case _:
+            return -1
+    return -1
+
 ; 记新鲜份额：槽址、记录下标与所属帧基址；声明槽不进账，只有临时槽会被自动归还。
 evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine,):
     var out = machine
-    if len(out.frames) == 0 || id < 0:
+    if len(out.frames) == 0 || id == -1:
         return out
     let frame = out.frames[len(out.frames) - 1]
     let size = out.program.codes[frame.function].frameSize
@@ -290,8 +344,11 @@ evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
     while i < len(out.freshSlots):
         if out.freshBases[i] == base:
             let held = evalGetSlot(machine = out, address = out.freshSlots[i])
-            if evalHeldIdOf(value = held) == out.freshIds[i]:
+            if out.freshIds[i] == evalFreshAggregateId():
                 out = evalReleaseValue(machine = out, value = held)
+            else:
+                if evalHeldIdOf(value = held) == out.freshIds[i]:
+                    out = evalReleaseValue(machine = out, value = held)
         else:
             slots = slots.append(out.freshSlots[i])
             ids = ids.append(out.freshIds[i])
@@ -664,11 +721,17 @@ evalDoPayloadGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 evalDoConstruct|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     var payload: Array<EvalValue> = []
-    if evalDOf(word = word) != 0:
-        let address = evalSlotAddress(machine = out, offset = evalCOf(word = word))
-        payload = payload.append(evalGetSlot(machine = out, address = address))
+    let total = evalDOf(word = word)
+    let base = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    var k = 0
+    while k < total:
+        let one = evalGetSlot(machine = out, address = base + k)
+        payload = payload.append(one)
+        out = evalRetainValue(machine = out, value = one)
+        k = k + 1
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
-    return evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalBOf(word = word), payload = payload))
+    out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalBOf(word = word), payload = payload))
+    return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
 
 ; 布尔常量：非零即真；写进目标槽的是布尔值，不是整数。
 evalDoBoolConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -846,11 +909,16 @@ evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     while i < total:
         let one = evalGetSlot(machine = out, address = base + i)
         if kind == evalKindSet():
+            let before = len(items)
             items = evalInsertUnique(items = items, value = one)
+            if len(items) > before:
+                out = evalRetainValue(machine = out, value = one)
         else:
             items = items.append(one)
+            out = evalRetainValue(machine = out, value = one)
         i = i + 1
-    return evalSetSlot(machine = out, address = target, value = collection(kind, items))
+    out = evalSetSlot(machine = out, address = target, value = collection(kind, items))
+    return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
 
 ; 文本值：不是文本答空串；类型在降载期已定，这里只防形态走岔。
 evalTextBodyOf|func(value: EvalValue,) -> (String,):
@@ -1065,20 +1133,28 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                     out.failed = true
                     out.error = evalError(code = "E5-005", message = "数组下标越界")
                     return out
+                let old = items[index]
                 var next = items
                 next[index] = value
+                out = evalReleaseValue(machine = out, value = old)
+                out = evalRetainValue(machine = out, value = value)
                 return evalSetSlot(machine = out, address = at, value = collection(kind, next))
             if kind == evalKindDict():
                 var i = 0
                 while i + 1 < len(items):
                     if evalSameValue(left = items[i], right = key):
+                        let old = items[i + 1]
                         var replaced = items
                         replaced[i + 1] = value
+                        out = evalReleaseValue(machine = out, value = old)
+                        out = evalRetainValue(machine = out, value = value)
                         return evalSetSlot(machine = out, address = at, value = collection(kind, replaced))
                     i = i + 2
                 var grown = items
                 grown = grown.append(key)
                 grown = grown.append(value)
+                out = evalRetainValue(machine = out, value = key)
+                out = evalRetainValue(machine = out, value = value)
                 return evalSetSlot(machine = out, address = at, value = collection(kind, grown))
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标写")
@@ -1535,7 +1611,7 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     if done.returnSlot >= 0:
         let target = caller.slotBase + done.returnSlot
         out = evalSetSlot(machine = out, address = target, value = value)
-        out = evalMarkFresh(machine = out, address = target, id = evalHeldIdOf(value = value))
+        out = evalMarkFresh(machine = out, address = target, id = evalFreshTagOf(value = value))
     return out
 
 ; 二元求值：文本先走串面（拼接与比较），其余按算术与比较两族；未登记即缺口。
