@@ -192,6 +192,18 @@ evalTextSubInterp|func() -> (I32,):
 evalTextSubErrorMessage|func() -> (I32,):
     return 12
 
+; 给定实例：按 b 的类型下标取缓存单例，复制一份写目标槽；c 是构造函数下标。
+evalOpGiven|func() -> (I32,):
+    return 150
+
+; 弱引用构造：b 是目标对象槽；只记目标，不加计数。
+evalOpWeakRef|func() -> (I32,):
+    return 151
+
+; 弱引用取值：目标仍存活包成 some，已销毁包成 none。
+evalOpWeakValue|func() -> (I32,):
+    return 152
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out = emit
@@ -234,12 +246,15 @@ evalFrameSize|func(module: ir.IrModule, functionIndex: I32,) -> (I32,):
         i = i + 1
     i = 0
     while i < len(function.body):
-        top = evalMaxSlot(module = module, nodeId = function.body[i], top = top)
+        top = evalMaxSlot(module = module, nodeId = function.body[i], top = top, depth = 0)
         i = i + 1
     return top
 
 ; 最大槽号：只认四类带槽位的节点，其余递归子节点；到叶子答当前上界。
-evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32,) -> (I32,):
+; 深度设上限：闭包节点的子节点是体语句，与函数体共用节点池，理论上可成环，递归不得无界。
+evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32, depth: I32,) -> (I32,):
+    if depth > 256:
+        return top
     if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
         return top
     let node = ir.irNodeAt(pool = module.nodes, id = nodeId)
@@ -258,7 +273,7 @@ evalMaxSlot|func(module: ir.IrModule, nodeId: I32, top: I32,) -> (I32,):
                 out = second + 1
     var i = 0
     while i < len(node.kids):
-        out = evalMaxSlot(module = module, nodeId = node.kids[i], top = out)
+        out = evalMaxSlot(module = module, nodeId = node.kids[i], top = out, depth = depth + 1)
         i = i + 1
     return out
 
@@ -519,6 +534,17 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubSlice(), emit = out)
     if tag == ir.irExprTag(.irInterpString):
         return evalEmitTextOp(module = module, node = node, target = target, sub = evalTextSubInterp(), emit = out)
+    if tag == ir.irExprTag(.irGivenInstance):
+        return evalEmitGiven(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irWeakRefConstruct):
+        return evalEmitWeakRef(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irWeakRefValue):
+        return evalEmitWeakValue(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irUnownedRefConstruct) || tag == ir.irExprTag(.irUnownedRefValue):
+        ; 无主引用不产生指令：构造与解引用都只是同一个对象指针的搬运，与发射通道同口径。
+        if len(node.kids) == 0:
+            return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+        return evalEmitExpr(module = module, nodeId = node.kids[0], target = target, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
 
 ; 整数常量：值进常量表，指令里存表下标；一条指令算完一个常量。
@@ -832,6 +858,42 @@ evalEmitFieldStore|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -
     out = evalEmitExpr(module = module, nodeId = node.kids[1], target = value, emit = out)
     out.nextTemp = receiver
     return evalAppend(emit = out, word = evalInstruction(op = evalOpFieldSet(), a = receiver, b = value, c = node.op, d = node.adopt))
+
+; 给定实例：构造函数按 `__given_make_<类型名>` 查表；名字先按原拼写，再按编码拼写。
+; 构造本体留在函数表里，本包只做「取一次、复制一份」，不重算默认字段。
+evalEmitGiven|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if node.typeId < 0 || node.typeId >= ir.irTypeCount(module.types):
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let entry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    var fn = evalFindFunction(module = module, name = "__given_make_" + entry.name)
+    if fn < 0:
+        fn = evalFindFunction(module = module, name = "__given_make_" + ir.mangleName(name = entry.name))
+    if fn < 0:
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = "给定实例缺构造函数：" + entry.name))
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpGiven(), a = target, b = node.typeId, c = fn, d = 0))
+
+; 弱引用构造：目标算进临时槽，只记下标。
+evalEmitWeakRef|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let source = out.nextTemp
+    out.nextTemp = source + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
+    out.nextTemp = source
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpWeakRef(), a = target, b = source, c = 0, d = 0))
+
+; 弱引用取值：源算进临时槽，按目标是否在世包成 some 或 none。
+evalEmitWeakValue|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let source = out.nextTemp
+    out.nextTemp = source + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
+    out.nextTemp = source
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpWeakValue(), a = target, b = source, c = 0, d = 0))
 
 ; 遍历：容器只算一次，长度在进循环前取一次，按下标逐轮取项写进绑定槽。
 ; 形状与 while 同：条件在前、体居中、step 在尾，继续指 step 入口，跳出指循环之后。

@@ -24,6 +24,15 @@ refs: I32 = 0
 fields: Array<EvalValue> = []
 dead: Bool = false
 
+; 给定缓存：类型下标与程序级那一份；取用点各复制一份，默认字段因此只求值一次。
+(EvalGiven)
+typeId: I32 = -1
+value: EvalValue = EvalValue.none
+
+; 弱引用：只记目标记录下标，不占份额；取用时按目标是否已回收答 some 或 none。
+(EvalWeak)
+target: I32 = -1
+
 ; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
 ; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；新鲜表记本语句造出的份额。
 (EvalMachine)
@@ -32,6 +41,8 @@ program: EvalProgram = EvalProgram()
 slots: Array<EvalValue> = []
 frames: Array<EvalFrame> = []
 records: Array<EvalRecord> = []
+givens: Array<EvalGiven> = []
+weaks: Array<EvalWeak> = []
 dtors: Array<I32> = []
 freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
@@ -61,6 +72,11 @@ evalRecordKindOf|func(module: ir.IrModule, typeId: I32,) -> (I32,):
     if ir.irTypeTag(entry.kind) == ir.irTypeTag(.irTypeNominal):
         return evalRecordObject()
     return 0
+
+; 直接调用的返回值结论：机器与交回的值分开，调用点据此写槽或入缓存。
+(EvalCalled)
+machine: EvalMachine = EvalMachine()
+value: EvalValue = EvalValue.none
 
 ; 接收动作结论：动作后的机器与值；值可能是拷贝出来的新箱，调用点必须用这里的值。
 (EvalAdopted)
@@ -468,6 +484,12 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoStmtEnd(machine = out)
     if op == evalOpText():
         return evalDoText(machine = out, word = word)
+    if op == evalOpGiven():
+        return evalDoGiven(machine = out, word = word)
+    if op == evalOpWeakRef():
+        return evalDoWeakRef(machine = out, word = word)
+    if op == evalOpWeakValue():
+        return evalDoWeakValue(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -972,6 +994,113 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.error = evalError(code = "E5-006", message = "无效操作：下标写的不是容器")
     return out
 
+; 给定实例：首次取用调构造函数并缓存那一份，此后每次取用都复制一份。
+; 默认字段因此只求值一次，取用方拿到的仍是自己的箱，与传参值语义一致。
+evalDoGiven|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let typeId = evalBOf(word = word)
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    var i = 0
+    while i < len(out.givens):
+        if out.givens[i].typeId == typeId:
+            let id = evalHeldIdOf(value = out.givens[i].value)
+            if id < 0:
+                return evalSetSlot(machine = out, address = target, value = out.givens[i].value)
+            let copied = evalCopyRecord(machine = out, id = id)
+            return evalSetSlot(machine = copied.machine, address = target, value = record(copied.id))
+        i = i + 1
+    let empty: Array<EvalValue> = []
+    let called = evalCallReturning(machine = out, functionIndex = evalCOf(word = word), args = empty)
+    out = called.machine
+    if out.failed:
+        return out
+    var entry = EvalGiven()
+    entry.typeId = typeId
+    entry.value = called.value
+    out.givens = out.givens.append(entry)
+    let id = evalHeldIdOf(value = called.value)
+    if id < 0:
+        return evalSetSlot(machine = out, address = target, value = called.value)
+    let copied = evalCopyRecord(machine = out, id = id)
+    return evalSetSlot(machine = copied.machine, address = target, value = record(copied.id))
+
+; 弱引用构造：目标必须是名义记录；只记目标下标，不动强计数。
+evalDoWeakRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let id = evalHeldIdOf(value = source)
+    if id < 0 || id >= len(out.records):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：弱引用的目标不是名义实例")
+        return out
+    var entry = EvalWeak()
+    entry.target = id
+    out.weaks = out.weaks.append(entry)
+    return evalSetSlot(machine = out, address = target, value = weakRef(len(out.weaks) - 1))
+
+; 弱引用取值：目标仍在世包成 some，已回收或已归零包成 none；标签按可选约定。
+evalDoWeakValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    match source:
+        case .weakRef(id,):
+            if id >= 0 && id < len(out.weaks):
+                let held = out.weaks[id].target
+                if held >= 0 && held < len(out.records):
+                    let rec = out.records[held]
+                    if !rec.dead && rec.refs > 0:
+                        let payload: Array<EvalValue> = [record(held)]
+                        return evalSetSlot(machine = out, address = target, value = tagged(0, payload))
+            let empty: Array<EvalValue> = []
+            return evalSetSlot(machine = out, address = target, value = tagged(1, empty))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：取值的不是弱引用")
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = "无效操作：取值的不是弱引用")
+    return out
+
+; 取值调用：压帧跑到原深度，返回值从机器回传位取；调用点自己不持帧、不写返回槽。
+evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>,) -> (EvalCalled,):
+    var built = EvalCalled()
+    var out = machine
+    if functionIndex < 0 || functionIndex >= len(out.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = "值不可调用")
+        built.machine = out
+        return built
+    out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
+    if out.failed:
+        built.machine = out
+        return built
+    let size = out.program.codes[functionIndex].frameSize
+    let base = len(out.slots)
+    if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        built.machine = out
+        return built
+    out.slots = evalReserve(slots = out.slots, want = base + size)
+    let params = out.module.functions[functionIndex].params
+    var i = 0
+    while i < len(args) && i < len(params):
+        let at = base + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = at + 1)
+        out.slots[at] = args[i]
+        i = i + 1
+    let depth = len(out.frames)
+    var fresh = evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0)
+    if depth > 0:
+        fresh.returnPc = out.frames[depth - 1].pc
+    out.frames = out.frames.append(fresh)
+    out = evalRunUntil(machine = out, depth = depth)
+    built.machine = out
+    built.value = out.result
+    return built
+
 ; 调用：压新帧，实参按被调函数的形参槽位搬运；帧数或槽表不足报递归太深。
 evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
@@ -1027,7 +1156,11 @@ evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if function.returnType < 0:
         return evalDoReturn(machine = out, value = EvalValue.none)
     let source = evalSlotAddress(machine = out, offset = evalAOf(word = word))
-    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalBOf(word = word), sourceAddress = source)
+    ; 合成函数的返回节点不带接收动作（adopt 为零），按移交兜底：本帧不再留份额，调用方接住这一份。
+    var adopt = evalBOf(word = word)
+    if adopt == 0:
+        adopt = 1
+    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = adopt, sourceAddress = source)
     return evalDoReturn(machine = adopted.machine, value = adopted.value)
 
 ; 返回：先还本帧声明槽、清本帧新鲜账，再拆帧、排空析构；最后把值写回调用方返回槽。
@@ -1054,6 +1187,8 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
         at = at + 1
     out.slots = trimmed
     out = evalDrainDtors(machine = out)
+    if done.returnSlot < 0:
+        out.result = value
     if len(out.frames) == 0:
         out.result = value
         out.halted = true
