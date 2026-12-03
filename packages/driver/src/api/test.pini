@@ -119,11 +119,12 @@ printTestList|func(rootLabel: String, selection: testkit.TestSelection,) -> ():
 root: String = ""
 filter: String = ""
 skips: Array<String> = []
-targetFilter: String = ""
+targetPackages: Array<String> = []
 backend: String = "llvm"
 listOnly: Bool = false
 
-; 参数解析：`--filter` / `--skip` / `--target` / `--backend` 收两种写法且可重复，`--list` 只列不跑。
+; 参数解析：`--filter` / `--skip` / `--target` / `--package` / `--backend` 收两种写法且可重复，`--list` 只列不跑。
+; `--target` 与 `--package` 同义，都按包名留目标；分片门禁逐包给一次 `--package`，故取值累积成集合。
 parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocation,):
     var out = TestInvocation()
     out.root = fallbackRoot
@@ -143,10 +144,16 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
             out.skips = out.skips.append(arg.slice(7, len(arg)))
             cursor = cursor + 1
         elif arg == "--target" && cursor + 1 < len(args):
-            out.targetFilter = args[cursor + 1]
+            out.targetPackages = out.targetPackages.append(args[cursor + 1])
             cursor = cursor + 2
         elif arg.indexOf("--target=") == 0:
-            out.targetFilter = arg.slice(9, len(arg))
+            out.targetPackages = out.targetPackages.append(arg.slice(9, len(arg)))
+            cursor = cursor + 1
+        elif arg == "--package" && cursor + 1 < len(args):
+            out.targetPackages = out.targetPackages.append(args[cursor + 1])
+            cursor = cursor + 2
+        elif arg.indexOf("--package=") == 0:
+            out.targetPackages = out.targetPackages.append(arg.slice(10, len(arg)))
             cursor = cursor + 1
         elif arg == "--backend" && cursor + 1 < len(args):
             out.backend = args[cursor + 1]
@@ -166,20 +173,29 @@ parseTestArgs|func(args: Array<String>, fallbackRoot: String,) -> (TestInvocatio
             cursor = cursor + 1
     return out
 
-; 目标过滤：按包名留一个包的测试目标，空串表示全留。
-filterTargets|func(targets: Array<testkit.TestTarget>, want: String,) -> (Array<testkit.TestTarget>,):
+; 点名判定：包名落在给定集合里即算点名；集合为空表示不点名。
+hasTargetPackage|func(want: Array<String>, name: String,) -> (Bool,):
+    var i = 0
+    while i < len(want):
+        if want[i] == name:
+            return true
+        i = i + 1
+    return false
+
+; 目标过滤：按包名留指定包的测试目标，空集合表示全留。
+filterTargets|func(targets: Array<testkit.TestTarget>, want: Array<String>,) -> (Array<testkit.TestTarget>,):
     if len(want) == 0:
         return targets
     var out: Array<TestTarget> = []
     var i = 0
     while i < len(targets):
-        if targets[i].packageName == want:
+        if hasTargetPackage(want = want, name = targets[i].packageName):
             out = out.append(targets[i])
         i = i + 1
     return out
 
-; 归属过滤：按目标表只留已归属的测试；不筛时原样返回，未归属仍由选择面报错。
-keepAttributed|func(refs: Array<testkit.TestRef>, want: String,) -> (Array<testkit.TestRef>,):
+; 归属过滤：按目标表只留已归属的测试；不点名时原样返回，未归属仍由选择面报错。
+keepAttributed|func(refs: Array<testkit.TestRef>, want: Array<String>,) -> (Array<testkit.TestRef>,):
     if len(want) == 0:
         return refs
     var out: Array<TestRef> = []
@@ -192,7 +208,7 @@ keepAttributed|func(refs: Array<testkit.TestRef>, want: String,) -> (Array<testk
 
 ; 测试发射：装配、发现、选择、发射四段；清单错与结构错都当场报并断言。
 ; 列出清单时打印后答空串，调用方据此不再发射；解释通道直接执行，同样答空串。
-prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetFilter: String, listOnly: Bool, backend: String, stdlib: module_loader.StdlibOption,) -> (String,):
+prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetPackages: Array<String>, listOnly: Bool, backend: String, stdlib: module_loader.StdlibOption,) -> (String,):
     let plan = package.planEntry(root)
     if !plan.isOK():
         print("workspace-plan-failed", plan.errorCount())
@@ -210,8 +226,8 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetF
         print("test-blocked-gaps", len(产物.module.errors))
         assert(false, "降载有缺口")
         return ""
-    let targets = filterTargets(targets = testTargetsOf(plan = plan), want = targetFilter)
-    let refs = keepAttributed(refs = testkit.discoverTests(module = 产物.module, targets = targets), want = targetFilter)
+    let targets = filterTargets(targets = testTargetsOf(plan = plan), want = targetPackages)
+    let refs = keepAttributed(refs = testkit.discoverTests(module = 产物.module, targets = targets), want = targetPackages)
     let selection = testkit.selectTests(refs = refs, targets = targets, filter = filter, skips = skips)
     if selection.failed:
         print("test-error", selection.errorText)
@@ -246,8 +262,8 @@ runEvalChannel|func(module: ir.IrModule, selection: testkit.TestSelection,) -> (
     return ""
 
 ; 主流程：出测试模块，文本交脚本落盘链接执行；解释通道已执行完，只回空串。
-runTest|func(root: String, filter: String, skips: Array<String>, targetFilter: String, backend: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
-    let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = listOnly, backend = backend, stdlib = stdlib)
+runTest|func(root: String, filter: String, skips: Array<String>, targetPackages: Array<String>, backend: String, listOnly: Bool, stdlib: module_loader.StdlibOption,) -> ():
+    let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetPackages = targetPackages, listOnly = listOnly, backend = backend, stdlib = stdlib)
     if len(text) > 0:
         print(text)
     return
