@@ -50,7 +50,8 @@ if [ -z "$clang_bin" ]; then
     exit 1
 fi
 
-out="$root/.build/release/tests"
+# 落点可换：并行跑多份时各给一处，免得同一份 .ll 与可执行文件互相覆盖。
+out="${PINI_TEST_OUT:-$root/.build/release/tests}"
 if ! mkdir -p "$out"; then
     echo " 行不通  [测试] 无法创建 $out" >&2
     exit 1
