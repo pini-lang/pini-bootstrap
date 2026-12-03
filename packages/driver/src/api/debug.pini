@@ -13,6 +13,8 @@ backend_eval = "../../../backend-eval"
 line: I32 = 0
 node: I32 = 0
 enabled: Bool = true
+; 函数断点的名字；按行下的断点留空，回显与查表据此分两支。
+label: String = ""
 
 ; 断点命令的结论：会话与断点表一起交回，调用方两份都留着。
 (BreakOutcome)
@@ -93,11 +95,50 @@ debugNumberIn|func(line: String,) -> (I32,):
         return -1
     return value
 
+; 名字取法：命令字母之后到首个空白之间那段；没有名字答空串。
+; 按字素收，不用 trimRight：它不认换行，名字会带着行尾多出一个字。
+debugNameIn|func(line: String,) -> (String,):
+    let 字们 = chars(line)
+    var out = ""
+    var seen = false
+    var i = 0
+    while i < len(字们):
+        let 字 = 字们[i]
+        if 字 == " " || 字 == "\t" || 字 == "\n" || 字 == "\r":
+            if seen:
+                return out
+        elif i > 0:
+            seen = true
+            out = out + 字
+        i = i + 1
+    return out
+
+; 函数断点：按名字找函数，取其第一条语句的节点；找不到答负一，函数没有语句答负二。
+debugNodeOfFunction|func(module: ir.IrModule, name: String,) -> (I32,):
+    var i = 0
+    while i < len(module.functions):
+        let 函数 = module.functions[i]
+        if 函数.name == name:
+            if len(函数.body) == 0:
+                return -2
+            return 函数.body[0]
+        i = i + 1
+    return -1
+
 ; 断点位置：按行号查表，答下标；没有答负一。
 breakIndexOf|func(specs: Array<BreakSpec>, line: I32,) -> (I32,):
     var i = 0
     while i < len(specs):
         if specs[i].line == line:
+            return i
+        i = i + 1
+    return -1
+
+; 按标签查：函数断点用名字定位，答下标；没有答负一。
+breakLabelIndex|func(specs: Array<BreakSpec>, label: String,) -> (I32,):
+    var i = 0
+    while i < len(specs):
+        if specs[i].label == label:
             return i
         i = i + 1
     return -1
@@ -144,7 +185,10 @@ printBreaks|func(specs: Array<BreakSpec>,) -> ():
         var 状态 = "停用"
         if specs[i].enabled:
             状态 = "启用"
-        print("断点", i + 1, "行", specs[i].line, "节点", specs[i].node, 状态)
+        if len(specs[i].label) > 0:
+            print("断点", i + 1, "函数", specs[i].label, "节点", specs[i].node, 状态)
+        else:
+            print("断点", i + 1, "行", specs[i].line, "节点", specs[i].node, 状态)
         i = i + 1
     return
 
@@ -183,35 +227,60 @@ debugNodeAtLine|func(module: ir.IrModule, file: String, line: I32,) -> (I32,):
         i = i + 1
     return best
 
-; 断点命令的公共入口：行号必填，翻不成节点或查不到条目都只提示，不改断点表。
+; 断点命令的公共入口：行号与函数名两条路，翻不成节点或查不到条目都只提示，不改断点表。
 ; 四种动作共用一次查表；结论把会话与断点表一起交回，调用方两份都覆盖。
-runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakSpec>, module: ir.IrModule, cmd: I32, line: I32,) -> (BreakOutcome,):
+runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakSpec>, module: ir.IrModule, cmd: I32, line: I32, name: String,) -> (BreakOutcome,):
     var out = BreakOutcome()
     out.session = session
     out.specs = specs
-    if line < 1:
-        print("用法：b/d/e/x <行号>")
+    let 按名 = line < 1 && len(name) > 0
+    if !按名 && line < 1:
+        print("用法：b <行号|函数名>、d/e/x <行号|函数名>")
         return out
-    let at = breakIndexOf(specs = specs, line = line)
     if cmd == debugCmdBreak():
-        if at >= 0:
-            print("该行已有断点", line)
-            return out
-        let node = debugNodeAtLine(module = module, file = session.event.sourceFile, line = line)
-        if node < 0:
-            print("该行没有语句", line)
-            return out
         var one = BreakSpec()
-        one.line = line
-        one.node = node
+        if 按名:
+            if breakLabelIndex(specs = specs, label = name) >= 0:
+                print("该函数已有断点", name)
+                return out
+            let node = debugNodeOfFunction(module = module, name = name)
+            if node == -1:
+                print("没有这个函数", name)
+                return out
+            if node < 0:
+                print("该函数没有语句", name)
+                return out
+            one.node = node
+            one.label = name
+        else:
+            if breakIndexOf(specs = specs, line = line) >= 0:
+                print("该行已有断点", line)
+                return out
+            let node = debugNodeAtLine(module = module, file = session.event.sourceFile, line = line)
+            if node < 0:
+                print("该行没有语句", line)
+                return out
+            one.line = line
+            one.node = node
         out.specs = specs.append(one)
         out.session = syncBreaks(session = session, specs = out.specs)
         return out
+    var at = -1
+    if 按名:
+        at = breakLabelIndex(specs = specs, label = name)
+    else:
+        at = breakIndexOf(specs = specs, line = line)
     if at < 0:
-        print("该行没有断点", line)
+        if 按名:
+            print("该函数没有断点", name)
+        else:
+            print("该行没有断点", line)
         return out
     if cmd == debugCmdDrop():
-        print("已删断点", line)
+        if 按名:
+            print("已删断点", name)
+        else:
+            print("已删断点", line)
         out.specs = breakRemoveAt(specs = specs, at = at)
         out.session = syncBreaks(session = session, specs = out.specs)
         return out
@@ -219,7 +288,10 @@ runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakS
     var 状态 = "停用"
     if 启用:
         状态 = "启用"
-    print("断点", line, "改为", 状态)
+    if 按名:
+        print("断点", name, "改为", 状态)
+    else:
+        print("断点", line, "改为", 状态)
     out.specs = breakSetEnabled(specs = specs, at = at, enabled = 启用)
     out.session = syncBreaks(session = session, specs = out.specs)
     return out
@@ -233,6 +305,10 @@ runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
     if len(产物.check.errors) > 0:
         print("workspace-check-failed", len(产物.check.errors))
         assert(false, "工作区检查未通过")
+        return
+    if !requireNoLowerGaps(module = 产物.module):
+        print("debug-blocked-gaps", len(产物.module.errors))
+        assert(false, "降载有缺口")
         return
     let at = backend_eval.debugEntryOf(module = 产物.module)
     if at < 0:
@@ -264,11 +340,13 @@ runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
             continue
         if cmd == debugCmdClear():
             print("已清空断点", len(断点))
-            断点 = []
+            ; 空字面量先落带标注的局部量：直接写 `= []` 时降载推不出元素类型，函数会被丢掉。
+            var 空表: Array<BreakSpec> = []
+            断点 = 空表
             会话 = backend_eval.debugClearBreaks(session = 会话)
             continue
         if cmd == debugCmdBreak() || cmd == debugCmdDrop() || cmd == debugCmdEnable() || cmd == debugCmdDisable():
-            let done = runBreakCommand(session = 会话, specs = 断点, module = 产物.module, cmd = cmd, line = debugNumberIn(line = line))
+            let done = runBreakCommand(session = 会话, specs = 断点, module = 产物.module, cmd = cmd, line = debugNumberIn(line = line), name = debugNameIn(line = line))
             会话 = done.session
             断点 = done.specs
             continue
