@@ -282,6 +282,18 @@ evalOpFileRead|func() -> (I32,):
 evalOpReadLine|func() -> (I32,):
     return 169
 
+; 可接住读：a 是目标槽，b 是路径槽；成功落 ok 载荷，失败落 err 载荷，都不做陷阱。
+evalOpTryRead|func() -> (I32,):
+    return 170
+
+; 可接住写：a 是目标槽，b 是路径槽，c 是内容槽；失败是值而非陷阱。
+evalOpTryWrite|func() -> (I32,):
+    return 171
+
+; 可接住追加：槽位与写相同，目标缺失时新建。
+evalOpTryAppend|func() -> (I32,):
+    return 172
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out = emit
@@ -651,6 +663,12 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitFileRead(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irReadLine):
         return evalEmitReadLine(target = target, emit = out)
+    if tag == ir.irExprTag(.irFileTryRead):
+        return evalEmitTryRead(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irFileTryWrite):
+        return evalEmitTryWrite(module = module, node = node, op = evalOpTryWrite(), target = target, emit = out)
+    if tag == ir.irExprTag(.irFileTryAppend):
+        return evalEmitTryWrite(module = module, node = node, op = evalOpTryAppend(), target = target, emit = out)
     if tag == ir.irExprTag(.irCall):
         return evalEmitCall(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irUnary):
@@ -810,6 +828,29 @@ evalEmitFileRead|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: E
 ; 行读：无实参，结果写目标槽。
 evalEmitReadLine|func(target: I32, emit: EvalEmit,) -> (EvalEmit,):
     return evalAppend(emit = emit, word = evalInstruction(op = evalOpReadLine(), a = target, b = 0, c = 0, d = 0))
+
+; 可接住读：路径算进临时槽，结果写目标槽；成功与失败都是值，不做陷阱。
+evalEmitTryRead|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) != 1:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let slot = out.nextTemp
+    out.nextTemp = slot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = out)
+    out.nextTemp = slot
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpTryRead(), a = target, b = slot, c = 0, d = 0))
+
+; 可接住写与追加：两个实参算进连续临时槽，结果写目标槽；失败是值而非陷阱。
+evalEmitTryWrite|func(module: ir.IrModule, node: ir.IrNode, op: I32, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) != 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let base = out.nextTemp
+    out.nextTemp = base + 2
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = base, emit = out)
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = base + 1, emit = out)
+    out.nextTemp = base
+    return evalAppend(emit = out, word = evalInstruction(op = op, a = target, b = base, c = base + 1, d = 0))
 
 ; 直接调用：实参算进连续临时槽，指令带起始槽、个数与目标函数下标。
 ; 命名内建先查内建表，命中即发内建指令；错误构造与错误消息在上一支已收。

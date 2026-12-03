@@ -603,6 +603,12 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoFileRead(machine = out, word = word)
     if op == evalOpReadLine():
         return evalDoReadLine(machine = out, word = word)
+    if op == evalOpTryRead():
+        return evalDoTryRead(machine = out, word = word)
+    if op == evalOpTryWrite():
+        return evalDoTryWrite(machine = out, word = word, isAppend = false)
+    if op == evalOpTryAppend():
+        return evalDoTryWrite(machine = out, word = word, isAppend = true)
     if op == evalOpBoolConst():
         return evalDoBoolConst(machine = out, word = word)
     if op == evalOpCollection():
@@ -927,6 +933,56 @@ evalDoReadLine|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = target, value = text(readLine()))
+
+; 结果标签：与降载同源，ok 零、err 一；写反会让 match 两臂互换。
+evalResultOkTag|func() -> (I32,):
+    return 0
+
+evalResultErrTag|func() -> (I32,):
+    return 1
+
+; 可接住读：成功落 ok(内容)，失败落 err(错误字零值)；两种结局都写槽，进程继续。
+; 错误字零值不带消息：语言面读消息要 `.message`，而降载尚未把 err 载荷还型。
+evalDoTryRead|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let pathAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let path = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
+    match tryReadFile(path):
+        case .ok(body,):
+            out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [text(body)]))
+            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+        case .err(failure,):
+            return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [int64(0 as I64)]))
+    return out
+
+; 试写结论：成功真，失败假；写与追加各走自己的内建，算法不在此重写。
+evalTryWriteOk|func(path: String, body: String, isAppend: Bool,) -> (Bool,):
+    if isAppend:
+        match tryAppendFile(path, body):
+            case .ok(ignored,):
+                return true
+            case .err(failure,):
+                return false
+    match tryWriteFile(path, body):
+        case .ok(ignored,):
+            return true
+        case .err(failure,):
+            return false
+    return false
+
+; 可接住写与追加：成功落 ok(空元组)，失败落 err(错误字零值)；写成功不产字节数。
+evalDoTryWrite|func(machine: EvalMachine, word: I64, isAppend: Bool,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let pathAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let bodyAt = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    let path = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
+    let body = evalTextBodyOf(value = evalGetSlot(machine = out, address = bodyAt))
+    if evalTryWriteOk(path = path, body = body, isAppend = isAppend):
+        out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [EvalValue.none]))
+        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [int64(0 as I64)]))
 
 ; 造记录：按声明的字段数铺空字段，写目标槽并记一条新鲜份额；种类由类型池定。
 evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
