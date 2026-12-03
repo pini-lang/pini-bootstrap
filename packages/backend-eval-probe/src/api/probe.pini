@@ -1,0 +1,64 @@
+[probe|import]
+backend_eval = "../../../backend-eval"
+ir = "../../../ir"
+
+; 接面探针：只做一件事——手搭一个两语句模块，供调试入口整条跑一遍。
+; 单独成包的理由：会话入口要真跑机器，解释通道还跑不了自己的调试路径，探针只能走编译通道。
+; 分成两个测试目标也分不开（`--target` 按包名筛），同包合跑会连累解释通道那块绿。
+
+; 样例模块：先打印 7 再返回，位置偏移 10 与 20；断点与单步都以这两条为锚。
+seamSampleModule|func() -> (ir.IrModule,):
+    var 模块 = ir.IrModule()
+    var 池 = 模块.nodes
+    var 常量 = ir.irMakeNode(kind = ir.irExprTag(.irIntConst), typeId = 0)
+    常量.intValue = 7 as I64
+    let 一 = ir.irAppendNode(pool = 池, node = 常量)
+    池 = 一.pool
+    var 打印 = ir.irMakeNode(kind = ir.irExprTag(.irPrintCall), typeId = 0)
+    打印.kids = [一.id]
+    let 二 = ir.irAppendNode(pool = 池, node = 打印)
+    池 = 二.pool
+    var 打印句 = ir.irMakeNode(kind = ir.irStmtTag(.irExprStmt), typeId = 0)
+    打印句.kids = [二.id]
+    let 三 = ir.irAppendNode(pool = 池, node = 打印句)
+    池 = 三.pool
+    var 返回句 = ir.irMakeNode(kind = ir.irStmtTag(.irReturnStmt), typeId = 0)
+    let 四 = ir.irAppendNode(pool = 池, node = 返回句)
+    池 = 四.pool
+    模块.nodes = 池
+    var 函数 = ir.IrFunction()
+    函数.name = "main"
+    函数.body = [三.id, 四.id]
+    函数.positions = [ir.makePosition(node = 三.id, offset = 10), ir.makePosition(node = 四.id, offset = 20)]
+    模块.functions = [函数]
+    return 模块
+
+; 调试入口包装：库面转一手，测试体因此只依赖本包，不必自己写跨包导入。
+seamDebugRun|func(module: ir.IrModule,) -> (backend_eval.EvalOutcome,):
+    return backend_eval.evalRunModuleDebug(module = module)
+
+; 直接执行包装：与调试入口同一模块、同一份结论，供两条路径对账。
+seamDirectRun|func(module: ir.IrModule,) -> (backend_eval.EvalOutcome,):
+    return backend_eval.evalRunModule(module = module)
+
+; 会话把手：把调试接面转一手，测试体因此只依赖本包；停止原因也在这里给常量。
+seamOpen|func(module: ir.IrModule,) -> (backend_eval.EvalDebugSession,):
+    return backend_eval.debugOpen(module = module, functionIndex = 0)
+
+seamStep|func(session: backend_eval.EvalDebugSession,) -> (backend_eval.EvalDebugSession,):
+    return backend_eval.debugRun(session = session, mode = backend_eval.debugStepInto())
+
+seamResume|func(session: backend_eval.EvalDebugSession,) -> (backend_eval.EvalDebugSession,):
+    return backend_eval.debugRun(session = session, mode = backend_eval.debugContinue())
+
+seamBreak|func(session: backend_eval.EvalDebugSession, node: I32,) -> (backend_eval.EvalDebugSession,):
+    return backend_eval.debugSetBreak(session = session, node = node)
+
+seamReasonEntry|func() -> (I32,):
+    return backend_eval.debugStopEntry()
+
+seamReasonBreakpoint|func() -> (I32,):
+    return backend_eval.debugStopBreakpoint()
+
+seamReasonStep|func() -> (I32,):
+    return backend_eval.debugStopStep()

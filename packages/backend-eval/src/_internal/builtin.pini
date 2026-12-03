@@ -1,0 +1,173 @@
+[builtin|import]
+ir = "../../../ir"
+
+; 命名内建：降载没收成节点的那几个走到这里；名字表与发射通道同源，本表只登记码。
+; 码即分派下标，一码一项；未登记答负一，调用点照旧按函数名找，找不到才算缺口。
+; 实现一律调同名 Pini 内建，不重写算法：解释器自身跑在同一份运行时段上。
+
+; 内建码：追加、码点、成字、拆字、列目录、存在、是目录、建目录、片睡。
+evalBuiltinAppend|func() -> (I32,):
+    return 1
+
+evalBuiltinOrd|func() -> (I32,):
+    return 2
+
+evalBuiltinChr|func() -> (I32,):
+    return 3
+
+evalBuiltinChars|func() -> (I32,):
+    return 4
+
+evalBuiltinListDir|func() -> (I32,):
+    return 5
+
+evalBuiltinExists|func() -> (I32,):
+    return 6
+
+evalBuiltinIsDir|func() -> (I32,):
+    return 7
+
+evalBuiltinEnsureDir|func() -> (I32,):
+    return 8
+
+evalBuiltinSleep|func() -> (I32,):
+    return 9
+
+; 表长：九条，与上面九个码一一对应。
+evalBuiltinCount|func() -> (I32,):
+    return 9
+
+; 按名查表：未登记答负一，调用点据此改走函数表，不硬发一条错拼的调用。
+evalBuiltinOf|func(name: String,) -> (I32,):
+    if name == "Array.append":
+        return evalBuiltinAppend()
+    if name == "ord":
+        return evalBuiltinOrd()
+    if name == "chr":
+        return evalBuiltinChr()
+    if name == "chars":
+        return evalBuiltinChars()
+    if name == "listDir":
+        return evalBuiltinListDir()
+    if name == "exists":
+        return evalBuiltinExists()
+    if name == "isDir":
+        return evalBuiltinIsDir()
+    if name == "ensureDir":
+        return evalBuiltinEnsureDir()
+    if name == "sleep":
+        return evalBuiltinSleep()
+    return -1
+
+; 数组条目：不是数组答空表；是否数组另判，调用方据此报无效操作。
+evalListOf|func(value: EvalValue,) -> (Array<EvalValue>,):
+    match value:
+        case .collection(kind, list,):
+            if kind == evalKindList():
+                return list
+            let blank: Array<EvalValue> = []
+            return blank
+        case _:
+            let blank: Array<EvalValue> = []
+            return blank
+    let blank: Array<EvalValue> = []
+    return blank
+
+; 数组判定：种类码为数组才答真。
+evalIsList|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .collection(kind, _,):
+            return kind == evalKindList()
+        case _:
+            return false
+    return false
+
+; 内建调用：实参从连续槽取，结果写目标槽；失败置错误面，不写半条结果。
+evalBuiltinCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let code = evalDOf(word = word)
+    let base = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let argc = evalCOf(word = word)
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    var args: Array<EvalValue> = []
+    var i = 0
+    while i < argc:
+        args = args.append(evalGetSlot(machine = out, address = base + i))
+        i = i + 1
+    if code == evalBuiltinAppend():
+        if argc < 2:
+            return evalBuiltinBad(machine = out, name = "Array.append")
+        let picked = evalListOf(value = args[0])
+        if !evalIsList(value = args[0]):
+            return evalBuiltinBad(machine = out, name = "Array.append")
+        var items: Array<EvalValue> = []
+        var k = 0
+        while k < len(picked):
+            items = items.append(picked[k])
+            out = evalRetainValue(machine = out, value = picked[k])
+            k = k + 1
+        items = items.append(args[1])
+        out = evalRetainValue(machine = out, value = args[1])
+        out = evalSetSlot(machine = out, address = target, value = collection(evalKindList(), items))
+        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    if code == evalBuiltinOrd():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "ord")
+        let body = evalTextBodyOf(value = args[0])
+        if len(body) == 0:
+            return evalSetSlot(machine = out, address = target, value = int64(0 as I64))
+        return evalSetSlot(machine = out, address = target, value = int64(ord(body[0]) as I64))
+    if code == evalBuiltinChr():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "chr")
+        let spelled: String = "" + chr(evalIntOf(value = args[0]) as I32)
+        return evalSetSlot(machine = out, address = target, value = text(spelled))
+    if code == evalBuiltinChars():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "chars")
+        let pieces = chars(evalTextBodyOf(value = args[0]))
+        var items: Array<EvalValue> = []
+        var k = 0
+        while k < len(pieces):
+            let spelled: String = "" + pieces[k]
+            items = items.append(text(spelled))
+            k = k + 1
+        out = evalSetSlot(machine = out, address = target, value = collection(evalKindList(), items))
+        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    if code == evalBuiltinListDir():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "listDir")
+        let names = listDir(evalTextBodyOf(value = args[0]))
+        var items: Array<EvalValue> = []
+        var k = 0
+        while k < len(names):
+            items = items.append(text(names[k]))
+            k = k + 1
+        out = evalSetSlot(machine = out, address = target, value = collection(evalKindList(), items))
+        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    if code == evalBuiltinExists():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "exists")
+        return evalSetSlot(machine = out, address = target, value = boolean(exists(evalTextBodyOf(value = args[0]))))
+    if code == evalBuiltinIsDir():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "isDir")
+        return evalSetSlot(machine = out, address = target, value = boolean(isDir(evalTextBodyOf(value = args[0]))))
+    if code == evalBuiltinEnsureDir():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "ensureDir")
+        ensureDir(evalTextBodyOf(value = args[0]))
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    if code == evalBuiltinSleep():
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "sleep")
+        sleep(evalIntOf(value = args[0]) as I32)
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    return evalBuiltinBad(machine = out, name = "内建码 " + evalTextOfInt(value = code as I64))
+
+; 内建失败：实参形态不符时报值不可调用，位置留给调用点补。
+evalBuiltinBad|func(machine: EvalMachine, name: String,) -> (EvalMachine,):
+    var out = machine
+    out.failed = true
+    out.error = evalError(code = "E5-008", message = "值不可调用：" + name)
+    return out

@@ -87,6 +87,31 @@ backendEntryFor|func(_name: String,) -> (backend_kit.BackendEntry,):
         return backend_kit.makeBackendOf(name = "llvm", outputCode = backend_kit.backendOutputNativeCode(), families = backend_llvm.llvmFamilies(), entry = 2)
     return backend_kit.BackendEntry()
 
+; 命令面判定住在这里而不是入口文件：入口文件不属于公共生产源码，测试目标看不见它。
+; 子命令白名单：未知首参不再落到默认装配，免得打错命令名时静默检查编译器自身模块根。
+isKnownCommand|func(name: String,) -> (Bool,):
+    if name == "check" || name == "lower" || name == "dump" || name == "emit":
+        return true
+    if name == "test" || name == "cases" || name == "interfaces" || name == "build":
+        return true
+    if name == "plan" || name == "version" || name == "--version" || name == "-v":
+        return true
+    if name == "help":
+        return true
+    if name == "tokens" || name == "backends" || name == "parse" || name == "fmt":
+        return true
+    if name == "expand" || name == "bind":
+        return true
+    if name == "compile" || name == "run-llvm" || name == "test-llvm":
+        return true
+    if name == "mod" || name == "debug":
+        return true
+    return false
+
+; 本版不提供的命令：即时执行要的后端未登记，报错文案要与未知命令分开。
+isWithheldCommand|func(name: String,) -> (Bool,):
+    return name == "run" || name == "repl"
+
 ; 发射：四条腿返回同一形状，按记录名分派；调用点不再各自判后端。
 emitByBackend|func(entry: backend_kit.BackendEntry, module: ir.IrModule,) -> (backend_kit.EmitResult,):
     if entry.name == "dump":
@@ -169,9 +194,8 @@ runLLI|func(path: String, stdlib: StdlibOption,) -> ():
         print("run-llvm-blocked", len(lowered.check.errors))
         assert(false, "结构校验未通过")
         return
-    ; 降载缺口不阻断发射，产物照样落地却缺那个函数，症状会变形为「链接找不到入口」。
-    if len(lowered.module.errors) > 0:
-        printGapSummary(module = lowered.module)
+    if !requireNoLowerGaps(module = lowered.module):
+        print("run-llvm-gaps", len(lowered.module.errors))
         assert(false, "降载有缺口")
         return
     let entry = backendEntryFor("llvm")
@@ -192,8 +216,8 @@ runLLI|func(path: String, stdlib: StdlibOption,) -> ():
 
 ; test-llvm：与 test 同一套收集与筛选，差别只在最后一步——发射原生程序并运行。
 ; 报告由产物自己打印，退出码按运行结局归一；列出清单时不发射。
-runTestNative|func(root: String, filter: String, skips: Array<String>, targetFilter: String, stdlib: StdlibOption,) -> ():
-    let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetFilter = targetFilter, listOnly = false, stdlib = stdlib)
+runTestNative|func(root: String, filter: String, skips: Array<String>, targetPackages: Array<String>, stdlib: StdlibOption,) -> ():
+    let text = prepareTestEmit(root = root, filter = filter, skips = skips, targetPackages = targetPackages, listOnly = false, backend = "llvm", stdlib = stdlib)
     if len(text) == 0:
         return
     let irPath = hostproc.tempPath(tag = "test-llvm", suffix = ".ll")
@@ -228,6 +252,10 @@ runBuildShared|func(path: String, outputPath: String, stdlib: StdlibOption,) -> 
     if len(lowered.check.errors) > 0:
         print("build-shared-blocked", len(lowered.check.errors))
         assert(false, "结构校验未通过")
+        return
+    if !requireNoLowerGaps(module = lowered.module):
+        print("build-shared-gaps", len(lowered.module.errors))
+        assert(false, "降载有缺口")
         return
     if !ir.hasExportBlock(block = lowered.module.cSurface):
         print("build-shared-no-export")

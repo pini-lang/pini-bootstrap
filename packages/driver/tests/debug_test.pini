@@ -1,0 +1,78 @@
+; 调试命令的判定面：解挡、命令解码与断点表操作都是纯函数，两条通道都能跑，因此钉在这里。
+; 会话本身要真跑机器，归探针包；这里只管「命令认不认、字母翻成哪一档、表怎么增删」。
+
+; 解挡：debug 不再被保留名单挡住，也不该落进未知命令。
+未解挡|test() -> ():
+    assert(!isWithheldCommand(name = "debug"), "debug 不该再被保留名单挡住")
+    assert(isKnownCommand(name = "debug"), "debug 应算已知命令")
+    return
+
+; 步进四档：s/n/o/c 各回一个接面档码，互不相同，行尾另有什么都不影响。
+步进四档|test() -> ():
+    assert(debugCommandOf(line = "s") == debugCommandOf(line = "s 多余"), "首字是 s 即按单步解")
+    assert(debugCommandOf(line = "c") == debugCommandOf(line = "c\n"), "行尾字符不影响解码")
+    assert(debugCommandOf(line = "s") != debugCommandOf(line = "c"), "单步与继续应解成不同的档")
+    assert(debugCommandOf(line = "n") != debugCommandOf(line = "o"), "跳过与跳出应解成不同的档")
+    return
+
+; 断点命令族：b 与 d、e、x 各走一路，bl 与 bc 看第二字母。
+断点命令族|test() -> ():
+    assert(debugCommandOf(line = "b 4") == debugCmdBreak(), "b 应解成下断点")
+    assert(debugCommandOf(line = "d 4") == debugCmdDrop(), "d 应解成删断点")
+    assert(debugCommandOf(line = "e 4") == debugCmdEnable(), "e 应解成启用")
+    assert(debugCommandOf(line = "x 4") == debugCmdDisable(), "x 应解成停用")
+    assert(debugCommandOf(line = "bl") == debugCmdList(), "bl 应解成列断点")
+    assert(debugCommandOf(line = "bc") == debugCmdClear(), "bc 应解成清断点")
+    assert(debugCommandOf(line = "bx") == debugCmdBreak(), "第二位不是 l 或 c 仍按下断点解")
+    return
+
+; 收尾与未知：q、空行都算收尾；认不出的答未知，与收尾分开。
+收尾与未知|test() -> ():
+    assert(debugCommandOf(line = "q") == debugCmdQuit(), "q 应收尾")
+    assert(debugCommandOf(line = "") == debugCmdQuit(), "空行应收尾")
+    assert(debugCommandOf(line = "zz") == debugCmdUnknown(), "认不出的字母应答未知")
+    return
+
+; 行号取数：b 与行号之间的空白跳过，取第一段十进制；没有数字答负一。
+行号取数|test() -> ():
+    assert(debugNumberIn(line = "b 4") == 4, "应取到行号 4")
+    assert(debugNumberIn(line = "b") == -1, "没有数字应答负一")
+    assert(debugNumberIn(line = "b 12 多余") == 12, "数字段到空白即止")
+    assert(debugNumberIn(line = "b x") == -1, "非数字应答负一")
+    return
+
+; 断点表：按行号查位、按下标删、按下标翻启用位；三样都不改原表。
+断点表操作|test() -> ():
+    var 表: Array<BreakSpec> = []
+    var 一 = BreakSpec()
+    一.line = 3
+    一.node = 5
+    表 = 表.append(一)
+    var 二 = BreakSpec()
+    二.line = 4
+    二.node = 8
+    表 = 表.append(二)
+    assert(breakIndexOf(specs = 表, line = 4) == 1, "行 4 应在第二项")
+    assert(breakIndexOf(specs = 表, line = 9) == -1, "没有的行应答负一")
+    let 删后 = breakRemoveAt(specs = 表, at = 0)
+    assert(len(删后) == 1, "删一条后应只剩一条")
+    assert(删后[0].line == 4, "剩下的应是行 4")
+    assert(len(表) == 2, "原表不该被改动")
+    let 停用后 = breakSetEnabled(specs = 表, at = 1, enabled = false)
+    assert(!停用后[1].enabled, "第二项应转停用")
+    assert(停用后[0].enabled, "第一项不该被带着改")
+    return
+
+; 函数断点：名字取命令字母之后那段，行尾换行不算字；按标签查表与按行号查表互不干扰。
+函数断点|test() -> ():
+    assert(debugNameIn(line = "b 算") == "算", "应取到函数名")
+    assert(debugNameIn(line = "b 算\n") == "算", "行尾换行不该进名字")
+    assert(debugNameIn(line = "b") == "", "没有名字应答空串")
+    var 表: Array<BreakSpec> = []
+    var 一 = BreakSpec()
+    一.label = "算"
+    一.node = 3
+    表 = 表.append(一)
+    assert(breakLabelIndex(specs = 表, label = "算") == 0, "按名应查到")
+    assert(breakLabelIndex(specs = 表, label = "main") == -1, "没登记的名字应答负一")
+    return

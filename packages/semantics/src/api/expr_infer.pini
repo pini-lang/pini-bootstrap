@@ -58,6 +58,22 @@ lookupNameType|func(table: NameTable, name: String,) -> (I32,):
         i = i + 1
     return -1
 
+; 名字是否入过表：歧义与否都算入表；别名判定据此排除同名局部。
+nameRecorded|func(table: NameTable, name: String,) -> (Bool,):
+    var i = 0
+    while i < len(table.items):
+        if table.items[i].name == name:
+            return true
+        i = i + 1
+    return false
+
+; 导入别名：本文件确有这条导入且同名局部没入表，接收者才按别名解释。
+; 两条缺一不可：只查导入会让同名局部被别名顶掉，只查表会把未知名一律当别名。
+isImportAliasOf|func(world: MemberWorld, unit: module_loader.CompilationUnit, names: NameTable, name: String,) -> (Bool,):
+    if nameRecorded(table = names, name = name):
+        return false
+    return lookupImportByName(index = world.symbols, file = unit.path, name = name) >= 0
+
 ; 类型标注：用当前池解析，返回增长后的池与类型下标。
 annotationType|func(world: MemberWorld, unit: module_loader.CompilationUnit, node: I32, pool: TypePool,) -> (TypeInsert,):
     var holder = StoreCheck()
@@ -409,6 +425,10 @@ inferNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitInde
         ; 自身类型保持已定值，只把子表达补进表，故不会覆盖既有判定。
         if len(unit.ast.exprAt(node).kids) == 0:
             return out
+        ; 函数字面量的 kids 是形参与体块，体块落在语句池；类型只由 inferFunction 写入，
+        ; 已定即说明体已推过，此处不下推。
+        if unit.ast.isFunctionExpr(node):
+            return out
         let children = inferKids(world = world, unit = unit, unitIndex = unitIndex, node = node, names = names, pool = out.pool, types = out.types, bytes = bytes)
         out.pool = children.pool
         out.types = children.types
@@ -612,17 +632,18 @@ inferMember|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIn
                 done.typeId = nominal
                 done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = nominal)
                 return done
-            ; 模块别名限定的用例值 `别名.用例`：接收者是导入别名不是值，类型名判定落空；
-            ; 用例归属只看末段名。缺这条，此类读取的类型为空，整条语句在降载期失败。
-            let aliasMember = unit.ast.exprAt(node)
-            let aliasCase = decodeRange(bytes = bytes, start = aliasMember.nameStart, end = aliasMember.nameEnd)
-            let owner = uniqueCaseOwner(index = world.symbols, name = aliasCase)
-            if len(owner) > 0:
-                let planted = nominalTypeId(world = world, name = owner)
-                if planted >= 0:
-                    done.typeId = planted
-                    done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = planted)
-                    return done
+            ; 模块别名限定的用例值 `别名.用例`：接收者是导入别名不是值，用例归属只看末段名。
+            ; 前提是本文件确有该导入：名字入过表的接收者是局部，不能借唯一同名用例猜成枚举。
+            if isImportAliasOf(world = world, unit = unit, names = names, name = recvName):
+                let aliasMember = unit.ast.exprAt(node)
+                let aliasCase = decodeRange(bytes = bytes, start = aliasMember.nameStart, end = aliasMember.nameEnd)
+                let owner = uniqueCaseOwner(index = world.symbols, name = aliasCase)
+                if len(owner) > 0:
+                    let planted = nominalTypeId(world = world, name = owner)
+                    if planted >= 0:
+                        done.typeId = planted
+                        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = planted)
+                        return done
     if inner.typeId < 0:
         return done
     let member = unit.ast.exprAt(node)
@@ -938,13 +959,13 @@ inferMemberCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
         done.pool = inner.pool
         done.types = inner.types
         receiverType = inner.typeId
-    ; 模块别名限定的调用与构造 `别名.符号(…)`：接收者是导入别名不是值，类型推不出；
+    ; 模块别名限定的调用与构造 `别名.符号(…)`：本文件确有该导入且同名局部未入表时才走；
     ; 成员按裸名到顶层符号表里查，与自己模块里的同名调用同一条路。
     ; 缺这一条，限定调用的结果没有类型，整条语句在降载期报「表达式类型未定」。
     if receiverType < 0 && unit.ast.isIdentifierExpr(recvNode):
         let recvExpr = unit.ast.exprAt(recvNode)
         let recvName = decodeRange(bytes = bytes, start = recvExpr.nameStart, end = recvExpr.nameEnd)
-        if lookupNameType(table = names, name = recvName) < 0:
+        if lookupNameType(table = names, name = recvName) < 0 && isImportAliasOf(world = world, unit = unit, names = names, name = recvName):
             let qualified = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
             let symbol = lookupTopByName(index = world.symbols, name = qualified)
             if symbol >= 0:

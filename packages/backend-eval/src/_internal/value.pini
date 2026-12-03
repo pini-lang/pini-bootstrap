@@ -1,0 +1,263 @@
+; 值：标量、布尔、文本、容器、名义实例、弱引用、闭包与捕获引用；标签含义由静态类型定。
+; 容器带种类码（一数组、二字典、三集合）；名义实例按下标进对象表，对象与结构体同表。
+; 弱引用、闭包与捕获引用各按下标进自己的表；槽里的引用指捕获盒，读写穿透到盒里。
+[EvalValue]
+none
+int64(I64,)
+f64(F64,)
+boolean(Bool,)
+text(String,)
+tagged(I32, Array<EvalValue>,)
+collection(I32, Array<EvalValue>,)
+record(I32,)
+weakRef(I32,)
+slotRef(I32,)
+closure(I32,)
+lazyRef(I32,)
+
+; 容器种类码：与遍历语句的种类一致，一数组、二字典、三集合。
+evalKindList|func() -> (I32,):
+    return 1
+
+evalKindDict|func() -> (I32,):
+    return 2
+
+evalKindSet|func() -> (I32,):
+    return 3
+
+; 取载荷结论：值与是否取到分开，越界不当空值用。
+(EvalPicked)
+value: EvalValue = EvalValue.none
+failed: Bool = false
+
+; 取标签：带标签的值答标签，其余答 -1 交调用方报无效操作。
+evalTagOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .tagged(tag, _,):
+            return tag
+        case _:
+            return -1
+    return -1
+
+; 取载荷：按序取一项；不是带标签的值或序号越界都答未取到。
+evalPayloadOf|func(value: EvalValue, index: I32,) -> (EvalPicked,):
+    var out = EvalPicked()
+    match value:
+        case .tagged(_, payload,):
+            if index < 0 || index >= len(payload):
+                out.failed = true
+                return out
+            out.value = payload[index]
+            return out
+        case _:
+            out.failed = true
+            return out
+    out.failed = true
+    return out
+
+; 造带标签的值：标签与载荷打包，不复制载荷内容。
+evalMakeTagged|func(tag: I32, payload: Array<EvalValue>,) -> (EvalValue,):
+    return tagged(tag, payload)
+
+; 整数拼写：十进制、负号前置、零单独成串；打印与错误消息共用。
+evalTextOfInt|func(value: I64,) -> (String,):
+    if value == 0 as I64:
+        return "0"
+    var negative = false
+    var rest = value
+    if rest < 0 as I64:
+        negative = true
+        rest = 0 as I64 - rest
+    var digits = ""
+    while rest > 0 as I64:
+        let digit = rest % 10 as I64
+        digits = evalDigitText(digit = digit) + digits
+        rest = rest / 10 as I64
+    if negative:
+        return "-" + digits
+    return digits
+
+; 单个数字拼写：十项常量表，下标即数字值。
+evalDigitText|func(digit: I64,) -> (String,):
+    let table = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    return table[digit as I32]
+
+; 值拼写：打印与诊断共用一份；聚合值的拼写要静态类型才分得出 some 与 ok，留待该族的打印约定。
+evalTextOf|func(value: EvalValue,) -> (String,):
+    match value:
+        case .none:
+            return "nil"
+        case .int64(number,):
+            return evalTextOfInt(value = number)
+        case .f64(_,):
+            ; 浮点拼写归运行时段那一份；打印与插值先报缺口，不在这里凑一个近似写法。
+            return ""
+        case .boolean(flag,):
+            if flag:
+                return "true"
+            return "false"
+        case .text(body,):
+            return body
+        case .tagged(_, _,):
+            return "tagged"
+        case .collection(kind, items,):
+            if kind == evalKindDict():
+                return evalTextOfDict(items = items)
+            if kind == evalKindSet():
+                return evalTextOfSeq(items = items, open = "{", close = "}")
+            return evalTextOfSeq(items = items, open = "[", close = "]")
+        case .record(_,):
+            ; 名义实例没有值拼写：发射通道把箱当 C 串打，首位为零即空行，这里照同一读数。
+            return ""
+        case .weakRef(_,):
+            return ""
+        case .slotRef(_,):
+            return ""
+        case .closure(_,):
+            return ""
+        case .lazyRef(_,):
+            return ""
+        case _:
+            return ""
+    return ""
+
+; 浮点判定：是浮点才答真；整数不参与浮点面，免得两种数值互认。
+evalIsFloatValue|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .f64(_,):
+            return true
+        case _:
+            return false
+    return false
+
+; 浮点取值：整数按数值转，其余答零；类型在降载期已定，这里不推类型。
+evalFloatOf|func(value: EvalValue,) -> (F64,):
+    match value:
+        case .f64(number,):
+            return number
+        case .int64(number,):
+            return number as F64
+        case _:
+            return 0.0
+    return 0.0
+
+; 序列拼写：开口、逗号分隔、闭口；元素按自身形态递归拼，嵌套容器因此也能出。
+evalTextOfSeq|func(items: Array<EvalValue>, open: String, close: String,) -> (String,):
+    var out = open
+    var i = 0
+    while i < len(items):
+        if i > 0:
+            out = out + ", "
+        out = out + evalTextOf(value = items[i])
+        i = i + 1
+    return out + close
+
+; 字典拼写：条目按键值两格一组，组间逗号，键值之间冒号空格。
+evalTextOfDict|func(items: Array<EvalValue>,) -> (String,):
+    var out = "{"
+    var i = 0
+    while i + 1 < len(items):
+        if i > 0:
+            out = out + ", "
+        out = out + evalTextOf(value = items[i]) + ": " + evalTextOf(value = items[i + 1])
+        i = i + 2
+    return out + "}"
+
+; 值相等：按键比较；容器逐项递归比较，字典因此按键值对整体比。
+; 集合去重与字典键命中都用它，故布尔与整数不可互认。
+evalSameValue|func(left: EvalValue, right: EvalValue,) -> (Bool,):
+    match left:
+        case .int64(first,):
+            match right:
+                case .int64(second,):
+                    return first == second
+                case _:
+                    return false
+        case .f64(first,):
+            match right:
+                case .f64(second,):
+                    return first == second
+                case _:
+                    return false
+        case .boolean(first,):
+            match right:
+                case .boolean(second,):
+                    return first == second
+                case _:
+                    return false
+        case .text(first,):
+            match right:
+                case .text(second,):
+                    return first == second
+                case _:
+                    return false
+        case .tagged(tag, payload,):
+            match right:
+                case .tagged(otherTag, otherPayload,):
+                    if tag != otherTag:
+                        return false
+                    return evalSameItems(left = payload, right = otherPayload)
+                case _:
+                    return false
+        case .collection(kind, items,):
+            match right:
+                case .collection(otherKind, otherItems,):
+                    if kind != otherKind:
+                        return false
+                    return evalSameItems(left = items, right = otherItems)
+                case _:
+                    return false
+        case .record(id,):
+            match right:
+                case .record(otherId,):
+                    ; 名义实例按身份比：两份拷贝是两只箱，内容相等也不相等。
+                    return id == otherId
+                case _:
+                    return false
+        case .weakRef(id,):
+            match right:
+                case .weakRef(otherId,):
+                    return id == otherId
+                case _:
+                    return false
+        case .slotRef(id,):
+            match right:
+                case .slotRef(otherId,):
+                    return id == otherId
+                case _:
+                    return false
+        case .closure(id,):
+            match right:
+                case .closure(otherId,):
+                    return id == otherId
+                case _:
+                    return false
+        case .lazyRef(id,):
+            match right:
+                case .lazyRef(otherId,):
+                    return id == otherId
+                case _:
+                    return false
+        case _:
+            return false
+    return false
+
+; 逐项相等：长度先判，再逐个递归；空表相等。
+evalSameItems|func(left: Array<EvalValue>, right: Array<EvalValue>,) -> (Bool,):
+    if len(left) != len(right):
+        return false
+    var i = 0
+    while i < len(left):
+        if !evalSameValue(left = left[i], right = right[i]):
+            return false
+        i = i + 1
+    return true
+
+; 集合插入：已有相等元素即原样返回，否则追加；顺序即源序。
+evalInsertUnique|func(items: Array<EvalValue>, value: EvalValue,) -> (Array<EvalValue>,):
+    var i = 0
+    while i < len(items):
+        if evalSameValue(left = items[i], right = value):
+            return items
+        i = i + 1
+    return items.append(value)

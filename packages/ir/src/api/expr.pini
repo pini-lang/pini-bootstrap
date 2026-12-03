@@ -1111,8 +1111,36 @@ findFieldDefault|func(world: semantics.MemberWorld, owner: String, name: String,
         p = p + 1
     return out
 
+; 空字面量初值：元素类型只能由字段标注给出，推导表里没有条目时按字段类型补一个空字面量。
+; 只认零元素的数组与集合字面量；其余失败照旧跳过，不猜类型。
+(ConstructBlank)
+pool: IrNodePool = IrNodePool()
+id: I32 = -1
+ok: Bool = false
+
+blankLiteralOf|func(pool: IrNodePool, unit: module_loader.CompilationUnit, id: I32, typeId: I32,) -> (ConstructBlank,):
+    var out = ConstructBlank()
+    out.pool = pool
+    if typeId < 0 || id < 0 || id >= unit.ast.exprCount():
+        return out
+    var kind = -1
+    if unit.ast.isArrayExpr(id):
+        kind = irExprTag(.irArrayLiteral)
+    elif unit.ast.isSetExpr(id):
+        kind = irExprTag(.irSetLiteral)
+    if kind < 0:
+        return out
+    if len(unit.ast.exprAt(id).kids) > 0:
+        return out
+    var node = irMakeNode(kind = kind, typeId = typeId)
+    let placed = irAppendNode(pool = pool, node = node)
+    out.pool = placed.pool
+    out.id = placed.id
+    out.ok = true
+    return out
+
 ; 构造默认值：按扁平化后的字段序逐个找初值，父字段的初值从父声明取。
-; 缺初值的字段不发节点，由构造节点留零值。
+; 缺初值的字段不发节点，由构造节点留零值；空字面量按字段类型补，不因推不出元素类型丢掉整对。
 lowerConstructDefaults|func(out: LowerExpr, map: TypeMap, types: semantics.ExprTypes, ref: semantics.DeclRef, typeId: I32,) -> (LowerExpr,):
     var done = out
     let declUnit = done.frame.world.units[ref.unit]
@@ -1129,17 +1157,26 @@ lowerConstructDefaults|func(out: LowerExpr, map: TypeMap, types: semantics.ExprT
             let sourceUnit = done.frame.world.units[source.unit]
             let before = done
             let one = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = sourceUnit, unitIndex = source.unit, bytes = module_loader.unitBytes(sourceUnit), frame = done.frame, id = source.expr)
-            if !one.failed:
-                var mark = irMakeNode(kind = irExprTag(.irIntConst), typeId = map.i32Id)
-                mark.intValue = index as I64
-                let placed = irAppendNode(pool = one.pool, node = mark)
-                done.pool = placed.pool
+            var value = one.id
+            var lowered = !one.failed
+            if lowered:
+                done.pool = one.pool
                 done.texts = one.texts
                 done.frame = one.frame
-                kids = kids.append(placed.id)
-                kids = kids.append(one.id)
             else:
                 done = before
+                let blank = blankLiteralOf(pool = done.pool, unit = sourceUnit, id = source.expr, typeId = flat.fields[i].typeId)
+                if blank.ok:
+                    done.pool = blank.pool
+                    value = blank.id
+                    lowered = true
+            if lowered:
+                var mark = irMakeNode(kind = irExprTag(.irIntConst), typeId = map.i32Id)
+                mark.intValue = index as I64
+                let placed = irAppendNode(pool = done.pool, node = mark)
+                done.pool = placed.pool
+                kids = kids.append(placed.id)
+                kids = kids.append(value)
         index = index + 1
         i = i + 1
     let inserted = addIrNode(pool = done.pool, kind = irExprTag(.irConstruct), typeId = typeId, op = 0, kids = kids)

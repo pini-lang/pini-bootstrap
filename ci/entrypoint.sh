@@ -13,7 +13,7 @@ fi
 cd "$(dirname "$0")/.."
 script_start=$(date +%s)
 
-# 档位：push 上只验证构建，用例留本地合并钩子与 PR 档；PR 与手动触发跑全量。
+# 档位：push 只验证构建；合并钩子、PR 与手动触发跑全量（构建 + 工作区全量用例）。
 tier="${PINI_CI_TIER:-full}"
 case "$tier" in
 build | full) ;;
@@ -28,18 +28,13 @@ pool_width="${PINI_CI_JOBS:-4}"
 jobs_dir="$(mktemp -d)"
 trap 'rm -rf "$jobs_dir"' EXIT
 
-# 测试分片：片名与包清单都来自外置表，覆盖率由 测试分片门禁 与工作区成员对账。
-#  注意  自解析 由 syntax 原生门禁执行，解释器那份是重复，只在该包所在的那一片跳过。
+# 测试覆盖账：表里每行一个带 [[test]] 的包，全量运行后按 target 数对账，漏包会让绿色失去意义。
+#  注意  自解析 由 syntax 原生门禁执行，全量运行里跳过，免得多花一份时间。
 shard_file="$PWD/tools/test-shards.tsv"
-shard_names=()
-shard_syntax=""
+expected_targets=0
 while IFS=$'\t' read -r shard_name shard_pkg shard_note; do
     case "$shard_name" in '' | '#'*) continue ;; esac
-    [ "$shard_pkg" = "syntax" ] && shard_syntax="$shard_name"
-    case " ${shard_names[*]-} " in
-    *" $shard_name "*) ;;
-    *) shard_names+=("$shard_name") ;;
-    esac
+    expected_targets=$((expected_targets + 1))
 done < "$shard_file"
 
 # 串行阶段：进入打印标题，退出打印用时。并行阶段由 run_task 自己计时。
@@ -80,36 +75,24 @@ run_body() {
         python3 tools/test-shard-check.py --self-test
         python3 tools/test-shard-check.py
         ;;
+    "依赖面门禁")
+        # 受限包的直接依赖不得越过语义层；按直接依赖判，闭包上带进来的不算违约。
+        python3 tests/architecture/check-deps.py
+        ;;
     "格式门禁")
         # 语料已是规范形；豁免表在 tools/fmt-exempt.tsv，拒绝态与语法标本两类都受检，过期即红。
         PINI_BIN="$PINI_HOST_BIN" python3 tools/fmt-gate.py
         ;;
-    "测试分片-"*)
-        # 片内包清单来自分片表；空片说明表与片名脱节，按失败处理。
-        local shard_id="${1#测试分片-}" picked=0
-        local -a shard_args=("$PINI_HOST_BIN" test "$PWD")
-        while IFS=$'\t' read -r s pkg note; do
-            case "$s" in '' | '#'*) continue ;; esac
-            [ "$s" = "$shard_id" ] || continue
-            shard_args+=("--package=$pkg")
-            picked=$((picked + 1))
-        done < "$shard_file"
-        if [ "$picked" -eq 0 ]; then
-            echo " 行不通  [测试分片] $shard_id 没有包" >&2
-            return 1
-        fi
-        # 解释器通道跳过 自解析：它由 syntax 原生门禁执行，落在 syntax 所在的那一片。
-        if [ "$shard_id" = "$shard_syntax" ]; then
-            shard_args+=(--skip 自解析)
-        fi
-        # 读数对账：target 数与表里的包数不等，说明 --package 被忽略或某包没了测试目标。
+    "工作区测试")
+        # 全量用例由自举产物发射、链接并运行，与本地 tools/test.sh 同一条路径。
+        # 读数对账：target 数与覆盖账里的包数不等，说明有包漏了用例，或账没跟上工作区。
         local out rc=0 targets
-        out="$("${shard_args[@]}" 2>&1)" || rc=$?
+        out="$(PINI_TEST_OUT="$jobs_dir/work-tests" bash tools/test.sh "$PWD" --skip 自解析 2>&1)" || rc=$?
         printf '%s\n' "$out"
         targets="$(printf '%s\n' "$out" |
             sed -n 's/^测试目标: .*（\([0-9]*\) 个测试 target）$/\1/p' | head -1)"
-        if [ "${targets:-}" != "$picked" ]; then
-            echo " 行不通  [测试分片] $shard_id 跑了 ${targets:-未知} 个 target，表里是 $picked 个" >&2
+        if [ "${targets:-}" != "$expected_targets" ]; then
+            echo " 行不通  [工作区测试] 跑了 ${targets:-未知} 个 target，覆盖账里是 $expected_targets 个" >&2
             rc=1
         fi
         return "$rc"
@@ -218,7 +201,7 @@ seed_ensure
 printf '种子提交 %s\n' "$(git -C "$PINI_SEED_ROOT" rev-parse HEAD)"
 step_end
 
-step_begin "静态门禁（6 项并发）"
+step_begin "静态门禁（7 项并发）"
 static_tasks=(
     "注释门禁"
     "构建口径门禁"
@@ -226,8 +209,9 @@ static_tasks=(
     "IR 契约清单门禁"
     "Unicode 数据门禁"
     "测试分片门禁"
+    "依赖面门禁"
 )
-if ! run_pool 6 "${static_tasks[@]}"; then
+if ! run_pool 7 "${static_tasks[@]}"; then
     step_end
     echo " 行不通  [流水线] 静态门禁未通过，构建不再开始" >&2
     exit 1
@@ -260,16 +244,13 @@ if [ "$tier" = "build" ]; then
     exit 0
 fi
 
-# 片名读不出来就等于整批用例漏跑；静态门禁已对过账，这里再显式断一次。
-if [ "${#shard_names[@]}" -eq 0 ]; then
-    echo " 行不通  [流水线] 分片表读不出片名，测试会整批漏跑" >&2
+# 覆盖账读不出来就等于整批用例漏跑；静态门禁已对过账，这里再显式断一次。
+if [ "$expected_targets" -eq 0 ]; then
+    echo " 行不通  [流水线] 分片表读不出包名，测试会整批漏跑" >&2
     exit 1
 fi
-full_tasks=()
-for shard_name in "${shard_names[@]}"; do
-    full_tasks+=("测试分片-$shard_name")
-done
-full_tasks+=(
+full_tasks=(
+    "工作区测试"
     "自举测试入口自检"
     "验收语料"
     "格式门禁"

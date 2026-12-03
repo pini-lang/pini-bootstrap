@@ -89,13 +89,13 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
 
 - **合并前**：分支上跑完 §4.1 的门禁，`git fetch` 确认 `main` 最新。
 - **合并**：`git merge --no-ff <branch>`。合并提交由 `pre-merge-commit` 转交 `pre-commit`，
-  在容器里跑 `ci/run.sh`（`PINI_CI_TIER=full`）；Docker 不在就拒绝，不降级放行。
-- **推送**：合并通过后推 `origin main`。推送档只到构建冒烟，全量用例在 PR 与手动档。
+  在容器里跑 `ci/run.sh` 的 full 档（构建 + 工作区全量用例）；Docker 不在就拒绝，不降级放行。
+- **推送**：合并通过后推 `origin main`。推送档只到构建冒烟，用例在合并与 PR 档。
 - **回退**：合并在钩子上失败就回分支修；已推送的 `main` 出错用新提交前滚，不在 `main` 上
   rebase 或 force push。
 - **合并批次**：提交按 §4.1 即时，合并按主题成批——一个工作段落合一次，不按提交笔数。
-  纯文档、纯清单与产物重登这类后续改动随下一批走，不单独触发一轮全量容器 CI；一批里
-  跨了主题就拆开合。分支上按 §4.1 跑改动面门禁，全量只在合并时跑一次。工作流条款
+  纯文档、纯清单与产物重登这类后续改动随下一批走，不单独触发一轮容器 CI；一批里
+  跨了主题就拆开合。分支上按 §4.1 跑改动面门禁，容器档只在合并时跑一次。工作流条款
   自身的变更不在此列：它要让后续会话读到，须当批合入。
 - **合并后**：分支内容已全在 `main`，本地与远程都可删；留着的话下次不得续用——从最新
   `main` 重切，否则基线落后，改动会带着旧树走。
@@ -127,7 +127,7 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
 仓库提供两个钩子：
 
 - `hooks/pre-merge-commit`：`git merge` 不跑 `pre-commit`，合并提交由它置 `PINI_MERGE_GATE` 后转交，判据只有一份。
-- `hooks/pre-commit`：① 校验 author / committer 身份是否已在 §2 注册；② 注释门禁；③ 工具链版本（`ci/llvm-version.txt` 声明的支线与实机 LLVM 须一致）；④ 格式门禁（含「产物不旧于源码」；落后时本地删产物重链，CI 里仍只读拒绝）；⑤ 合并提交经 `ci/run.sh` 起容器跑整条 `ci/entrypoint.sh`（构建、全部门禁、带 `PINI_CLI_BIN` 的测试）。
+- `hooks/pre-commit`：① 校验 author / committer 身份是否已在 §2 注册；② 注释门禁；③ 工具链版本（`ci/llvm-version.txt` 声明的支线与实机 LLVM 须一致）；④ 格式门禁（含「产物不旧于源码」；落后时本地删产物重链，CI 里仍只读拒绝）；⑤ 合并提交经 `ci/run.sh` 起容器跑 `ci/entrypoint.sh` 的 full 档（取种、构建、冒烟、工作区全量用例）。
 
 第 ⑤ 项必须走容器，不在宿主上直接跑 `ci/entrypoint.sh`：两者系统与编译器分支都不同（LLVM 版本由 `ci/llvm-version.txt` 对齐），
 `#if canImport(Darwin)` 覆盖的 Linux 代码在宿主上根本不参与编译。合并提交是交给远程前的最后一道本地判据，
