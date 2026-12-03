@@ -33,6 +33,8 @@ failed: Bool = false
 error: EvalError = EvalError()
 loops: Array<EvalLoop> = []
 deferIds: Array<I32> = []
+; 测试位：本函数带 |test 时断言只置位返回，其余位置按陷阱中止。
+isTest: Bool = false
 
 ; 翻译结果：代码与失败面分开交回，调用方据此决定是执行还是报缺口。
 (EvalTranslation)
@@ -258,6 +260,11 @@ evalOpPointerLoad|func() -> (I32,):
 evalOpPointerStore|func() -> (I32,):
     return 164
 
+; 断言：a 是条件槽，b 为真表示测试位，c 是断言节点下标，d 是消息文本下标。
+; 条件为真直落；为假时测试位置位并返回，其余位按陷阱中止。
+evalOpAssert|func() -> (I32,):
+    return 165
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out = emit
@@ -279,6 +286,7 @@ evalTranslate|func(module: ir.IrModule, functionIndex: I32,) -> (EvalTranslation
     var emit = EvalEmit()
     emit.code.frameSize = evalFrameSize(module = module, functionIndex = functionIndex)
     emit.nextTemp = emit.code.frameSize
+    emit.isTest = function.isTest
     emit = evalEmitRange(module = module, items = function.body, first = 0, last = len(function.body), emit = emit)
     emit = evalAppend(emit = emit, word = evalInstruction(op = evalOpReturn(), a = 0, b = 0, c = 0, d = 0))
     var out = EvalTranslation()
@@ -689,6 +697,8 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         if len(node.kids) == 0:
             return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
         return evalEmitExpr(module = module, nodeId = node.kids[0], target = target, emit = out)
+    if tag == ir.irExprTag(.irAssertCall):
+        return evalEmitAssert(module = module, node = node, nodeId = nodeId, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
 
 ; 整数常量：值进常量表，指令里存表下标；一条指令算完一个常量。
@@ -890,6 +900,27 @@ evalEmitPanic|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     let index = len(out.code.texts)
     out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
     return evalAppend(emit = out, word = evalInstruction(op = evalOpPanic(), a = 0, b = 0, c = 0, d = index))
+
+; 断言：条件算进临时槽，消息进函数文本表；缺消息用固定串，与发射通道同句。
+; 测试位写进指令而非另立一条码：两种处置共用一次条件求值，出口只在执行期分。
+evalEmitAssert|func(module: ir.IrModule, node: ir.IrNode, nodeId: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let slot = out.nextTemp
+    out.nextTemp = slot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = out)
+    out.nextTemp = slot
+    var message = "assert failed"
+    if len(node.kids) > 1:
+        let msgNode = ir.irNodeAt(pool = module.nodes, id = node.kids[1])
+        message = ir.textAt(module = module, id = msgNode.text)
+    let index = len(out.code.texts)
+    out.code.texts = out.code.texts.append(message)
+    var flag = 0
+    if out.isTest:
+        flag = 1
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpAssert(), a = slot, b = flag, c = nodeId, d = index))
 
 ; 容器字面量：条目算进连续临时槽，指令带起始槽、条目数与种类；字典每项占两槽。
 ; 空字面量没有条目，仍发一条构造指令，空容器因此是实值而不是空槽。

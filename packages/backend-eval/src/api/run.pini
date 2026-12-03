@@ -5,10 +5,12 @@ ir = "../../../ir"
 ; 执行即出口：解释通道不产文本，驱动见通道开关就直接执行，不再落盘链接。
 
 ; 执行结论：退出码与失败面；输出已直出，不在此回传文本。
+; detail 带码供诊断，message 只带文本——陷阱出口按 message 打印，与原生通道同句。
 (EvalOutcome)
 exitCode: I32 = 0
 failed: Bool = false
 detail: String = ""
+message: String = ""
 
 ; 跑模块：找 main 后执行；没有 main 报 E5-007。
 evalRunModule|func(module: ir.IrModule,) -> (EvalOutcome,):
@@ -25,29 +27,59 @@ evalRunModule|func(module: ir.IrModule,) -> (EvalOutcome,):
     let done = evalRunFunction(machine = machine, functionIndex = at)
     return evalOutcomeOf(machine = done)
 
-; 跑测试：建一次程序，逐个跑选中的 |test 函数，首个失败即停；名字不在册即跳过。
-evalRunTest|func(module: ir.IrModule, names: Array<String>,) -> (EvalOutcome,):
+; 单条用例的结论：失败位、消息与断言节点下标；下标供驱动换算位置。
+(EvalTestResult)
+failed: Bool = false
+message: String = ""
+node: I32 = -1
+
+; 测试报告：逐条结果按选中清单同序；执行错误走 outcome，不混进断言失败。
+(EvalTestReport)
+outcome: EvalOutcome = EvalOutcome()
+results: Array<EvalTestResult> = []
+
+; 跑测试：建一次程序，跑完全部选中用例；断言失败只记结果，执行错误才中止。
+; 名字不在册或不是 |test 的留一条空结论，与调用方给的清单按下标对齐。
+evalRunTest|func(module: ir.IrModule, names: Array<String>,) -> (EvalTestReport,):
+    var report = EvalTestReport()
     var machine = EvalMachine()
     machine.module = module
     machine = evalBuildProgram(machine = machine)
     if machine.failed:
-        return evalOutcomeOf(machine = machine)
+        report.outcome = evalOutcomeOf(machine = machine)
+        return report
+    var results: Array<EvalTestResult> = []
     var i = 0
     while i < len(names):
         let at = evalFindFunction(module = module, name = names[i])
         if at >= 0 && module.functions[at].isTest:
             let emptySlots: Array<EvalValue> = []
             let emptyFrames: Array<EvalFrame> = []
+            let emptyCapture: Array<EvalCaptureFrame> = []
             machine.slots = emptySlots
             machine.frames = emptyFrames
+            machine.captureStack = emptyCapture
             machine.halted = false
             machine.failed = false
             machine.error = EvalError()
+            machine.testFailed = false
+            machine.testMessage = ""
+            machine.testNode = -1
             machine = evalRunFunction(machine = machine, functionIndex = at)
             if machine.failed:
-                return evalOutcomeOf(machine = machine)
+                report.outcome = evalOutcomeOf(machine = machine)
+                report.results = results
+                return report
+            var row = EvalTestResult()
+            row.failed = machine.testFailed
+            row.message = machine.testMessage
+            row.node = machine.testNode
+            results = results.append(row)
+        else:
+            results = results.append(EvalTestResult())
         i = i + 1
-    return EvalOutcome()
+    report.results = results
+    return report
 
 ; 调试入口：开一次会话、不设断点一路跑完；结论与直接执行相同，验的是调试路径不改语义。
 ; 断点、单步与现场经会话接口取用，交互式驱动归命令行，不在本入口。

@@ -78,6 +78,10 @@ halted: Bool = false
 debug: EvalDebug = EvalDebug()
 breakpoints: Array<I32> = []
 result: EvalValue = EvalValue.none
+; 测试结论：断言失败只置这里，不中止执行；每条用例开跑前归零。
+testFailed: Bool = false
+testMessage: String = ""
+testNode: I32 = -1
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -589,6 +593,8 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoConstruct(machine = out, word = word)
     if op == evalOpPanic():
         return evalDoPanic(machine = out, word = word)
+    if op == evalOpAssert():
+        return evalDoAssert(machine = out, word = word)
     if op == evalOpBoolConst():
         return evalDoBoolConst(machine = out, word = word)
     if op == evalOpCollection():
@@ -861,6 +867,30 @@ evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.failed = true
     out.error = evalError(code = "E5-006", message = message)
     return out
+
+; 断言：条件为真直落；为假时测试位置位并立即退帧，其余位与陷阱同口径。
+; 退帧不走延迟体：发射通道在这条路上也是直接返回，两侧漏掉的清理相同。
+evalDoAssert|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    if len(out.frames) == 0:
+        return out
+    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    if evalTruthOf(value = evalGetSlot(machine = out, address = address)):
+        return out
+    let top = len(out.frames) - 1
+    let code = out.program.codes[out.frames[top].function]
+    let index = evalDOf(word = word)
+    var message = "assert failed"
+    if index >= 0 && index < len(code.texts):
+        message = code.texts[index]
+    if evalBOf(word = word) == 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = message)
+        return out
+    out.testFailed = true
+    out.testMessage = message
+    out.testNode = evalCOf(word = word)
+    return evalDoReturn(machine = out, value = EvalValue.none)
 
 ; 造记录：按声明的字段数铺空字段，写目标槽并记一条新鲜份额；种类由类型池定。
 evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1964,5 +1994,6 @@ evalOutcomeOf|func(machine: EvalMachine,) -> (EvalOutcome,):
         out.exitCode = 1
         out.failed = true
         out.detail = machine.error.code + " " + machine.error.message
+        out.message = machine.error.message
         return out
     return out

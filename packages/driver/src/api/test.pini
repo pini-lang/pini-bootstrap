@@ -237,7 +237,7 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetP
         printTestList(rootLabel = root, selection = selection)
         return ""
     if backend == "eval":
-        return runEvalChannel(module = 产物.module, selection = selection)
+        return runEvalChannel(rootLabel = root, module = 产物.module, selection = selection, units = collectWorkspaceUnits(产物.units))
     let entry = backend_kit.makeBackendOf(name = "llvm", outputCode = backend_kit.backendOutputNativeCode(), families = backend_llvm.llvmFamilies(), entry = 3)
     let 发射计划 = testEmitPlan(rootLabel = root, selection = selection, module = 产物.module, units = collectWorkspaceUnits(产物.units))
     let emitted = backend_llvm.emitTestModule(entry = entry, target = backend_kit.defaultTarget(), module = 产物.module, plan = 发射计划)
@@ -247,18 +247,60 @@ prepareTestEmit|func(root: String, filter: String, skips: Array<String>, targetP
         return ""
     return emitted.text
 
-; 解释通道：直接执行，输出直出；失败即断言，驱动退出码非零。
+; 解释通道：直接执行，输出直出；报告按 testkit 的措辞逐行打印，次序与发射通道相同。
+; 先跑完再打印——测试体的输出不会被报告打断；断言失败只记结果，不中止后续用例。
 ; 不产文本，调用方拿空串即不再落盘链接；选中哪些测试由选择面给，不在这里重筛。
-runEvalChannel|func(module: ir.IrModule, selection: testkit.TestSelection,) -> (String,):
+runEvalChannel|func(rootLabel: String, module: ir.IrModule, selection: testkit.TestSelection, units: Array<module_loader.CompilationUnit>,) -> (String,):
     var names: Array<String> = []
     var i = 0
     while i < len(selection.refs):
         names = names.append(selection.refs[i].name)
         i = i + 1
-    let outcome = backend_eval.evalRunTest(module = module, names = names)
-    if outcome.failed:
-        print("test-error", outcome.detail)
-        assert(false, outcome.detail)
+    let report = backend_eval.evalRunTest(module = module, names = names)
+    if report.outcome.failed:
+        ; 只打文本：陷阱出口与原生通道同句，码留在 detail 里供诊断。
+        assert(false, report.outcome.message)
+        return ""
+    var plan = backend_llvm.EmitTestPlan()
+    plan = testLocTable(plan = plan, module = module, units = units)
+    print(testkit.testHeaderLine(rootLabel = rootLabel, targetCount = len(selection.groups)))
+    var fails = 0
+    var g = 0
+    while g < len(selection.groups):
+        let group = selection.groups[g]
+        if group.skipped:
+            print(testkit.testGroupSkippedLine(label = group.label, count = 0))
+        elif group.count > 0:
+            var failedHere = 0
+            var j = group.firstTest
+            while j < group.firstTest + group.count:
+                if report.results[j].failed:
+                    failedHere = failedHere + 1
+                j = j + 1
+            fails = fails + failedHere
+            print(testkit.testGroupLine(label = group.label, count = group.count, passed = group.count - failedHere))
+            j = group.firstTest
+            while j < group.firstTest + group.count:
+                if report.results[j].failed:
+                    let at = evalFailLocation(plan = plan, module = module, name = selection.refs[j].name, node = report.results[j].node)
+                    print(testkit.testFailLine(name = selection.refs[j].name, location = at, message = report.results[j].message))
+                j = j + 1
+        g = g + 1
+    print(testkit.testResultLine(passed = len(selection.refs) - fails, failed = fails))
+    if fails > 0:
+        assert(false, "测试失败")
+    return ""
+
+; 失败位置：先查断言节点那张表；查不到退回用例所在文件，与发射通道的兜底同口径。
+evalFailLocation|func(plan: backend_llvm.EmitTestPlan, module: ir.IrModule, name: String, node: I32,) -> (String,):
+    let at = backend_llvm.testLocOf(plan = plan, node = node)
+    if len(at) > 0:
+        return at
+    var i = 0
+    while i < len(module.functions):
+        if module.functions[i].name == name:
+            return module.functions[i].sourceFile
+        i = i + 1
     return ""
 
 ; 主流程：出测试模块，文本交脚本落盘链接执行；解释通道已执行完，只回空串。
