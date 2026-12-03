@@ -641,6 +641,12 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalBuiltinCall(machine = out, word = word)
     if op == evalOpFloatConst():
         return evalDoFloatConst(machine = out, word = word)
+    if op == evalOpAddress():
+        return evalDoAddress(machine = out, word = word)
+    if op == evalOpPointerLoad():
+        return evalDoPointerLoad(machine = out, word = word)
+    if op == evalOpPointerStore():
+        return evalDoPointerStore(machine = out, word = word)
     out.failed = true
     out.error = evalGap(kindCode = op, offset = -1)
     return out
@@ -689,6 +695,38 @@ evalDoFloatConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = address, value = EvalValue.f64(code.floats[index]))
+
+; 取址：帧基址加帧内偏移写成整数坐标；坐标即值，不进任何表，也不加计数。
+evalDoAddress|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let address = evalSlotAddress(machine = out, offset = evalDOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = int64(address as I64))
+
+; 指针读：坐标不在槽表内即缺口，不答空值；取值是借出，份额由接收动作另定。
+evalDoPointerLoad|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let source = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let pointer = evalIntOf(value = evalGetSlot(machine = out, address = source)) as I32
+    if pointer < 0 || pointer >= len(out.slots):
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = "指针坐标 \(pointer) 不在槽表内")
+        return out
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = out.slots[pointer])
+
+; 指针写：与原生写同口径，旧值不还；目标槽换上的就是值槽那一份。
+evalDoPointerStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let pointerAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let pointer = evalIntOf(value = evalGetSlot(machine = out, address = pointerAt)) as I32
+    if pointer < 0 || pointer >= len(out.slots):
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = "指针坐标 \(pointer) 不在槽表内")
+        return out
+    let source = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    let held = evalGetSlot(machine = out, address = source)
+    return evalSetSlot(machine = out, address = pointer, value = held)
 
 ; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
 evalCaptureCellOf|func(machine: EvalMachine, offset: I32,) -> (I32,):
@@ -740,11 +778,6 @@ evalDoPrint|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let held = evalGetSlot(machine = out, address = address)
-    if evalIsFloatValue(value = held):
-        ; 浮点拼写归运行时段那一份，本包不拿近似写法凑：打印先报缺口。
-        out.failed = true
-        out.error = evalError(code = "E5-011", message = "解释后端尚不支持打印浮点")
-        return out
     print(evalTextOf(value = held))
     return out
 
@@ -1421,10 +1454,6 @@ evalDoPrintMulti|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var i = 0
     while i < total:
         let held = evalGetSlot(machine = out, address = base + i)
-        if evalIsFloatValue(value = held):
-            out.failed = true
-            out.error = evalError(code = "E5-011", message = "解释后端尚不支持打印浮点")
-            return out
         if i > 0:
             line = line + " "
         line = line + evalTextOf(value = held)

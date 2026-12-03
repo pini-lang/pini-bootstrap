@@ -246,6 +246,18 @@ evalOpBuiltin|func() -> (I32,):
 evalOpFloatConst|func() -> (I32,):
     return 161
 
+; 取址：a 是目标槽，d 是帧内偏移；执行期加帧基址成绝对槽址，值即坐标。
+evalOpAddress|func() -> (I32,):
+    return 162
+
+; 指针读：a 是目标槽，b 是指针槽；按坐标取槽，元素类型由降载期定。
+evalOpPointerLoad|func() -> (I32,):
+    return 163
+
+; 指针写：b 是指针槽，c 是值槽；按原生写口径直接覆盖，不还旧值。
+evalOpPointerStore|func() -> (I32,):
+    return 164
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out = emit
@@ -666,6 +678,12 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitLazyRef(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irLazyRefValue):
         return evalEmitLazyValue(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irAddressOfVar):
+        return evalEmitAddressOf(node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irPointerLoad):
+        return evalEmitPointerLoad(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irPointerStore):
+        return evalEmitPointerStore(module = module, node = node, emit = out)
     if tag == ir.irExprTag(.irUnownedRefConstruct) || tag == ir.irExprTag(.irUnownedRefValue):
         ; 无主引用不产生指令：构造与解引用都只是同一个对象指针的搬运，与发射通道同口径。
         if len(node.kids) == 0:
@@ -1010,6 +1028,38 @@ evalEmitWriteBack|func(module: ir.IrModule, siteId: I32, value: I32, emit: EvalE
 ; 写回用接收动作：移交且不还旧值；与 ir 的四档分开，只在包内指令里出现。
 evalAdoptKeepOld|func() -> (I32,):
     return 4
+
+; 取址：槽号由降载期落在 intValue，翻译期原样进指令；扩展字按需处理，不截断槽号。
+evalEmitAddressOf|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    if node.intValue < 0 as I64 || node.intValue > evalFieldMask():
+        return evalFail(emit = emit, error = evalError(code = "E5-011", message = "解释后端尚不支持超限的取址槽号"))
+    let word = evalInstruction(op = evalOpAddress(), a = target, b = 0, c = 0, d = node.intValue as I32)
+    return evalAppend(emit = emit, word = word)
+
+; 指针读：指针算进临时槽，元素类型不进指令；取值由执行期按坐标完成。
+evalEmitPointerLoad|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) == 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let pointer = out.nextTemp
+    out.nextTemp = pointer + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = pointer, emit = out)
+    out.nextTemp = pointer
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpPointerLoad(), a = target, b = pointer, c = 0, d = 0))
+
+; 指针写：指针与值各算进临时槽；写本身不产出值，故无目标槽。
+evalEmitPointerStore|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out = emit
+    if len(node.kids) < 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let pointer = out.nextTemp
+    out.nextTemp = pointer + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = pointer, emit = out)
+    let value = out.nextTemp
+    out.nextTemp = value + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = value, emit = out)
+    out.nextTemp = pointer
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpPointerStore(), a = 0, b = pointer, c = value, d = 0))
 
 ; 名义构造：先建空记录，再把字段号与值逐条写进去；字段号取构造子节点里的整数常量。
 ; 字段值按接收动作落：构造子节点是新值时移交，借来的值则留一份，故不能一律当移交。
