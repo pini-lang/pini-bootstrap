@@ -90,8 +90,9 @@ run_body() {
         ;;
     "测试分片-"*)
         # 片内包清单来自分片表；空片说明表与片名脱节，按失败处理。
+        # 加 --list：首行只有驱动的清单面打印；直接发射时首行在链接后的产物里，这里读不到。
         local shard_id="${1#测试分片-}" picked=0
-        local -a shard_args=("$PINI_HOST_BIN" test "$PWD")
+        local -a shard_args=("$PINI_HOST_BIN" test "$PWD" --list)
         while IFS=$'\t' read -r s pkg note; do
             case "$s" in '' | '#'*) continue ;; esac
             [ "$s" = "$shard_id" ] || continue
