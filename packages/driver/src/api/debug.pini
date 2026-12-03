@@ -4,45 +4,76 @@ support = "../../../support"
 module_loader = "../../../module-loader"
 backend_eval = "../../../backend-eval"
 
-; 调试命令：装配工作区、在入口停住，再逐行读标准输入的单步与继续。
-; 现场只打公开把手给的读数——函数名、偏移、帧深与栈深；机器与断点不进命令行。
-; 命令表只有五个字母，输入一次一行；读到空行或 q 即收尾，行尾多余空白不算数。
+; 调试命令：装配工作区、在入口停住，再逐行读标准输入的单步、断点与收尾。
+; 现场只打公开把手给的读数——函数名、偏移、帧深与变量；机器、会话与断点表不进命令行。
+; 断点由本文件记账（行号 + 节点 + 启用位），会话里只留启用中的节点；每次改动整表重登一次。
 
-; 停一行：位置与栈形；变量非空时另起一行逐个打印，带两个空格前缀以免与停行混淆。
-printStop|func(event: backend_eval.EvalStopEvent,) -> ():
-    print("停", event.functionName, "偏移", event.offset, "帧深", event.depth)
-    var i = 0
-    while i < len(event.variables):
-        print("  " + event.variables[i])
-        i = i + 1
-    return
+; 断点条目：行号给回显，节点给会话，启用位决定它进不进会话。
+(BreakSpec)
+line: I32 = 0
+node: I32 = 0
+enabled: Bool = true
 
-; 收尾码：读到空行或 q 都算收尾，与未知命令（负一）分开。
-debugModeQuit|func() -> (I32,):
+; 断点命令的结论：会话与断点表一起交回，调用方两份都留着。
+(BreakOutcome)
+session: backend_eval.EvalDebugSession = backend_eval.EvalDebugSession()
+specs: Array<BreakSpec> = []
+
+; 命令码：步进命令直接用调试接面的单步档，其余统一负数，免得两套编号混着判。
+debugCmdUnknown|func() -> (I32,):
+    return -1
+
+debugCmdQuit|func() -> (I32,):
     return -2
 
-; 断点码：b 要带行号，翻不成节点就不动会话，与单步档另路。
-debugModeBreak|func() -> (I32,):
+debugCmdList|func() -> (I32,):
     return -3
 
-; 命令解码：只认首字一个字母，行尾另有字符不影响；不认识的答负一。
-debugModeOf|func(line: String,) -> (I32,):
-    if len(line) == 0:
-        return debugModeQuit()
-    let 命令 = line[0]
-    if 命令 == "q":
-        return debugModeQuit()
-    if 命令 == "b":
-        return debugModeBreak()
-    if 命令 == "s":
+debugCmdClear|func() -> (I32,):
+    return -4
+
+debugCmdBreak|func() -> (I32,):
+    return -5
+
+debugCmdDrop|func() -> (I32,):
+    return -6
+
+debugCmdEnable|func() -> (I32,):
+    return -7
+
+debugCmdDisable|func() -> (I32,):
+    return -8
+
+; 命令解码：先认两字母（bl 列、bc 清），再认单字母；步进四档回接面的档码。
+; 只认前两个字素，行尾另有什么都不影响；认不出答未知。
+debugCommandOf|func(line: String,) -> (I32,):
+    let 字们 = chars(line)
+    if len(字们) == 0:
+        return debugCmdQuit()
+    if 字们[0] == "q":
+        return debugCmdQuit()
+    if 字们[0] == "s":
         return backend_eval.debugStepInto()
-    if 命令 == "n":
+    if 字们[0] == "n":
         return backend_eval.debugStepOver()
-    if 命令 == "o":
+    if 字们[0] == "o":
         return backend_eval.debugStepOut()
-    if 命令 == "c":
+    if 字们[0] == "c":
         return backend_eval.debugContinue()
-    return -1
+    if 字们[0] == "b" && len(字们) > 1:
+        if 字们[1] == "l":
+            return debugCmdList()
+        if 字们[1] == "c":
+            return debugCmdClear()
+    if 字们[0] == "b":
+        return debugCmdBreak()
+    if 字们[0] == "d":
+        return debugCmdDrop()
+    if 字们[0] == "e":
+        return debugCmdEnable()
+    if 字们[0] == "x":
+        return debugCmdDisable()
+    return debugCmdUnknown()
 
 ; 行号取数：跳过命令字母与空白，取第一段十进制；一个数字都没有则答负一。
 debugNumberIn|func(line: String,) -> (I32,):
@@ -61,6 +92,70 @@ debugNumberIn|func(line: String,) -> (I32,):
     if !seen:
         return -1
     return value
+
+; 断点位置：按行号查表，答下标；没有答负一。
+breakIndexOf|func(specs: Array<BreakSpec>, line: I32,) -> (I32,):
+    var i = 0
+    while i < len(specs):
+        if specs[i].line == line:
+            return i
+        i = i + 1
+    return -1
+
+; 删一条：按下标重建一份，别的项原样带过去。
+breakRemoveAt|func(specs: Array<BreakSpec>, at: I32,) -> (Array<BreakSpec>,):
+    var out: Array<BreakSpec> = []
+    var i = 0
+    while i < len(specs):
+        if i != at:
+            out = out.append(specs[i])
+        i = i + 1
+    return out
+
+; 翻启用位：按下标重建一份，只改那一条。
+breakSetEnabled|func(specs: Array<BreakSpec>, at: I32, enabled: Bool,) -> (Array<BreakSpec>,):
+    var out: Array<BreakSpec> = []
+    var i = 0
+    while i < len(specs):
+        var one = specs[i]
+        if i == at:
+            one.enabled = enabled
+        out = out.append(one)
+        i = i + 1
+    return out
+
+; 整表重登：先清空会话里的断点，再把启用中的按登记序逐条登记。
+syncBreaks|func(session: backend_eval.EvalDebugSession, specs: Array<BreakSpec>,) -> (backend_eval.EvalDebugSession,):
+    var out = backend_eval.debugClearBreaks(session = session)
+    var i = 0
+    while i < len(specs):
+        if specs[i].enabled:
+            out = backend_eval.debugSetBreak(session = out, node = specs[i].node)
+        i = i + 1
+    return out
+
+; 断点表回显：无断点时一句话；有条目时一行一条，序号按登记序。
+printBreaks|func(specs: Array<BreakSpec>,) -> ():
+    if len(specs) == 0:
+        print("没有断点")
+        return
+    var i = 0
+    while i < len(specs):
+        var 状态 = "停用"
+        if specs[i].enabled:
+            状态 = "启用"
+        print("断点", i + 1, "行", specs[i].line, "节点", specs[i].node, 状态)
+        i = i + 1
+    return
+
+; 停一行：位置与栈形；变量非空时另起一行逐个打印，带两个空格前缀以免与停行混淆。
+printStop|func(event: backend_eval.EvalStopEvent,) -> ():
+    print("停", event.functionName, "偏移", event.offset, "帧深", event.depth)
+    var i = 0
+    while i < len(event.variables):
+        print("  " + event.variables[i])
+        i = i + 1
+    return
 
 ; 行号到节点：在当前停点那个源文件里，取偏移不小于该行行首的第一条语句；翻不出答负一。
 ; 行表由 support 建，与本仓别处的行号换算同源；偏移比节点更细，故按偏移比、答节点。
@@ -88,6 +183,47 @@ debugNodeAtLine|func(module: ir.IrModule, file: String, line: I32,) -> (I32,):
         i = i + 1
     return best
 
+; 断点命令的公共入口：行号必填，翻不成节点或查不到条目都只提示，不改断点表。
+; 四种动作共用一次查表；结论把会话与断点表一起交回，调用方两份都覆盖。
+runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakSpec>, module: ir.IrModule, cmd: I32, line: I32,) -> (BreakOutcome,):
+    var out = BreakOutcome()
+    out.session = session
+    out.specs = specs
+    if line < 1:
+        print("用法：b/d/e/x <行号>")
+        return out
+    let at = breakIndexOf(specs = specs, line = line)
+    if cmd == debugCmdBreak():
+        if at >= 0:
+            print("该行已有断点", line)
+            return out
+        let node = debugNodeAtLine(module = module, file = session.event.sourceFile, line = line)
+        if node < 0:
+            print("该行没有语句", line)
+            return out
+        var one = BreakSpec()
+        one.line = line
+        one.node = node
+        out.specs = specs.append(one)
+        out.session = syncBreaks(session = session, specs = out.specs)
+        return out
+    if at < 0:
+        print("该行没有断点", line)
+        return out
+    if cmd == debugCmdDrop():
+        print("已删断点", line)
+        out.specs = breakRemoveAt(specs = specs, at = at)
+        out.session = syncBreaks(session = session, specs = out.specs)
+        return out
+    var 启用 = cmd == debugCmdEnable()
+    var 状态 = "停用"
+    if 启用:
+        状态 = "启用"
+    print("断点", line, "改为", 状态)
+    out.specs = breakSetEnabled(specs = specs, at = at, enabled = 启用)
+    out.session = syncBreaks(session = session, specs = out.specs)
+    return out
+
 ; 命令入口：装配失败按检查口径报错；缺入口单列一句话，不与未知命令混。
 runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
     let 产物 = 降载工作区(root = root, stdlib = stdlib)
@@ -111,29 +247,32 @@ runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
     if 会话.finished:
         print("调试结束")
         return
+    var 断点: Array<BreakSpec> = []
     printStop(event = 会话.event)
     while true:
         let line = readLine()
-        let mode = debugModeOf(line = line)
-        if mode == debugModeQuit():
+        let cmd = debugCommandOf(line = line)
+        if cmd == debugCmdQuit():
             print("调试结束")
             return
-        if mode == debugModeBreak():
-            let 行 = debugNumberIn(line = line)
-            if 行 < 1:
-                print("用法：b <行号>")
-                continue
-            let at = debugNodeAtLine(module = 产物.module, file = 会话.event.sourceFile, line = 行)
-            if at < 0:
-                print("该行没有语句", 行)
-                continue
-            会话 = backend_eval.debugSetBreak(session = 会话, node = at)
-            print("断点", 行, "节点", at)
+        if cmd == debugCmdUnknown():
+            print("命令：s 单步、n 跳过、o 跳出、c 继续、b <行> 断点、d <行> 删断点")
+            print("      bl 列断点、bc 清断点、e <行> 启用、x <行> 停用、q 退出")
             continue
-        if mode < 0:
-            print("命令只有 s 单步、n 跳过、o 跳出、c 继续、b 断点、q 退出")
+        if cmd == debugCmdList():
+            printBreaks(specs = 断点)
             continue
-        会话 = backend_eval.debugRun(session = 会话, mode = mode)
+        if cmd == debugCmdClear():
+            print("已清空断点", len(断点))
+            断点 = []
+            会话 = backend_eval.debugClearBreaks(session = 会话)
+            continue
+        if cmd == debugCmdBreak() || cmd == debugCmdDrop() || cmd == debugCmdEnable() || cmd == debugCmdDisable():
+            let done = runBreakCommand(session = 会话, specs = 断点, module = 产物.module, cmd = cmd, line = debugNumberIn(line = line))
+            会话 = done.session
+            断点 = done.specs
+            continue
+        会话 = backend_eval.debugRun(session = 会话, mode = cmd)
         if 会话.failed:
             print("调试失败")
             assert(false, "调试过程失败")
