@@ -1136,11 +1136,10 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let adopt = evalDOf(word = word)
     let sourceAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let willHold = evalGetSlot(machine = out, address = sourceAt)
-    if adopt != evalAdoptKeepOld():
-        if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
-            ; 同盒写回不还旧值：这块存储的份额由新值接着持有，还了会减到零份。
-            if !evalSameSeqOf(left = rec.fields[field], right = willHold):
-                out = evalReleaseValue(machine = out, value = rec.fields[field])
+    if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
+        let sameBox = evalSameSeqOf(left = rec.fields[field], right = willHold)
+        if evalStoreReleasesOld(adopt = adopt, sameBox = sameBox):
+            out = evalReleaseValue(machine = out, value = rec.fields[field])
     var code = adopt
     if adopt == evalAdoptKeepOld():
         ; 写回与存槽同口径：不还旧、保留新，旧容器的成员份额随新值接着持有。
@@ -1150,6 +1149,15 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     written.fields[field] = adopted.value
     out.records[id] = written
     return out
+
+; 覆盖写前的归还口径：移交档遇同盒不还旧值，这份份额由新值接着持有；
+; 借出与拷贝档照常还旧，接收动作另记一份，两头相抵；写回自身档一概不还。
+evalStoreReleasesOld|func(adopt: I32, sameBox: Bool,) -> (Bool,):
+    if adopt == evalAdoptKeepOld():
+        return false
+    if adopt == 1 && sameBox:
+        return false
+    return true
 
 ; 写槽：先把新值算进源槽；覆盖前按需还旧值，再按接收动作落到目标槽。
 evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1161,8 +1169,8 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         if evalCOf(word = word) != 0:
             let wasHeld = out.cells[cell].value
             let willHold = evalGetSlot(machine = out, address = source)
-            ; 写回同一个盒子时旧值不还，否则刚接手的存储会被这一步减没。
-            if !evalSameSeqOf(left = wasHeld, right = willHold):
+            let sameBox = evalSameSeqOf(left = wasHeld, right = willHold)
+            if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
                 out = evalReleaseValue(machine = out, value = wasHeld)
         let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
         var box = out.cells[cell]
@@ -1175,7 +1183,8 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         if evalCOf(word = word) != 0:
             let wasHeld = out.cells[boxed].value
             let willHold = evalGetSlot(machine = out, address = source)
-            if !evalSameSeqOf(left = wasHeld, right = willHold):
+            let sameBox = evalSameSeqOf(left = wasHeld, right = willHold)
+            if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
                 out = evalReleaseValue(machine = out, value = wasHeld)
         let anchored = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
         var box = out.cells[boxed]
@@ -1185,8 +1194,9 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if evalCOf(word = word) != 0 && target != source:
         let wasHeld = evalGetSlot(machine = out, address = target)
         let willHold = evalGetSlot(machine = out, address = source)
-        ; 写回同一个盒子时旧值不还：就地追加与就地写元素都走这条路。
-        if !evalSameSeqOf(left = wasHeld, right = willHold):
+        let sameBox = evalSameSeqOf(left = wasHeld, right = willHold)
+        ; 就地追加把同一个盒子写回自身槽，还旧值会把这块存储减到零份。
+        if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
             out = evalReleaseValue(machine = out, value = wasHeld)
     let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
     return evalSetSlot(machine = out, address = target, value = adopted.value)
