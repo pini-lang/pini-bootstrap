@@ -78,6 +78,10 @@ halted: Bool = false
 debug: EvalDebug = EvalDebug()
 breakpoints: Array<I32> = []
 result: EvalValue = EvalValue.none
+; 测试结论：断言失败只置这里，不中止执行；每条用例开跑前归零。
+testFailed: Bool = false
+testMessage: String = ""
+testNode: I32 = -1
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -316,14 +320,39 @@ evalFreshTagOf|func(value: EvalValue,) -> (I32,):
             return -1
     return -1
 
+; 销同址旧账：槽被覆写后旧值不再由语句边界归还，账上留着会让同一槽还两次。
+evalDropFreshAt|func(machine: EvalMachine, base: I32, address: I32,) -> (EvalMachine,):
+    var out = machine
+    if len(out.freshSlots) == 0:
+        return out
+    var slots: Array<I32> = []
+    var ids: Array<I32> = []
+    var bases: Array<I32> = []
+    var i = 0
+    while i < len(out.freshSlots):
+        if out.freshBases[i] == base && out.freshSlots[i] == address:
+            i = i + 1
+            continue
+        slots = slots.append(out.freshSlots[i])
+        ids = ids.append(out.freshIds[i])
+        bases = bases.append(out.freshBases[i])
+        i = i + 1
+    out.freshSlots = slots
+    out.freshIds = ids
+    out.freshBases = bases
+    return out
+
 ; 记新鲜份额：槽址、记录下标与所属帧基址；声明槽不进账，只有临时槽会被自动归还。
 evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine,):
     var out = machine
-    if len(out.frames) == 0 || id == -1:
+    if len(out.frames) == 0:
         return out
     let frame = out.frames[len(out.frames) - 1]
     let size = out.program.codes[frame.function].frameSize
     if address < frame.slotBase + size:
+        return out
+    out = evalDropFreshAt(machine = out, base = frame.slotBase, address = address)
+    if id == -1:
         return out
     out.freshSlots = out.freshSlots.append(address)
     out.freshIds = out.freshIds.append(id)
@@ -589,6 +618,22 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoConstruct(machine = out, word = word)
     if op == evalOpPanic():
         return evalDoPanic(machine = out, word = word)
+    if op == evalOpAssert():
+        return evalDoAssert(machine = out, word = word)
+    if op == evalOpFileWrite():
+        return evalDoFileWrite(machine = out, word = word, isAppend = false)
+    if op == evalOpFileAppend():
+        return evalDoFileWrite(machine = out, word = word, isAppend = true)
+    if op == evalOpFileRead():
+        return evalDoFileRead(machine = out, word = word)
+    if op == evalOpReadLine():
+        return evalDoReadLine(machine = out, word = word)
+    if op == evalOpTryRead():
+        return evalDoTryRead(machine = out, word = word)
+    if op == evalOpTryWrite():
+        return evalDoTryWrite(machine = out, word = word, isAppend = false)
+    if op == evalOpTryAppend():
+        return evalDoTryWrite(machine = out, word = word, isAppend = true)
     if op == evalOpBoolConst():
         return evalDoBoolConst(machine = out, word = word)
     if op == evalOpCollection():
@@ -648,7 +693,7 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if op == evalOpPointerStore():
         return evalDoPointerStore(machine = out, word = word)
     out.failed = true
-    out.error = evalGap(kindCode = op, offset = -1)
+    out.error = evalGapInstruction(opCode = op, offset = -1)
     return out
 
 ; 槽址：帧基址加帧内偏移；同一偏移在不同帧上落在不同槽。
@@ -657,12 +702,15 @@ evalSlotAddress|func(machine: EvalMachine, offset: I32,) -> (I32,):
         return offset
     return machine.frames[len(machine.frames) - 1].slotBase + offset
 
-; 写槽：先扩表再写回，越界由容量判据在调用前拦住。
+; 写槽：先扩表再写回，越界由容量判据在调用前拦住；覆盖即同址旧账作废。
 evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (EvalMachine,):
     var out = machine
     out.slots = evalReserve(slots = out.slots, want = address + 1)
     out.slots[address] = value
-    return out
+    if len(out.frames) == 0:
+        return out
+    let base = out.frames[len(out.frames) - 1].slotBase
+    return evalDropFreshAt(machine = out, base = base, address = address)
 
 ; 读槽：越界答空值，不猜。
 evalGetSlot|func(machine: EvalMachine, address: I32,) -> (EvalValue,):
@@ -678,7 +726,7 @@ evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let index = evalDOf(word = word)
     if index < 0 || index >= len(code.constants):
         out.failed = true
-        out.error = evalGap(kindCode = 1, offset = -1)
+        out.error = evalError(code = "E5-011", message = "整数常量下标越界")
         return out
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = address, value = int64(code.constants[index]))
@@ -691,7 +739,7 @@ evalDoFloatConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let index = evalDOf(word = word)
     if index < 0 || index >= len(code.floats):
         out.failed = true
-        out.error = evalGap(kindCode = evalOpFloatConst(), offset = -1)
+        out.error = evalError(code = "E5-011", message = "浮点常量下标越界")
         return out
     let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = address, value = EvalValue.f64(code.floats[index]))
@@ -862,6 +910,108 @@ evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.error = evalError(code = "E5-006", message = message)
     return out
 
+; 断言：条件为真直落；为假时测试位置位并立即退帧，其余位与陷阱同口径。
+; 退帧不走延迟体：发射通道在这条路上也是直接返回，两侧漏掉的清理相同。
+evalDoAssert|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    if len(out.frames) == 0:
+        return out
+    let address = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    if evalTruthOf(value = evalGetSlot(machine = out, address = address)):
+        return out
+    let top = len(out.frames) - 1
+    let code = out.program.codes[out.frames[top].function]
+    let index = evalDOf(word = word)
+    var message = "assert failed"
+    if index >= 0 && index < len(code.texts):
+        message = code.texts[index]
+    if evalBOf(word = word) == 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = message)
+        return out
+    out.testFailed = true
+    out.testMessage = message
+    out.testNode = evalCOf(word = word)
+    return evalDoReturn(machine = out, value = EvalValue.none)
+
+; 整份写与追加：路径与内容都按文本取，交同名 Pini 内建，失败由运行时段陷阱。
+; 写类无返回值，目标槽不动；发射通道在这条路上也不产出值。
+evalDoFileWrite|func(machine: EvalMachine, word: I64, isAppend: Bool,) -> (EvalMachine,):
+    var out = machine
+    let pathAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let bodyAt = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    let path = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
+    let body = evalTextBodyOf(value = evalGetSlot(machine = out, address = bodyAt))
+    if isAppend:
+        appendFile(path, body)
+        return out
+    writeFile(path, body)
+    return out
+
+; 整读：整份文本写目标槽；缺失、不可读或非 UTF-8 由运行时段陷阱，与发射通道同句。
+evalDoFileRead|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let pathAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let path = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
+    return evalSetSlot(machine = out, address = target, value = text(readFile(path)))
+
+; 行读：从标准输入取一行写目标槽；保留行终止符，读到末尾给空串。
+evalDoReadLine|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    return evalSetSlot(machine = out, address = target, value = text(readLine()))
+
+; 结果标签：与降载同源，ok 零、err 一；写反会让 match 两臂互换。
+evalResultOkTag|func() -> (I32,):
+    return 0
+
+evalResultErrTag|func() -> (I32,):
+    return 1
+
+; 可接住读：成功落 ok(内容)，失败落 err(错误字零值)；两种结局都写槽，进程继续。
+; 错误字零值不带消息：语言面读消息要 `.message`，而降载尚未把 err 载荷还型。
+evalDoTryRead|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let pathAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let path = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
+    match tryReadFile(path):
+        case .ok(body,):
+            out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [text(body)]))
+            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+        case .err(failure,):
+            return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [int64(0 as I64)]))
+    return out
+
+; 试写结论：成功真，失败假；写与追加各走自己的内建，算法不在此重写。
+evalTryWriteOk|func(path: String, body: String, isAppend: Bool,) -> (Bool,):
+    if isAppend:
+        match tryAppendFile(path, body):
+            case .ok(ignored,):
+                return true
+            case .err(failure,):
+                return false
+    match tryWriteFile(path, body):
+        case .ok(ignored,):
+            return true
+        case .err(failure,):
+            return false
+    return false
+
+; 可接住写与追加：成功落 ok(空元组)，失败落 err(错误字零值)；写成功不产字节数。
+evalDoTryWrite|func(machine: EvalMachine, word: I64, isAppend: Bool,) -> (EvalMachine,):
+    var out = machine
+    let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let pathAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let bodyAt = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    let path = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
+    let body = evalTextBodyOf(value = evalGetSlot(machine = out, address = bodyAt))
+    if evalTryWriteOk(path = path, body = body, isAppend = isAppend):
+        out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [EvalValue.none]))
+        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [int64(0 as I64)]))
+
 ; 造记录：按声明的字段数铺空字段，写目标槽并记一条新鲜份额；种类由类型池定。
 evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
@@ -903,7 +1053,9 @@ evalDoFieldGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let field = evalCOf(word = word)
     if field < 0 || field >= len(rec.fields):
         out.failed = true
-        out.error = evalError(code = "E5-005", message = "字段号越界")
+        let owner = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+        let detail = "字段读越界：类型 " + owner.name + "，字段数 " + evalTextOfInt(value = len(rec.fields) as I64)
+        out.error = evalError(code = "E5-005", message = detail + "，字段号 " + evalTextOfInt(value = field as I64))
         return out
     return evalSetSlot(machine = out, address = target, value = rec.fields[field])
 
@@ -921,7 +1073,9 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let rec = out.records[id]
     if field < 0 || field >= len(rec.fields):
         out.failed = true
-        out.error = evalError(code = "E5-005", message = "字段号越界")
+        let owner = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+        let detail = "字段写越界：类型 " + owner.name + "，字段数 " + evalTextOfInt(value = len(rec.fields) as I64)
+        out.error = evalError(code = "E5-005", message = detail + "，字段号 " + evalTextOfInt(value = field as I64))
         return out
     let decl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
     let adopt = evalDOf(word = word)
@@ -1011,7 +1165,7 @@ evalDoTextConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let index = evalDOf(word = word)
     if index < 0 || index >= len(code.texts):
         out.failed = true
-        out.error = evalGap(kindCode = evalOpTextConst(), offset = -1)
+        out.error = evalError(code = "E5-011", message = "文本常量下标越界")
         return out
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = target, value = EvalValue.text(code.texts[index]))
@@ -1154,7 +1308,7 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
                 return out
     out.failed = true
-    out.error = evalGap(kindCode = sub, offset = -1)
+    out.error = evalGapOperator(opCode = sub, offset = -1)
     return out
 
 ; 取长：字典条目占两格，故长度折半；文本按字素计，交给同名内建。
@@ -1191,7 +1345,9 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
                     out.failed = true
-                    out.error = evalError(code = "E5-005", message = "数组下标越界")
+                    let spot = "数组下标越界：" + evalTextOfInt(value = index as I64)
+                    let pair = spot + "/" + evalTextOfInt(value = len(items) as I64)
+                    out.error = evalError(code = "E5-005", message = pair)
                     return out
                 return evalSetSlot(machine = out, address = target, value = items[index])
             if kind == evalKindDict():
@@ -1263,7 +1419,9 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
                     out.failed = true
-                    out.error = evalError(code = "E5-005", message = "数组下标越界")
+                    let spot = "数组下标越界（写）：" + evalTextOfInt(value = index as I64)
+                    let pair = spot + "/" + evalTextOfInt(value = len(items) as I64)
+                    out.error = evalError(code = "E5-005", message = pair)
                     return out
                 let old = items[index]
                 var next = items
@@ -1796,9 +1954,32 @@ evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,)
         return evalArithmetic(op = op, left = left, right = right)
     if op >= 6 && op <= 11:
         return evalCompare(op = op, left = left, right = right)
+    if op >= 12 && op <= 16:
+        return evalBitwise(op = op, left = left, right = right)
     var out = EvalComputed()
     out.failed = true
-    out.error = evalGap(kindCode = op, offset = -1)
+    out.error = evalGapOperator(opCode = op, offset = -1)
+    return out
+
+; 位运算：与、或、异或、左移、右移，全在整数面。
+; 右移用算术右移（高位补符号位），与发射通道的 `ashr` 同一口径；位移量超界两侧同为未定义。
+evalBitwise|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out = EvalComputed()
+    let lhs = evalIntOf(value = left)
+    let rhs = evalIntOf(value = right)
+    if op == ir.irBinaryTag(.irBitwiseAnd):
+        out.value = int64(lhs & rhs)
+        return out
+    if op == ir.irBinaryTag(.irBitwiseOr):
+        out.value = int64(lhs | rhs)
+        return out
+    if op == ir.irBinaryTag(.irBitwiseXor):
+        out.value = int64(lhs ^ rhs)
+        return out
+    if op == ir.irBinaryTag(.irLeftShift):
+        out.value = int64(lhs << rhs)
+        return out
+    out.value = int64(lhs >> rhs)
     return out
 
 ; 浮点运算：四则按 IEEE，除零得无穷不报错；取余不在浮点面，报缺口。
@@ -1821,7 +2002,7 @@ evalFloatCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalCompu
         return out
     if op == 5:
         out.failed = true
-        out.error = evalGap(kindCode = op, offset = -1)
+        out.error = evalGapOperator(opCode = op, offset = -1)
         return out
     var flag = false
     if op == 6:
@@ -1885,7 +2066,7 @@ evalTextBinary|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalCompute
         flag = first >= second
     if op < 6 || op > 11:
         out.failed = true
-        out.error = evalGap(kindCode = op, offset = -1)
+        out.error = evalGapOperator(opCode = op, offset = -1)
         return out
     out.value = boolean(flag)
     return out
@@ -1964,5 +2145,6 @@ evalOutcomeOf|func(machine: EvalMachine,) -> (EvalOutcome,):
         out.exitCode = 1
         out.failed = true
         out.detail = machine.error.code + " " + machine.error.message
+        out.message = machine.error.message
         return out
     return out
