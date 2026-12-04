@@ -63,6 +63,8 @@ module: ir.IrModule = ir.IrModule()
 rootPath: String = ""
 program: EvalProgram = EvalProgram()
 slots: Array<EvalValue> = []
+; 槽表逻辑长度：物理数组只增不减，帧基址与读界都取这里；返回只改它，不搬数组。
+slotTop: I32 = 0
 frames: Array<EvalFrame> = []
 records: Array<EvalRecord> = []
 givens: Array<EvalGiven> = []
@@ -74,6 +76,7 @@ captureStack: Array<EvalCaptureFrame> = []
 dtors: Array<I32> = []
 freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
+; 三张同长平行表，账上位置即下标；`freshBases` 为 -1 表示该位已销，登记时复用。
 freshBases: Array<I32> = []
 failed: Bool = false
 error: EvalError = EvalError()
@@ -314,26 +317,24 @@ evalFreshTagOf|func(value: EvalValue,) -> (I32,):
     return -1
 
 ; 销同址旧账：槽被覆写后旧值不再由语句边界归还，账上留着会让同一槽还两次。
+; 命中只把该位标为墓碑，不搬表；表长因此稳定在活跃条目数附近。
 evalDropFreshAt|func(machine: EvalMachine, base: I32, address: I32,) -> (EvalMachine,):
     var out = machine
-    if len(out.freshSlots) == 0:
-        return out
-    var slots: Array<I32> = []
-    var ids: Array<I32> = []
-    var bases: Array<I32> = []
     var i = 0
     while i < len(out.freshSlots):
         if out.freshBases[i] == base && out.freshSlots[i] == address:
-            i = i + 1
-            continue
-        slots = slots.append(out.freshSlots[i])
-        ids = ids.append(out.freshIds[i])
-        bases = bases.append(out.freshBases[i])
+            out.freshBases[i] = -1
         i = i + 1
-    out.freshSlots = slots
-    out.freshIds = ids
-    out.freshBases = bases
     return out
+
+; 找墓碑位：答第一个已销的位置，没有答 -1；登记据此复用，表不随调用次数变长。
+evalFreshFreeIndex|func(machine: EvalMachine,) -> (I32,):
+    var i = 0
+    while i < len(machine.freshBases):
+        if machine.freshBases[i] < 0:
+            return i
+        i = i + 1
+    return -1
 
 ; 记新鲜份额：槽址、记录下标与所属帧基址；声明槽不进账，只有临时槽会被自动归还。
 evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine,):
@@ -347,38 +348,32 @@ evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine
     out = evalDropFreshAt(machine = out, base = frame.slotBase, address = address)
     if id == -1:
         return out
+    let at = evalFreshFreeIndex(machine = out)
+    if at >= 0:
+        out.freshSlots[at] = address
+        out.freshIds[at] = id
+        out.freshBases[at] = frame.slotBase
+        return out
     out.freshSlots = out.freshSlots.append(address)
     out.freshIds = out.freshIds.append(id)
     out.freshBases = out.freshBases.append(frame.slotBase)
     return out
 
-; 查新鲜份额：槽址与下标都对上才算，答表内位置，未命中答 -1。
+; 查新鲜份额：槽址与下标都对上才算，墓碑位不参与；答表内位置，未命中答 -1。
 evalFreshIndex|func(machine: EvalMachine, address: I32, id: I32,) -> (I32,):
     var i = len(machine.freshSlots) - 1
     while i >= 0:
-        if machine.freshSlots[i] == address && machine.freshIds[i] == id:
+        if machine.freshBases[i] >= 0 && machine.freshSlots[i] == address && machine.freshIds[i] == id:
             return i
         i = i - 1
     return -1
 
-; 销一条新鲜份额：按位置重建三张表，账上不再留这一条。
+; 销一条新鲜份额：按位置标墓碑，不搬表。
 evalDropFresh|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out = machine
     if index < 0 || index >= len(out.freshSlots):
         return out
-    var slots: Array<I32> = []
-    var ids: Array<I32> = []
-    var bases: Array<I32> = []
-    var i = 0
-    while i < len(out.freshSlots):
-        if i != index:
-            slots = slots.append(out.freshSlots[i])
-            ids = ids.append(out.freshIds[i])
-            bases = bases.append(out.freshBases[i])
-        i = i + 1
-    out.freshSlots = slots
-    out.freshIds = ids
-    out.freshBases = bases
+    out.freshBases[index] = -1
     return out
 
 ; 槽里记录的箱下标：不是名义记录答 -1，供新鲜份额核对身份。
@@ -391,11 +386,9 @@ evalHeldIdOf|func(value: EvalValue,) -> (I32,):
     return -1
 
 ; 清账：语句边界或帧出口，把本帧还没交出去的份额逐条归还；槽里已不是那只箱即跳过。
+; 归还后该位标墓碑，不搬表。
 evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
     var out = machine
-    var slots: Array<I32> = []
-    var ids: Array<I32> = []
-    var bases: Array<I32> = []
     var i = 0
     while i < len(out.freshSlots):
         if out.freshBases[i] == base:
@@ -405,14 +398,8 @@ evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
             else:
                 if evalHeldIdOf(value = held) == out.freshIds[i]:
                     out = evalReleaseValue(machine = out, value = held)
-        else:
-            slots = slots.append(out.freshSlots[i])
-            ids = ids.append(out.freshIds[i])
-            bases = bases.append(out.freshBases[i])
+            out.freshBases[i] = -1
         i = i + 1
-    out.freshSlots = slots
-    out.freshIds = ids
-    out.freshBases = bases
     return out
 
 ; 排空析构：逐条弹出，先跑 deinit 再扫字段；deinit 里新投递的条目在同一轮继续跑。
@@ -450,12 +437,14 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
     if out.failed:
         return out
     let size = out.program.codes[functionIndex].frameSize
-    let base = len(out.slots)
+    let base = out.slotTop
     if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
     out.slots = evalReserve(slots = out.slots, want = base + size)
+    out.slotTop = base + size
+    out = evalClearFrameSlots(machine = out, base = base, size = size)
     let params = out.module.functions[functionIndex].params
     var i = 0
     while i < len(args) && i < len(params):
@@ -472,6 +461,16 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
     out.frames = out.frames.append(fresh)
     return evalRunUntil(machine = out, depth = depth)
 
+; 铺帧：把本帧槽区清成空值；物理槽表跨帧留用，未写的槽不能读到上一帧的残值。
+; 残值留着不但读错，退出时还会被再归还一次，把别人还握着的记录扫掉。
+evalClearFrameSlots|func(machine: EvalMachine, base: I32, size: I32,) -> (EvalMachine,):
+    var out = machine
+    var i = 0
+    while i < size:
+        out.slots[base + i] = EvalValue.none
+        i = i + 1
+    return out
+
 ; 帧出口归还：只还本帧的声明槽与形参，临时槽不在此列，故被搬走的值不会二次归还。
 evalReleaseFrame|func(machine: EvalMachine, functionIndex: I32, base: I32,) -> (EvalMachine,):
     var out = machine
@@ -479,8 +478,9 @@ evalReleaseFrame|func(machine: EvalMachine, functionIndex: I32, base: I32,) -> (
     var i = 0
     while i < size:
         let at = base + i
-        if at >= 0 && at < len(out.slots):
+        if at >= 0 && at < out.slotTop:
             out = evalReleaseValue(machine = out, value = out.slots[at])
+            out.slots[at] = EvalValue.none
         i = i + 1
     return out
 
@@ -537,12 +537,15 @@ evalEnterFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachin
     if out.failed:
         return out
     let size = out.program.codes[functionIndex].frameSize
-    if len(out.frames) >= evalFrameLimit() || size > evalSlotCapacity():
+    let base = out.slotTop
+    if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
-    out.slots = evalReserve(slots = out.slots, want = size)
-    out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = 0, cleanBase = 0))
+    out.slots = evalReserve(slots = out.slots, want = base + size)
+    out.slotTop = base + size
+    out = evalClearFrameSlots(machine = out, base = base, size = size)
+    out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0))
     return out
 
 ; 执行一个函数：进帧后跑到停机；帧数或槽表不足即报递归太深。
@@ -695,11 +698,14 @@ evalSlotAddress|func(machine: EvalMachine, offset: I32,) -> (I32,):
         return offset
     return machine.frames[len(machine.frames) - 1].slotBase + offset
 
-; 写槽：先扩表再写回，越界由容量判据在调用前拦住；覆盖即同址旧账作废。
+; 写槽：只在越过物理长度时扩表；写高即抬高逻辑栈顶；覆盖即同址旧账作废。
 evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (EvalMachine,):
     var out = machine
-    out.slots = evalReserve(slots = out.slots, want = address + 1)
+    if address >= len(out.slots):
+        out.slots = evalReserve(slots = out.slots, want = address + 1)
     out.slots[address] = value
+    if address >= out.slotTop:
+        out.slotTop = address + 1
     if len(out.frames) == 0:
         return out
     let base = out.frames[len(out.frames) - 1].slotBase
@@ -707,7 +713,7 @@ evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (Eval
 
 ; 读槽：越界答空值，不猜。
 evalGetSlot|func(machine: EvalMachine, address: I32,) -> (EvalValue,):
-    if address < 0 || address >= len(machine.slots):
+    if address < 0 || address >= machine.slotTop:
         return EvalValue.none
     return machine.slots[address]
 
@@ -749,7 +755,7 @@ evalDoPointerLoad|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let source = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let pointer = evalIntOf(value = evalGetSlot(machine = out, address = source)) as I32
-    if pointer < 0 || pointer >= len(out.slots):
+    if pointer < 0 || pointer >= out.slotTop:
         out.failed = true
         out.error = evalError(code = "E5-011", message = "指针坐标 \(pointer) 不在槽表内")
         return out
@@ -761,7 +767,7 @@ evalDoPointerStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let pointerAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let pointer = evalIntOf(value = evalGetSlot(machine = out, address = pointerAt)) as I32
-    if pointer < 0 || pointer >= len(out.slots):
+    if pointer < 0 || pointer >= out.slotTop:
         out.failed = true
         out.error = evalError(code = "E5-011", message = "指针坐标 \(pointer) 不在槽表内")
         return out
@@ -1676,12 +1682,14 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if out.failed:
         return out
     let size = out.program.codes[callee].frameSize
-    let baseAddress = len(out.slots)
+    let baseAddress = out.slotTop
     if baseAddress + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
     let params = out.module.functions[callee].params
     var i = 0
     while i < argc && i < len(params):
@@ -1755,12 +1763,14 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
     if out.failed:
         return built
     let size = out.program.codes[callee].frameSize
-    let baseAddress = len(out.slots)
+    let baseAddress = out.slotTop
     if len(out.frames) >= evalFrameLimit() || baseAddress + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return built
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
     let params = out.module.functions[callee].params
     var i = 0
     while i < len(args) && i < len(params):
@@ -1791,12 +1801,14 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
     if out.failed:
         return built
     let size = out.program.codes[functionIndex].frameSize
-    let base = len(out.slots)
+    let base = out.slotTop
     if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return built
     out.slots = evalReserve(slots = out.slots, want = base + size)
+    out.slotTop = base + size
+    out = evalClearFrameSlots(machine = out, base = base, size = size)
     let params = out.module.functions[functionIndex].params
     var i = 0
     while i < len(args) && i < len(params):
@@ -1832,13 +1844,15 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if out.failed:
         return out
     let size = out.program.codes[callee].frameSize
-    let baseAddress = len(out.slots)
+    let baseAddress = out.slotTop
     if baseAddress + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
     let callerAddress = evalSlotAddress(machine = out, offset = 0)
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
     let params = out.module.functions[callee].params
     var i = 0
     while i < argc && i < len(params):
@@ -1899,12 +1913,8 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
             keptCap = keptCap.append(out.captureStack[c])
             c = c + 1
         out.captureStack = keptCap
-    var trimmed: Array<EvalValue> = []
-    var at = 0
-    while at < done.slotBase:
-        trimmed = trimmed.append(out.slots[at])
-        at = at + 1
-    out.slots = trimmed
+    ; 收栈只改逻辑长度：物理数组留待复用，省掉每次返回搬前缀。
+    out.slotTop = done.slotBase
     out = evalDrainDtors(machine = out)
     if done.returnSlot < 0:
         out.result = value
