@@ -117,6 +117,17 @@ startsIdentifier|func(_code: I32,) -> (Bool,):
         return true
     return unicodeClassOf(_code) == 1
 
+; 查表字节视图：六张生成表各转一次，给定实例只在首次取用时物化。
+; 逐查询重转会把整表反复展开，符号与标量越多越慢；这里一份供全部取用点共享。
+[UnicodeTables|given]
+scripts: Array<U8> = tempUtf8Bytes(scriptData())
+pool: Array<U8> = tempUtf8Bytes(decompositionPool())
+index: Array<U8> = tempUtf8Bytes(decompositionData())
+classes: Array<U8> = tempUtf8Bytes(combiningData())
+compositions: Array<U8> = tempUtf8Bytes(compositionData())
+skeletonPool: Array<U8> = tempUtf8Bytes(confusablePool())
+skeletonIndex: Array<U8> = tempUtf8Bytes(confusableData())
+
 ; 分类表字节视图：逐标量转换代价高，词法层整段只转一次并逐查询复用。
 identifierClassTable|func() -> (Array<U8>,):
     return tempUtf8Bytes(unicodeClassData())
@@ -128,8 +139,8 @@ startsIdentifierIn|func(_data: Array<U8>, _code: I32,) -> (Bool,):
     return unicodeClassOfIn(_data, _code) == 1
 
 ; 高风险脚本号：0 其它，1 拉丁，2 西里尔，3 希腊。只服务混写判定，不作字符分类。
-scriptOf|func(_code: I32,) -> (I32,):
-    return scriptClassOf(_code)
+scriptOf|func(_code: I32, using tables: UnicodeTables,) -> (I32,):
+    return scriptClassOf(_code, tables = tables)
 
 ; 混写判定：两个不同的高风险脚本同时出现即为混写；其它脚本号不参与比较。
 scriptsConflict|func(first: I32, second: I32,) -> (Bool,):
@@ -181,30 +192,30 @@ continuesIdentifierIn|func(_data: Array<U8>, _code: I32,) -> (Bool,):
     return kind == 2
 
 ; 规范分解（NFD）：按等价类拆成基字与附标；非法 UTF-8 原样返回，不吞字节。
-normalizeNfdBytes|func(_bytes: Array<U8>,) -> (Array<U8>,):
+normalizeNfdBytes|func(_bytes: Array<U8>, using tables: UnicodeTables,) -> (Array<U8>,):
     let text = decodeUtf8(_bytes)
     if !text.isValid():
         return _bytes
-    return encodeScalars(nfdOfCodes(scalarCodes(text)))
+    return encodeScalars(nfdOfCodes(scalarCodes(text), tables = tables))
 
 ; 规范组合（NFC）：同一等价类的两种写法归到同一字节序列；非法 UTF-8 原样返回。
-normalizeNfcBytes|func(_bytes: Array<U8>,) -> (Array<U8>,):
+normalizeNfcBytes|func(_bytes: Array<U8>, using tables: UnicodeTables,) -> (Array<U8>,):
     let text = decodeUtf8(_bytes)
     if !text.isValid():
         return _bytes
-    return encodeScalars(nfcOfCodes(scalarCodes(text)))
+    return encodeScalars(nfcOfCodes(scalarCodes(text), tables = tables))
 
 ; 混淆骨架：把形近字符折到同一代表，供诊断比较；非法 UTF-8 原样返回。
-confusableSkeletonBytes|func(_bytes: Array<U8>,) -> (Array<U8>,):
+confusableSkeletonBytes|func(_bytes: Array<U8>, using tables: UnicodeTables,) -> (Array<U8>,):
     let text = decodeUtf8(_bytes)
     if !text.isValid():
         return _bytes
-    return encodeScalars(confusableSkeletonCodes(scalarCodes(text)))
+    return encodeScalars(confusableSkeletonCodes(scalarCodes(text), tables = tables))
 
 ; 标识符查找键：把源内字节区间按 NFC 规范化，符号表以此为比较键。
 ; 两界夹紧后取区间；调用方只对标识符区间调用，不得把整份源码送进来。
 ; ASCII 行先判：NFC 对 ASCII 是恒等，直接复制，省掉逐标量的分解与合成。
-identifierKeyBytes|func(bytes: Array<U8>, start: I32, end: I32,) -> (Array<U8>,):
+identifierKeyBytes|func(bytes: Array<U8>, start: I32, end: I32, using tables: UnicodeTables,) -> (Array<U8>,):
     var lo = start
     if lo < 0:
         lo = 0
@@ -226,7 +237,7 @@ identifierKeyBytes|func(bytes: Array<U8>, start: I32, end: I32,) -> (Array<U8>,)
         i = i + 1
     if allAscii:
         return out
-    return normalizeNfcBytes(out)
+    return normalizeNfcBytes(out, tables = tables)
 
 ((Utf8Text))
 ; 整段合法：出错位置为 -1。

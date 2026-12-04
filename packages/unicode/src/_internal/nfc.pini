@@ -21,11 +21,8 @@ reorderCanonical|func(classes: Array<U8>, codes: Array<I32>,) -> (Array<I32>,):
     return out
 
 ; 全量规范分解（NFD）：逐标量查表展开，韩文按算术拆成字母，最后按组合类重排。
-; 分解索引与组合类表各转一次字节视图，整轮查询共用，不按标量重复转换。
-nfdOfCodes|func(_codes: Array<I32>,) -> (Array<I32>,):
-    let pool = tempUtf8Bytes(decompositionPool())
-    let index = tempUtf8Bytes(decompositionData())
-    let classes = tempUtf8Bytes(combiningData())
+; 三张表取自给定实例，物化一次即供全部查询复用。
+nfdOfCodes|func(_codes: Array<I32>, using tables: UnicodeTables,) -> (Array<I32>,):
     var out: Array<I32> = []
     var i = 0
     while i < len(_codes):
@@ -37,13 +34,13 @@ nfdOfCodes|func(_codes: Array<I32>,) -> (Array<I32>,):
             if offset % 28 != 0:
                 out = out.append(0x11A7 + offset % 28)
         else:
-            let packed = decompositionPackedIn(index, code)
+            let packed = decompositionPackedIn(tables.index, code)
             if packed < 0:
                 out = out.append(code)
             else:
-                out = appendPoolScalars(codes = out, pool = pool, start = packed >> 4, length = packed & 15)
+                out = appendPoolScalars(codes = out, pool = tables.pool, start = packed >> 4, length = packed & 15)
         i = i + 1
-    return reorderCanonical(classes = classes, codes = out)
+    return reorderCanonical(classes = tables.classes, codes = out)
 
 ; 单步合成：先试韩文的字母与音节两种组合，再查规范组合表；-1 表示不可合成。
 composePair|func(compositions: Array<U8>, first: I32, second: I32,) -> (I32,):
@@ -55,21 +52,19 @@ composePair|func(compositions: Array<U8>, first: I32, second: I32,) -> (I32,):
     return compositionOfIn(compositions, first, second)
 
 ; 规范组合（NFC）：在 NFD 结果上按 UAX15 逐字符尝试合成，被阻止的对保持分解形式。
-nfcOfCodes|func(_codes: Array<I32>,) -> (Array<I32>,):
-    let decomposed = nfdOfCodes(_codes)
-    let classes = tempUtf8Bytes(combiningData())
-    let compositions = tempUtf8Bytes(compositionData())
+nfcOfCodes|func(_codes: Array<I32>, using tables: UnicodeTables,) -> (Array<I32>,):
+    let decomposed = nfdOfCodes(_codes, tables = tables)
     var out: Array<I32> = []
     var starter = -1
     var lastClass = 0
     var i = 0
     while i < len(decomposed):
         let code = decomposed[i]
-        let cc = combiningClassOfIn(classes, code)
+        let cc = combiningClassOfIn(tables.classes, code)
         var merged = false
         if starter >= 0:
             if lastClass < cc || lastClass == 0:
-                let composite = composePair(compositions = compositions, first = out[starter], second = code)
+                let composite = composePair(compositions = tables.compositions, first = out[starter], second = code)
                 if composite >= 0:
                     out[starter] = composite
                     merged = true
