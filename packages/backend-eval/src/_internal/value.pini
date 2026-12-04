@@ -1,3 +1,12 @@
+; 集合存储盒：数组、字典、集合共用一块带份额的存储，值语义靠写前分裂维持。
+; 复制只加一份份额，独占时就地改；`counted` 为假表示元素全是标量，分裂与归还都可整段跳过。
+{EvalSeq}
+serial: I32 = 0
+kind: I32 = 1
+counted: Bool = false
+shares: I32 = 1
+items: Array<EvalValue> = []
+
 ; 值：标量、布尔、文本、容器、名义实例、弱引用、闭包与捕获引用；标签含义由静态类型定。
 ; 容器带种类码（一数组、二字典、三集合）；名义实例按下标进对象表，对象与结构体同表。
 ; 弱引用、闭包与捕获引用各按下标进自己的表；槽里的引用指捕获盒，读写穿透到盒里。
@@ -8,7 +17,7 @@ f64(F64,)
 boolean(Bool,)
 text(String,)
 tagged(I32, Array<EvalValue>,)
-collection(I32, Array<EvalValue>, Bool,)
+collection(EvalSeq,)
 record(I32,)
 weakRef(I32,)
 slotRef(I32,)
@@ -26,22 +35,42 @@ evalKindSet|func() -> (I32,):
     return 3
 
 ; 建集合值：顺带记下元素里有没有需要计份额的（记录、容器、带标签载荷）。
-; 全标量的集合在复制、归还时逐元素走账没有意义，标志为假即可整段跳过。
-evalCollection|func(kind: I32, items: Array<EvalValue>,) -> (EvalValue,):
+; 序号由机器发，写回时据此认「同一个盒子」，免掉一次归还。
+; 全标量的集合在分裂、归还时逐元素走账没有意义，标志为假即可整段跳过。
+evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>,) -> (EvalValue,):
+    var seq = EvalSeq()
+    seq.serial = machine.seqSerial
+    machine.seqSerial = machine.seqSerial + 1
+    seq.kind = kind
+    seq.items = items
     var counted = false
     var i = 0
     while i < len(items):
         match items[i]:
             case .record(_,):
                 counted = true
-            case .collection(_, _, _,):
+            case .collection(_,):
                 counted = true
             case .tagged(_, _,):
                 counted = true
             case _:
                 let skip = 0
         i = i + 1
-    return collection(kind, items, counted)
+    seq.counted = counted
+    return collection(seq)
+
+; 元素是否需要记份额：记录、容器与带标签载荷要，标量不要。
+evalNeedsCount|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .record(_,):
+            return true
+        case .collection(_,):
+            return true
+        case .tagged(_, _,):
+            return true
+        case _:
+            return false
+    return false
 
 ; 取载荷结论：值与是否取到分开，越界不当空值用。
 (EvalPicked)
@@ -122,12 +151,12 @@ evalTextOf|func(value: EvalValue,) -> (String,):
             return body
         case .tagged(_, _,):
             return "tagged"
-        case .collection(kind, items, _,):
-            if kind == evalKindDict():
-                return evalTextOfDict(items = items)
-            if kind == evalKindSet():
-                return evalTextOfSeq(items = items, open = "{", close = "}")
-            return evalTextOfSeq(items = items, open = "[", close = "]")
+        case .collection(seq,):
+            if seq.kind == evalKindDict():
+                return evalTextOfDict(items = seq.items)
+            if seq.kind == evalKindSet():
+                return evalTextOfSeq(items = seq.items, open = "{", close = "}")
+            return evalTextOfSeq(items = seq.items, open = "[", close = "]")
         case .record(_,):
             ; 名义实例没有值拼写：发射通道把箱当 C 串打，首位为零即空行，这里照同一读数。
             return ""
@@ -221,12 +250,12 @@ evalSameValue|func(left: EvalValue, right: EvalValue,) -> (Bool,):
                     return evalSameItems(left = payload, right = otherPayload)
                 case _:
                     return false
-        case .collection(kind, items, _,):
+        case .collection(seq,):
             match right:
-                case .collection(otherKind, otherItems, _,):
-                    if kind != otherKind:
+                case .collection(other,):
+                    if seq.kind != other.kind:
                         return false
-                    return evalSameItems(left = items, right = otherItems)
+                    return evalSameItems(left = seq.items, right = other.items)
                 case _:
                     return false
         case .record(id,):

@@ -78,6 +78,8 @@ freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
 ; 三张同长平行表，账上位置即下标；`freshBases` 为 -1 表示该位已销，登记时复用。
 freshBases: Array<I32> = []
+; 集合存储盒的序号发号器：写回时认「同一个盒子」用，回绕后旧号不再复用。
+seqSerial: I32 = 1
 failed: Bool = false
 error: EvalError = EvalError()
 halted: Bool = false
@@ -132,15 +134,10 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
                 if !rec.dead && rec.refs > 0:
                     rec.refs = rec.refs + 1
                     out.records[id] = rec
-        case .collection(_, items, counted,):
-            ; 每个容器值各持一份元素份额：容器值多一份，元素计数就多一份。
-            ; 全标量集合没有份额可记，标志为假即跳过整段走账。
-            if !counted:
-                return out
-            var i = 0
-            while i < len(items):
-                out = evalRetainValue(machine = out, value = items[i])
-                i = i + 1
+        case .collection(seq,):
+            ; 存储盒按份共享：复制只加一份，元素份额由盒子统一持有一次。
+            if seq.shares > 0:
+                seq.shares = seq.shares + 1
         case .tagged(_, payload,):
             var i = 0
             while i < len(payload):
@@ -169,14 +166,20 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
                     out.dtors = out.dtors.append(id)
                     return out
                 return evalSweepRecord(machine = out, id = id)
-        case .collection(_, items, counted,):
-            ; 与保留同口径：全标量集合没有份额可还，标志为假即跳过整段走账。
-            if !counted:
+        case .collection(seq,):
+            ; 与保留同口径：份额归零才逐元素还给元素一次，此后盒子作废。
+            if seq.shares <= 0:
                 return out
-            var i = len(items) - 1
-            while i >= 0:
-                out = evalReleaseValue(machine = out, value = items[i])
-                i = i - 1
+            seq.shares = seq.shares - 1
+            if seq.shares > 0:
+                return out
+            if seq.counted:
+                var i = len(seq.items) - 1
+                while i >= 0:
+                    out = evalReleaseValue(machine = out, value = seq.items[i])
+                    i = i - 1
+            ; 存储不清空：借出方（如遍历源）还握着这块存储，清空会让它读到长度零。
+            return out
         case .tagged(_, payload,):
             var i = len(payload) - 1
             while i >= 0:
@@ -185,6 +188,57 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
         case _:
             return out
     return out
+
+; 写前分裂：存储被多处持有时换一块独占存储，元素各补一份份额；独占则原样返回。
+; 机器是引用类型，表里的改动随对象走，故只把盒子交回调用方。
+; 全标量存储不必补份额，宿主数组按写时复制增长，分裂只在共享时发生一次。
+evalEnsureUniqueSeq|func(machine: EvalMachine, seq: EvalSeq,) -> (EvalSeq,):
+    if seq.shares <= 1:
+        return seq
+    var fresh = EvalSeq()
+    fresh.kind = seq.kind
+    fresh.counted = seq.counted
+    fresh.items = seq.items
+    if seq.counted:
+        var i = 0
+        while i < len(fresh.items):
+            let kept = evalRetainValue(machine = machine, value = fresh.items[i])
+            i = i + 1
+    seq.shares = seq.shares - 1
+    return fresh
+
+; 追加：新盒接管原存储，宿主按写时复制扩容；元素份额随盒转移，只有新元素补一份。
+; 接收者在这里是借出的值，就地改会连带改到同名的旧变量，故追加一律产出新盒。
+evalSeqAppend|func(machine: EvalMachine, seq: EvalSeq, value: EvalValue,) -> (EvalSeq,):
+    var fresh = EvalSeq()
+    fresh.serial = machine.seqSerial
+    machine.seqSerial = machine.seqSerial + 1
+    fresh.kind = seq.kind
+    fresh.items = seq.items
+    fresh.counted = seq.counted
+    if seq.counted:
+        var i = 0
+        while i < len(fresh.items):
+            let kept = evalRetainValue(machine = machine, value = fresh.items[i])
+            i = i + 1
+    fresh.items = fresh.items.append(value)
+    if evalNeedsCount(value = value):
+        fresh.counted = true
+        let kept = evalRetainValue(machine = machine, value = value)
+    return fresh
+
+; 同盒判定：两个值指向同一块存储才算；写回时据此免掉一次归还。
+evalSameSeqOf|func(left: EvalValue, right: EvalValue,) -> (Bool,):
+    match left:
+        case .collection(one,):
+            match right:
+                case .collection(other,):
+                    return one.serial == other.serial
+                case _:
+                    return false
+        case _:
+            return false
+    return false
 
 ; 扫字段：逐个归还字段份额后置回收位；对象由析构排空在跑完 deinit 之后调它。
 evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
@@ -230,8 +284,8 @@ evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
     built.id = len(out.records) - 1
     return built
 
-; 值拷贝：记录整份复制，容器与标签逐项复制元素；标量与文本按值，复制即得独立一份。
-; 容器元素的份额随新容器走，故复制之后两份互不牵连，释放任一份都不动另一份的元素。
+; 值拷贝：记录整份复制；容器只加一份存储份额，靠写前分裂取得独立，故复制是常数。
+; 标签逐项复制元素；标量与文本按值，复制即得独立一份。
 (EvalCopiedValue)
 value: EvalValue = EvalValue.none
 
@@ -241,14 +295,10 @@ evalCopyValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalCopiedValue,
         case .record(id,):
             let copied = evalCopyRecord(machine = machine, id = id)
             out.value = record(copied.id)
-        case .collection(kind, items, _,):
-            var next: Array<EvalValue> = []
-            var i = 0
-            while i < len(items):
-                let one = evalCopyValue(machine = machine, value = items[i])
-                next = next.append(one.value)
-                i = i + 1
-            out.value = evalCollection(kind = kind, items = next)
+        case .collection(seq,):
+            if seq.shares > 0:
+                seq.shares = seq.shares + 1
+            out.value = collection(seq)
         case .tagged(tag, payload,):
             var next: Array<EvalValue> = []
             var i = 0
@@ -285,7 +335,7 @@ evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAd
                 return built
             out = evalRetainValue(machine = out, value = value)
             return built
-        case .collection(_, _, _,):
+        case .collection(_,):
             if adopt == 1:
                 let at = evalFreshIndex(machine = out, address = sourceAddress, id = evalFreshAggregateId())
                 if at >= 0:
@@ -314,7 +364,7 @@ evalFreshTagOf|func(value: EvalValue,) -> (I32,):
     match value:
         case .record(id,):
             return id
-        case .collection(_, _, _,):
+        case .collection(_,):
             return evalFreshAggregateId()
         case .tagged(_, _,):
             return evalFreshAggregateId()
@@ -1106,7 +1156,11 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let cell = evalCaptureCellOf(machine = out, offset = offset)
     if cell >= 0 && cell < len(out.cells):
         if evalCOf(word = word) != 0:
-            out = evalReleaseValue(machine = out, value = out.cells[cell].value)
+            let wasHeld = out.cells[cell].value
+            let willHold = evalGetSlot(machine = out, address = source)
+            ; 写回同一个盒子时旧值不还，否则刚接手的存储会被这一步减没。
+            if !evalSameSeqOf(left = wasHeld, right = willHold):
+                out = evalReleaseValue(machine = out, value = wasHeld)
         let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
         var box = out.cells[cell]
         box.value = adopted.value
@@ -1116,14 +1170,21 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let boxed = evalHeldSlotRefOf(value = evalGetSlot(machine = out, address = target))
     if boxed >= 0 && boxed < len(out.cells):
         if evalCOf(word = word) != 0:
-            out = evalReleaseValue(machine = out, value = out.cells[boxed].value)
+            let wasHeld = out.cells[boxed].value
+            let willHold = evalGetSlot(machine = out, address = source)
+            if !evalSameSeqOf(left = wasHeld, right = willHold):
+                out = evalReleaseValue(machine = out, value = wasHeld)
         let anchored = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
         var box = out.cells[boxed]
         box.value = anchored.value
         out.cells[boxed] = box
         return out
     if evalCOf(word = word) != 0 && target != source:
-        out = evalReleaseValue(machine = out, value = evalGetSlot(machine = out, address = target))
+        let wasHeld = evalGetSlot(machine = out, address = target)
+        let willHold = evalGetSlot(machine = out, address = source)
+        ; 写回同一个盒子时旧值不还：就地追加与就地写元素都走这条路。
+        if !evalSameSeqOf(left = wasHeld, right = willHold):
+            out = evalReleaseValue(machine = out, value = wasHeld)
     let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
     return evalSetSlot(machine = out, address = target, value = adopted.value)
 
@@ -1193,7 +1254,7 @@ evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             items = items.append(one)
             out = evalRetainValue(machine = out, value = one)
         i = i + 1
-    out = evalSetSlot(machine = out, address = target, value = evalCollection(kind = kind, items = items))
+    out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = kind, items = items))
     return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
 
 ; 文本值：不是文本答空串；类型在降载期已定，这里只防形态走岔。
@@ -1257,10 +1318,11 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         while k < len(parts):
             items = items.append(EvalValue.text(parts[k]))
             k = k + 1
-        return evalSetSlot(machine = out, address = target, value = evalCollection(kind = evalKindList(), items = items))
+        return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = items))
     if sub == evalTextSubJoin():
         match ops[0]:
-            case .collection(_, items, _,):
+            case .collection(seq,):
+                let items = seq.items
                 var parts: Array<String> = []
                 var k = 0
                 while k < len(items):
@@ -1283,7 +1345,8 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 if sub == evalTextSubSlice():
                     return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.slice(lo, hi)))
                 return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.substring(lo, hi)))
-            case .collection(_, items, _,):
+            case .collection(seq,):
+                let items = seq.items
                 var from = lo
                 var to = hi
                 if from < 0:
@@ -1303,7 +1366,7 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 while k < to:
                     kept = kept.append(items[k])
                     k = k + 1
-                return evalSetSlot(machine = out, address = target, value = evalCollection(kind = evalKindList(), items = kept))
+                return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = kept))
             case _:
                 out.failed = true
                 out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
@@ -1318,7 +1381,9 @@ evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     match source:
-        case .collection(kind, items, _,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             var count = len(items)
             if kind == evalKindDict():
                 count = count / 2
@@ -1341,7 +1406,9 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let key = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     match container:
-        case .collection(kind, items, _,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             if kind == evalKindList():
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
@@ -1389,7 +1456,9 @@ evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let position = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
     match container:
-        case .collection(kind, items, _,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             var at = position
             if kind == evalKindDict():
                 at = position * 2 + evalDOf(word = word)
@@ -1415,7 +1484,9 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     let container = evalGetSlot(machine = out, address = at)
     match container:
-        case .collection(kind, items, _,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             if kind == evalKindList():
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
@@ -1424,12 +1495,15 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                     let pair = spot + "/" + evalTextOfInt(value = len(items) as I64)
                     out.error = evalError(code = "E5-005", message = pair)
                     return out
-                let old = items[index]
-                var next = items
-                next[index] = value
+                ; 写前分裂：盒子独占时直接改这一格，共享时先换一块独占存储。
+                var one = evalEnsureUniqueSeq(machine = out, seq = seq)
+                let old = one.items[index]
+                one.items[index] = value
                 out = evalReleaseValue(machine = out, value = old)
-                out = evalRetainValue(machine = out, value = value)
-                return evalSetSlot(machine = out, address = at, value = evalCollection(kind = kind, items = next))
+                if evalNeedsCount(value = value):
+                    one.counted = true
+                    out = evalRetainValue(machine = out, value = value)
+                return evalSetSlot(machine = out, address = at, value = collection(one))
             if kind == evalKindDict():
                 var i = 0
                 while i + 1 < len(items):
@@ -1439,14 +1513,14 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                         replaced[i + 1] = value
                         out = evalReleaseValue(machine = out, value = old)
                         out = evalRetainValue(machine = out, value = value)
-                        return evalSetSlot(machine = out, address = at, value = evalCollection(kind = kind, items = replaced))
+                        return evalSetSlot(machine = out, address = at, value = evalCollection(machine = out, kind = kind, items = replaced))
                     i = i + 2
                 var grown = items
                 grown = grown.append(key)
                 grown = grown.append(value)
                 out = evalRetainValue(machine = out, value = key)
                 out = evalRetainValue(machine = out, value = value)
-                return evalSetSlot(machine = out, address = at, value = evalCollection(kind = kind, items = grown))
+                return evalSetSlot(machine = out, address = at, value = evalCollection(machine = out, kind = kind, items = grown))
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标写")
             return out
