@@ -132,8 +132,11 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
                 if !rec.dead && rec.refs > 0:
                     rec.refs = rec.refs + 1
                     out.records[id] = rec
-        case .collection(_, items,):
+        case .collection(_, items, counted,):
             ; 每个容器值各持一份元素份额：容器值多一份，元素计数就多一份。
+            ; 全标量集合没有份额可记，标志为假即跳过整段走账。
+            if !counted:
+                return out
             var i = 0
             while i < len(items):
                 out = evalRetainValue(machine = out, value = items[i])
@@ -166,7 +169,10 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
                     out.dtors = out.dtors.append(id)
                     return out
                 return evalSweepRecord(machine = out, id = id)
-        case .collection(_, items,):
+        case .collection(_, items, counted,):
+            ; 与保留同口径：全标量集合没有份额可还，标志为假即跳过整段走账。
+            if !counted:
+                return out
             var i = len(items) - 1
             while i >= 0:
                 out = evalReleaseValue(machine = out, value = items[i])
@@ -235,14 +241,14 @@ evalCopyValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalCopiedValue,
         case .record(id,):
             let copied = evalCopyRecord(machine = machine, id = id)
             out.value = record(copied.id)
-        case .collection(kind, items,):
+        case .collection(kind, items, _,):
             var next: Array<EvalValue> = []
             var i = 0
             while i < len(items):
                 let one = evalCopyValue(machine = machine, value = items[i])
                 next = next.append(one.value)
                 i = i + 1
-            out.value = collection(kind, next)
+            out.value = evalCollection(kind = kind, items = next)
         case .tagged(tag, payload,):
             var next: Array<EvalValue> = []
             var i = 0
@@ -279,7 +285,7 @@ evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAd
                 return built
             out = evalRetainValue(machine = out, value = value)
             return built
-        case .collection(_, _,):
+        case .collection(_, _, _,):
             if adopt == 1:
                 let at = evalFreshIndex(machine = out, address = sourceAddress, id = evalFreshAggregateId())
                 if at >= 0:
@@ -308,7 +314,7 @@ evalFreshTagOf|func(value: EvalValue,) -> (I32,):
     match value:
         case .record(id,):
             return id
-        case .collection(_, _,):
+        case .collection(_, _, _,):
             return evalFreshAggregateId()
         case .tagged(_, _,):
             return evalFreshAggregateId()
@@ -1187,7 +1193,7 @@ evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             items = items.append(one)
             out = evalRetainValue(machine = out, value = one)
         i = i + 1
-    out = evalSetSlot(machine = out, address = target, value = collection(kind, items))
+    out = evalSetSlot(machine = out, address = target, value = evalCollection(kind = kind, items = items))
     return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
 
 ; 文本值：不是文本答空串；类型在降载期已定，这里只防形态走岔。
@@ -1251,10 +1257,10 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         while k < len(parts):
             items = items.append(EvalValue.text(parts[k]))
             k = k + 1
-        return evalSetSlot(machine = out, address = target, value = collection(evalKindList(), items))
+        return evalSetSlot(machine = out, address = target, value = evalCollection(kind = evalKindList(), items = items))
     if sub == evalTextSubJoin():
         match ops[0]:
-            case .collection(_, items,):
+            case .collection(_, items, _,):
                 var parts: Array<String> = []
                 var k = 0
                 while k < len(items):
@@ -1277,7 +1283,7 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 if sub == evalTextSubSlice():
                     return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.slice(lo, hi)))
                 return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.substring(lo, hi)))
-            case .collection(_, items,):
+            case .collection(_, items, _,):
                 var from = lo
                 var to = hi
                 if from < 0:
@@ -1297,7 +1303,7 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 while k < to:
                     kept = kept.append(items[k])
                     k = k + 1
-                return evalSetSlot(machine = out, address = target, value = collection(evalKindList(), kept))
+                return evalSetSlot(machine = out, address = target, value = evalCollection(kind = evalKindList(), items = kept))
             case _:
                 out.failed = true
                 out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
@@ -1312,7 +1318,7 @@ evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     match source:
-        case .collection(kind, items,):
+        case .collection(kind, items, _,):
             var count = len(items)
             if kind == evalKindDict():
                 count = count / 2
@@ -1335,7 +1341,7 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let key = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     match container:
-        case .collection(kind, items,):
+        case .collection(kind, items, _,):
             if kind == evalKindList():
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
@@ -1383,7 +1389,7 @@ evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let position = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
     match container:
-        case .collection(kind, items,):
+        case .collection(kind, items, _,):
             var at = position
             if kind == evalKindDict():
                 at = position * 2 + evalDOf(word = word)
@@ -1409,7 +1415,7 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     let container = evalGetSlot(machine = out, address = at)
     match container:
-        case .collection(kind, items,):
+        case .collection(kind, items, _,):
             if kind == evalKindList():
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
@@ -1423,7 +1429,7 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 next[index] = value
                 out = evalReleaseValue(machine = out, value = old)
                 out = evalRetainValue(machine = out, value = value)
-                return evalSetSlot(machine = out, address = at, value = collection(kind, next))
+                return evalSetSlot(machine = out, address = at, value = evalCollection(kind = kind, items = next))
             if kind == evalKindDict():
                 var i = 0
                 while i + 1 < len(items):
@@ -1433,14 +1439,14 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                         replaced[i + 1] = value
                         out = evalReleaseValue(machine = out, value = old)
                         out = evalRetainValue(machine = out, value = value)
-                        return evalSetSlot(machine = out, address = at, value = collection(kind, replaced))
+                        return evalSetSlot(machine = out, address = at, value = evalCollection(kind = kind, items = replaced))
                     i = i + 2
                 var grown = items
                 grown = grown.append(key)
                 grown = grown.append(value)
                 out = evalRetainValue(machine = out, value = key)
                 out = evalRetainValue(machine = out, value = value)
-                return evalSetSlot(machine = out, address = at, value = collection(kind, grown))
+                return evalSetSlot(machine = out, address = at, value = evalCollection(kind = kind, items = grown))
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标写")
             return out
