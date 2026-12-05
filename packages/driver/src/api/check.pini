@@ -619,26 +619,47 @@ gapSummaryLines|func(gaps: Array<semantics.TypeGap>,) -> (Array<String>,):
         s = s + 1
     return out
 
-; 合成标准库单元不是用户源码：严格缺口不报它。报出来也没处改，还压着真正的读数。
-dropStdlibGapDiagnostics|func(items: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
-    var out: Array<Diagnostic> = []
-    let path: String = module_loader.stdlibUnitPath()
+; 生成物与合成单元都不参与标注判据：前者由生成器写、登记了摘要，改了就登记不上；
+; 后者没有源文件。两者都列成路径表，缺口与诊断按同一张表过滤。
+isGeneratedUnit|func(unit: module_loader.CompilationUnit,) -> (Bool,):
+    let at: I32 = unit.text.indexOf("由 tools/gen-")
+    return at >= 0 && at < 160
+
+machinePaths|func(units: Array<module_loader.CompilationUnit>,) -> (Array<String>,):
+    var out: Array<String> = [module_loader.stdlibUnitPath()]
+    var i: I32 = 0
+    while i < len(units):
+        if isGeneratedUnit(unit = units[i]):
+            out = out.append(units[i].path)
+        i = i + 1
+    return out
+
+hasPath|func(items: Array<String>, value: String,) -> (Bool,):
     var i: I32 = 0
     while i < len(items):
-        if items[i].code == "E4-047" && items[i].file == path:
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 诊断侧：只滤 E4-047，别的码在生成物上照报。
+dropMachineGapDiagnostics|func(items: Array<diagnosticsModule.Diagnostic>, paths: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    var i: I32 = 0
+    while i < len(items):
+        if items[i].code == "E4-047" && hasPath(items = paths, value = items[i].file):
             i = i + 1
         else:
             out = out.append(items[i])
             i = i + 1
     return out
 
-; 缺口清单同样滤掉标准库：读数与诊断两处口径必须一致，否则「归零」会各说各话。
-dropStdlibGaps|func(items: Array<semantics.TypeGap>,) -> (Array<semantics.TypeGap>,):
+; 缺口侧：同一张表，读数与诊断口径一致。
+dropMachineGaps|func(items: Array<semantics.TypeGap>, paths: Array<String>,) -> (Array<semantics.TypeGap>,):
     var out: Array<semantics.TypeGap> = []
-    let path: String = module_loader.stdlibUnitPath()
     var i: I32 = 0
     while i < len(items):
-        if items[i].file == path:
+        if hasPath(items = paths, value = items[i].file):
             i = i + 1
         else:
             out = out.append(items[i])
@@ -919,8 +940,9 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     var final: Array<Diagnostic> = diagnostics
     var finalGaps: Array<TypeGap> = gaps
     if strict:
-        final = dropStdlibGapDiagnostics(items = diagnostics)
-        finalGaps = dropStdlibGaps(items = gaps)
+        let machine: Array<String> = machinePaths(units = units)
+        final = dropMachineGapDiagnostics(items = diagnostics, paths = machine)
+        finalGaps = dropMachineGaps(items = gaps, paths = machine)
     var report: WorkspaceReport = finishReport(root = root, packages = packages, diagnostics = final, units = units)
     report.gaps = finalGaps
     return report
