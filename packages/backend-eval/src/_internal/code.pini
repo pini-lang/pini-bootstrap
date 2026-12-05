@@ -298,6 +298,10 @@ evalOpTryAppend|func() -> (I32,):
 evalOpTupleItem|func() -> (I32,):
     return 173
 
+; 宽容读：b 是容器槽，c 是下标槽；命中落 some，越界与空容器落 none，两条路都不陷阱。
+evalOpOptionalGet|func() -> (I32,):
+    return 174
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out: EvalEmit = emit
@@ -693,6 +697,8 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitSubscript(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irTupleIndexGet):
         return evalEmitTupleItem(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irOptionalGet):
+        return evalEmitOptionalGet(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irLenCall):
         return evalEmitLen(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irStringCase):
@@ -1071,6 +1077,20 @@ evalEmitTupleItem|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: 
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = base, emit = out)
     out.nextTemp = base
     return evalAppend(emit = out, word = evalInstruction(op = evalOpTupleItem(), a = target, b = base, c = 0, d = node.op))
+
+; 宽容读：容器与下标各占一个临时槽；命中与未取到由执行期按容器种类判，翻译期不分岔。
+evalEmitOptionalGet|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out: EvalEmit = emit
+    if len(node.kids) < 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let container: I32 = out.nextTemp
+    out.nextTemp = container + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = container, emit = out)
+    let index: I32 = out.nextTemp
+    out.nextTemp = index + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = index, emit = out)
+    out.nextTemp = container
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpOptionalGet(), a = target, b = container, c = index, d = 0))
 
 ; 取长：源值算进临时槽，长度由执行期按容器种类算；空容器答零。
 evalEmitLen|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):

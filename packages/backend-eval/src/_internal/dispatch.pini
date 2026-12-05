@@ -697,6 +697,8 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoItem(machine = out, word = word)
     if op == evalOpTupleItem():
         return evalDoTupleItem(machine = out, word = word)
+    if op == evalOpOptionalGet():
+        return evalDoOptionalGet(machine = out, word = word)
     if op == evalOpPos():
         return evalDoPos(machine = out, word = word)
     if op == evalOpItemSet():
@@ -1489,6 +1491,60 @@ evalDoTupleItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.error = evalError(code = "E5-011", message = at + total)
         return out
     return evalSetSlot(machine = out, address = target, value = items[index])
+
+; 可选标签：零为 some（带一份载荷）、一为 none（空载荷）；与降载的构造标签同源。
+evalOptionalSomeTag|func() -> (I32,):
+    return 0
+
+evalOptionalNoneTag|func() -> (I32,):
+    return 1
+
+; 负下标折尾：小于零即加长度，其余原样；折后仍在界外即未取到，由调用方判范围。
+evalFoldIndex|func(index: I32, total: I32,) -> (I32,):
+    if index < 0:
+        return index + total
+    return index
+
+; 宽容读：命中把元素接进载荷并留一份份额，与显式构造同口径；未取到落空载荷，不陷阱。
+; 接收者只认数组与字符串：其余形态由语义层拦下，走到这里即 IR 形态不对，记缺口。
+evalDoOptionalGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let index: I32 = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
+    var items: Array<EvalValue> = []
+    var body: String = ""
+    var isList: Bool = false
+    var isText: Bool = false
+    match source:
+        case .collection(seq,):
+            if seq.kind == evalKindList():
+                items = seq.items
+                isList = true
+        case .text(one,):
+            body = one
+            isText = true
+        case _:
+            let notContainer: I32 = -1
+    if !isList && !isText:
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = "宽容读的接收者不是数组或字符串")
+        return out
+    if isList:
+        let at: I32 = evalFoldIndex(index = index, total = len(items))
+        if at >= 0 && at < len(items):
+            let one: EvalValue = items[at]
+            out = evalRetainValue(machine = out, value = one)
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalSomeTag(), payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    else:
+        let at: I32 = evalFoldIndex(index = index, total = len(body))
+        if at >= 0 && at < len(body):
+            let one: EvalValue = text(body.slice(at, at + 1))
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalSomeTag(), payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalNoneTag(), payload = []))
+    return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
 
 ; 按位置取项：数组与集合取元素，字典按 d 取键或值；遍历语句每轮调一次或两次。
 evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
