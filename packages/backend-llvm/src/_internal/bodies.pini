@@ -902,7 +902,21 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
     out.ctx = addGap(ctx = out.ctx, gap = nodeGap(ctx = out.ctx, kind = node.kind))
     return out
 
+; 操作数类型：比较取两侧较宽的一方（结果本身是布尔，不能拿节点类型）；其余取节点类型。
+; 窄的一侧到这里补成显式扩展，指令两侧与声明宽度才一致。
+binaryOperandType|func(module: ir.IrModule, node: ir.IrNode,) -> (I32,):
+    if node.op < 6 || node.op > 11:
+        return node.typeId
+    let leftType = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let rightType = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+    let leftWidth = intWidthOf(tag = typeTagAt(module = module, typeId = leftType))
+    let rightWidth = intWidthOf(tag = typeTagAt(module = module, typeId = rightType))
+    if rightWidth > leftWidth:
+        return rightType
+    return leftType
+
 ; 二元运算：整数一套、浮点一套；min/max 用比较加选择，其余按码出指令。
+; 两侧先按操作数类型成形，混合宽度的操作数不会把不同宽度的值塞进同一条指令。
 emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done = out
     let left = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
@@ -910,11 +924,20 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     let right = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
     done.ctx = right.ctx
     let isFloat = isFloatNode(module = module, nodeId = node.kids[0])
-    let opType = llvmTypeName(pool = module.types, typeId = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId)
+    let leftType = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let rightType = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
     let lhsTag = typeTagOf(module = module, nodeId = node.kids[0])
     let rhsTag = typeTagOf(module = module, nodeId = node.kids[1])
     if lhsTag == 9 || rhsTag == 9 || lhsTag == 8 || rhsTag == 8:
         return emitStringFaceBinary(out = done, module = module, node = node, left = left.text, right = right.text, lhsTag = lhsTag, rhsTag = rhsTag)
+    let operandType = binaryOperandType(module = module, node = node)
+    let opType = llvmTypeName(pool = module.types, typeId = operandType)
+    let shapedLeft = storeValue(ctx = done.ctx, module = module, text = left.text, fromType = leftType, toType = operandType)
+    done.ctx = shapedLeft.ctx
+    let shapedRight = storeValue(ctx = done.ctx, module = module, text = right.text, fromType = rightType, toType = operandType)
+    done.ctx = shapedRight.ctx
+    let leftText = shapedLeft.text
+    let rightText = shapedRight.text
     if node.op == 17 || node.op == 18:
         if opType == "double" || opType == "i1":
             done.ctx = addGap(ctx = done.ctx, gap = "二元运算码 " + semantics.countText(node.op))
@@ -925,11 +948,11 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
         var cmp = "icmp slt"
         if node.op == 18:
             cmp = "icmp sgt"
-        appendLine(sink = done.ctx.lines, text = "  " + name + " = " + cmp + " " + opType + " " + left.text + ", " + right.text)
+        appendLine(sink = done.ctx.lines, text = "  " + name + " = " + cmp + " " + opType + " " + leftText + ", " + rightText)
         let pickId = done.ctx.temp
         done.ctx.temp = pickId + 1
         let pick = tempName(index = pickId)
-        appendLine(sink = done.ctx.lines, text = "  " + pick + " = select i1 " + name + ", " + opType + " " + left.text + ", " + opType + " " + right.text)
+        appendLine(sink = done.ctx.lines, text = "  " + pick + " = select i1 " + name + ", " + opType + " " + leftText + ", " + opType + " " + rightText)
         done.text = pick
         return done
     ; 整数除法与取模先过零检查：目标架构上除零可能静默给零，落成答案就是静默分歧。
@@ -939,7 +962,7 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
         let divId = done.ctx.temp
         done.ctx.temp = divId + 1
         let divName = tempName(index = divId)
-        let call = "  " + divName + " = call " + opType + " " + helper + "(" + opType + " " + left.text + ", " + opType + " " + right.text + ")"
+        let call = "  " + divName + " = call " + opType + " " + helper + "(" + opType + " " + leftText + ", " + opType + " " + rightText + ")"
         appendLine(sink = done.ctx.lines, text = call)
         done.text = divName
         return done
@@ -950,7 +973,7 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     let id = done.ctx.temp
     done.ctx.temp = id + 1
     let name = tempName(index = id)
-    appendLine(sink = done.ctx.lines, text = "  " + name + " = " + opText + " " + opType + " " + left.text + ", " + right.text)
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = " + opText + " " + opType + " " + leftText + ", " + rightText)
     done.text = name
     return done
 
