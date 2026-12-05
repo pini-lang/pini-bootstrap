@@ -26,6 +26,8 @@ code: String = "E3-001"
 ; 表达式检查结果：错误表与失败标记；错误按表达式池次序，天然有序。
 (ExprCheck)
 errors: Array<ExprError> = []
+gaps: Array<TypeGap> = []
+strict: Bool = false
 failed: Bool = false
 
 ; 类别名：诊断、测试与回执共用一份拼写。
@@ -327,6 +329,37 @@ checkCallNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
         return out
     return appendExprError(out = out, unit = unit, offset = site.offset, kind = .exprCallFailed, name = name, detail = callErrorName(result.error.kind), code = callErrorCode(result.error.kind))
 
+; 实参缺口：实参是算出来的且没有类型，形参那一侧就没有比对对象。
+; 只读实参节点的类型，不重解标签：`callArguments` 每次都会重转整单元文本，逐调用点再调一遍是平方级代价。
+noteArgGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, types: ExprTypes, out: ExprCheck,) -> (ExprCheck,):
+    var working = out
+    let kids = unit.ast.exprAt(node).kids
+    var i = 1
+    while i < len(kids):
+        let kid = kids[i]
+        var value = kid
+        if unit.ast.isLabeledArgument(kid):
+            value = unit.ast.childOf(id = kid, index = 0)
+        if exprTypeAt(table = types, unit = unitIndex, node = value) == unsetTypeId():
+            working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = .gapArgument, value = value)
+        i = i + 1
+    return working
+
+; 下标缺口：接收者或界是算出来的且没有类型，元素类型就定不出来。
+; 只报第一处：一处挡住另一处时，第二条是同一句话的复述。
+noteIndexGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, types: ExprTypes, out: ExprCheck,) -> (ExprCheck,):
+    var working = out
+    if exprTypeAt(table = types, unit = unitIndex, node = node) != unsetTypeId():
+        return working
+    let kids = unit.ast.exprAt(node).kids
+    var i = 0
+    while i < len(kids):
+        if exprTypeAt(table = types, unit = unitIndex, node = kids[i]) == unsetTypeId():
+            working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = .gapSubscript, value = kids[i])
+            return working
+        i = i + 1
+    return working
+
 ; 泛型构造：名字须解析到声明或内建构造名；类型实参个数等于声明的类型形参个数。
 ; 类型实参落到已知的非类型声明时按「名字不是类型」报；解析不到的名字放过。
 checkGenericNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, bytes: Array<U8>, shadow: Array<String>, node: I32, out: ExprCheck,) -> (ExprCheck,):
@@ -522,7 +555,12 @@ checkUnitExprs|func(world: MemberWorld, unitIndex: I32, types: ExprTypes,) -> (E
 ; 带跳过表的单元检查：跳过名不报未定义，由 E4-046 单独说「翻译没产出」。
 ; 名字引用位（被调方与导出目标）不按值位判，值位只认真正的取值处。
 checkUnitExprsSkipping|func(world: MemberWorld, unitIndex: I32, types: ExprTypes, skips: Array<String>,) -> (ExprCheck,):
+    return checkUnitExprsGated(world = world, unitIndex = unitIndex, types = types, skips = skips, strict = false)
+
+; 带严格开关的单元检查：只在严格模式下多采集两处消费位缺口 —— 实参与下标。
+checkUnitExprsGated|func(world: MemberWorld, unitIndex: I32, types: ExprTypes, skips: Array<String>, strict: Bool,) -> (ExprCheck,):
     var out = ExprCheck()
+    out.strict = strict
     if unitIndex < 0 || unitIndex >= len(world.units):
         return out
     let unit = world.units[unitIndex]
@@ -551,6 +589,11 @@ checkUnitExprsSkipping|func(world: MemberWorld, unitIndex: I32, types: ExprTypes
             out = checkUnownedAccessNode(world = world, unit = unit, unitIndex = unitIndex, types = types, ranges = ranges, node = i, out = out)
         elif unit.ast.isCallExpr(i):
             out = checkCallNode(world = world, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, skips = skips, types = types, ranges = ranges, node = i, out = out)
+            if strict:
+                out = noteArgGaps(unit = unit, unitIndex = unitIndex, node = i, types = types, out = out)
+        elif unit.ast.isSubscriptExpr(i) || unit.ast.isSliceExpr(i):
+            if strict:
+                out = noteIndexGaps(unit = unit, unitIndex = unitIndex, node = i, types = types, out = out)
         elif unit.ast.isGenericExpr(i):
             out = checkGenericNode(world = world, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
         elif unit.ast.isJoinExpr(i):
