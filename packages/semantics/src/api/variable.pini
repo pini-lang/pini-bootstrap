@@ -34,8 +34,8 @@ op: String = ""
 expected: String = ""
 got: String = ""
 
-; 语句检查结果：池、表达式类型表、走到末尾的作用域、错误、声明清单与循环深度。
-; 循环深度只数外层 while 与 for：进循环体加一，出循环还原；break 与 continue 靠它判位置。
+; 语句检查结果：池、表达式类型表、末尾作用域、错误、加宽记录、声明清单与循环深度。
+; 加宽记录只在值位成立时追加，严格模式读它；循环深度只数外层 while 与 for，break 与 continue 靠它判位置。
 ; 匹配诊断留在匹配面自己的表里；延迟语句按源序记录，供 IR 排清理栈。
 (StoreCheck)
 pool: TypePool = TypePool()
@@ -43,6 +43,7 @@ types: ExprTypes = ExprTypes()
 bytes: Array<U8> = []
 scope: ScopeStack = ScopeStack()
 errors: Array<StoreError> = []
+notes: Array<WideningNote> = []
 declared: Array<LocalSymbol> = []
 loopDepth: I32 = 0
 matchCheck: MatchResult = MatchResult()
@@ -175,7 +176,13 @@ resolveAnnotation|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
 checkInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck,) -> (TypedValue,):
     var working = out
     var typeId = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = node, scope = working.scope, types = working.types, pool = working.pool)
-    if typeId < 0 && node >= 0 && node < unit.ast.exprCount() && unit.ast.isLiteralExpr(node):
+    let valid = node >= 0 && node < unit.ast.exprCount()
+    let isLiteral = valid && unit.ast.isLiteralExpr(node)
+    let isContainer = valid && (unit.ast.isArrayExpr(node) || unit.ast.isSetExpr(node) || unit.ast.isDictionaryExpr(node))
+    ; 字面量与容器字面量按上下文定型：表里记的是推断阶段的默认宽度，拿它判值位会把 `[1]` 判成 Array<I32>。
+    if isLiteral || isContainer:
+        typeId = -1
+    if typeId < 0 && isLiteral:
         var expectation = noExpectation()
         if expected >= 0:
             expectation = expectType(expected)
@@ -272,10 +279,13 @@ checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
         let typed = checkInitializer(unit = unit, unitIndex = unitIndex, node = init, expected = annotation, name = name, out = working)
         working = typed.check
         initType = typed.typeId
-        if annotation >= 0 && initType >= 0 && !isAssignable(pool = working.pool, from = initType, to = annotation):
-            let expected = storeTypeText(pool = working.pool, id = annotation)
-            let got = storeTypeText(pool = working.pool, id = initType)
-            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(init).start, kind = .storeValueMismatch, name = name, op = "", expected = expected, got = got)
+        if annotation >= 0 && initType >= 0:
+            if !isAssignable(pool = working.pool, from = initType, to = annotation):
+                let expected = storeTypeText(pool = working.pool, id = annotation)
+                let got = storeTypeText(pool = working.pool, id = initType)
+                working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(init).start, kind = .storeValueMismatch, name = name, op = "", expected = expected, got = got)
+            elif widensValue(pool = working.pool, from = initType, to = annotation) && !unit.ast.isLiteralExpr(init):
+                working.notes = working.notes.append(wideningOfValue(code = "E7-011", pool = working.pool, unit = unit, node = init, from = initType, to = annotation, site = "声明初值"))
     if name == "_":
         return working
     var declaredType = annotation
@@ -284,6 +294,14 @@ checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
     if declaredType >= 0:
         working.types = writeExprType(table = working.types, unit = unitIndex, node = pattern, typeId = declaredType)
     return declareStore(out = working, unit = unit, name = name, typeId = declaredType, mutable = mutable, offset = stmt.start)
+
+; 赋值位名：按目标形态分字段写、元素写与普通赋值，只进消息，不参与判定。
+assignSiteOf|func(unit: module_loader.CompilationUnit, target: I32,) -> (String,):
+    if unit.ast.isMemberExpr(target):
+        return "字段写"
+    if unit.ast.isSubscriptExpr(target):
+        return "元素写"
+    return "赋值位"
 
 ; 赋值目标：名字查作用域并判可变性，成员与下标只认类型表；其余形态不是左值。
 checkAssignStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
@@ -318,10 +336,13 @@ checkAssignStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
     if compound == 0:
         let typed = checkInitializer(unit = unit, unitIndex = unitIndex, node = value, expected = targetType, name = name, out = working)
         working = typed.check
-        if targetType >= 0 && typed.typeId >= 0 && !isAssignable(pool = working.pool, from = typed.typeId, to = targetType):
-            let expected = storeTypeText(pool = working.pool, id = targetType)
-            let got = storeTypeText(pool = working.pool, id = typed.typeId)
-            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(value).start, kind = .storeValueMismatch, name = name, op = "=", expected = expected, got = got)
+        if targetType >= 0 && typed.typeId >= 0:
+            if !isAssignable(pool = working.pool, from = typed.typeId, to = targetType):
+                let expected = storeTypeText(pool = working.pool, id = targetType)
+                let got = storeTypeText(pool = working.pool, id = typed.typeId)
+                working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(value).start, kind = .storeValueMismatch, name = name, op = "=", expected = expected, got = got)
+            elif widensValue(pool = working.pool, from = typed.typeId, to = targetType) && !unit.ast.isLiteralExpr(value):
+                working.notes = working.notes.append(wideningOfValue(code = "E7-011", pool = working.pool, unit = unit, node = value, from = typed.typeId, to = targetType, site = assignSiteOf(unit = unit, target = target)))
         return working
     let typed = checkInitializer(unit = unit, unitIndex = unitIndex, node = value, expected = targetType, name = name, out = working)
     working = typed.check
