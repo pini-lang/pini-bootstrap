@@ -695,6 +695,10 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoLen(machine = out, word = word)
     if op == evalOpItem():
         return evalDoItem(machine = out, word = word)
+    if op == evalOpTupleItem():
+        return evalDoTupleItem(machine = out, word = word)
+    if op == evalOpOptionalGet():
+        return evalDoOptionalGet(machine = out, word = word)
     if op == evalOpPos():
         return evalDoPos(machine = out, word = word)
     if op == evalOpItemSet():
@@ -1464,6 +1468,84 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.error = evalError(code = "E5-006", message = "无效操作：下标读的不是容器")
     return out
 
+; 元组成员读：序号在按需字段，成员按声明序取；成员读是借出，入槽时由接收动作定份额。
+; 不是元组或序号越界都记缺口：序号来自降载而非常量，越界说明 IR 形态不对，不按源码越界报。
+evalDoTupleItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let index: I32 = evalDOf(word = word)
+    var items: Array<EvalValue> = []
+    var arity: I32 = -1
+    match source:
+        case .collection(seq,):
+            if seq.kind == evalKindTuple():
+                items = seq.items
+                arity = len(items)
+        case _:
+            let notTuple: I32 = -1
+    if index < 0 || index >= arity:
+        out.failed = true
+        let at: String = "元组成员读越界：序号 " + evalTextOfInt(value = index as I64)
+        let total: String = "，个数 " + evalTextOfInt(value = arity as I64)
+        out.error = evalError(code = "E5-011", message = at + total)
+        return out
+    return evalSetSlot(machine = out, address = target, value = items[index])
+
+; 可选标签：零为 some（带一份载荷）、一为 none（空载荷）；与降载的构造标签同源。
+evalOptionalSomeTag|func() -> (I32,):
+    return 0
+
+evalOptionalNoneTag|func() -> (I32,):
+    return 1
+
+; 负下标折尾：小于零即加长度，其余原样；折后仍在界外即未取到，由调用方判范围。
+evalFoldIndex|func(index: I32, total: I32,) -> (I32,):
+    if index < 0:
+        return index + total
+    return index
+
+; 宽容读：命中把元素接进载荷并留一份份额，与显式构造同口径；未取到落空载荷，不陷阱。
+; 接收者只认数组与字符串：其余形态由语义层拦下，走到这里即 IR 形态不对，记缺口。
+evalDoOptionalGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let index: I32 = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
+    var items: Array<EvalValue> = []
+    var body: String = ""
+    var isList: Bool = false
+    var isText: Bool = false
+    match source:
+        case .collection(seq,):
+            if seq.kind == evalKindList():
+                items = seq.items
+                isList = true
+        case .text(one,):
+            body = one
+            isText = true
+        case _:
+            let notContainer: I32 = -1
+    if !isList && !isText:
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = "宽容读的接收者不是数组或字符串")
+        return out
+    if isList:
+        let at: I32 = evalFoldIndex(index = index, total = len(items))
+        if at >= 0 && at < len(items):
+            let one: EvalValue = items[at]
+            out = evalRetainValue(machine = out, value = one)
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalSomeTag(), payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    else:
+        let at: I32 = evalFoldIndex(index = index, total = len(body))
+        if at >= 0 && at < len(body):
+            let one: EvalValue = text(body.slice(at, at + 1))
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalSomeTag(), payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalNoneTag(), payload = []))
+    return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+
 ; 按位置取项：数组与集合取元素，字典按 d 取键或值；遍历语句每轮调一次或两次。
 evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
@@ -2181,8 +2263,20 @@ evalArithmetic|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalCompute
     return out
 
 ; 比较：整数按有符号比，结果恒为布尔；字符串面随字符串族补。
+; 比较：带标签值（枚举、可选、结果）按用例与载荷比，其余按整数比。
+; 结构比较与宿主同向；发射通道改用例标签以外的口径另有缺口，本包不照抄它的实现。
 evalCompare|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
     var out: EvalComputed = EvalComputed()
+    let leftTag: I32 = evalTagOf(value = left)
+    let rightTag: I32 = evalTagOf(value = right)
+    if leftTag >= 0 || rightTag >= 0:
+        let same: Bool = evalSameValue(left = left, right = right)
+        if op == 6:
+            out.value = boolean(same)
+            return out
+        if op == 7:
+            out.value = boolean(!same)
+            return out
     let lhs: I64 = evalIntOf(value = left)
     let rhs: I64 = evalIntOf(value = right)
     var flag: Bool = false

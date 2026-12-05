@@ -294,6 +294,14 @@ evalOpTryWrite|func() -> (I32,):
 evalOpTryAppend|func() -> (I32,):
     return 172
 
+; 元组成员读：b 是元组槽，按需字段是成员序号；越界记缺口，不按序兜底。
+evalOpTupleItem|func() -> (I32,):
+    return 173
+
+; 宽容读：b 是容器槽，c 是下标槽；命中落 some，越界与空容器落 none，两条路都不陷阱。
+evalOpOptionalGet|func() -> (I32,):
+    return 174
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out: EvalEmit = emit
@@ -683,10 +691,14 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitTagGet(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irEnumPayloadGet):
         return evalEmitPayloadGet(module = module, node = node, target = target, emit = out)
-    if tag == ir.irExprTag(.irArrayLiteral) || tag == ir.irExprTag(.irDictLiteral) || tag == ir.irExprTag(.irSetLiteral):
+    if tag == ir.irExprTag(.irArrayLiteral) || tag == ir.irExprTag(.irDictLiteral) || tag == ir.irExprTag(.irSetLiteral) || tag == ir.irExprTag(.irTupleConstruct):
         return evalEmitCollection(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irSubscriptGet):
         return evalEmitSubscript(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irTupleIndexGet):
+        return evalEmitTupleItem(module = module, node = node, target = target, emit = out)
+    if tag == ir.irExprTag(.irOptionalGet):
+        return evalEmitOptionalGet(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irLenCall):
         return evalEmitLen(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irStringCase):
@@ -1016,7 +1028,7 @@ evalEmitAssert|func(module: ir.IrModule, node: ir.IrNode, nodeId: I32, emit: Eva
         flag = 1
     return evalAppend(emit = out, word = evalInstruction(op = evalOpAssert(), a = slot, b = flag, c = nodeId, d = index))
 
-; 容器字面量：条目算进连续临时槽，指令带起始槽、条目数与种类；字典每项占两槽。
+; 容器字面量与元组构造：条目算进连续临时槽，指令带起始槽、条目数与种类；字典每项占两槽。
 ; 空字面量没有条目，仍发一条构造指令，空容器因此是实值而不是空槽。
 evalEmitCollection|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     var out: EvalEmit = emit
@@ -1025,6 +1037,8 @@ evalEmitCollection|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit:
         kind = evalKindDict()
     if node.kind == ir.irExprTag(.irSetLiteral):
         kind = evalKindSet()
+    if node.kind == ir.irExprTag(.irTupleConstruct):
+        kind = evalKindTuple()
     let base: I32 = out.nextTemp
     let total: I32 = len(node.kids)
     out.nextTemp = base + total
@@ -1051,6 +1065,32 @@ evalEmitSubscript|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: 
     out = evalEmitExpr(module = module, nodeId = node.kids[1], target = index, emit = out)
     out.nextTemp = container
     return evalAppend(emit = out, word = evalInstruction(op = evalOpItem(), a = target, b = container, c = index, d = 0))
+
+; 元组成员读：接收者算进临时槽，序号取自 node.op；序号为负即缺口，不进指令。
+; 成员个数由执行期按值核，越界同样是缺口——序号来自降载，越界说明 IR 形态不对。
+evalEmitTupleItem|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out: EvalEmit = emit
+    if len(node.kids) < 1 || node.op < 0:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let base: I32 = out.nextTemp
+    out.nextTemp = base + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = base, emit = out)
+    out.nextTemp = base
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpTupleItem(), a = target, b = base, c = 0, d = node.op))
+
+; 宽容读：容器与下标各占一个临时槽；命中与未取到由执行期按容器种类判，翻译期不分岔。
+evalEmitOptionalGet|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out: EvalEmit = emit
+    if len(node.kids) < 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let container: I32 = out.nextTemp
+    out.nextTemp = container + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = container, emit = out)
+    let index: I32 = out.nextTemp
+    out.nextTemp = index + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = index, emit = out)
+    out.nextTemp = container
+    return evalAppend(emit = out, word = evalInstruction(op = evalOpOptionalGet(), a = target, b = container, c = index, d = 0))
 
 ; 取长：源值算进临时槽，长度由执行期按容器种类算；空容器答零。
 evalEmitLen|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
