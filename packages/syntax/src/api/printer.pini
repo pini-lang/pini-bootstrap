@@ -337,11 +337,14 @@ printChildOf|func(ast: Ast, kids: Array<I32>, index: I32,) -> (I32,):
     return kids[index]
 
 ; 括号：不是原子节点就套一层，避免后缀落到子树里层。
+; 转换不算原子：语言面要求它落在行尾或括号内，作基座、作一元操作数时都要套。
 printNeedsParen|func(ast: Ast, id: I32,) -> (Bool,):
     if id < 0 || id >= len(ast.exprs):
         return false
     let kind = ast.exprs[id].kind
     if kind == exprKindTag(.exprBinary) || kind == exprKindTag(.exprUnary):
+        return true
+    if kind == exprKindTag(.exprCast):
         return true
     if kind == exprKindTag(.exprJoin) || kind == exprKindTag(.exprTry):
         return true
@@ -1170,11 +1173,16 @@ printUnaryExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, 
 
 ; 二元：左子优先级更低才加括号，右子同层即加括号；标签实参在此还原成 `名 = 值`。
 printBinaryExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+    return printBinaryTailText(ast = ast, bytes = bytes, source = source, node = node, column = column, indent = indent, tail = true)
+
+; 二元体：`tail` 表示本串右端是否就是行尾，转换靠它判断要不要套括号。
+; 左子永远不是行尾；右子继承父节点的身份，只有沿右侧链走到尽头的那个才裸写。
+printBinaryTailText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32, tail: Bool,) -> (String,):
     if len(node.kids) < 2:
         return ""
     let level = printPrecedenceOf(tag = node.op)
-    var left = printExprText(ast = ast, bytes = bytes, source = source, id = node.kids[0], column = column, indent = indent)
-    var right = printExprText(ast = ast, bytes = bytes, source = source, id = node.kids[1], column = column, indent = indent)
+    var left = printOperandText(ast = ast, bytes = bytes, source = source, id = node.kids[0], column = column, indent = indent, tail = false)
+    var right = printOperandText(ast = ast, bytes = bytes, source = source, id = node.kids[1], column = column, indent = indent, tail = tail)
     if printLeftNeedsParen(ast = ast, id = node.kids[0], level = level):
         left = "(" + left + ")"
     if printRightNeedsParen(ast = ast, id = node.kids[1], level = level):
@@ -1185,6 +1193,7 @@ printLeftNeedsParen|func(ast: Ast, id: I32, level: I32,) -> (Bool,):
     if id < 0 || id >= len(ast.exprs):
         return false
     let child = ast.exprs[id]
+    ; 转换不进这里：它由 printOperandText 按尾位判断，不按优先级。
     if child.kind != exprKindTag(.exprBinary):
         return false
     return printPrecedenceOf(tag = child.op) < level
@@ -1196,6 +1205,17 @@ printRightNeedsParen|func(ast: Ast, id: I32, level: I32,) -> (Bool,):
     if child.kind != exprKindTag(.exprBinary):
         return false
     return printPrecedenceOf(tag = child.op) <= level
+
+; 二元子项：转换只在行尾可裸写，其余位置套括号；嵌套二元把尾位身份继续往下传。
+printOperandText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, id: I32, column: I32, indent: I32, tail: Bool,) -> (String,):
+    if id < 0 || id >= len(ast.exprs):
+        return ""
+    let child = ast.exprs[id]
+    if child.kind == exprKindTag(.exprCast) && !tail:
+        return "(" + printExprText(ast = ast, bytes = bytes, source = source, id = id, column = column, indent = indent) + ")"
+    if child.kind == exprKindTag(.exprBinary):
+        return printBinaryTailText(ast = ast, bytes = bytes, source = source, node = child, column = column, indent = indent, tail = tail)
+    return printExprText(ast = ast, bytes = bytes, source = source, id = id, column = column, indent = indent)
 
 ; 二元运算符写法：与解析共用一张对照。
 printBinaryMark|func(tag: I32,) -> (String,):
