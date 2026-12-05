@@ -8,9 +8,9 @@ ir = "../../../ir"
 ; 单独成文件：测试目标不带可执行入口，链放在入口文件里会让测试读不到它。
 ; 规划失败时包数为零，调用方据此直接返回，不往下发半份产物。
 
-; 降载产物：模块、结构校验、包数、已定型表达式数与装载单元；单元供产物缓存算源码摘要。
+; LowerOutcome：模块、结构校验、包数、已定型表达式数与装载单元；单元供产物缓存算源码摘要。
 ; 计划一并带回：原生通道要按 `[ffi].libs` 预载库，命令层不必为读清单再装载一遍。
-(降载产物)
+(LowerOutcome)
 module: ir.IrModule = IrModule()
 check: ir.IrValidation = IrValidation()
 plan: package.BuildPlan = BuildPlan()
@@ -20,8 +20,8 @@ units: module_loader.WorkspaceUnits = WorkspaceUnits()
 
 ; 装配并降载：一条链走到底，诊断只打规划错误；结构违约由调用方读 check。
 ; 入口由 loadEntry 收口：目录走包图，单文件走单文件通道，二者共用这一次降载。
-降载工作区|func(root: String, stdlib: module_loader.StdlibOption,) -> (降载产物,):
-    var out: 降载产物 = 降载产物()
+assembleWorkspace|func(root: String, stdlib: module_loader.StdlibOption,) -> (LowerOutcome,):
+    var out: LowerOutcome = LowerOutcome()
     let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib)
     if len(entry.plan.errors) > 0 || !entry.ok:
         print("workspace-plan-failed", len(entry.plan.errors) + len(entry.units.errors))
@@ -33,17 +33,17 @@ units: module_loader.WorkspaceUnits = WorkspaceUnits()
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
     let unitPackages: Array<String> = module_loader.unitPackagesOf(ws = ws, units = units)
     let build: WorldBuild = buildWorld(units = units, packages = ws.packages)
-    let 填: ExprFill = semantics.fillExprTypes(world = build.world, units = units)
-    let 泛: GenericFill = semantics.instantiateGenerics(world = build.world, units = units, fill = 填)
+    let fill: ExprFill = semantics.fillExprTypes(world = build.world, units = units)
+    let generics: GenericFill = semantics.instantiateGenerics(world = build.world, units = units, fill = fill)
     var 世界: MemberWorld = build.world
-    var 类型面: TypeTable = 世界.types
-    类型面.pool = 泛.pool
-    世界.types = 类型面
+    var types: TypeTable = 世界.types
+    types.pool = generics.pool
+    世界.types = types
     世界 = semantics.attachTypeInstances(world = 世界)
     var input: LowerWorld = ir.LowerWorld()
     input.world = 世界
-    input.types = 泛.types
-    input.generics = 泛
+    input.types = generics.types
+    input.generics = generics
     input.macros = macroRows(items = ws.macros)
     input.unitPackages = unitPackages
     let shapes: ShapeTable = semantics.makeShapeTable(世界)
@@ -51,13 +51,13 @@ units: module_loader.WorkspaceUnits = WorkspaceUnits()
     input.layouts = semantics.layoutAll(shapes = shapes, pool = 世界.types.pool)
     out.module = ir.lowerWorkspace(input = input)
     out.check = ir.validateModule(module = out.module)
-    out.typed = typedExprCount(table = 填.types)
+    out.typed = typedExprCount(table = fill.types)
     return out
 
 ; 分段降载：按 stage 逐段加深，只服务性能定位；读数进标准输出，产物不完整。
-; 默认路径不走它：降载工作区 仍一次走完全链，两处共用同一批函数与同一次序。
-降载工作区至|func(root: String, stage: I32, stdlib: module_loader.StdlibOption,) -> (降载产物,):
-    var out: 降载产物 = 降载产物()
+; 默认路径不走它：assembleWorkspace 仍一次走完全链，两处共用同一批函数与同一次序。
+assembleWorkspaceTo|func(root: String, stage: I32, stdlib: module_loader.StdlibOption,) -> (LowerOutcome,):
+    var out: LowerOutcome = LowerOutcome()
     let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib)
     if len(entry.plan.errors) > 0 || !entry.ok:
         print("workspace-plan-failed", len(entry.plan.errors) + len(entry.units.errors))
@@ -75,33 +75,33 @@ units: module_loader.WorkspaceUnits = WorkspaceUnits()
     print("stage-register", table.symbolCount())
     if stage <= 2:
         return out
-    let 类型: TypeTable = semantics.resolvePackage(units = units, table = table)
-    print("stage-resolve", len(类型.pool.entries))
+    let resolved: TypeTable = semantics.resolvePackage(units = units, table = table)
+    print("stage-resolve", len(resolved.pool.entries))
     if stage <= 3:
         return out
-    let 世界: MemberWorld = semantics.makeMemberWorld(units = units, table = table, types = 类型)
+    let 世界: MemberWorld = semantics.makeMemberWorld(units = units, table = table, types = resolved)
     print("stage-world", len(世界.units))
     if stage <= 4:
         return out
-    let 填: ExprFill = semantics.fillExprTypes(world = 世界, units = units)
-    print("stage-fill", typedExprCount(table = 填.types))
+    let fill: ExprFill = semantics.fillExprTypes(world = 世界, units = units)
+    print("stage-fill", typedExprCount(table = fill.types))
     if stage <= 5:
         return out
-    let 泛: GenericFill = semantics.instantiateGenerics(world = 世界, units = units, fill = 填)
-    var 带池: MemberWorld = 世界
-    var 类型面: TypeTable = 带池.types
-    类型面.pool = 泛.pool
-    带池.types = 类型面
-    带池 = semantics.attachTypeInstances(world = 带池)
-    let shapes: ShapeTable = semantics.makeShapeTable(带池)
-    let layouts: LayoutTable = semantics.layoutAll(shapes = shapes, pool = 带池.types.pool)
-    print("stage-shapes", len(带池.types.pool.entries))
+    let generics: GenericFill = semantics.instantiateGenerics(world = 世界, units = units, fill = fill)
+    var withPool: MemberWorld = 世界
+    var types: TypeTable = withPool.types
+    types.pool = generics.pool
+    withPool.types = types
+    withPool = semantics.attachTypeInstances(world = withPool)
+    let shapes: ShapeTable = semantics.makeShapeTable(withPool)
+    let layouts: LayoutTable = semantics.layoutAll(shapes = shapes, pool = withPool.types.pool)
+    print("stage-shapes", len(withPool.types.pool.entries))
     if stage <= 6:
         return out
     var input: LowerWorld = ir.LowerWorld()
-    input.world = 带池
-    input.types = 泛.types
-    input.generics = 泛
+    input.world = withPool
+    input.types = generics.types
+    input.generics = generics
     input.macros = macroRows(items = ws.macros)
     input.unitPackages = unitPackages
     input.shapes = shapes
@@ -111,7 +111,7 @@ units: module_loader.WorkspaceUnits = WorkspaceUnits()
     if stage <= 7:
         return out
     out.check = ir.validateModule(module = out.module)
-    out.typed = typedExprCount(table = 填.types)
+    out.typed = typedExprCount(table = fill.types)
     return out
 
 ; 定型读数：全工作区已定型的表达式槽数；分母是表达式池总长，两者相减即未定槽。
