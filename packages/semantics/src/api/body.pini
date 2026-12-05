@@ -24,6 +24,7 @@ expected: String = ""
 got: String = ""
 
 ; 体检查结果：池、播种后的作用域、返回类型、错误与返回读数。
+; `gaps` 只在严格模式采集：返回值推不出类型的记录，`strict` 为假时恒为空表。
 (BodyCheck)
 pool: TypePool = TypePool()
 scope: ScopeStack = ScopeStack()
@@ -32,6 +33,8 @@ errors: Array<BodyError> = []
 returns: I32 = 0
 guarantees: Bool = false
 deferred: Bool = false
+gaps: Array<TypeGap> = []
+strict: Bool = false
 failed: Bool = false
 
 ; 错误类别名：诊断、测试与回执共用一份拼写。
@@ -151,8 +154,12 @@ checkReturnValue|func(unit: module_loader.CompilationUnit, unitIndex: I32, stmtI
     if value < 0:
         return appendBodyError(out = out, unit = unit, offset = offset, kind = .bodyReturnValueMissing, name = "", expected = typeText(pool = out.pool, id = out.returnType), got = "()")
     var valueType = exprTypeAt(table = types, unit = unitIndex, node = value)
-    if valueType < 0:
+    ; 已判错的 -2 不再回退：那是别的判定报过的行，不能当未定再报一遍。
+    if valueType == unsetTypeId():
         valueType = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = value, scope = out.scope, types = types, pool = out.pool)
+    ; 严格模式：返回值推不出类型，缺口记在 return 那一行；返回类型的比对本就跳过，不另加错误。
+    if out.strict && valueType == unsetTypeId():
+        out.gaps = noteValueGap(items = out.gaps, unit = unit, offset = offset, site = .gapReturn, value = value, name = "", scope = out.scope)
     if valueType < 0 || valueType >= len(out.pool.entries):
         return out
     if isAssignable(pool = out.pool, from = valueType, to = out.returnType):
@@ -390,9 +397,11 @@ seedFunctionScope|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: A
     return out
 
 ; 检查入口（带帧）：按传入的函数帧走一遍体，最后按返回路径补缺失返回。
-checkFunctionBodyWith|func(world: MemberWorld, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>, seed: BodySeed,) -> (BodyCheck,):
+; `strict` 只影响缺口采集，默认模式传假，输出与不传时逐字节相同。
+checkFunctionBodyWith|func(world: MemberWorld, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>, seed: BodySeed, strict: Bool,) -> (BodyCheck,):
     var out = BodyCheck()
     out.pool = seed.pool
+    out.strict = strict
     if !seed.valid:
         return out
     out.scope = seed.scope
@@ -419,4 +428,4 @@ checkFunctionBodyWith|func(world: MemberWorld, unitIndex: I32, declId: I32, type
 
 ; 检查入口：自行播种后转调；调用方已有函数帧时走带 seed 的版本，同一函数不重复播种。
 checkFunctionBody|func(world: MemberWorld, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>,) -> (BodyCheck,):
-    return checkFunctionBodyWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seedFunctionScope(world = world, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1))
+    return checkFunctionBodyWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seedFunctionScope(world = world, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1), strict = false)

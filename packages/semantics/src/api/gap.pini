@@ -1,0 +1,184 @@
+[gap|import]
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 严格类型的缺口：定型位上推不出类型的记录。默认模式不采集，严格模式逐条报 E4-047。
+; 只记三处定型位；消费位的缺口不另记，由声明回溯带出，处置仍落在声明行。
+
+; 缺口位：决定名字或签名类型的三处。
+[GapSite]
+gapInitializer
+gapReturn
+gapParameter
+
+; 缺口成因：无标注、结果未知、上游未定、名字未知。
+; 名字未知单列：它已有 E5-001，采集处据此不报缺口，免得一句话报两遍。
+[GapCause]
+gapNoAnnotation
+gapResultUnknown
+gapPropagated
+gapNameUnknown
+
+; 缺口：文件、源内偏移、所在位、成因与相关名字。
+(TypeGap)
+file: String = ""
+offset: I32 = 0
+site: GapSite = .gapInitializer
+cause: GapCause = .gapPropagated
+name: String = ""
+
+; 位名：诊断文案指认「哪一处要写类型」。
+gapSiteName|func(_site: GapSite,) -> (String,):
+    match _site:
+        case .gapInitializer:
+            return "初值"
+        case .gapReturn:
+            return "返回值"
+        case .gapParameter:
+            return "形参"
+    return "定型位"
+
+; 成因名：读数分组用，不进诊断。
+gapCauseName|func(_cause: GapCause,) -> (String,):
+    match _cause:
+        case .gapNoAnnotation:
+            return "无标注"
+        case .gapResultUnknown:
+            return "结果未知"
+        case .gapPropagated:
+            return "上游未定"
+        case .gapNameUnknown:
+            return "名字未知"
+    return "其他"
+
+; 同一成因判定：枚举相等比较不可用，按名称比。
+isGapCause|func(cause: GapCause, expected: GapCause,) -> (Bool,):
+    return gapCauseName(cause) == gapCauseName(expected)
+
+; 同一缺口位判定：同上，按名称比。
+isGapSite|func(site: GapSite, expected: GapSite,) -> (Bool,):
+    return gapSiteName(site) == gapSiteName(expected)
+
+; 主语：与宿主资源表 `E4-047` 的 `{position}` 占位对齐，消息由「此处需要类型标注：{position}推不出来」拼出。
+; 末尾统一落在「类型」上：三处主语与占位拼接后都是「…的类型推不出来」这一句可读的话。
+gapSubject|func(gap: TypeGap,) -> (String,):
+    if isGapSite(site = gap.site, expected = .gapParameter):
+        if len(gap.name) > 0:
+            return "形参 `" + gap.name + "` 的类型"
+        return "形参的类型"
+    if isGapSite(site = gap.site, expected = .gapReturn):
+        return "返回值的类型"
+    if len(gap.name) > 0:
+        return "`" + gap.name + "` 的初值类型"
+    return "解构的初值类型"
+
+; 消息：与资源表模板同一句话，读者不必在两处对照。
+gapMessage|func(gap: TypeGap,) -> (String,):
+    return "此处需要类型标注：" + gapSubject(gap = gap) + "推不出来"
+
+; 追加：其余字段不动，采集点直接往结果上挂一条。
+appendGap|func(items: Array<TypeGap>, unit: module_loader.CompilationUnit, offset: I32, site: GapSite, cause: GapCause, name: String,) -> (Array<TypeGap>,):
+    var out = items
+    var row = TypeGap()
+    row.file = unit.path
+    row.offset = offset
+    row.site = site
+    row.cause = cause
+    row.name = name
+    out = out.append(row)
+    return out
+
+; 拼写解码：标识符与声明都走这一条。
+nodeSpelling|func(unit: module_loader.CompilationUnit, node: I32,) -> (String,):
+    let expr = unit.ast.exprAt(node)
+    return decodeRange(bytes = module_loader.unitBytes(unit), start = expr.nameStart, end = expr.nameEnd)
+
+; 名字在作用域里查不到：与表达式检查报 E5-001 的条件同一判据。
+isNameUnbound|func(unit: module_loader.CompilationUnit, node: I32, scope: ScopeStack,) -> (Bool,):
+    if node < 0 || node >= unit.ast.exprCount():
+        return false
+    if !unit.ast.isIdentifierExpr(node):
+        return false
+    return lookupName(stack = scope, spelling = nodeSpelling(unit = unit, node = node)) < 0
+
+; 名字已被毒化：声明处报过缺口，作用域里记的是已判错。
+; 只在严格模式出现：默认模式不会给局部写已判错。
+isNamePoisoned|func(unit: module_loader.CompilationUnit, node: I32, scope: ScopeStack,) -> (Bool,):
+    if node < 0 || node >= unit.ast.exprCount():
+        return false
+    if !unit.ast.isIdentifierExpr(node):
+        return false
+    let at = lookupName(stack = scope, spelling = nodeSpelling(unit = unit, node = node))
+    if at < 0:
+        return false
+    return scope.locals[at].typeId == errorTypeId()
+
+; 成因判定：按节点形态，往下看一层被调方与接收者。
+; 一层足够：再深一层的未定会由它自己的定型位报，这里报的是「这一行的类型从哪来」。
+gapCauseOf|func(unit: module_loader.CompilationUnit, node: I32, scope: ScopeStack,) -> (GapCause,):
+    if node < 0 || node >= unit.ast.exprCount():
+        return .gapPropagated
+    if isNameUnbound(unit = unit, node = node, scope = scope):
+        return .gapNameUnknown
+    if unit.ast.isCallExpr(node) || unit.ast.isMemberExpr(node) || unit.ast.isSubscriptExpr(node):
+        let inner = unit.ast.childOf(id = node, index = 0)
+        if isNameUnbound(unit = unit, node = inner, scope = scope):
+            return .gapNameUnknown
+        return .gapResultUnknown
+    return .gapPropagated
+
+; 一条定型位缺口：入参已排除的两类不记 —— 名字查不到归 E5-001，名字已被毒化归上游那条。
+noteValueGap|func(items: Array<TypeGap>, unit: module_loader.CompilationUnit, offset: I32, site: GapSite, value: I32, name: String, scope: ScopeStack,) -> (Array<TypeGap>,):
+    if isNamePoisoned(unit = unit, node = value, scope = scope):
+        return items
+    let cause = gapCauseOf(unit = unit, node = value, scope = scope)
+    if isGapCause(cause = cause, expected = .gapNameUnknown):
+        return items
+    return appendGap(items = items, unit = unit, offset = offset, site = site, cause = cause, name = name)
+
+; 形参位缺口：函数字面量的形参不进作用域，检查面的走查看不到；改由类型表反查。
+; 字面量的函数类型里某个形参位仍未定，就是「缺标注且上下文没补上」那一种。
+noteParamGaps|func(items: Array<TypeGap>, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, types: ExprTypes, pool: TypePool,) -> (Array<TypeGap>,):
+    var out = items
+    let typeId = exprTypeAt(table = types, unit = unitIndex, node = node)
+    if typeId < 0 || typeId >= len(pool.entries):
+        return out
+    let entry = pool.entries[typeId]
+    if !isTypeClass(kind = entry.kind, expected = .typeClassFunction):
+        return out
+    let kids = unit.ast.exprAt(node).kids
+    var i = 0
+    while i < len(kids):
+        let kid = kids[i]
+        ; 末位是体块，落在语句池，不是形参。
+        if i == len(kids) - 1 && unit.ast.isBlockStmt(kid):
+            return out
+        if i < len(entry.kids) && entry.kids[i] < 0:
+            let decl = unit.ast.decls[kid]
+            let name = decodeRange(bytes = module_loader.unitBytes(unit), start = decl.nameStart, end = decl.nameEnd)
+            out = appendGap(items = out, unit = unit, offset = decl.start, site = .gapParameter, cause = .gapNoAnnotation, name = name)
+        i = i + 1
+    return out
+
+; 单元形的参位缺口：逐表达式池扫一遍，只有函数字面量有形参。
+collectParamGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, pool: TypePool,) -> (Array<TypeGap>,):
+    var out: Array<TypeGap> = []
+    var node = 0
+    while node < unit.ast.exprCount():
+        if unit.ast.isFunctionExpr(node):
+            out = noteParamGaps(items = out, unit = unit, unitIndex = unitIndex, node = node, types = types, pool = pool)
+        node = node + 1
+    return out
+
+; 整工作区的参位缺口：单元序与类型表序同一，下标可直接对上。
+collectParamGapsAll|func(units: Array<module_loader.CompilationUnit>, types: ExprTypes, pool: TypePool,) -> (Array<TypeGap>,):
+    var out: Array<TypeGap> = []
+    var u = 0
+    while u < len(units):
+        var one = collectParamGaps(unit = units[u], unitIndex = u, types = types, pool = pool)
+        var i = 0
+        while i < len(one):
+            out = out.append(one[i])
+            i = i + 1
+        u = u + 1
+    return out

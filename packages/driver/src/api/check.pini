@@ -10,7 +10,9 @@ semantics = "../../../semantics"
 ; 诊断统一排序后渲染成文本；退出码只表达有无错误，进程落地归宿主。
 ; 语法阶段有错就短路：后续阶段会拿半棵树复述同一问题，噪声大于信息。
 
-; 检查报告：根、包数、已排序的诊断、渲染文本、结构化行、错误数与退出码。
+; 检查报告：根、包数、已排序的诊断、渲染文本、结构化行、错误数、退出码与缺口清单。
+; 检查报告：根、包数、诊断、渲染后的文本与 TSV、错误数、退出码与缺口清单。
+; `gaps` 只在严格模式非空：按位与成因的分组读数由命令层按它算，检查面不打印。
 (WorkspaceReport)
 root: String = ""
 packages: I32 = 0
@@ -19,6 +21,7 @@ text: String = ""
 tsv: String = ""
 errorCount: I32 = 0
 exitCode: I32 = 0
+gaps: Array<semantics.TypeGap> = []
 
 ; 造诊断：位置给定时挂一个零宽主标签，渲染据此给行列。
 makeCheckDiagnostic|func(file: String, category: diagnosticsModule.Category, code: String, message: String, offset: I32,) -> (diagnosticsModule.Diagnostic,):
@@ -298,23 +301,26 @@ exprPackageDiagnostics|func(world: semantics.MemberWorld, units: Array<module_lo
     var 空包名: Array<String> = []
     return exprPackageDiagnosticsSkipping(world = world, units = units, skips = 空跳过, unitPackages = 空包名)
 
-; 带跳过表的装配：跳过名不报未定义，留给 E4-046 说「生成面没翻译」。
+; 带跳过表的装配（已有一份推导结果）：跳过名不报未定义，留给 E4-046 说「生成面没翻译」。
 ; 跳过表按单元所属包取：别包的同名标识符照常报未定义，不被这条豁免带过。
-exprPackageDiagnosticsSkipping|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>, skips: Array<package.PlanSkip>, unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
-    let scanned = inferWorkspaceTypes(world = world, units = units)
-    var types = scanned.types
-    var enriched = scanned.world
+; 表与世界由调用方给：检查一处推一次，体检查与表达式检查不再各推一遍。
+exprPackageDiagnosticsWith|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>, types: semantics.ExprTypes, skips: Array<package.PlanSkip>, unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
     var out: Array<Diagnostic> = []
     var u = 0
     while u < len(units):
         let names = module_loader.skipNamesFor(items = skips, package = module_loader.packageNameAt(items = unitPackages, index = u))
-        var one = exprDiagnostics(semantics.checkUnitExprsSkipping(world = enriched, unitIndex = u, types = types, skips = names))
+        var one = exprDiagnostics(semantics.checkUnitExprsSkipping(world = world, unitIndex = u, types = types, skips = names))
         var i = 0
         while i < len(one):
             out = out.append(one[i])
             i = i + 1
         u = u + 1
     return out
+
+; 带跳过表的装配：浅链自推一份再转调，仅供只跑表达式面的调用方（测试与单文件腿）。
+exprPackageDiagnosticsSkipping|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>, skips: Array<package.PlanSkip>, unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    let scanned = inferWorkspaceTypes(world = world, units = units)
+    return exprPackageDiagnosticsWith(world = scanned.world, units = units, types = scanned.types, skips = skips, unitPackages = unitPackages)
 
 ; 宏常量诊断：声明的宏在计划里没有值报 E4-044；生成面跳过的名字报 E4-046。
 ; 两条都按单元所属包查表：同名宏与同名跳过项在别包声明时不串到本包。
@@ -454,41 +460,72 @@ matchDiagnostics|func(_check: semantics.StoreCheck,) -> (Array<diagnosticsModule
         i = i + 1
     return out
 
+; 缺口诊断：一条一码；位名与名字由缺口自带，位置就是声明行。
+; 只在严格模式产出：两份检查结果里的 `gaps` 在默认模式恒为空。
+gapDiagnostics|func(items: Array<semantics.TypeGap>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    var i = 0
+    while i < len(items):
+        let one = items[i]
+        out = out.append(makeCheckDiagnostic(file = one.file, category = diagnosticsModule.typeCategory(), code = "E4-047", message = semantics.gapMessage(gap = one), offset = one.offset))
+        i = i + 1
+    return out
+
+; 体检查产物：诊断与缺口各带一份。诊断由缺口在 `gapDiagnostics` 里成形；
+; 读数要的是缺口本身（位与成因），故两者并行带回，不靠解析诊断文本反推。
+(BodyDiagnostics)
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+gaps: Array<semantics.TypeGap> = []
+
 ; 单函数检查：返回路径与声明赋值各走一遍，两份错误合并成一串诊断。
-checkOneFunction|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
+; 严格模式下两遍的缺口一并收进来，缺口与错误走同一条渲染与排序。
+checkOneFunction|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: BodyDiagnostics, strict: Bool,) -> (BodyDiagnostics,):
     var working = out
     let seed = semantics.seedFunctionScope(world = world, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1)
-    let body = semantics.checkFunctionBodyWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed)
-    var bodyList = bodyDiagnostics(body)
+    let body = semantics.checkFunctionBodyWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed, strict = strict)
     var i = 0
-    while i < len(bodyList):
-        working = working.append(bodyList[i])
+    while i < len(body.gaps):
+        working.gaps = working.gaps.append(body.gaps[i])
         i = i + 1
-    let stores = semantics.checkFunctionStoresWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed)
+    var bodyList = bodyDiagnostics(body)
+    i = 0
+    while i < len(bodyList):
+        working.diagnostics = working.diagnostics.append(bodyList[i])
+        i = i + 1
+    let stores = semantics.checkFunctionStoresWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed, strict = strict)
+    i = 0
+    while i < len(stores.gaps):
+        working.gaps = working.gaps.append(stores.gaps[i])
+        i = i + 1
     var storeList = storeDiagnostics(stores)
     i = 0
     while i < len(storeList):
-        working = working.append(storeList[i])
+        working.diagnostics = working.diagnostics.append(storeList[i])
         i = i + 1
     var matchList = matchDiagnostics(stores)
     i = 0
     while i < len(matchList):
-        working = working.append(matchList[i])
+        working.diagnostics = working.diagnostics.append(matchList[i])
+        i = i + 1
+    var gapList = gapDiagnostics(items = working.gaps)
+    i = 0
+    while i < len(gapList):
+        working.diagnostics = working.diagnostics.append(gapList[i])
         i = i + 1
     return working
 
 ; 单声明检查：函数直接查，类型与扩展块下钻到成员函数。
-checkDeclBodies|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
+checkDeclBodies|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: BodyDiagnostics, strict: Bool,) -> (BodyDiagnostics,):
     let unit = world.units[unitIndex]
     let decl = unit.ast.decls[declId]
     if syntaxModule.isFunctionDeclCode(decl.kind):
-        return checkOneFunction(world = world, types = types, unitIndex = unitIndex, declId = declId, bytes = bytes, out = out)
+        return checkOneFunction(world = world, types = types, unitIndex = unitIndex, declId = declId, bytes = bytes, out = out, strict = strict)
     var working = out
     if semantics.isTypeDecl(decl) || syntaxModule.isExtensionDeclCode(decl.kind):
         var i = 0
         while i < len(decl.kids):
             if syntaxModule.isFunctionDeclCode(unit.ast.decls[decl.kids[i]].kind):
-                working = checkOneFunction(world = world, types = types, unitIndex = unitIndex, declId = decl.kids[i], bytes = bytes, out = working)
+                working = checkOneFunction(world = world, types = types, unitIndex = unitIndex, declId = decl.kids[i], bytes = bytes, out = working, strict = strict)
             i = i + 1
     return working
 
@@ -514,17 +551,55 @@ inferWorkspaceTypes|func(world: semantics.MemberWorld, units: Array<module_loade
     out.types = types
     return out
 
+; 整工作区表达式推断（深链）：与降载同深，填表之后再跑泛型实例化与重推。
+; 严格类型读数必须取这一份：浅链缺 `fillDeclaredTypes` 与泛型重推，泛型调用点下游在浅链上没有类型。
+; 世界带回时池已换成实例化后的池，体检查与表达式检查共用同一份，不再各推一遍。
+inferWorkspaceDeep|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>,) -> (InferredWorld,):
+    let 填 = semantics.fillExprTypes(world = world, units = units)
+    let 泛 = semantics.instantiateGenerics(world = world, units = units, fill = 填)
+    var 世界 = world
+    var 类型面 = 世界.types
+    类型面.pool = 泛.pool
+    世界.types = 类型面
+    世界 = semantics.attachTypeInstances(world = 世界)
+    var out = InferredWorld()
+    out.world = 世界
+    out.types = 泛.types
+    return out
+
 ; 整工作区体检查：逐单元逐顶层声明走一遍，错误按单元与声明序追加。
-bodyPackageDiagnostics|func(world: semantics.MemberWorld, types: semantics.ExprTypes, units: Array<module_loader.CompilationUnit>,) -> (Array<diagnosticsModule.Diagnostic>,):
-    var out: Array<Diagnostic> = []
+bodyPackageDiagnostics|func(world: semantics.MemberWorld, types: semantics.ExprTypes, units: Array<module_loader.CompilationUnit>, strict: Bool,) -> (BodyDiagnostics,):
+    var out = BodyDiagnostics()
     var u = 0
     while u < len(units):
         let bytes = tempUtf8Bytes(units[u].text)
         var i = 0
         while i < len(units[u].ast.items):
-            out = checkDeclBodies(world = world, types = types, unitIndex = u, declId = units[u].ast.items[i], bytes = bytes, out = out)
+            out = checkDeclBodies(world = world, types = types, unitIndex = u, declId = units[u].ast.items[i], bytes = bytes, out = out, strict = strict)
             i = i + 1
         u = u + 1
+    return out
+
+; 缺口读数：按位再按成因分组计数，两处次序固定，逐次运行的读数才能直接对照。
+; 只列非零组；全零时回空表，命令层据此只报总计。
+gapSummaryLines|func(gaps: Array<semantics.TypeGap>,) -> (Array<String>,):
+    var sites: Array<String> = ["初值", "返回值", "形参"]
+    var causes: Array<String> = ["无标注", "结果未知", "上游未定", "名字未知"]
+    var out: Array<String> = []
+    var s = 0
+    while s < len(sites):
+        var c = 0
+        while c < len(causes):
+            var count = 0
+            var i = 0
+            while i < len(gaps):
+                if semantics.gapSiteName(gaps[i].site) == sites[s] && semantics.gapCauseName(gaps[i].cause) == causes[c]:
+                    count = count + 1
+                i = i + 1
+            if count > 0:
+                out = out.append("严格缺口 " + sites[s] + " " + causes[c] + " " + semantics.countText(count))
+            c = c + 1
+        s = s + 1
     return out
 
 ; 收尾：排序后渲染；文件表与单元同序，清单与装载诊断没有源文本，退化为无位置头行。
@@ -661,16 +736,17 @@ loadEntryTargeted|func(root: String, target: String, stdlib: module_loader.Stdli
     return out
 
 ; 检查入口：清单不可用时只报清单错；语法有错就短路，其余阶段按同一张包图接。
-checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption,) -> (WorkspaceReport,):
+checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bool,) -> (WorkspaceReport,):
     let entry = loadEntry(root = root, stdlib = stdlib)
     if len(entry.plan.errors) > 0:
         return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
     if !entry.ok:
         return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict)
 
 ; 检查主体：装载之后的全部阶段；包图由调用方给，单文件与工作区共用这一条链。
-checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan,) -> (WorkspaceReport,):
+; `strict` 只加严格类型的缺口，其余阶段的判据与默认模式逐条相同。
+checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool,) -> (WorkspaceReport,):
     let units = collectWorkspaceUnits(ws)
     let unitPackages = module_loader.unitPackagesOf(ws = ws, units = units)
     var diagnostics = loadDiagnostics(ws)
@@ -753,13 +829,25 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     while i < len(cross):
         diagnostics = diagnostics.append(cross[i])
         i = i + 1
-    let bodyTypes = inferWorkspaceTypes(world = world, units = units)
-    var bodies = bodyPackageDiagnostics(world = bodyTypes.world, types = bodyTypes.types, units = units)
+    let bodyTypes = inferWorkspaceDeep(world = world, units = units)
+    let bodies = bodyPackageDiagnostics(world = bodyTypes.world, types = bodyTypes.types, units = units, strict = strict)
+    var gaps = bodies.gaps
     i = 0
-    while i < len(bodies):
-        diagnostics = diagnostics.append(bodies[i])
+    while i < len(bodies.diagnostics):
+        diagnostics = diagnostics.append(bodies.diagnostics[i])
         i = i + 1
-    var exprs = exprPackageDiagnosticsSkipping(world = world, units = units, skips = ws.skips, unitPackages = unitPackages)
+    if strict:
+        let params = semantics.collectParamGapsAll(units = units, types = bodyTypes.types, pool = bodyTypes.world.types.pool)
+        var p = 0
+        while p < len(params):
+            gaps = gaps.append(params[p])
+            p = p + 1
+        var paramsDiag = gapDiagnostics(items = params)
+        i = 0
+        while i < len(paramsDiag):
+            diagnostics = diagnostics.append(paramsDiag[i])
+            i = i + 1
+    var exprs = exprPackageDiagnosticsWith(world = bodyTypes.world, units = units, types = bodyTypes.types, skips = ws.skips, unitPackages = unitPackages)
     i = 0
     while i < len(exprs):
         diagnostics = diagnostics.append(exprs[i])
@@ -775,4 +863,6 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         while i < len(drift):
             diagnostics = diagnostics.append(drift[i])
             i = i + 1
-    return finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units)
+    var report = finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units)
+    report.gaps = gaps
+    return report
