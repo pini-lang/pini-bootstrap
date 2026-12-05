@@ -156,6 +156,27 @@ expectedOptional|func(pool: TypePool, expected: Expectation,) -> (I32,):
         return -1
     return expected.typeId
 
+; 顶层函数名当值用：按声明造函数类型，形参与返回都取自声明；非函数名答未写。
+functionValueType|func(world: MemberWorld, name: String, pool: TypePool,) -> (TypeInsert,):
+    var out = hitType(pool = pool, id = -1)
+    let symbol = lookupTopByName(index = world.symbols, name = name)
+    if symbol < 0:
+        return out
+    let ref = symbolDecl(world = world, symbol = symbol)
+    if ref.unit < 0:
+        return out
+    let decl = world.units[ref.unit].ast.decls[ref.decl]
+    if !syntax.isFunctionDeclCode(decl.kind) || decl.isForeign:
+        return out
+    let params = declParams(world = world, ref = ref)
+    var kids: Array<I32> = []
+    var i = 0
+    while i < len(params):
+        kids = kids.append(params[i].typeId)
+        i = i + 1
+    let ret = returnTypeOf(world = world, symbol = symbol, pool = pool)
+    return intern(pool = ret.pool, kind = .typeClassFunction, name = "", kids = kids, ret = ret.id)
+
 ; 推一个表达式节点：缺位与已定型都直接返回；推不出不拦，后续语句照走。
 inferAtNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, state: WalkState, expected: Expectation,) -> (WalkState,):
     var out = state
@@ -188,14 +209,19 @@ registerLoopPattern|func(unit: module_loader.CompilationUnit, unitIndex: I32, pa
     return out
 
 ; 块：逐条语句按源序走；语句之间共享同一张函数级名字表，增量的用处正在这里。
+; 块推导：块有自己的名字边界，出块时把声明撤回到进块前。
+; 不撤的话，同名局部在表里按「同名异型」标歧义，出块之后与兄弟块都查不到类型。
 walkInferBlock|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, state: WalkState,) -> (WalkState,):
+    let keep = state.table
     var out = state
     let kids = unit.ast.stmtAt(blockId).kids
     var i = 0
     while i < len(kids):
         out = walkInferStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], state = out)
         i = i + 1
-    return out
+    var done = out
+    done.table = keep
+    return done
 
 ; 变量声明：先推初值，再按标注或初值类型登记名字，标注类型同时写回模式节点。
 ; 写回是给降载用的：降载读模式节点取声明类型，不必再解一次标注。
@@ -296,9 +322,12 @@ walkInferStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
         return walkInferLoopLike(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, state = state)
     if ast.isMatchStmt(stmtId):
         return walkInferMatch(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, state = state)
-    if ast.isWhileStmt(stmtId) || ast.isDeferStmt(stmtId):
+    if ast.isWhileStmt(stmtId):
         let cond = inferStmtKid(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, index = 0, state = state)
         return walkStmtKidsFrom(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, from = 1, state = cond)
+    if ast.isDeferStmt(stmtId):
+        ; 延迟体的子节点是语句不是表达式：当表达式推会把语句下标当表达式下标读，推不出还会写到别的节点上。
+        return walkInferStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = unit.ast.stmtChild(id = stmtId, index = 0), state = state)
     if ast.isAssignStmt(stmtId):
         let target = inferStmtKid(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, index = 0, state = state)
         return inferStmtKid(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, index = 1, state = target)
@@ -483,6 +512,11 @@ inferNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitInde
         out.typeId = lookupNameType(table = names, name = name)
         if out.typeId < 0:
             out.typeId = foreignDataSymbolType(world = world, name = name)
+        if out.typeId < 0:
+            ; 顶层函数名当值用：`var f = 某函数` 之后 f 才有函数类型，调用点与实参位才推得下去。
+            let made = functionValueType(world = world, name = name, pool = out.pool)
+            out.pool = made.pool
+            out.typeId = made.id
         if out.typeId >= 0:
             out.types = writeExprType(table = out.types, unit = unitIndex, node = node, typeId = out.typeId)
         return out
