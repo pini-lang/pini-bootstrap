@@ -181,6 +181,85 @@ lowerAssignStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes:
         return missStmt(out = out, unit = unit, stmtId = stmtId, what = "复合赋值 " + syntax.opSymbol(stmt.op))
     return lowerCompoundStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId, base = base)
 
+; 名字区间逐字节相同：同一份源里两次出现的拼写，区间等长且逐字节相同即同名。
+sameNameSpan|func(bytes: Array<U8>, startOne: I32, endOne: I32, startOther: I32, endOther: I32,) -> (Bool,):
+    if endOne - startOne != endOther - startOther:
+        return false
+    var i = 0
+    while i < endOne - startOne:
+        if bytes[startOne + i] != bytes[startOther + i]:
+            return false
+        i = i + 1
+    return true
+
+; 成员链同形：标识符起头，逐层成员名相同；含调用、下标或字面量的链一律不同形。
+; 只比拼写不比求值：两条链在同一语句、同一作用域内出现，同名即同一位置。
+sameMemberChain|func(ast: syntax.Ast, bytes: Array<U8>, left: I32, right: I32,) -> (Bool,):
+    if left < 0 || right < 0:
+        return false
+    if ast.isIdentifierExpr(left) && ast.isIdentifierExpr(right):
+        let one = ast.exprAt(left)
+        let other = ast.exprAt(right)
+        return sameNameSpan(bytes = bytes, startOne = one.nameStart, endOne = one.nameEnd, startOther = other.nameStart, endOther = other.nameEnd)
+    if ast.isMemberExpr(left) && ast.isMemberExpr(right):
+        let one = ast.exprAt(left)
+        let other = ast.exprAt(right)
+        if len(one.kids) != 1 || len(other.kids) != 1:
+            return false
+        if !sameNameSpan(bytes = bytes, startOne = one.nameStart, endOne = one.nameEnd, startOther = other.nameStart, endOther = other.nameEnd):
+            return false
+        return sameMemberChain(ast = ast, bytes = bytes, left = one.kids[0], right = other.kids[0])
+    return false
+
+; 写回自身的追加：`x = x.append(y)` 的接收者就是赋值目标，后端可以就地改存储。
+; 其余形态（赋给别的变量、作为实参）保持函数式语义，仍产出新数组。
+noteSelfAppend|func(out: LowerStmt, rhs: RhsResult, slot: I32,) -> (LowerStmt,):
+    var done = out
+    var call = done.pool.nodes[rhs.id]
+    ; 先按节点形态筛掉绝大多数赋值，避免每条都去文本池里查一次名字。
+    if call.kind != irExprTag(.irCall) || len(call.kids) != 2:
+        return done
+    let receiver = done.pool.nodes[call.kids[0]]
+    if receiver.kind != irExprTag(.irLoad) || receiver.intValue != slot as I64:
+        return done
+    let appendName = internText(texts = done.texts, value = "Array.append")
+    done.texts = appendName.texts
+    if call.text != appendName.id:
+        return done
+    let placed = internText(texts = done.texts, value = "Array.appendInPlace")
+    done.texts = placed.texts
+    call.text = placed.id
+    done.pool.nodes[rhs.id] = call
+    return done
+
+; 成员目标的写回自身追加：`self.ast.exprs = self.ast.exprs.append(y)`。
+; 两侧成员链不同形时保持函数式语义：改的是另一个位置，就地增长会写错对象。
+noteMemberSelfAppend|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, target: I32, rhs: RhsResult, stmtId: I32,) -> (LowerStmt,):
+    var done = out
+    var call = done.pool.nodes[rhs.id]
+    if call.kind != irExprTag(.irCall) || len(call.kids) != 2:
+        return done
+    let rhsExpr = unit.ast.stmtAt(stmtId).kids[1]
+    if !unit.ast.isCallExpr(rhsExpr):
+        return done
+    let callExpr = unit.ast.exprAt(rhsExpr)
+    if len(callExpr.kids) != 2 || !unit.ast.isMemberExpr(callExpr.kids[0]):
+        return done
+    let callee = unit.ast.exprAt(callExpr.kids[0])
+    if len(callee.kids) != 1:
+        return done
+    if !sameMemberChain(ast = unit.ast, bytes = bytes, left = target, right = callee.kids[0]):
+        return done
+    let appendName = internText(texts = done.texts, value = "Array.append")
+    done.texts = appendName.texts
+    if call.text != appendName.id:
+        return done
+    let placed = internText(texts = done.texts, value = "Array.appendInPlace")
+    done.texts = placed.texts
+    call.text = placed.id
+    done.pool.nodes[rhs.id] = call
+    return done
+
 ; 普通赋值：标识符写局部槽，成员写字段，下标写元素；其余目标报缺口。
 lowerStoreStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, stmtId: I32,) -> (LowerStmt,):
     let stmt = unit.ast.stmtAt(stmtId)
@@ -200,6 +279,7 @@ lowerStoreStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: 
         done.frame = rhs.frame
         if rhs.failed:
             return takeStmtFailure(out = done, detail = rhs.detail, offset = rhs.offset)
+        done = noteSelfAppend(out = done, rhs = rhs, slot = done.frame.locals[at].slot)
         let placed = internText(texts = done.texts, value = name)
         var node = irMakeNode(kind = irStmtTag(.irStoreVar), typeId = typeId)
         node.text = placed.id
@@ -235,6 +315,7 @@ writeField|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Arra
     done.frame = rhs.frame
     if rhs.failed:
         return takeStmtFailure(out = done, detail = rhs.detail, offset = rhs.offset)
+    done = noteMemberSelfAppend(out = done, unit = unit, bytes = bytes, target = target, rhs = rhs, stmtId = stmtId)
     let fieldName = semantics.decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
     ; 无主引用透传：接收者先解引用，字段按元素类型找；unsafe 门禁在检查面判过。
     var receiverId = recvOne.id

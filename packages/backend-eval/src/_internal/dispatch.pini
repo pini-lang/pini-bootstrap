@@ -55,11 +55,16 @@ ready: Bool = false
 value: EvalValue = EvalValue.none
 
 ; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
+; 引用类型：逐函数传递只传一份指针，各表因此独占，写元素不再触发整表深拷。
 ; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；调试档随机器走，关闭时只多一次短路。
-(EvalMachine)
+{EvalMachine}
 module: ir.IrModule = ir.IrModule()
+; 程序基准：`moduleRoot()` 的取值，测试组切换时改写；空串表示未设，取用时原样答空。
+rootPath: String = ""
 program: EvalProgram = EvalProgram()
 slots: Array<EvalValue> = []
+; 槽表逻辑长度：物理数组只增不减，帧基址与读界都取这里；返回只改它，不搬数组。
+slotTop: I32 = 0
 frames: Array<EvalFrame> = []
 records: Array<EvalRecord> = []
 givens: Array<EvalGiven> = []
@@ -71,7 +76,10 @@ captureStack: Array<EvalCaptureFrame> = []
 dtors: Array<I32> = []
 freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
+; 三张同长平行表，账上位置即下标；`freshBases` 为 -1 表示该位已销，登记时复用。
 freshBases: Array<I32> = []
+; 集合存储盒的序号发号器：写回时认「同一个盒子」用，回绕后旧号不再复用。
+seqSerial: I32 = 1
 failed: Bool = false
 error: EvalError = EvalError()
 halted: Bool = false
@@ -104,19 +112,16 @@ evalRecordKindOf|func(module: ir.IrModule, typeId: I32,) -> (I32,):
         return evalRecordObject()
     return 0
 
-; 直接调用的返回值结论：机器与交回的值分开，调用点据此写槽或入缓存。
+; 直接调用的返回值结论：只带交回的值；机器是引用，不随结论搬运。
 (EvalCalled)
-machine: EvalMachine = EvalMachine()
 value: EvalValue = EvalValue.none
 
-; 接收动作结论：动作后的机器与值；值可能是拷贝出来的新箱，调用点必须用这里的值。
+; 接收动作结论：动作后的值；可能是拷贝出来的新箱，调用点必须用这里的值。
 (EvalAdopted)
-machine: EvalMachine = EvalMachine()
 value: EvalValue = EvalValue.none
 
 ; 深拷贝结论：拷出的新记录下标。
 (EvalCopied)
-machine: EvalMachine = EvalMachine()
 id: I32 = -1
 
 ; 保留：名义记录加一；其余值不参与计数。已回收或已归零的记录不再加。
@@ -129,12 +134,10 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
                 if !rec.dead && rec.refs > 0:
                     rec.refs = rec.refs + 1
                     out.records[id] = rec
-        case .collection(_, items,):
-            ; 每个容器值各持一份元素份额：容器值多一份，元素计数就多一份。
-            var i = 0
-            while i < len(items):
-                out = evalRetainValue(machine = out, value = items[i])
-                i = i + 1
+        case .collection(seq,):
+            ; 存储盒按份共享：复制只加一份，元素份额由盒子统一持有一次。
+            if seq.shares > 0:
+                seq.shares = seq.shares + 1
         case .tagged(_, payload,):
             var i = 0
             while i < len(payload):
@@ -163,11 +166,20 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
                     out.dtors = out.dtors.append(id)
                     return out
                 return evalSweepRecord(machine = out, id = id)
-        case .collection(_, items,):
-            var i = len(items) - 1
-            while i >= 0:
-                out = evalReleaseValue(machine = out, value = items[i])
-                i = i - 1
+        case .collection(seq,):
+            ; 与保留同口径：份额归零才逐元素还给元素一次，此后盒子作废。
+            if seq.shares <= 0:
+                return out
+            seq.shares = seq.shares - 1
+            if seq.shares > 0:
+                return out
+            if seq.counted:
+                var i = len(seq.items) - 1
+                while i >= 0:
+                    out = evalReleaseValue(machine = out, value = seq.items[i])
+                    i = i - 1
+            ; 存储不清空：借出方（如遍历源）还握着这块存储，清空会让它读到长度零。
+            return out
         case .tagged(_, payload,):
             var i = len(payload) - 1
             while i >= 0:
@@ -176,6 +188,57 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
         case _:
             return out
     return out
+
+; 写前分裂：存储被多处持有时换一块独占存储，元素各补一份份额；独占则原样返回。
+; 机器是引用类型，表里的改动随对象走，故只把盒子交回调用方。
+; 全标量存储不必补份额，宿主数组按写时复制增长，分裂只在共享时发生一次。
+evalEnsureUniqueSeq|func(machine: EvalMachine, seq: EvalSeq,) -> (EvalSeq,):
+    if seq.shares <= 1:
+        return seq
+    var fresh = EvalSeq()
+    fresh.kind = seq.kind
+    fresh.counted = seq.counted
+    fresh.items = seq.items
+    if seq.counted:
+        var i = 0
+        while i < len(fresh.items):
+            let kept = evalRetainValue(machine = machine, value = fresh.items[i])
+            i = i + 1
+    seq.shares = seq.shares - 1
+    return fresh
+
+; 追加：新盒接管原存储，宿主按写时复制扩容；元素份额随盒转移，只有新元素补一份。
+; 接收者在这里是借出的值，就地改会连带改到同名的旧变量，故追加一律产出新盒。
+evalSeqAppend|func(machine: EvalMachine, seq: EvalSeq, value: EvalValue,) -> (EvalSeq,):
+    var fresh = EvalSeq()
+    fresh.serial = machine.seqSerial
+    machine.seqSerial = machine.seqSerial + 1
+    fresh.kind = seq.kind
+    fresh.items = seq.items
+    fresh.counted = seq.counted
+    if seq.counted:
+        var i = 0
+        while i < len(fresh.items):
+            let kept = evalRetainValue(machine = machine, value = fresh.items[i])
+            i = i + 1
+    fresh.items = fresh.items.append(value)
+    if evalNeedsCount(value = value):
+        fresh.counted = true
+        let kept = evalRetainValue(machine = machine, value = value)
+    return fresh
+
+; 同盒判定：两个值指向同一块存储才算；写回时据此免掉一次归还。
+evalSameSeqOf|func(left: EvalValue, right: EvalValue,) -> (Bool,):
+    match left:
+        case .collection(one,):
+            match right:
+                case .collection(other,):
+                    return one.serial == other.serial
+                case _:
+                    return false
+        case _:
+            return false
+    return false
 
 ; 扫字段：逐个归还字段份额后置回收位；对象由析构排空在跑完 deinit 之后调它。
 evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
@@ -197,20 +260,19 @@ evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
 ; 结构体拷贝：逐字段深拷，结构体字段递归、对象字段保留原箱；对象本身只加计数。
 evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
     var built = EvalCopied()
-    built.machine = machine
-    if id < 0 || id >= len(built.machine.records):
+    var out = machine
+    if id < 0 || id >= len(out.records):
         return built
-    let rec = built.machine.records[id]
+    let rec = out.records[id]
     if rec.kind != evalRecordStruct():
-        built.machine = evalRetainValue(machine = built.machine, value = record(id))
+        out = evalRetainValue(machine = out, value = record(id))
         built.id = id
         return built
     var fields: Array<EvalValue> = []
     var i = 0
     while i < len(rec.fields):
         let one = rec.fields[i]
-        let copied = evalCopyValue(machine = built.machine, value = one)
-        built.machine = copied.machine
+        let copied = evalCopyValue(machine = out, value = one)
         fields = fields.append(copied.value)
         i = i + 1
     var fresh = EvalRecord()
@@ -218,39 +280,30 @@ evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
     fresh.kind = evalRecordStruct()
     fresh.refs = 1
     fresh.fields = fields
-    built.machine.records = built.machine.records.append(fresh)
-    built.id = len(built.machine.records) - 1
+    out.records = out.records.append(fresh)
+    built.id = len(out.records) - 1
     return built
 
-; 值拷贝：记录整份复制，容器与标签逐项复制元素；标量与文本按值，复制即得独立一份。
-; 容器元素的份额随新容器走，故复制之后两份互不牵连，释放任一份都不动另一份的元素。
+; 值拷贝：记录整份复制；容器只加一份存储份额，靠写前分裂取得独立，故复制是常数。
+; 标签逐项复制元素；标量与文本按值，复制即得独立一份。
 (EvalCopiedValue)
-machine: EvalMachine = EvalMachine()
 value: EvalValue = EvalValue.none
 
 evalCopyValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalCopiedValue,):
     var out = EvalCopiedValue()
-    out.machine = machine
     match value:
         case .record(id,):
-            let copied = evalCopyRecord(machine = out.machine, id = id)
-            out.machine = copied.machine
+            let copied = evalCopyRecord(machine = machine, id = id)
             out.value = record(copied.id)
-        case .collection(kind, items,):
-            var next: Array<EvalValue> = []
-            var i = 0
-            while i < len(items):
-                let one = evalCopyValue(machine = out.machine, value = items[i])
-                out.machine = one.machine
-                next = next.append(one.value)
-                i = i + 1
-            out.value = collection(kind, next)
+        case .collection(seq,):
+            if seq.shares > 0:
+                seq.shares = seq.shares + 1
+            out.value = collection(seq)
         case .tagged(tag, payload,):
             var next: Array<EvalValue> = []
             var i = 0
             while i < len(payload):
-                let one = evalCopyValue(machine = out.machine, value = payload[i])
-                out.machine = one.machine
+                let one = evalCopyValue(machine = machine, value = payload[i])
                 next = next.append(one.value)
                 i = i + 1
             out.value = evalMakeTagged(tag = tag, payload = next)
@@ -260,44 +313,43 @@ evalCopyValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalCopiedValue,
 
 ; 接收动作：移交只对本语句造出的份额生效，否则退为保留；拷贝只对结构体生效。
 evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAddress: I32,) -> (EvalAdopted,):
+    var out = machine
     var built = EvalAdopted()
-    built.machine = machine
     built.value = value
     if adopt == 0:
         return built
     match value:
         case .record(id,):
-            if id < 0 || id >= len(built.machine.records):
+            if id < 0 || id >= len(out.records):
                 return built
             if adopt == 1:
-                let at = evalFreshIndex(machine = built.machine, address = sourceAddress, id = id)
+                let at = evalFreshIndex(machine = out, address = sourceAddress, id = id)
                 if at >= 0:
-                    built.machine = evalDropFresh(machine = built.machine, index = at)
+                    out = evalDropFresh(machine = out, index = at)
                     return built
-                built.machine = evalRetainValue(machine = built.machine, value = value)
+                out = evalRetainValue(machine = out, value = value)
                 return built
             if adopt == 2:
-                let copied = evalCopyRecord(machine = built.machine, id = id)
-                built.machine = copied.machine
+                let copied = evalCopyRecord(machine = out, id = id)
                 built.value = record(copied.id)
                 return built
-            built.machine = evalRetainValue(machine = built.machine, value = value)
+            out = evalRetainValue(machine = out, value = value)
             return built
-        case .collection(_, _,):
+        case .collection(_,):
             if adopt == 1:
-                let at = evalFreshIndex(machine = built.machine, address = sourceAddress, id = evalFreshAggregateId())
+                let at = evalFreshIndex(machine = out, address = sourceAddress, id = evalFreshAggregateId())
                 if at >= 0:
-                    built.machine = evalDropFresh(machine = built.machine, index = at)
+                    out = evalDropFresh(machine = out, index = at)
                     return built
-            built.machine = evalRetainValue(machine = built.machine, value = value)
+            out = evalRetainValue(machine = out, value = value)
             return built
         case .tagged(_, _,):
             if adopt == 1:
-                let at = evalFreshIndex(machine = built.machine, address = sourceAddress, id = evalFreshAggregateId())
+                let at = evalFreshIndex(machine = out, address = sourceAddress, id = evalFreshAggregateId())
                 if at >= 0:
-                    built.machine = evalDropFresh(machine = built.machine, index = at)
+                    out = evalDropFresh(machine = out, index = at)
                     return built
-            built.machine = evalRetainValue(machine = built.machine, value = value)
+            out = evalRetainValue(machine = out, value = value)
             return built
         case _:
             return built
@@ -312,7 +364,7 @@ evalFreshTagOf|func(value: EvalValue,) -> (I32,):
     match value:
         case .record(id,):
             return id
-        case .collection(_, _,):
+        case .collection(_,):
             return evalFreshAggregateId()
         case .tagged(_, _,):
             return evalFreshAggregateId()
@@ -321,26 +373,24 @@ evalFreshTagOf|func(value: EvalValue,) -> (I32,):
     return -1
 
 ; 销同址旧账：槽被覆写后旧值不再由语句边界归还，账上留着会让同一槽还两次。
+; 命中只把该位标为墓碑，不搬表；表长因此稳定在活跃条目数附近。
 evalDropFreshAt|func(machine: EvalMachine, base: I32, address: I32,) -> (EvalMachine,):
     var out = machine
-    if len(out.freshSlots) == 0:
-        return out
-    var slots: Array<I32> = []
-    var ids: Array<I32> = []
-    var bases: Array<I32> = []
     var i = 0
     while i < len(out.freshSlots):
         if out.freshBases[i] == base && out.freshSlots[i] == address:
-            i = i + 1
-            continue
-        slots = slots.append(out.freshSlots[i])
-        ids = ids.append(out.freshIds[i])
-        bases = bases.append(out.freshBases[i])
+            out.freshBases[i] = -1
         i = i + 1
-    out.freshSlots = slots
-    out.freshIds = ids
-    out.freshBases = bases
     return out
+
+; 找墓碑位：答第一个已销的位置，没有答 -1；登记据此复用，表不随调用次数变长。
+evalFreshFreeIndex|func(machine: EvalMachine,) -> (I32,):
+    var i = 0
+    while i < len(machine.freshBases):
+        if machine.freshBases[i] < 0:
+            return i
+        i = i + 1
+    return -1
 
 ; 记新鲜份额：槽址、记录下标与所属帧基址；声明槽不进账，只有临时槽会被自动归还。
 evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine,):
@@ -354,38 +404,32 @@ evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine
     out = evalDropFreshAt(machine = out, base = frame.slotBase, address = address)
     if id == -1:
         return out
+    let at = evalFreshFreeIndex(machine = out)
+    if at >= 0:
+        out.freshSlots[at] = address
+        out.freshIds[at] = id
+        out.freshBases[at] = frame.slotBase
+        return out
     out.freshSlots = out.freshSlots.append(address)
     out.freshIds = out.freshIds.append(id)
     out.freshBases = out.freshBases.append(frame.slotBase)
     return out
 
-; 查新鲜份额：槽址与下标都对上才算，答表内位置，未命中答 -1。
+; 查新鲜份额：槽址与下标都对上才算，墓碑位不参与；答表内位置，未命中答 -1。
 evalFreshIndex|func(machine: EvalMachine, address: I32, id: I32,) -> (I32,):
     var i = len(machine.freshSlots) - 1
     while i >= 0:
-        if machine.freshSlots[i] == address && machine.freshIds[i] == id:
+        if machine.freshBases[i] >= 0 && machine.freshSlots[i] == address && machine.freshIds[i] == id:
             return i
         i = i - 1
     return -1
 
-; 销一条新鲜份额：按位置重建三张表，账上不再留这一条。
+; 销一条新鲜份额：按位置标墓碑，不搬表。
 evalDropFresh|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out = machine
     if index < 0 || index >= len(out.freshSlots):
         return out
-    var slots: Array<I32> = []
-    var ids: Array<I32> = []
-    var bases: Array<I32> = []
-    var i = 0
-    while i < len(out.freshSlots):
-        if i != index:
-            slots = slots.append(out.freshSlots[i])
-            ids = ids.append(out.freshIds[i])
-            bases = bases.append(out.freshBases[i])
-        i = i + 1
-    out.freshSlots = slots
-    out.freshIds = ids
-    out.freshBases = bases
+    out.freshBases[index] = -1
     return out
 
 ; 槽里记录的箱下标：不是名义记录答 -1，供新鲜份额核对身份。
@@ -398,11 +442,9 @@ evalHeldIdOf|func(value: EvalValue,) -> (I32,):
     return -1
 
 ; 清账：语句边界或帧出口，把本帧还没交出去的份额逐条归还；槽里已不是那只箱即跳过。
+; 归还后该位标墓碑，不搬表。
 evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
     var out = machine
-    var slots: Array<I32> = []
-    var ids: Array<I32> = []
-    var bases: Array<I32> = []
     var i = 0
     while i < len(out.freshSlots):
         if out.freshBases[i] == base:
@@ -412,14 +454,8 @@ evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
             else:
                 if evalHeldIdOf(value = held) == out.freshIds[i]:
                     out = evalReleaseValue(machine = out, value = held)
-        else:
-            slots = slots.append(out.freshSlots[i])
-            ids = ids.append(out.freshIds[i])
-            bases = bases.append(out.freshBases[i])
+            out.freshBases[i] = -1
         i = i + 1
-    out.freshSlots = slots
-    out.freshIds = ids
-    out.freshBases = bases
     return out
 
 ; 排空析构：逐条弹出，先跑 deinit 再扫字段；deinit 里新投递的条目在同一轮继续跑。
@@ -457,12 +493,14 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
     if out.failed:
         return out
     let size = out.program.codes[functionIndex].frameSize
-    let base = len(out.slots)
+    let base = out.slotTop
     if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
     out.slots = evalReserve(slots = out.slots, want = base + size)
+    out.slotTop = base + size
+    out = evalClearFrameSlots(machine = out, base = base, size = size)
     let params = out.module.functions[functionIndex].params
     var i = 0
     while i < len(args) && i < len(params):
@@ -479,6 +517,16 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
     out.frames = out.frames.append(fresh)
     return evalRunUntil(machine = out, depth = depth)
 
+; 铺帧：把本帧槽区清成空值；物理槽表跨帧留用，未写的槽不能读到上一帧的残值。
+; 残值留着不但读错，退出时还会被再归还一次，把别人还握着的记录扫掉。
+evalClearFrameSlots|func(machine: EvalMachine, base: I32, size: I32,) -> (EvalMachine,):
+    var out = machine
+    var i = 0
+    while i < size:
+        out.slots[base + i] = EvalValue.none
+        i = i + 1
+    return out
+
 ; 帧出口归还：只还本帧的声明槽与形参，临时槽不在此列，故被搬走的值不会二次归还。
 evalReleaseFrame|func(machine: EvalMachine, functionIndex: I32, base: I32,) -> (EvalMachine,):
     var out = machine
@@ -486,8 +534,9 @@ evalReleaseFrame|func(machine: EvalMachine, functionIndex: I32, base: I32,) -> (
     var i = 0
     while i < size:
         let at = base + i
-        if at >= 0 && at < len(out.slots):
+        if at >= 0 && at < out.slotTop:
             out = evalReleaseValue(machine = out, value = out.slots[at])
+            out.slots[at] = EvalValue.none
         i = i + 1
     return out
 
@@ -544,12 +593,15 @@ evalEnterFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachin
     if out.failed:
         return out
     let size = out.program.codes[functionIndex].frameSize
-    if len(out.frames) >= evalFrameLimit() || size > evalSlotCapacity():
+    let base = out.slotTop
+    if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
-    out.slots = evalReserve(slots = out.slots, want = size)
-    out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = 0, cleanBase = 0))
+    out.slots = evalReserve(slots = out.slots, want = base + size)
+    out.slotTop = base + size
+    out = evalClearFrameSlots(machine = out, base = base, size = size)
+    out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0))
     return out
 
 ; 执行一个函数：进帧后跑到停机；帧数或槽表不足即报递归太深。
@@ -702,11 +754,14 @@ evalSlotAddress|func(machine: EvalMachine, offset: I32,) -> (I32,):
         return offset
     return machine.frames[len(machine.frames) - 1].slotBase + offset
 
-; 写槽：先扩表再写回，越界由容量判据在调用前拦住；覆盖即同址旧账作废。
+; 写槽：只在越过物理长度时扩表；写高即抬高逻辑栈顶；覆盖即同址旧账作废。
 evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (EvalMachine,):
     var out = machine
-    out.slots = evalReserve(slots = out.slots, want = address + 1)
+    if address >= len(out.slots):
+        out.slots = evalReserve(slots = out.slots, want = address + 1)
     out.slots[address] = value
+    if address >= out.slotTop:
+        out.slotTop = address + 1
     if len(out.frames) == 0:
         return out
     let base = out.frames[len(out.frames) - 1].slotBase
@@ -714,7 +769,7 @@ evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (Eval
 
 ; 读槽：越界答空值，不猜。
 evalGetSlot|func(machine: EvalMachine, address: I32,) -> (EvalValue,):
-    if address < 0 || address >= len(machine.slots):
+    if address < 0 || address >= machine.slotTop:
         return EvalValue.none
     return machine.slots[address]
 
@@ -756,7 +811,7 @@ evalDoPointerLoad|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let source = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let pointer = evalIntOf(value = evalGetSlot(machine = out, address = source)) as I32
-    if pointer < 0 || pointer >= len(out.slots):
+    if pointer < 0 || pointer >= out.slotTop:
         out.failed = true
         out.error = evalError(code = "E5-011", message = "指针坐标 \(pointer) 不在槽表内")
         return out
@@ -768,7 +823,7 @@ evalDoPointerStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out = machine
     let pointerAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let pointer = evalIntOf(value = evalGetSlot(machine = out, address = pointerAt)) as I32
-    if pointer < 0 || pointer >= len(out.slots):
+    if pointer < 0 || pointer >= out.slotTop:
         out.failed = true
         out.error = evalError(code = "E5-011", message = "指针坐标 \(pointer) 不在槽表内")
         return out
@@ -1079,20 +1134,30 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     let decl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
     let adopt = evalDOf(word = word)
-    if adopt != evalAdoptKeepOld():
-        if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
+    let sourceAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let willHold = evalGetSlot(machine = out, address = sourceAt)
+    if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
+        let sameBox = evalSameSeqOf(left = rec.fields[field], right = willHold)
+        if evalStoreReleasesOld(adopt = adopt, sameBox = sameBox):
             out = evalReleaseValue(machine = out, value = rec.fields[field])
     var code = adopt
     if adopt == evalAdoptKeepOld():
         ; 写回与存槽同口径：不还旧、保留新，旧容器的成员份额随新值接着持有。
         code = 0
-    let sourceAt = evalSlotAddress(machine = out, offset = evalBOf(word = word))
-    let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = sourceAt), adopt = code, sourceAddress = sourceAt)
-    out = adopted.machine
+    let adopted = evalAdoptValue(machine = out, value = willHold, adopt = code, sourceAddress = sourceAt)
     var written = out.records[id]
     written.fields[field] = adopted.value
     out.records[id] = written
     return out
+
+; 覆盖写前的归还口径：移交档遇同盒不还旧值，这份份额由新值接着持有；
+; 借出与拷贝档照常还旧，接收动作另记一份，两头相抵；写回自身档一概不还。
+evalStoreReleasesOld|func(adopt: I32, sameBox: Bool,) -> (Bool,):
+    if adopt == evalAdoptKeepOld():
+        return false
+    if adopt == 1 && sameBox:
+        return false
+    return true
 
 ; 写槽：先把新值算进源槽；覆盖前按需还旧值，再按接收动作落到目标槽。
 evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1102,9 +1167,12 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let cell = evalCaptureCellOf(machine = out, offset = offset)
     if cell >= 0 && cell < len(out.cells):
         if evalCOf(word = word) != 0:
-            out = evalReleaseValue(machine = out, value = out.cells[cell].value)
+            let wasHeld = out.cells[cell].value
+            let willHold = evalGetSlot(machine = out, address = source)
+            let sameBox = evalSameSeqOf(left = wasHeld, right = willHold)
+            if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
+                out = evalReleaseValue(machine = out, value = wasHeld)
         let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
-        out = adopted.machine
         var box = out.cells[cell]
         box.value = adopted.value
         out.cells[cell] = box
@@ -1113,17 +1181,24 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let boxed = evalHeldSlotRefOf(value = evalGetSlot(machine = out, address = target))
     if boxed >= 0 && boxed < len(out.cells):
         if evalCOf(word = word) != 0:
-            out = evalReleaseValue(machine = out, value = out.cells[boxed].value)
+            let wasHeld = out.cells[boxed].value
+            let willHold = evalGetSlot(machine = out, address = source)
+            let sameBox = evalSameSeqOf(left = wasHeld, right = willHold)
+            if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
+                out = evalReleaseValue(machine = out, value = wasHeld)
         let anchored = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
-        out = anchored.machine
         var box = out.cells[boxed]
         box.value = anchored.value
         out.cells[boxed] = box
         return out
     if evalCOf(word = word) != 0 && target != source:
-        out = evalReleaseValue(machine = out, value = evalGetSlot(machine = out, address = target))
+        let wasHeld = evalGetSlot(machine = out, address = target)
+        let willHold = evalGetSlot(machine = out, address = source)
+        let sameBox = evalSameSeqOf(left = wasHeld, right = willHold)
+        ; 就地追加把同一个盒子写回自身槽，还旧值会把这块存储减到零份。
+        if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
+            out = evalReleaseValue(machine = out, value = wasHeld)
     let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
-    out = adopted.machine
     return evalSetSlot(machine = out, address = target, value = adopted.value)
 
 ; 还槽：归还后把槽清空，重复执行同一句不会二次归还。
@@ -1192,7 +1267,7 @@ evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             items = items.append(one)
             out = evalRetainValue(machine = out, value = one)
         i = i + 1
-    out = evalSetSlot(machine = out, address = target, value = collection(kind, items))
+    out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = kind, items = items))
     return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
 
 ; 文本值：不是文本答空串；类型在降载期已定，这里只防形态走岔。
@@ -1256,10 +1331,11 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         while k < len(parts):
             items = items.append(EvalValue.text(parts[k]))
             k = k + 1
-        return evalSetSlot(machine = out, address = target, value = collection(evalKindList(), items))
+        return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = items))
     if sub == evalTextSubJoin():
         match ops[0]:
-            case .collection(_, items,):
+            case .collection(seq,):
+                let items = seq.items
                 var parts: Array<String> = []
                 var k = 0
                 while k < len(items):
@@ -1282,7 +1358,8 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 if sub == evalTextSubSlice():
                     return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.slice(lo, hi)))
                 return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.substring(lo, hi)))
-            case .collection(_, items,):
+            case .collection(seq,):
+                let items = seq.items
                 var from = lo
                 var to = hi
                 if from < 0:
@@ -1302,7 +1379,7 @@ evalDoText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 while k < to:
                     kept = kept.append(items[k])
                     k = k + 1
-                return evalSetSlot(machine = out, address = target, value = collection(evalKindList(), kept))
+                return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = kept))
             case _:
                 out.failed = true
                 out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
@@ -1317,7 +1394,9 @@ evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     match source:
-        case .collection(kind, items,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             var count = len(items)
             if kind == evalKindDict():
                 count = count / 2
@@ -1340,7 +1419,9 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let key = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     match container:
-        case .collection(kind, items,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             if kind == evalKindList():
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
@@ -1388,7 +1469,9 @@ evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let container = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let position = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
     match container:
-        case .collection(kind, items,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             var at = position
             if kind == evalKindDict():
                 at = position * 2 + evalDOf(word = word)
@@ -1414,7 +1497,9 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     let container = evalGetSlot(machine = out, address = at)
     match container:
-        case .collection(kind, items,):
+        case .collection(seq,):
+            let kind = seq.kind
+            let items = seq.items
             if kind == evalKindList():
                 let index = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
@@ -1423,12 +1508,15 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                     let pair = spot + "/" + evalTextOfInt(value = len(items) as I64)
                     out.error = evalError(code = "E5-005", message = pair)
                     return out
-                let old = items[index]
-                var next = items
-                next[index] = value
+                ; 写前分裂：盒子独占时直接改这一格，共享时先换一块独占存储。
+                var one = evalEnsureUniqueSeq(machine = out, seq = seq)
+                let old = one.items[index]
+                one.items[index] = value
                 out = evalReleaseValue(machine = out, value = old)
-                out = evalRetainValue(machine = out, value = value)
-                return evalSetSlot(machine = out, address = at, value = collection(kind, next))
+                if evalNeedsCount(value = value):
+                    one.counted = true
+                    out = evalRetainValue(machine = out, value = value)
+                return evalSetSlot(machine = out, address = at, value = collection(one))
             if kind == evalKindDict():
                 var i = 0
                 while i + 1 < len(items):
@@ -1438,14 +1526,14 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                         replaced[i + 1] = value
                         out = evalReleaseValue(machine = out, value = old)
                         out = evalRetainValue(machine = out, value = value)
-                        return evalSetSlot(machine = out, address = at, value = collection(kind, replaced))
+                        return evalSetSlot(machine = out, address = at, value = evalCollection(machine = out, kind = kind, items = replaced))
                     i = i + 2
                 var grown = items
                 grown = grown.append(key)
                 grown = grown.append(value)
                 out = evalRetainValue(machine = out, value = key)
                 out = evalRetainValue(machine = out, value = value)
-                return evalSetSlot(machine = out, address = at, value = collection(kind, grown))
+                return evalSetSlot(machine = out, address = at, value = evalCollection(machine = out, kind = kind, items = grown))
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标写")
             return out
@@ -1470,11 +1558,10 @@ evalDoGiven|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             if id < 0:
                 return evalSetSlot(machine = out, address = target, value = out.givens[i].value)
             let copied = evalCopyRecord(machine = out, id = id)
-            return evalSetSlot(machine = copied.machine, address = target, value = record(copied.id))
+            return evalSetSlot(machine = out, address = target, value = record(copied.id))
         i = i + 1
     let empty: Array<EvalValue> = []
     let called = evalCallReturning(machine = out, functionIndex = evalCOf(word = word), args = empty)
-    out = called.machine
     if out.failed:
         return out
     var entry = EvalGiven()
@@ -1485,7 +1572,7 @@ evalDoGiven|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if id < 0:
         return evalSetSlot(machine = out, address = target, value = called.value)
     let copied = evalCopyRecord(machine = out, id = id)
-    return evalSetSlot(machine = copied.machine, address = target, value = record(copied.id))
+    return evalSetSlot(machine = out, address = target, value = record(copied.id))
 
 ; 弱引用构造：目标必须是名义记录；只记目标下标，不动强计数。
 evalDoWeakRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1688,12 +1775,14 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if out.failed:
         return out
     let size = out.program.codes[callee].frameSize
-    let baseAddress = len(out.slots)
+    let baseAddress = out.slotTop
     if baseAddress + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
     let params = out.module.functions[callee].params
     var i = 0
     while i < argc && i < len(params):
@@ -1740,7 +1829,6 @@ evalDoLazyValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if !out.lazyRefs[id].ready:
         let empty: Array<EvalValue> = []
         let called = evalCallClosureReturning(machine = out, closureId = out.lazyRefs[id].closureId, args = empty)
-        out = called.machine
         if out.failed:
             return out
         var entry = out.lazyRefs[id]
@@ -1758,26 +1846,24 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
     if closureId < 0 || closureId >= len(out.closures):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
-        built.machine = out
         return built
     let callee = out.closures[closureId].functionIndex
     if callee < 0 || callee >= len(out.module.functions):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
-        built.machine = out
         return built
     out = evalEnsureTranslated(machine = out, functionIndex = callee)
     if out.failed:
-        built.machine = out
         return built
     let size = out.program.codes[callee].frameSize
-    let baseAddress = len(out.slots)
+    let baseAddress = out.slotTop
     if len(out.frames) >= evalFrameLimit() || baseAddress + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
-        built.machine = out
         return built
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
     let params = out.module.functions[callee].params
     var i = 0
     while i < len(args) && i < len(params):
@@ -1793,7 +1879,6 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
     fresh.captureAt = len(out.captureStack) - 1
     out.frames = out.frames.append(fresh)
     out = evalRunUntil(machine = out, depth = depth)
-    built.machine = out
     built.value = out.result
     return built
 
@@ -1804,20 +1889,19 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
     if functionIndex < 0 || functionIndex >= len(out.module.functions):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
-        built.machine = out
         return built
     out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
     if out.failed:
-        built.machine = out
         return built
     let size = out.program.codes[functionIndex].frameSize
-    let base = len(out.slots)
+    let base = out.slotTop
     if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
-        built.machine = out
         return built
     out.slots = evalReserve(slots = out.slots, want = base + size)
+    out.slotTop = base + size
+    out = evalClearFrameSlots(machine = out, base = base, size = size)
     let params = out.module.functions[functionIndex].params
     var i = 0
     while i < len(args) && i < len(params):
@@ -1831,7 +1915,6 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
         fresh.returnPc = out.frames[depth - 1].pc
     out.frames = out.frames.append(fresh)
     out = evalRunUntil(machine = out, depth = depth)
-    built.machine = out
     built.value = out.result
     return built
 
@@ -1854,13 +1937,15 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if out.failed:
         return out
     let size = out.program.codes[callee].frameSize
-    let baseAddress = len(out.slots)
+    let baseAddress = out.slotTop
     if baseAddress + size > evalSlotCapacity():
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
     let callerAddress = evalSlotAddress(machine = out, offset = 0)
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
     let params = out.module.functions[callee].params
     var i = 0
     while i < argc && i < len(params):
@@ -1895,7 +1980,7 @@ evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if adopt == 0:
         adopt = 1
     let adopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = adopt, sourceAddress = source)
-    return evalDoReturn(machine = adopted.machine, value = adopted.value)
+    return evalDoReturn(machine = out, value = adopted.value)
 
 ; 返回：先还本帧声明槽、清本帧新鲜账，再拆帧、排空析构；最后把值写回调用方返回槽。
 ; 顺序不可换：析构输出要在调用方继续之前出现，返回值则已按接收动作握在调用方名下。
@@ -1921,12 +2006,8 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
             keptCap = keptCap.append(out.captureStack[c])
             c = c + 1
         out.captureStack = keptCap
-    var trimmed: Array<EvalValue> = []
-    var at = 0
-    while at < done.slotBase:
-        trimmed = trimmed.append(out.slots[at])
-        at = at + 1
-    out.slots = trimmed
+    ; 收栈只改逻辑长度：物理数组留待复用，省掉每次返回搬前缀。
+    out.slotTop = done.slotBase
     out = evalDrainDtors(machine = out)
     if done.returnSlot < 0:
         out.result = value
