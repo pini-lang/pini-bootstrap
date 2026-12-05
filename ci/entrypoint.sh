@@ -101,6 +101,18 @@ run_body() {
         # 失败夹具必须红、筛选与跳过必须绿、零命中必须非零：入口自身的判据先开火。
         bash tools/test-gate.sh
         ;;
+    "严格标注门禁")
+        # 严格模式要求每个声明都写类型：缺口不为零即失败，读数行是唯一判据。
+        #  注意  这条腿只认自举产物：`--strict-types` 是自举驱动的开关，宿主 CLI 没有它。
+        rc=0
+        out="$(./.build/release/bin/pini check . --strict-types 2>&1)" || rc=$?
+        printf '%s\n' "$out"
+        if ! printf '%s\n' "$out" | grep -q '^strict-gaps 0$'; then
+            echo " 行不通  [严格标注门禁] 缺口不为零：补标注用 pini fmt --fill-types -w" >&2
+            rc=1
+        fi
+        return "$rc"
+        ;;
     "验收语料")
         # 八类共二十六例，逐例驱动宿主与自举；已知跨通道差异在 divergence-baseline.tsv，只许缩小。
         python3 tools/conformance.py
@@ -252,6 +264,7 @@ fi
 full_tasks=(
     "工作区测试"
     "自举测试入口自检"
+    "严格标注门禁"
     "验收语料"
     "格式门禁"
     "semantics 原生测试门禁"
