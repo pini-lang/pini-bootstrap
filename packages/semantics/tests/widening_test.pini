@@ -1,0 +1,88 @@
+[widening_test|import]
+syntax = "../../syntax"
+module_loader = "../../module-loader"
+
+; 样例：单元、世界与空的表达式类型表；体检查与存储检查都从这里起。
+(加宽样例)
+world: MemberWorld = MemberWorld()
+unit: module_loader.CompilationUnit = CompilationUnit()
+types: ExprTypes = ExprTypes()
+
+; 造加宽体：装载、注册、解析类型、建世界四步，顺序不能反。
+造加宽体|func(_src: String,) -> (加宽样例,):
+    let loaded = module_loader.loadUnit(path = "packages/p/src/api/a.pini", text = _src)
+    assert(!loaded.failed, "样例应可加载")
+    let units = [loaded.unit]
+    let table = registerPackage(units)
+    let resolved = resolvePackage(units = units, table = table)
+    var out = 加宽样例()
+    out.world = makeMemberWorld(units = units, table = table, types = resolved)
+    out.unit = loaded.unit
+    out.types = makeExprTypes(units)
+    return out
+
+; 加宽找函数：按名字找顶层函数声明，找不到答 -1。
+加宽找函数|func(sample: 加宽样例, name: String,) -> (I32,):
+    let ast = sample.unit.ast
+    let bytes = tempUtf8Bytes(sample.unit.text)
+    var i = 0
+    while i < len(ast.items):
+        let id = ast.items[i]
+        if syntax.isFunctionDeclCode(ast.decls[id].kind):
+            if decodeRange(bytes = bytes, start = ast.decls[id].nameStart, end = ast.decls[id].nameEnd) == name:
+                return id
+        i = i + 1
+    return -1
+
+; 加宽查体：顶层函数按名字检查函数体，返回带加宽记录的体结果。
+加宽查体|func(sample: 加宽样例, name: String,) -> (BodyCheck,):
+    let id = 加宽找函数(sample = sample, name = name)
+    assert(id >= 0, "应找到函数 " + name)
+    return checkFunctionBody(world = sample.world, unitIndex = 0, declId = id, types = sample.types, bytes = tempUtf8Bytes(sample.world.units[0].text))
+
+; 加宽查存储：同一条链的存储面，声明与赋值都走这里。
+加宽查存储|func(sample: 加宽样例, name: String,) -> (StoreCheck,):
+    let id = 加宽找函数(sample = sample, name = name)
+    assert(id >= 0, "应找到函数 " + name)
+    return checkFunctionStores(world = sample.world, unitIndex = 0, declId = id, types = sample.types, bytes = tempUtf8Bytes(sample.world.units[0].text))
+
+; 返回位加宽：I32 值进 I64 返回位记一条，源与目标名字都要对。
+返回位加宽|test() -> ():
+    let sample = 造加宽体("f|func(n: I32,) -> (I64,):\n    return n\n")
+    let check = 加宽查体(sample = sample, name = "f")
+    assert(len(check.notes) == 1, "应记一条加宽，实得 " + "\(len(check.notes))")
+    assert(check.notes[0].code == "E7-011", "码应为 E7-011，实得 " + check.notes[0].code)
+    assert(check.notes[0].fromName == "I32", "源应为 I32，实得 " + check.notes[0].fromName)
+    assert(check.notes[0].toName == "I64", "目标应为 I64，实得 " + check.notes[0].toName)
+    assert(check.notes[0].site == "返回值位", "站点应为返回值位，实得 " + check.notes[0].site)
+    return
+
+; 字面量不进清单：字面量按上下文取类型，没有更窄的源宽度。
+字面量不记|test() -> ():
+    let sample = 造加宽体("f|func() -> (I64,):\n    return 16383\n")
+    let check = 加宽查体(sample = sample, name = "f")
+    assert(len(check.notes) == 0, "字面量不该记加宽，实得 " + "\(len(check.notes))")
+    return
+
+; 声明初值加宽：标注比初值宽时记一条，站点取声明初值。
+声明初值加宽|test() -> ():
+    let sample = 造加宽体("f|func(n: I32,) -> (I64,):\n    let wide: I64 = n\n    return wide\n")
+    let check = 加宽查存储(sample = sample, name = "f")
+    assert(len(check.notes) == 1, "应记一条加宽，实得 " + "\(len(check.notes))")
+    assert(check.notes[0].site == "声明初值", "站点应为声明初值，实得 " + check.notes[0].site)
+    return
+
+; 赋值位加宽：变量接更窄的值也记一条，字段写另取站点名。
+赋值位加宽|test() -> ():
+    let sample = 造加宽体("f|func(n: I32,) -> (I64,):\n    var wide: I64 = 0\n    wide = n\n    return wide\n")
+    let check = 加宽查存储(sample = sample, name = "f")
+    assert(len(check.notes) == 1, "应记一条加宽，实得 " + "\(len(check.notes))")
+    assert(check.notes[0].site == "赋值位", "站点应为赋值位，实得 " + check.notes[0].site)
+    return
+
+; 等宽不记：源与目标同名同宽时没有转换可报。
+等宽不记|test() -> ():
+    let sample = 造加宽体("f|func(n: I32,) -> (I32,):\n    let same: I32 = n\n    return same\n")
+    let check = 加宽查存储(sample = sample, name = "f")
+    assert(len(check.notes) == 0, "等宽不该记加宽，实得 " + "\(len(check.notes))")
+    return

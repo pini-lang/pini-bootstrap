@@ -342,15 +342,25 @@ if [ ! -f "$iface_fixture/.build/debug/interfaces.toml" ]; then
 fi
 iface_expect "记录一致时检查应通过" "workspace-ok" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
 cp "$iface_fixture/support/src/api.pini" "$work/iface-support.bak"
+cp "$iface_fixture/app/src/api.pini" "$work/iface-app.bak"
 cat > "$iface_fixture/support/src/api.pini" <<EOF
 ; 支持包：返回值改成 I64，公开接口变化。
 公开|func(x: I32,) -> (I64,):
     return (x + 1) as I64
 EOF
+cat > "$iface_fixture/app/src/api.pini" <<EOF
+[api|import]
+_support = "../../support"
+
+; 跨包调用支持包的公开函数；返回值随支持包一起加宽，调用处才自洽。
+调用|func(x: I32,) -> (I64,):
+    return 公开(x = x)
+EOF
 iface_expect "公开接口变化应报 E3-021" "E3-021" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
 iface_expect "记录更新应只重算两份" "interfaces-ok 2 2 0" "$("$pini" interfaces "$iface_fixture" --no-stdlib 2>&1)"
 iface_expect "记录追上源码后检查应通过" "workspace-ok" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
 cp "$work/iface-support.bak" "$iface_fixture/support/src/api.pini"
+cp "$work/iface-app.bak" "$iface_fixture/app/src/api.pini"
 iface_expect "还原源码后记录应再变一次" "interfaces-ok 2 2 0" "$("$pini" interfaces "$iface_fixture" --no-stdlib 2>&1)"
 iface_expect "还原后检查应通过" "workspace-ok" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
 mkdir -p "$iface_fixture/support/src/_internal"

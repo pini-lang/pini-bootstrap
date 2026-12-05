@@ -15,10 +15,21 @@ semantics = "../../../semantics"
 root: String = ""
 packages: I32 = 0
 diagnostics: Array<diagnosticsModule.Diagnostic> = []
+widening: Array<semantics.WideningNote> = []
 text: String = ""
 tsv: String = ""
 errorCount: I32 = 0
 exitCode: I32 = 0
+
+; 体扫描产物：诊断与加宽点并行带回；加宽点只服务严格模式，普通检查忽略这一列。
+(BodyScan)
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+notes: Array<semantics.WideningNote> = []
+
+; 表达式扫描产物：同一形状，另有二元操作数的不齐点。
+(ExprScan)
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+notes: Array<semantics.WideningNote> = []
 
 ; 造诊断：位置给定时挂一个零宽主标签，渲染据此给行列。
 makeCheckDiagnostic|func(file: String, category: diagnosticsModule.Category, code: String, message: String, offset: I32,) -> (diagnosticsModule.Diagnostic,):
@@ -293,14 +304,14 @@ exprDiagnostics|func(_check: semantics.ExprCheck,) -> (Array<diagnosticsModule.D
 
 ; 表达式装配：先逐单元推导填表，再逐单元跑表达式检查。
 ; 推导只推能唯一确定类型的节点；推不出的按未定处理，不阻断检查。
-exprPackageDiagnostics|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>,) -> (Array<diagnosticsModule.Diagnostic>,):
+exprPackageDiagnostics|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>,) -> (ExprScan,):
     var 空跳过: Array<PlanSkip> = []
     var 空包名: Array<String> = []
     return exprPackageDiagnosticsSkipping(world = world, units = units, skips = 空跳过, unitPackages = 空包名)
 
 ; 带跳过表的装配：跳过名不报未定义，留给 E4-046 说「生成面没翻译」。
 ; 跳过表按单元所属包取：别包的同名标识符照常报未定义，不被这条豁免带过。
-exprPackageDiagnosticsSkipping|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>, skips: Array<package.PlanSkip>, unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
+exprPackageDiagnosticsSkipping|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>, skips: Array<package.PlanSkip>, unitPackages: Array<String>,) -> (ExprScan,):
     var types = semantics.makeExprTypes(units)
     var enriched = world
     var u = 0
@@ -311,16 +322,15 @@ exprPackageDiagnosticsSkipping|func(world: semantics.MemberWorld, units: Array<m
         table.pool = inferred.pool
         enriched.types = table
         u = u + 1
-    var out: Array<Diagnostic> = []
+    var out = ExprScan()
     u = 0
     while u < len(units):
         let names = module_loader.skipNamesFor(items = skips, package = module_loader.packageNameAt(items = unitPackages, index = u))
-        var one = exprDiagnostics(semantics.checkUnitExprsSkipping(world = enriched, unitIndex = u, types = types, skips = names))
-        var i = 0
-        while i < len(one):
-            out = out.append(one[i])
-            i = i + 1
+        out.diagnostics = appendAll(items = out.diagnostics, more = exprDiagnostics(semantics.checkUnitExprsSkipping(world = enriched, unitIndex = u, types = types, skips = names)))
         u = u + 1
+    ; 二元操作数的不齐按整工作区扫一次：逐节点各记一条，与单元顺序无关。
+    let binaryNotes = binaryWidening(units = units, types = types, pool = enriched.types.pool)
+    out.notes = appendNotes(items = out.notes, more = binaryNotes)
     return out
 
 ; 宏常量诊断：声明的宏在计划里没有值报 E4-044；生成面跳过的名字报 E4-046。
@@ -461,31 +471,141 @@ matchDiagnostics|func(_check: semantics.StoreCheck,) -> (Array<diagnosticsModule
         i = i + 1
     return out
 
-; 单函数检查：返回路径与声明赋值各走一遍，两份错误合并成一串诊断。
-checkOneFunction|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
+; 范围警告：主标签带真实跨度，改写方据此定位要包起来的表达式。
+makeCheckRangeWarning|func(file: String, category: diagnosticsModule.Category, code: String, message: String, start: I32, end: I32,) -> (diagnosticsModule.Diagnostic,):
+    var out = diagnosticsModule.makeDiagnostic(file = file, category = category, severity = diagnosticsModule.warningSeverity(), code = code, message = message)
+    if start >= 0:
+        var tail = end
+        if tail < start:
+            tail = start
+        out = out.addLabel(diagnosticsModule.makeLabel(start = start, end = tail, message = "", primary = true))
+    return out
+
+; 加宽诊断：把加宽点转成警告，码与站点由记录自带，一律进类型类别。
+; 同一码在同一落点只留一条：推断里同一节点可能被记多次。
+wideningDiagnostics|func(items: Array<semantics.WideningNote>,) -> (Array<Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    var seen: Array<String> = []
+    var i = 0
+    while i < len(items):
+        let note = items[i]
+        let key = note.code + ":" + note.file + ":" + semantics.countText(note.offset)
+        if !containsText(items = seen, text = key):
+            seen = seen.append(key)
+            var message = ""
+            if note.code == "E7-011":
+                message = "隐式加宽：" + note.fromName + " 在" + note.site + "被当作 " + note.toName + " 使用"
+            else:
+                message = "操作数宽度不齐：" + note.fromName + " 在" + note.site + "被提升为 " + note.toName
+            out = out.append(makeCheckRangeWarning(file = note.file, category = diagnosticsModule.typeCategory(), code = note.code, message = message, start = note.start, end = note.end))
+        i = i + 1
+    return out
+
+; 名单查重：严格模式只报一次同一落点，重复记账在这里收口。
+containsText|func(items: Array<String>, text: String,) -> (Bool,):
+    var i = 0
+    while i < len(items):
+        if items[i] == text:
+            return true
+        i = i + 1
+    return false
+
+; 操作数宽度不齐：逐单元扫二元节点，两侧都定得出类型、同族而宽度不同即记一条。
+; 字面量不记：它按上下文取另一侧的宽度。较窄那一侧带跨度，改写只包它。
+binaryWidening|func(units: Array<module_loader.CompilationUnit>, types: semantics.ExprTypes, pool: semantics.TypePool,) -> (Array<semantics.WideningNote>,):
+    var out: Array<WideningNote> = []
+    var u = 0
+    while u < len(units):
+        let ast = units[u].ast
+        var i = 0
+        while i < ast.exprCount():
+            if ast.isBinaryExpr(i) && len(ast.exprAt(i).kids) >= 2:
+                out = appendBinaryWidening(unit = units[u], unitIndex = u, nodeId = i, types = types, pool = pool, out = out)
+            i = i + 1
+        u = u + 1
+    return out
+
+; 单节点：较窄一侧且非字面量才记；等宽、跨族与两侧都取不到类型都不记。
+appendBinaryWidening|func(unit: module_loader.CompilationUnit, unitIndex: I32, nodeId: I32, types: semantics.ExprTypes, pool: semantics.TypePool, out: Array<semantics.WideningNote>,) -> (Array<semantics.WideningNote>,):
+    let kids = unit.ast.exprAt(nodeId).kids
+    let left = kids[0]
+    let right = kids[1]
+    let leftType = semantics.exprTypeAt(table = types, unit = unitIndex, node = left)
+    let rightType = semantics.exprTypeAt(table = types, unit = unitIndex, node = right)
+    var narrow = -1
+    var narrowType = -1
+    var wideType = -1
+    if semantics.widensValue(pool = pool, from = leftType, to = rightType) && !unit.ast.isLiteralExpr(left):
+        narrow = left
+        narrowType = leftType
+        wideType = rightType
+    elif semantics.widensValue(pool = pool, from = rightType, to = leftType) && !unit.ast.isLiteralExpr(right):
+        narrow = right
+        narrowType = rightType
+        wideType = leftType
+    if narrow < 0:
+        return out
+    return out.append(semantics.wideningOfValue(code = "E7-012", pool = pool, unit = unit, node = narrow, from = narrowType, to = wideType, site = "运算操作数"))
+
+; 非严格模式剔除加宽警告：这两个码只服务严格类型模式，默认输出须与不带开关逐字节相同。
+withoutWidening|func(items: Array<Diagnostic>,) -> (Array<Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    var i = 0
+    while i < len(items):
+        let code = items[i].code
+        if code != "E7-011" && code != "E7-012":
+            out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 严格模式汇总：只数两个加宽码，按类分列；没有加宽时答空串，调用方据此不打这一行。
+strictSummary|func(items: Array<Diagnostic>,) -> (String,):
+    var widening = 0
+    var mixed = 0
+    var i = 0
+    while i < len(items):
+        if items[i].code == "E7-011":
+            widening = widening + 1
+        elif items[i].code == "E7-012":
+            mixed = mixed + 1
+        i = i + 1
+    if widening + mixed == 0:
+        return ""
+    return "strict-types " + semantics.countText(widening + mixed) + " warnings (widening " + semantics.countText(widening) + ", mixed " + semantics.countText(mixed) + ")"
+
+; 单函数检查：返回路径与声明赋值各走一遍，两份错误与两份加宽记录合并到同一串。
+; 诊断拼接：逐条追加，调用方不必再写一遍 while。
+appendAll|func(items: Array<Diagnostic>, more: Array<Diagnostic>,) -> (Array<Diagnostic>,):
+    var out = items
+    var i = 0
+    while i < len(more):
+        out = out.append(more[i])
+        i = i + 1
+    return out
+
+; 加宽点拼接：同一形状。
+appendNotes|func(items: Array<semantics.WideningNote>, more: Array<semantics.WideningNote>,) -> (Array<semantics.WideningNote>,):
+    var out = items
+    var i = 0
+    while i < len(more):
+        out = out.append(more[i])
+        i = i + 1
+    return out
+
+checkOneFunction|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: BodyScan,) -> (BodyScan,):
     var working = out
     let seed = semantics.seedFunctionScope(world = world, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1)
     let body = semantics.checkFunctionBodyWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed)
-    var bodyList = bodyDiagnostics(body)
-    var i = 0
-    while i < len(bodyList):
-        working = working.append(bodyList[i])
-        i = i + 1
+    working.diagnostics = appendAll(items = working.diagnostics, more = bodyDiagnostics(body))
+    working.notes = appendNotes(items = working.notes, more = body.notes)
     let stores = semantics.checkFunctionStoresWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed)
-    var storeList = storeDiagnostics(stores)
-    i = 0
-    while i < len(storeList):
-        working = working.append(storeList[i])
-        i = i + 1
-    var matchList = matchDiagnostics(stores)
-    i = 0
-    while i < len(matchList):
-        working = working.append(matchList[i])
-        i = i + 1
+    working.diagnostics = appendAll(items = working.diagnostics, more = storeDiagnostics(stores))
+    working.diagnostics = appendAll(items = working.diagnostics, more = matchDiagnostics(stores))
+    working.notes = appendNotes(items = working.notes, more = stores.notes)
     return working
 
 ; 单声明检查：函数直接查，类型与扩展块下钻到成员函数。
-checkDeclBodies|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
+checkDeclBodies|func(world: semantics.MemberWorld, types: semantics.ExprTypes, unitIndex: I32, declId: I32, bytes: Array<U8>, out: BodyScan,) -> (BodyScan,):
     let unit = world.units[unitIndex]
     let decl = unit.ast.decls[declId]
     if syntaxModule.isFunctionDeclCode(decl.kind):
@@ -500,8 +620,8 @@ checkDeclBodies|func(world: semantics.MemberWorld, types: semantics.ExprTypes, u
     return working
 
 ; 整工作区体检查：逐单元逐顶层声明走一遍，错误按单元与声明序追加。
-bodyPackageDiagnostics|func(world: semantics.MemberWorld, types: semantics.ExprTypes, units: Array<module_loader.CompilationUnit>,) -> (Array<diagnosticsModule.Diagnostic>,):
-    var out: Array<Diagnostic> = []
+bodyPackageDiagnostics|func(world: semantics.MemberWorld, types: semantics.ExprTypes, units: Array<module_loader.CompilationUnit>,) -> (BodyScan,):
+    var out = BodyScan()
     var u = 0
     while u < len(units):
         let bytes = tempUtf8Bytes(units[u].text)
@@ -646,16 +766,39 @@ loadEntryTargeted|func(root: String, target: String, stdlib: module_loader.Stdli
     return out
 
 ; 检查入口：清单不可用时只报清单错；语法有错就短路，其余阶段按同一张包图接。
-checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption,) -> (WorkspaceReport,):
+checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bool,) -> (WorkspaceReport,):
     let entry = loadEntry(root = root, stdlib = stdlib)
     if len(entry.plan.errors) > 0:
         return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
     if !entry.ok:
         return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict)
+
+; 工作区表达式推断：逐单元填表并把池带回世界；体检查与表达式检查共用同一份表。
+; 字面量不进这张表的判定：它们按上下文定型，值位判定里另行回落。
+(InferredWorld)
+world: semantics.MemberWorld = semantics.MemberWorld()
+types: semantics.ExprTypes = semantics.ExprTypes()
+
+inferWorkspaceTypes|func(world: semantics.MemberWorld, units: Array<module_loader.CompilationUnit>,) -> (InferredWorld,):
+    var types = semantics.makeExprTypes(units)
+    var enriched = world
+    var u = 0
+    while u < len(units):
+        let inferred = semantics.inferUnitExprs(world = enriched, unitIndex = u, types = types)
+        types = inferred.types
+        var table = enriched.types
+        table.pool = inferred.pool
+        enriched.types = table
+        u = u + 1
+    var out = InferredWorld()
+    out.world = enriched
+    out.types = types
+    return out
 
 ; 检查主体：装载之后的全部阶段；包图由调用方给，单文件与工作区共用这一条链。
-checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan,) -> (WorkspaceReport,):
+; strict 只决定加宽警告留不留，不影响任何错误判定与退出码。
+checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool,) -> (WorkspaceReport,):
     let units = collectWorkspaceUnits(ws)
     let unitPackages = module_loader.unitPackagesOf(ws = ws, units = units)
     var diagnostics = loadDiagnostics(ws)
@@ -738,16 +881,14 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     while i < len(cross):
         diagnostics = diagnostics.append(cross[i])
         i = i + 1
-    var bodies = bodyPackageDiagnostics(world = world, types = semantics.makeExprTypes(units), units = units)
-    i = 0
-    while i < len(bodies):
-        diagnostics = diagnostics.append(bodies[i])
-        i = i + 1
-    var exprs = exprPackageDiagnosticsSkipping(world = world, units = units, skips = ws.skips, unitPackages = unitPackages)
-    i = 0
-    while i < len(exprs):
-        diagnostics = diagnostics.append(exprs[i])
-        i = i + 1
+    let bodyTypes = inferWorkspaceTypes(world = world, units = units)
+    let bodyScan = bodyPackageDiagnostics(world = bodyTypes.world, types = bodyTypes.types, units = units)
+    diagnostics = appendAll(items = diagnostics, more = bodyScan.diagnostics)
+    let exprScan = exprPackageDiagnosticsSkipping(world = world, units = units, skips = ws.skips, unitPackages = unitPackages)
+    diagnostics = appendAll(items = diagnostics, more = exprScan.diagnostics)
+    let widening = appendNotes(items = bodyScan.notes, more = exprScan.notes)
+    ; 加宽记录在收口处统一转诊断：体面与表达式面各记各的，转换只有这一处。
+    diagnostics = appendAll(items = diagnostics, more = wideningDiagnostics(items = widening))
     var macroErrors = macroDiagnostics(units = units, world = world, macros = ws.macros, skips = ws.skips, unitPackages = unitPackages)
     i = 0
     while i < len(macroErrors):
@@ -759,4 +900,8 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         while i < len(drift):
             diagnostics = diagnostics.append(drift[i])
             i = i + 1
-    return finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units)
+    if !strict:
+        diagnostics = withoutWidening(items = diagnostics)
+    var out = finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units)
+    out.widening = widening
+    return out

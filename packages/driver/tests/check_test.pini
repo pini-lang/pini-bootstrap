@@ -11,7 +11,7 @@ module_loader = "../../module-loader"
 
 ; 缺清单：给一个没有 pini.toml 的目录，报告非空且退出码为 1。
 缺清单报错|test() -> ():
-    let report = checkWorkspace(root = 工作区根() + "/packages/package/src", stdlib = module_loader.stdlibOff())
+    let report = checkWorkspace(root = 工作区根() + "/packages/package/src", stdlib = module_loader.stdlibOff(), strict = false)
     assert(report.errorCount > 0, "缺清单应报错")
     assert(report.exitCode == 1, "退出码应为 1")
     assert(report.packages == 0, "清单不可用时包数为零")
@@ -33,11 +33,59 @@ module_loader = "../../module-loader"
 
 ; 匹配诊断：未知用例与未穷尽各出消息，错误数与退出码跟着诊断走。
 匹配诊断出消息|test() -> ():
-    let report = checkWorkspace(root = 工作区根() + "/fixtures/match-diagnostics", stdlib = module_loader.stdlibOff())
+    let report = checkWorkspace(root = 工作区根() + "/fixtures/match-diagnostics", stdlib = module_loader.stdlibOff(), strict = false)
     assert(report.errorCount == 2, "应报两条，实得 " + "\(report.errorCount)")
     assert(report.exitCode == 1, "退出码应为 1")
     assert(report.text.contains("E3-006"), "应含未知用例码，实得：" + report.text)
     assert(report.text.contains("E3-007"), "应含未穷尽码，实得：" + report.text)
     assert(report.text.contains("未知用例：c"), "应含用例名，实得：" + report.text)
     assert(report.text.contains("缺少 b"), "应含缺项，实得：" + report.text)
+    return
+
+; 严格模式报加宽：默认关闭时同一份源零警告，开启后逐条列出，退出码仍是零。
+; 加宽是警告，错误数不因它变化；默认模式的输出必须与不带开关时逐字节相同。
+严格加宽可报|test() -> ():
+    let 根 = 工作区根() + "/fixtures/strict-widening"
+    let 默认 = checkWorkspace(root = 根, stdlib = module_loader.stdlibOff(), strict = false)
+    assert(默认.errorCount == 0, "默认模式不该出错，实得：" + 默认.text)
+    assert(!默认.text.contains("E7-011"), "默认模式不该报加宽，实得：" + 默认.text)
+    let 严格 = checkWorkspace(root = 根, stdlib = module_loader.stdlibOff(), strict = true)
+    assert(严格.errorCount == 0, "加宽是警告，不该进错误数")
+    assert(严格.exitCode == 0, "警告不该改退出码")
+    assert(严格.text.contains("E7-011"), "应报隐式加宽，实得：" + 严格.text)
+    assert(严格.text.contains("E7-012"), "应报操作数不齐，实得：" + 严格.text)
+    assert(len(严格.widening) == 2, "应记两条加宽，实得 " + "\(len(严格.widening))")
+    assert(严格.tsv.contains("E7-011"), "TSV 应带加宽码，实得：" + 严格.tsv)
+    return
+
+; 字面量不进清单：`return 16383` 在 I64 返回位按上下文取类型，不是转换。
+字面量不计加宽|test() -> ():
+    let 根 = 工作区根() + "/fixtures/strict-widening"
+    let 严格 = checkWorkspace(root = 根, stdlib = module_loader.stdlibOff(), strict = true)
+    assert(!严格.text.contains("16383"), "不该把字面量报成加宽，实得：" + 严格.text)
+    return
+
+; 汇总行：只在严格模式出现，条数与该类计数对得上。
+严格汇总计数|test() -> ():
+    let 根 = 工作区根() + "/fixtures/strict-widening"
+    let 严格 = checkWorkspace(root = 根, stdlib = module_loader.stdlibOff(), strict = true)
+    let 汇总 = strictSummary(items = 严格.diagnostics)
+    assert(汇总.contains("2 warnings"), "总数应为 2，实得 " + 汇总)
+    assert(汇总.contains("widening 1"), "加宽应为 1，实得 " + 汇总)
+    assert(汇总.contains("mixed 1"), "不齐应为 1，实得 " + 汇总)
+    return
+
+; 改写预览：包成显式转换但不落盘；行数不变，产物含目标类型。
+改写只包一层|test() -> ():
+    let 根 = 工作区根() + "/fixtures/strict-widening"
+    let 严格 = checkWorkspace(root = 根, stdlib = module_loader.stdlibOff(), strict = true)
+    assert(len(严格.widening) > 0, "应有加宽记录")
+    let 首 = 严格.widening[0]
+    let 路径 = normalizePathOf(root = 根, file = 首.file)
+    let 改写 = rewriteOneFile(path = 路径, file = 首.file, notes = 严格.widening)
+    assert(len(改写.text) > 0, "应产出改写文本")
+    assert(改写.count >= 1, "应至少改一处，实得 " + "\(改写.count)")
+    assert(改写.text.contains("as I64"), "改写应写成显式转换，实得：" + 改写.text)
+    let 原行数 = len(splitLines(text = readFile(路径)))
+    assert(len(splitLines(text = 改写.text)) == 原行数, "改写不该增删行")
     return
