@@ -2,14 +2,16 @@
 support = "../../../support"
 syntaxModule = "../../../syntax"
 diagnosticsModule = "../../../diagnostics"
+semantics = "../../../semantics"
+module_loader = "../../../module-loader"
 
 ; 收集源文件：目录递归，点前缀整棵跳过，只收 `.pini` 后缀。
 collectSources|func(path: String, out: Array<String>,) -> (Array<String>,):
     if isDir(path):
-        let names = listDir(path)
-        var i = 0
+        let names: Array<String> = listDir(path)
+        var i: I32 = 0
         while i < len(names):
-            let name = names[i]
+            let name: String = names[i]
             if len(name) > 0 && name.indexOf(".") != 0:
                 out = collectSources(path = path + "/" + name, out = out)
             i = i + 1
@@ -20,13 +22,161 @@ collectSources|func(path: String, out: Array<String>,) -> (Array<String>,):
 
 ; 原样输出：去掉末尾换行再 print，免得多出一行空行。
 printWithoutTrailingNewline|func(text: String,) -> ():
-    var body = text
+    var body: String = text
     if len(body) > 0 && body.slice(len(body) - 1, len(body)) == "\n":
         body = body.slice(0, len(body) - 1)
     print(body)
     return
 
-; 保真打印：解析后按树重排；`-w` 就地写，`--check` 列出待整理文件，默认单文件打标准输出。
+; 填充结果：新文本、补了几处、跳了几处、是否失败；失败时 text 保持原文。
+(FilledFile)
+text: String = ""
+count: I32 = 0
+skipped: I32 = 0
+failed: Bool = false
+
+; 按行切：空行也算一行。`split` 丢空段，行列换算会整体错位，故自己走一遍。
+splitLines|func(text: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var rest: String = text
+    var guard: I32 = 0
+    while guard < 200000:
+        let at: I32 = rest.indexOf("\n")
+        if at < 0:
+            out = out.append(rest)
+            return out
+        out = out.append(rest.slice(0, at))
+        rest = rest.slice(at + 1, len(rest))
+        guard = guard + 1
+    return out
+
+; 逐条插入表记录落笔：位置取缺口自带的字节偏移，换算成行列后插在名字原处。
+; 插完按文件重新解析一遍；解析失败说明类型文本不是源码形态，整文件放弃，不改半个文件。
+filledText|func(text: String, gaps: Array<semantics.TypeGap>,) -> (FilledFile,):
+    var out: FilledFile = FilledFile()
+    out.text = text
+    let source: SourceText = support.makeSourceText(text)
+    var lines: Array<String> = splitLines(text = text)
+    var doneLine: I32 = -1
+    var i: I32 = 0
+    while i < len(gaps):
+        let gap: TypeGap = gaps[i]
+        let loc: Location = diagnosticsModule.locationOf(text = source, offset = gap.at)
+        let row: I32 = loc.line - 1
+        if row >= 0 && row < len(lines) && row != doneLine && len(gap.detail) > 0:
+            var line: String = lines[row]
+            var col: I32 = loc.column - 1
+            ; 落笔前先认一遍：插入点前面应该正是这个名字，认不出就退回按标记找。
+            if col < len(gap.name) || line.slice(col - len(gap.name), col) != gap.name:
+                col = -1
+                let asVar: I32 = line.indexOf("var ")
+                let asLet: I32 = line.indexOf("let ")
+                if asVar >= 0:
+                    col = asVar + 4 + len(gap.name)
+                elif asLet >= 0:
+                    col = asLet + 4 + len(gap.name)
+            if col >= 0 && col <= len(line) && line.slice(col - len(gap.name), col) == gap.name:
+                lines[row] = line.slice(0, col) + ": " + gap.detail + line.slice(col, len(line))
+                out.count = out.count + 1
+                doneLine = row
+            else:
+                out.skipped = out.skipped + 1
+        else:
+            out.skipped = out.skipped + 1
+        i = i + 1
+    if out.count == 0:
+        return out
+    var rebuilt: String = ""
+    var k: I32 = 0
+    while k < len(lines):
+        if k > 0:
+            rebuilt = rebuilt + "\n"
+        rebuilt = rebuilt + lines[k]
+        k = k + 1
+    let printed: PrintResult = syntaxModule.printChecked(rebuilt)
+    if !printed.ok:
+        out.failed = true
+        out.text = text
+        out.count = 0
+        return out
+    out.text = printed.text
+    return out
+
+; 填充命令：先按同一份推导取缺口，再逐文件插标注；`-w` 写回，不写只报待补的行数。
+runFmtFill|func(root: String, write: Bool, stdlib: module_loader.StdlibOption,) -> ():
+    let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib)
+    if len(entry.plan.errors) > 0 || !entry.ok:
+        print("Error: 装配未通过，类型填充无从判定")
+        assert(false, "填充未装配")
+        return
+    ; 单元表必须与世界同一份、同一序：少一个单元，下标就整体错位。
+    ; 合成标准库单元留在表里，落笔时跳过 —— 它没有源文件可写。
+    let units: Array<CompilationUnit> = collectWorkspaceUnits(entry.units)
+    let build: WorldBuild = buildWorld(units = units, packages = entry.units.packages)
+    let deep: InferredWorld = inferWorkspaceDeep(world = build.world, units = units)
+    let bodies: BodyDiagnostics = bodyPackageDiagnostics(world = deep.world, types = deep.types, units = units, strict = true)
+    var changed: I32 = 0
+    var filled: I32 = 0
+    var skipped: I32 = 0
+    var failed: I32 = 0
+    var i: I32 = 0
+    ; 与检查面共用同一张机器文件表：生成物登记了摘要，写上手改内容会当场对不上。
+    let machine: Array<String> = machinePaths(units = units)
+    while i < len(units):
+        let gaps: Array<TypeGap> = missingAnnotationGaps(items = bodies.gaps, path = units[i].path)
+        if len(gaps) > 0 && !hasPath(items = machine, value = units[i].path):
+            let done: FilledFile = filledText(text = units[i].text, gaps = gaps)
+            if done.failed:
+                print(" 行不通  [填充] 插入后解析失败，整文件放弃：" + units[i].path)
+                failed = failed + 1
+            elif done.count > 0:
+                changed = changed + 1
+                filled = filled + done.count
+                skipped = skipped + done.skipped
+                if write:
+                    ; 单元路径是工作区相对形，落笔前补 ./，与命令入口的写法一致。
+                    writeFile(entryPathOf(raw = units[i].path), done.text)
+                else:
+                    print("待补 " + semantics.countText(done.count) + " 处 " + units[i].path)
+        i = i + 1
+    print("填充完成：文件 " + semantics.countText(changed) + " 个 · 补 " + semantics.countText(filled) + " 处 · 跳过 " + semantics.countText(skipped) + " 处 · 放弃 " + semantics.countText(failed) + " 个文件")
+    if failed > 0:
+        assert(false, "有文件插入后解析失败")
+    if write:
+        reportFillMismatch(root = root, stdlib = stdlib)
+    return
+
+; 复核：补完之后按降载跑一遍。推导面与发射面对同一处说法不同时，按推导面写下的标注会编译不过；
+; 这里只报不撤 —— 撤哪一边是判据问题，不是工具能替用户决定的。
+reportFillMismatch|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
+    let 产物: 降载产物 = 降载工作区(root = root, stdlib = stdlib)
+    if 产物.packages == 0:
+        return
+    var shown: I32 = 0
+    var i: I32 = 0
+    while i < len(产物.check.errors):
+        let one: LowerError = 产物.check.errors[i]
+        print(" 行不通  [填充复核] " + one.file + ":" + semantics.countText(one.offset) + " 的标注过不了降载：" + one.detail)
+        shown = shown + 1
+        i = i + 1
+    if shown > 0:
+        print("填充复核：以上 " + semantics.countText(shown) + " 处是推导面与发射面不一致，按推导面写的标注会编译不过")
+    return
+
+; 按文件取缺标注缺口：只认初值位、无标注成因，且类型文本非空。
+missingAnnotationGaps|func(items: Array<semantics.TypeGap>, path: String,) -> (Array<semantics.TypeGap>,):
+    var out: Array<semantics.TypeGap> = []
+    var i: I32 = 0
+    while i < len(items):
+        let one: TypeGap = items[i]
+        ; 渲染器对未定分量写 <无效> 这类占位符，它不是源码形态，落笔必解析失败，先在这里挡住。
+        if one.file == path && len(one.detail) > 0 && one.detail.indexOf("<无效>") < 0:
+            if semantics.isGapSite(site = one.site, expected = .gapInitializer) && semantics.isGapCause(cause = one.cause, expected = .gapNoAnnotation):
+                out = out.append(one)
+        i = i + 1
+    return out
+
+; 保真打印：解析后按树重排；-w 就地写，--check 列出待整理文件，默认单文件打标准输出。
 ; 解析失败不跳过：静默跳过会把真错误变成通过，与宿主的处置一致。
 runFmt|func(paths: Array<String>, write: Bool, check: Bool,) -> ():
     if len(paths) > 1 && !write && !check:
@@ -34,20 +184,20 @@ runFmt|func(paths: Array<String>, write: Bool, check: Bool,) -> ():
         assert(false, "多路径缺开关")
         return
     var files: Array<String> = []
-    var p = 0
+    var p: I32 = 0
     while p < len(paths):
-        let before = len(files)
+        let before: I32 = len(files)
         files = collectSources(path = paths[p], out = files)
         if len(files) == before:
             print("Error: " + paths[p] + " 下没有 .pini 文件")
             assert(false, "格式化缺输入")
         p = p + 1
-    var dirty = 0
-    var failed = 0
-    var i = 0
+    var dirty: I32 = 0
+    var failed: I32 = 0
+    var i: I32 = 0
     while i < len(files):
-        let source = readFile(files[i])
-        let result = syntaxModule.printChecked(source)
+        let source: String = readFile(files[i])
+        let result: PrintResult = syntaxModule.printChecked(source)
         if !result.ok:
             print(" 行不通  [格式化] 解析失败：" + files[i])
             failed = failed + 1
@@ -71,7 +221,7 @@ runFmt|func(paths: Array<String>, write: Bool, check: Bool,) -> ():
 
 ; 诊断逐条打印：渲染文本自带换行，去掉一个再交给 print，免得叠出空行。
 printDiagnosticList|func(items: Array<diagnosticsModule.Diagnostic>, text: support.SourceText,) -> ():
-    var i = 0
+    var i: I32 = 0
     while i < len(items):
         printWithoutTrailingNewline(text = diagnosticsModule.renderDiagnostic(d = items[i], text = text))
         i = i + 1
@@ -83,15 +233,15 @@ runExpand|func(path: String,) -> ():
         print("Error: 源文件不存在：" + path)
         assert(false, "展开未生成")
         return
-    let normalized = syntaxModule.printFoldNewlines(readFile(path))
-    let source = support.makeSourceText(normalized)
-    let parsed = syntaxModule.parseFile(text = normalized, file = path)
+    let normalized: String = syntaxModule.printFoldNewlines(readFile(path))
+    let source: SourceText = support.makeSourceText(normalized)
+    let parsed: ParseResult = syntaxModule.parseFile(text = normalized, file = path)
     if len(parsed.diagnostics) > 0:
         printDiagnosticList(items = parsed.diagnostics, text = source)
         assert(false, "展开前的解析未通过")
         return
-    let bytes = tempUtf8Bytes(normalized)
-    let expanded = syntaxModule.expandUnrolls(ast = parsed.ast, bytes = bytes)
+    let bytes: Array<U8> = tempUtf8Bytes(normalized)
+    let expanded: ExpandOutcome = syntaxModule.expandUnrolls(ast = parsed.ast, bytes = bytes)
     if len(expanded.errors) > 0:
         printDiagnosticList(items = syntaxModule.unrollFaultDiagnostics(errors = expanded.errors, path = path), text = source)
         assert(false, "展开未通过")

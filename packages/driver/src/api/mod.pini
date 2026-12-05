@@ -189,25 +189,25 @@ failure: String = ""
 
 ; 校验：逐项比 sum 与 manifest_sum，不符的带来源说明。
 verifySummary|func(_root: String,) -> (VerifyReport,):
-    var out = VerifyReport()
-    let path = _root + "/pini-summary.toml"
+    var out: VerifyReport = VerifyReport()
+    let path: String = _root + "/pini-summary.toml"
     if !exists(path):
         out.mismatches = out.mismatches.append("pini-summary.toml 不存在：请先运行 pini mod refresh")
         return out
-    let doc = parseSummaryText(readFile(path))
-    var i = 0
+    let doc: SummaryDoc = parseSummaryText(readFile(path))
+    var i: I32 = 0
     while i < len(doc.modules):
-        let one = doc.modules[i]
-        let dir = absolutePath(_root, one.path)
+        let one: SummaryModule = doc.modules[i]
+        let dir: String = absolutePath(_root, one.path)
         if sha256Tree(dir) != stripShaPrefix(one.sum):
             out.mismatches = out.mismatches.append("模块 '" + one.name + "' 内容与锁文件不符（" + one.path + "）——可能被篡改或过期" + originSuffix(one.source))
         if sha256OfFile(dir + "/pini.toml") != stripShaPrefix(one.manifestSum):
             out.mismatches = out.mismatches.append("模块 '" + one.name + "' 的 pini.toml 与锁文件不符（" + one.path + "）")
         i = i + 1
-    var r = 0
+    var r: I32 = 0
     while r < len(doc.resources):
-        let one = doc.resources[r]
-        let dir = absolutePath(_root, one.path)
+        let one: SummaryResource = doc.resources[r]
+        let dir: String = absolutePath(_root, one.path)
         if sha256Tree(dir) != stripShaPrefix(one.sum):
             out.mismatches = out.mismatches.append("资源 '" + one.name + "' 内容与锁文件不符（" + one.path + "）" + originSuffix(one.source))
         r = r + 1
@@ -222,21 +222,21 @@ originSuffix|func(_source: String,) -> (String,):
 
 ; refresh：先求解再拼文本落盘；fetching 通道会抓取远程 tap，失败答 ok=false。
 refreshSummary|func(root: String, toolchain: String, generated: String,) -> (RefreshReport,):
-    var out = RefreshReport()
-    let resolution = resolveModule(root = root, fetching = true)
+    var out: RefreshReport = RefreshReport()
+    let resolution: Resolution = resolveModule(root = root, fetching = true)
     if !resolution.ok:
         out.ok = false
         out.failure = resolution.failure
         return out
-    let text = renderSummary(resolution = resolution, toolchain = toolchain, generated = generated)
+    let text: String = renderSummary(resolution = resolution, toolchain = toolchain, generated = generated)
     writeFile(root + "/pini-summary.toml", text)
     out.lines = countLines(text)
     return out
 
 ; 行数：按换行计数再加末行，与宿主按分隔符切分的读法一致。
 countLines|func(_text: String,) -> (I32,):
-    var lines = 1
-    var i = 0
+    var lines: I32 = 1
+    var i: I32 = 0
     while i < len(_text):
         if ord(_text[i]) == 10:
             lines = lines + 1
@@ -245,18 +245,18 @@ countLines|func(_text: String,) -> (I32,):
 
 ; 求解：反复走一遍遍历，直到某轮不再发生重新选择；超过八轮即报不收敛。
 resolveModule|func(root: String, fetching: Bool,) -> (Resolution,):
-    var session = FetchSession()
-    var attempt = 0
+    var session: FetchSession = FetchSession()
+    var attempt: I32 = 0
     while attempt < 8:
         session.changed = false
-        let walk = resolveOnce(root = root, fetching = fetching, session = session)
+        let walk: ResolvePass = resolveOnce(root = root, fetching = fetching, session = session)
         session = walk.session
         if !walk.resolution.ok:
             return walk.resolution
         if !session.changed:
             return walk.resolution
         attempt = attempt + 1
-    var out = Resolution()
+    var out: Resolution = Resolution()
     out.ok = false
     out.failure = "版本求解在 8 轮迭代内未收敛：依赖的约束随其版本变化，可能构成互相抬升的约束环。请钉住其中一方的版本（[replace] 或精确约束）后重试"
     return out
@@ -264,38 +264,38 @@ resolveModule|func(root: String, fetching: Bool,) -> (Resolution,):
 ; 一轮遍历：边入账、按需抓取、读依赖清单、约束复核、摘要与拓扑序。
 ; 已读过的依赖不再重读，但每条后到的边仍会入账——多引入者的约束与 imported-by 都靠这一步。
 resolveOnce|func(root: String, fetching: Bool, session: FetchSession,) -> (ResolvePass,):
-    var out = ResolvePass()
+    var out: ResolvePass = ResolvePass()
     out.session = session
-    let rootPath = root + "/pini.toml"
+    let rootPath: String = root + "/pini.toml"
     if !exists(rootPath):
         return failResolve(result = out, reason = "缺少清单 " + rootPath)
-    let rootParse = package.parseModuleManifest(text = readFile(rootPath), path = rootPath)
+    let rootParse: ModuleParse = package.parseModuleManifest(text = readFile(rootPath), path = rootPath)
     if len(rootParse.errors) > 0:
         return failResolve(result = out, reason = package.manifestErrorText(rootParse.errors[0]))
     var pending: Array<PendingEdge> = []
-    let seeded = enqueueRequires(items = pending, manifest = rootParse.manifest, from = "<root>")
+    let seeded: EnqueueResult = enqueueRequires(items = pending, manifest = rootParse.manifest, from = "<root>")
     if !seeded.ok:
         return failResolve(result = out, reason = seeded.failure)
     pending = seeded.items
-    let replacements = collectReplacements(rootParse.manifest)
-    var constraints = seedReplaceConstraints(replacements)
+    let replacements: Array<Replacement> = collectReplacements(rootParse.manifest)
+    var constraints: Array<ConstraintEntry> = seedReplaceConstraints(replacements)
     var sources: Array<SourceChoice> = []
     var states: Array<ModuleState> = []
     var edges: Array<GraphEdge> = []
-    var cursor = 0
+    var cursor: I32 = 0
     while cursor < len(pending):
-        let edge = pending[cursor]
+        let edge: PendingEdge = pending[cursor]
         cursor = cursor + 1
         constraints = constraints.append(makeConstraintEntry(edge.name, edge.constraint, edge.from))
         edges = edges.append(makeGraphEdge(edge.from, edge.name))
-        var dir = root + "/deps/" + edge.name
-        var spec = edge.spec
-        var tap = edge.tap
-        let repAt = replacementAt(replacements, edge.name)
+        var dir: String = root + "/deps/" + edge.name
+        var spec: String = edge.spec
+        var tap: String = edge.tap
+        let repAt: I32 = replacementAt(replacements, edge.name)
         if repAt >= 0:
-            let rep = replacements[repAt]
+            let rep: Replacement = replacements[repAt]
             if isReplaceKind(rep.kind, .replaceLocal):
-                let localDir = absolutePath(root, rep.text)
+                let localDir: String = absolutePath(root, rep.text)
                 if !exists(localDir + "/pini.toml"):
                     return failResolve(result = out, reason = "[replace] '" + edge.name + "' 指向的本地路径不存在：" + localDir)
                 dir = localDir
@@ -306,19 +306,19 @@ resolveOnce|func(root: String, fetching: Bool, session: FetchSession,) -> (Resol
                 tap = "replace"
         sources = recordSource(sources, edge.name, spec, tap, edge.from)
         if fetching && !package.startsWith(text = spec, prefix = "file:"):
-            let fetched = ensureMaterialized(edge.name, spec, dir, constraintsOf(constraints, edge.name), out.session)
+            let fetched: FetchState = ensureMaterialized(edge.name, spec, dir, constraintsOf(constraints, edge.name), out.session)
             out.session = fetched.session
             if !fetched.ok:
                 return failResolve(result = out, reason = fetched.failure)
         if stateIndex(states, edge.name) >= 0:
             continue
-        let depPath = dir + "/pini.toml"
+        let depPath: String = dir + "/pini.toml"
         if !exists(depPath):
             return failResolve(result = out, reason = missingDependencyReason(edge, spec, tap, depPath))
-        let depParse = package.parseModuleManifest(text = readFile(depPath), path = depPath)
+        let depParse: ModuleParse = package.parseModuleManifest(text = readFile(depPath), path = depPath)
         if len(depParse.errors) > 0:
             return failResolve(result = out, reason = package.manifestErrorText(depParse.errors[0]))
-        var state = ModuleState()
+        var state: ModuleState = ModuleState()
         state.name = edge.name
         state.version = depParse.manifest.version
         if len(state.version) == 0:
@@ -326,34 +326,34 @@ resolveOnce|func(root: String, fetching: Bool, session: FetchSession,) -> (Resol
         state.dir = dir
         state.manifest = depParse.manifest
         states = states.append(state)
-        let more = enqueueRequires(items = pending, manifest = depParse.manifest, from = edge.name)
+        let more: EnqueueResult = enqueueRequires(items = pending, manifest = depParse.manifest, from = edge.name)
         if !more.ok:
             return failResolve(result = out, reason = more.failure)
         pending = more.items
     if fetching:
-        var r = 0
+        var r: I32 = 0
         while r < len(states):
-            let name = states[r].name
-            let at = sourceChoiceAt(sources, name)
-            let spec = sources[at].spec
+            let name: String = states[r].name
+            let at: I32 = sourceChoiceAt(sources, name)
+            let spec: String = sources[at].spec
             if !package.startsWith(text = spec, prefix = "file:"):
-                let rec = reconcileSelection(name, spec, states[r].dir, constraintsOf(constraints, name), out.session)
+                let rec: FetchState = reconcileSelection(name, spec, states[r].dir, constraintsOf(constraints, name), out.session)
                 out.session = rec.session
                 if !rec.ok:
                     return failResolve(result = out, reason = rec.failure)
             r = r + 1
-    let unsatisfied = unsatisfiedSelections(states, constraints, out.session.changed)
+    let unsatisfied: Array<String> = unsatisfiedSelections(states, constraints, out.session.changed)
     if len(unsatisfied) > 0:
         return failResolve(result = out, reason = unsatisfied[0])
-    let topo = topologicalOrder(edges)
+    let topo: TopoOrder = topologicalOrder(edges)
     if !topo.ok:
         return failResolve(result = out, reason = topo.failure)
     var modules: Array<ResolvedModule> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(states):
         modules = modules.append(makeResolvedModule(root, states[i], sources, edges, out.session))
         i = i + 1
-    let resources = resolveResources(root, rootParse.manifest, fetching)
+    let resources: ResourceOutcome = resolveResources(root, rootParse.manifest, fetching)
     if !resources.ok:
         return failResolve(result = out, reason = resources.failure)
     out.resolution.modules = modules
@@ -363,7 +363,7 @@ resolveOnce|func(root: String, fetching: Bool, session: FetchSession,) -> (Resol
 
 ; 失败：解析结果置 ok=false，会话原样带回。
 failResolve|func(result: ResolvePass, reason: String,) -> (ResolvePass,):
-    var out = result
+    var out: ResolvePass = result
     out.resolution = Resolution()
     out.resolution.ok = false
     out.resolution.failure = reason
@@ -377,18 +377,18 @@ missingDependencyReason|func(_edge: PendingEdge, _spec: String, _tap: String, _d
 
 ; 依赖入队：tap 名缺省为 default，清单里没有该 tap 即整批失败。
 enqueueRequires|func(items: Array<PendingEdge>, manifest: package.PackageManifest, from: String,) -> (EnqueueResult,):
-    var out = EnqueueResult()
+    var out: EnqueueResult = EnqueueResult()
     out.items = items
-    var i = 0
+    var i: I32 = 0
     while i < len(manifest.dependencies):
-        let dep = manifest.dependencies[i]
-        let tapName = depTapName(dep)
-        let at = package.findTap(manifest.taps, tapName)
+        let dep: Dependency = manifest.dependencies[i]
+        let tapName: String = depTapName(dep)
+        let at: I32 = package.findTap(manifest.taps, tapName)
         if at < 0:
             out.ok = false
             out.failure = "依赖 '" + dep.name + "' 未指定 tap，且清单缺 [tap] " + tapName + "（G52 D11：org 须显式书写）"
             return out
-        var edge = PendingEdge()
+        var edge: PendingEdge = PendingEdge()
         edge.name = dep.name
         edge.from = from
         edge.constraint = dep.constraint
@@ -407,7 +407,7 @@ depTapName|func(_dep: package.Dependency,) -> (String,):
 ; 替换收集：只认主模块的 [replace]；依赖清单里的替换不参与。
 collectReplacements|func(_manifest: package.PackageManifest,) -> (Array<Replacement>,):
     var out: Array<Replacement> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_manifest.replaces):
         out = out.append(parseReplacement(_manifest.replaces[i]))
         i = i + 1
@@ -415,18 +415,18 @@ collectReplacements|func(_manifest: package.PackageManifest,) -> (Array<Replacem
 
 ; 替换原文分三形态：file: 换本地、github:/git: 换 fork、其余按版本覆盖。
 parseReplacement|func(_decl: package.ReplaceDecl,) -> (Replacement,):
-    var out = Replacement()
+    var out: Replacement = Replacement()
     out.name = _decl.name
-    let text = package.trimSpace(_decl.spec)
+    let text: String = package.trimSpace(_decl.spec)
     if package.startsWith(text = text, prefix = "file:"):
         out.kind = .replaceLocal
         out.text = expandNameToken(text.substring(5, len(text)), _decl.name)
         return out
     if package.startsWith(text = text, prefix = "github:") || package.startsWith(text = text, prefix = "git:"):
         out.kind = .replaceFork
-        let at = lastIndexChar(text, 64)
+        let at: I32 = lastIndexChar(text, 64)
         if at > 0:
-            let pin = text.substring(at + 1, len(text))
+            let pin: String = text.substring(at + 1, len(text))
             if len(pin) > 0 && pin.indexOf("/") < 0 && pin.indexOf(":") < 0:
                 out.text = text.substring(0, at)
                 out.pin = package.stripVersionPrefix(pin)
@@ -439,7 +439,7 @@ parseReplacement|func(_decl: package.ReplaceDecl,) -> (Replacement,):
 
 ; 替换定位：线性查够用。
 replacementAt|func(_items: Array<Replacement>, _name: String,) -> (I32,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_items):
         if _items[i].name == _name:
             return i
@@ -449,9 +449,9 @@ replacementAt|func(_items: Array<Replacement>, _name: String,) -> (I32,):
 ; 版本类替换预先入账：requirer 记为 `<replace>`，与普通约束同路合成。
 seedReplaceConstraints|func(_items: Array<Replacement>,) -> (Array<ConstraintEntry>,):
     var out: Array<ConstraintEntry> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_items):
-        let rep = _items[i]
+        let rep: Replacement = _items[i]
         if isReplaceKind(rep.kind, .replaceVersion):
             out = out.append(makeConstraintEntry(rep.name, rep.text, "<replace>"))
         elif isReplaceKind(rep.kind, .replaceFork) && len(rep.pin) > 0:
@@ -476,7 +476,7 @@ isReplaceKind|func(_kind: ReplaceKind, _expected: ReplaceKind,) -> (Bool,):
 
 ; 约束账本一条。
 makeConstraintEntry|func(_name: String, _raw: String, _requirer: String,) -> (ConstraintEntry,):
-    var out = ConstraintEntry()
+    var out: ConstraintEntry = ConstraintEntry()
     out.name = _name
     out.raw = _raw
     out.requirer = _requirer
@@ -484,15 +484,15 @@ makeConstraintEntry|func(_name: String, _raw: String, _requirer: String,) -> (Co
 
 ; 图的一条边。
 makeGraphEdge|func(_from: String, _to: String,) -> (GraphEdge,):
-    var out = GraphEdge()
+    var out: GraphEdge = GraphEdge()
     out.from = _from
     out.to = _to
     return out
 
 ; 记录源：同一依赖多个引入者时，字典序最小者胜出——与遍历顺序无关，锁文件因此可复现。
 recordSource|func(_items: Array<SourceChoice>, _name: String, _spec: String, _tap: String, _from: String,) -> (Array<SourceChoice>,):
-    var out = _items
-    var i = 0
+    var out: Array<SourceChoice> = _items
+    var i: I32 = 0
     while i < len(out):
         if out[i].name == _name:
             if _from < out[i].requirer:
@@ -501,7 +501,7 @@ recordSource|func(_items: Array<SourceChoice>, _name: String, _spec: String, _ta
                 out[i].tap = _tap
             return out
         i = i + 1
-    var choice = SourceChoice()
+    var choice: SourceChoice = SourceChoice()
     choice.name = _name
     choice.spec = _spec
     choice.tap = _tap
@@ -510,7 +510,7 @@ recordSource|func(_items: Array<SourceChoice>, _name: String, _spec: String, _ta
 
 ; 源定位：线性查。
 sourceChoiceAt|func(_items: Array<SourceChoice>, _name: String,) -> (I32,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_items):
         if _items[i].name == _name:
             return i
@@ -519,7 +519,7 @@ sourceChoiceAt|func(_items: Array<SourceChoice>, _name: String,) -> (I32,):
 
 ; 状态定位：同一次遍历里每个依赖只读一次清单。
 stateIndex|func(_items: Array<ModuleState>, _name: String,) -> (I32,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_items):
         if _items[i].name == _name:
             return i
@@ -529,7 +529,7 @@ stateIndex|func(_items: Array<ModuleState>, _name: String,) -> (I32,):
 ; 某依赖的全部约束原文。
 constraintsOf|func(_entries: Array<ConstraintEntry>, _name: String,) -> (Array<String>,):
     var out: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_entries):
         if _entries[i].name == _name:
             out = out.append(_entries[i].raw)
@@ -559,15 +559,15 @@ unsatisfiedSelections|func(_states: Array<ModuleState>, _constraints: Array<Cons
     var out: Array<String> = []
     if _changed:
         return out
-    var i = 0
+    var i: I32 = 0
     while i < len(_states):
-        let name = _states[i].name
-        let parts = package.versionParts(_states[i].version)
+        let name: String = _states[i].name
+        let parts: Array<I32> = package.versionParts(_states[i].version)
         var conflicts: Array<String> = []
-        var c = 0
+        var c: I32 = 0
         while c < len(_constraints):
             if _constraints[c].name == name:
-                let parsed = package.parseConstraint(_constraints[c].raw)
+                let parsed: Constraint = package.parseConstraint(_constraints[c].raw)
                 if !parsed.ok || !package.constraintSatisfies(parsed, parts):
                     conflicts = conflicts.append(_constraints[c].requirer + " 要求 " + _constraints[c].raw)
             c = c + 1
@@ -578,8 +578,8 @@ unsatisfiedSelections|func(_states: Array<ModuleState>, _constraints: Array<Cons
 
 ; 文本连接：分隔符只加在条目之间。
 joinWith|func(_items: Array<String>, _separator: String,) -> (String,):
-    var out = ""
-    var i = 0
+    var out: String = ""
+    var i: I32 = 0
     while i < len(_items):
         if i > 0:
             out = out + _separator
@@ -589,16 +589,16 @@ joinWith|func(_items: Array<String>, _separator: String,) -> (String,):
 
 ; 拓扑序：反复摘掉没有出边的结点（依赖先出），剩下的边即成环。
 topologicalOrder|func(_edges: Array<GraphEdge>,) -> (TopoOrder,):
-    var out = TopoOrder()
-    let nodes = graphNodes(_edges)
-    var remaining = _edges
+    var out: TopoOrder = TopoOrder()
+    let nodes: Array<String> = graphNodes(_edges)
+    var remaining: Array<GraphEdge> = _edges
     var order: Array<String> = []
-    var progress = true
+    var progress: Bool = true
     while progress && len(remaining) > 0:
         progress = false
-        var i = 0
+        var i: I32 = 0
         while i < len(nodes):
-            let node = nodes[i]
+            let node: String = nodes[i]
             if !modHasText(order, node) && !hasOutgoing(remaining, node):
                 order = order.append(node)
                 remaining = dropEdgesInto(remaining, node)
@@ -609,7 +609,7 @@ topologicalOrder|func(_edges: Array<GraphEdge>,) -> (TopoOrder,):
         out.failure = "依赖成环（应由 R2 拦截）：" + cyclePathOf(remaining)
         return out
     var kept: Array<String> = []
-    var k = 0
+    var k: I32 = 0
     while k < len(order):
         if order[k] != "<root>":
             kept = kept.append(order[k])
@@ -620,7 +620,7 @@ topologicalOrder|func(_edges: Array<GraphEdge>,) -> (TopoOrder,):
 ; 图结点：边两端去重后排序，<root> 也入集。
 graphNodes|func(_edges: Array<GraphEdge>,) -> (Array<String>,):
     var out: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_edges):
         out = insertText(out, _edges[i].from)
         out = insertText(out, _edges[i].to)
@@ -629,7 +629,7 @@ graphNodes|func(_edges: Array<GraphEdge>,) -> (Array<String>,):
 
 ; 出边判定。
 hasOutgoing|func(_edges: Array<GraphEdge>, _from: String,) -> (Bool,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_edges):
         if _edges[i].from == _from:
             return true
@@ -639,7 +639,7 @@ hasOutgoing|func(_edges: Array<GraphEdge>, _from: String,) -> (Bool,):
 ; 摘掉指向已出结点的边。
 dropEdgesInto|func(_edges: Array<GraphEdge>, _node: String,) -> (Array<GraphEdge>,):
     var out: Array<GraphEdge> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_edges):
         if _edges[i].to != _node:
             out = out.append(_edges[i])
@@ -649,12 +649,12 @@ dropEdgesInto|func(_edges: Array<GraphEdge>, _node: String,) -> (Array<GraphEdge
 ; 环路径：沿出边走到重复结点为止，首尾同名。
 cyclePathOf|func(_edges: Array<GraphEdge>,) -> (String,):
     var chain: Array<String> = []
-    var current = _edges[0].from
+    var current: String = _edges[0].from
     chain = chain.append(current)
-    var guard = 0
+    var guard: I32 = 0
     while guard <= len(_edges):
-        var next = ""
-        var i = 0
+        var next: String = ""
+        var i: I32 = 0
         while i < len(_edges):
             if _edges[i].from == current:
                 next = _edges[i].to
@@ -662,7 +662,7 @@ cyclePathOf|func(_edges: Array<GraphEdge>,) -> (String,):
             i = i + 1
         if len(next) == 0:
             break
-        let repeated = modHasText(chain, next)
+        let repeated: Bool = modHasText(chain, next)
         chain = chain.append(next)
         if repeated:
             break
@@ -672,13 +672,13 @@ cyclePathOf|func(_edges: Array<GraphEdge>,) -> (String,):
 
 ; 锁文件模块行：摘要覆盖清单与内容树，路径取相对形式。
 makeResolvedModule|func(_root: String, _state: ModuleState, _sources: Array<SourceChoice>, _edges: Array<GraphEdge>, _session: FetchSession,) -> (ResolvedModule,):
-    var out = ResolvedModule()
+    var out: ResolvedModule = ResolvedModule()
     out.name = _state.name
     out.version = _state.version
-    let at = sourceChoiceAt(_sources, _state.name)
+    let at: I32 = sourceChoiceAt(_sources, _state.name)
     out.tapName = _sources[at].tap
     out.source = _sources[at].spec
-    let sAt = sessionIndexOf(_session, _state.name)
+    let sAt: I32 = sessionIndexOf(_session, _state.name)
     if sAt >= 0:
         out.source = _session.sources[sAt]
         out.commit = _session.commits[sAt]
@@ -691,7 +691,7 @@ makeResolvedModule|func(_root: String, _state: ModuleState, _sources: Array<Sour
 ; 谁引入了它：去重升序，锁文件因此稳定。
 requirersOf|func(_edges: Array<GraphEdge>, _name: String,) -> (Array<String>,):
     var out: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_edges):
         if _edges[i].to == _name:
             out = insertText(out, _edges[i].from)
@@ -700,23 +700,23 @@ requirersOf|func(_edges: Array<GraphEdge>, _name: String,) -> (Array<String>,):
 
 ; 资源：不进 MVS，只校验落点、双通道分区与摘要；refresh 通道下顺带抓取。
 resolveResources|func(_root: String, _manifest: package.PackageManifest, _fetching: Bool,) -> (ResourceOutcome,):
-    var out = ResourceOutcome()
-    var i = 0
+    var out: ResourceOutcome = ResourceOutcome()
+    var i: I32 = 0
     while i < len(_manifest.resources):
-        let decl = _manifest.resources[i]
-        let tapName = resourceTapName(decl)
-        let at = package.findTap(_manifest.taps, tapName)
+        let decl: ResourceDecl = _manifest.resources[i]
+        let tapName: String = resourceTapName(decl)
+        let at: I32 = package.findTap(_manifest.taps, tapName)
         if at < 0:
             out.ok = false
             out.failure = "依赖 '" + decl.name + "' 未指定 tap，且清单缺 [tap] " + tapName + "（G52 D11：org 须显式书写）"
             return out
-        let spec = _manifest.taps[at].spec
-        let dir = _root + "/.pini/resources/" + decl.name
-        var commit = "-"
-        var source = spec
+        let spec: String = _manifest.taps[at].spec
+        let dir: String = _root + "/.pini/resources/" + decl.name
+        var commit: String = "-"
+        var source: String = spec
         if _fetching && !package.startsWith(text = spec, prefix = "file:"):
-            let pinned = declaredPin(decl.spec, decl.name, spec)
-            let done = materializeTap(decl.name, spec, pinned, dir)
+            let pinned: String = declaredPin(decl.spec, decl.name, spec)
+            let done: Materialize = materializeTap(decl.name, spec, pinned, dir)
             if !done.ok:
                 out.ok = false
                 out.failure = done.failure
@@ -731,7 +731,7 @@ resolveResources|func(_root: String, _manifest: package.PackageManifest, _fetchi
             out.ok = false
             out.failure = "资源 '" + decl.name + "'（" + dir + "）的根含 pini.toml —— 它是 Pini 模块，不能作为非 Pini 资源"
             return out
-        var item = ResolvedResource()
+        var item: ResolvedResource = ResolvedResource()
         item.name = decl.name
         item.version = decl.spec
         item.tapName = tapName
@@ -751,21 +751,21 @@ resourceTapName|func(_decl: package.ResourceDecl,) -> (String,):
 
 ; 资源的显式版本：声明串本身就是一个已存在的 tag 时按它检出，不做求解。
 declaredPin|func(_declared: String, _name: String, _spec: String,) -> (String,):
-    let trimmed = package.trimSpace(_declared)
-    let list = availableVersionsFor(_name, _spec)
+    let trimmed: String = package.trimSpace(_declared)
+    let list: VersionList = availableVersionsFor(_name, _spec)
     if list.ok && modHasText(list.items, trimmed):
         return trimmed
     return ""
 
 ; 锁文件文本：头、构建段、逐模块与逐资源、图段；字段次序与宿主一致，verify 只认内容。
 renderSummary|func(resolution: Resolution, toolchain: String, generated: String,) -> (String,):
-    var out = "# 由 `pini mod refresh` 生成（G52 R3/D6）——生成物但必须提交；手工编辑无意义。\n"
+    var out: String = "# 由 `pini mod refresh` 生成（G52 R3/D6）——生成物但必须提交；手工编辑无意义。\n"
     out = out + "[build]\n"
     out = out + "toolchain = \"" + toolchain + "\"\n"
     out = out + "generated = \"" + generated + "\"\n\n"
-    var i = 0
+    var i: I32 = 0
     while i < len(resolution.modules):
-        let one = resolution.modules[i]
+        let one: ResolvedModule = resolution.modules[i]
         out = out + "[[module]]\n"
         out = out + "name = \"" + one.name + "\"\n"
         out = out + "version = \"" + one.version + "\"\n"
@@ -777,9 +777,9 @@ renderSummary|func(resolution: Resolution, toolchain: String, generated: String,
         out = out + "path = \"" + one.path + "\"\n"
         out = out + "imported-by = " + quoteList(one.importedBy) + "\n\n"
         i = i + 1
-    var r = 0
+    var r: I32 = 0
     while r < len(resolution.resources):
-        let one = resolution.resources[r]
+        let one: ResolvedResource = resolution.resources[r]
         out = out + "[[resource]]\n"
         out = out + "name = \"" + one.name + "\"\n"
         out = out + "version = \"" + one.version + "\"\n"
@@ -795,8 +795,8 @@ renderSummary|func(resolution: Resolution, toolchain: String, generated: String,
 
 ; 内联字符串数组：空表也写成 []，形状固定。
 quoteList|func(_items: Array<String>,) -> (String,):
-    var out = "["
-    var i = 0
+    var out: String = "["
+    var i: I32 = 0
     while i < len(_items):
         if i > 0:
             out = out + ", "
@@ -806,14 +806,14 @@ quoteList|func(_items: Array<String>,) -> (String,):
 
 ; 读锁文件：数组表逐行取，imported-by 与 order 走内联数组。
 parseSummaryText|func(_text: String,) -> (SummaryDoc,):
-    var out = SummaryDoc()
-    let doc = package.parseToml(text = _text, path = "pini-summary.toml")
+    var out: SummaryDoc = SummaryDoc()
+    let doc: TomlDocument = package.parseToml(text = _text, path = "pini-summary.toml")
     out.toolchain = package.tomlValue(doc = doc, table = "build", key = "toolchain")
     out.generated = package.tomlValue(doc = doc, table = "build", key = "generated")
-    let moduleRows = package.tomlRowCount(doc = doc, table = "module")
-    var i = 0
+    let moduleRows: I32 = package.tomlRowCount(doc = doc, table = "module")
+    var i: I32 = 0
     while i < moduleRows:
-        var one = SummaryModule()
+        var one: SummaryModule = SummaryModule()
         one.name = package.tomlRowValue(doc = doc, table = "module", row = i, key = "name")
         one.version = package.tomlRowValue(doc = doc, table = "module", row = i, key = "version")
         one.sum = package.tomlRowValue(doc = doc, table = "module", row = i, key = "sum")
@@ -825,10 +825,10 @@ parseSummaryText|func(_text: String,) -> (SummaryDoc,):
         one.source = package.tomlRowValue(doc = doc, table = "module", row = i, key = "source")
         out.modules = out.modules.append(one)
         i = i + 1
-    let resourceRows = package.tomlRowCount(doc = doc, table = "resource")
-    var r = 0
+    let resourceRows: I32 = package.tomlRowCount(doc = doc, table = "resource")
+    var r: I32 = 0
     while r < resourceRows:
-        var one = SummaryResource()
+        var one: SummaryResource = SummaryResource()
         one.name = package.tomlRowValue(doc = doc, table = "resource", row = r, key = "name")
         one.version = package.tomlRowValue(doc = doc, table = "resource", row = r, key = "version")
         one.sum = package.tomlRowValue(doc = doc, table = "resource", row = r, key = "sum")
@@ -854,16 +854,16 @@ sha256Tree|func(_root: String,) -> (String,):
         entries = collectSumEntries(_root, "", entries)
     entries = sortSumEntries(entries)
     var buffer: Array<U8> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(entries):
-        let relBytes = tempUtf8Bytes(entries[i].rel)
-        var b = 0
+        let relBytes: Array<U8> = tempUtf8Bytes(entries[i].rel)
+        var b: I32 = 0
         while b < len(relBytes):
             buffer = buffer.append(relBytes[b])
             b = b + 1
         buffer = buffer.append(tempIntToByte(0))
-        let data = entries[i].data
-        var d = 0
+        let data: Array<U8> = entries[i].data
+        var d: I32 = 0
         while d < len(data):
             buffer = buffer.append(data[d])
             d = d + 1
@@ -872,18 +872,18 @@ sha256Tree|func(_root: String,) -> (String,):
 
 ; 收集：点目录与非文本件照收，按宿主排除 .git / .build / 锁文件 / .DS_Store。
 collectSumEntries|func(_dir: String, _rel: String, _out: Array<SumEntry>,) -> (Array<SumEntry>,):
-    var result = _out
-    let names = listDir(_dir)
-    var i = 0
+    var result: Array<SumEntry> = _out
+    let names: Array<String> = listDir(_dir)
+    var i: I32 = 0
     while i < len(names):
-        let name = names[i]
-        let childAbs = _dir + "/" + name
-        let childRel = joinRelText(_rel, name)
+        let name: String = names[i]
+        let childAbs: String = _dir + "/" + name
+        let childRel: String = joinRelText(_rel, name)
         if !isSkippedSumPath(childRel):
             if isDir(childAbs):
                 result = collectSumEntries(childAbs, childRel, result)
             else:
-                var entry = SumEntry()
+                var entry: SumEntry = SumEntry()
                 entry.rel = childRel
                 entry.data = tempUtf8Bytes(readFile(childAbs))
                 result = result.append(entry)
@@ -894,8 +894,8 @@ collectSumEntries|func(_dir: String, _rel: String, _out: Array<SumEntry>,) -> (A
 isSkippedSumPath|func(_rel: String,) -> (Bool,):
     if _rel == "pini-summary.toml" || _rel == ".DS_Store":
         return true
-    let parts = _rel.split("/")
-    var i = 0
+    let parts: Array<String> = _rel.split("/")
+    var i: I32 = 0
     while i < len(parts):
         if parts[i] == ".git" || parts[i] == ".build":
             return true
@@ -905,7 +905,7 @@ isSkippedSumPath|func(_rel: String,) -> (Bool,):
 ; 摘要条目排序：相对路径按 UTF-8 字节升序插入。
 sortSumEntries|func(_items: Array<SumEntry>,) -> (Array<SumEntry>,):
     var out: Array<SumEntry> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_items):
         out = insertSumEntry(out, _items[i])
         i = i + 1
@@ -914,11 +914,11 @@ sortSumEntries|func(_items: Array<SumEntry>,) -> (Array<SumEntry>,):
 ; 插入一条摘要条目：同路径只留先出现的一条。
 insertSumEntry|func(_items: Array<SumEntry>, _value: SumEntry,) -> (Array<SumEntry>,):
     var out: Array<SumEntry> = []
-    var placed = false
-    var i = 0
+    var placed: Bool = false
+    var i: I32 = 0
     while i < len(_items):
         if !placed:
-            let order = compareUtf8(_value.rel, _items[i].rel)
+            let order: I32 = compareUtf8(_value.rel, _items[i].rel)
             if order == 0:
                 return _items
             if order < 0:
@@ -932,12 +932,12 @@ insertSumEntry|func(_items: Array<SumEntry>, _value: SumEntry,) -> (Array<SumEnt
 
 ; UTF-8 字节序比较：小于 / 等于 / 大于答 -1 / 0 / 1。
 compareUtf8|func(_first: String, _second: String,) -> (I32,):
-    let a = tempUtf8Bytes(_first)
-    let b = tempUtf8Bytes(_second)
-    var count = len(a)
+    let a: Array<U8> = tempUtf8Bytes(_first)
+    let b: Array<U8> = tempUtf8Bytes(_second)
+    var count: I32 = len(a)
     if len(b) < count:
         count = len(b)
-    var i = 0
+    var i: I32 = 0
     while i < count:
         if a[i] < b[i]:
             return -1
@@ -952,7 +952,7 @@ compareUtf8|func(_first: String, _second: String,) -> (I32,):
 
 ; 文本命中：锁文件字段与图结点的小集合查重，按值逐个比。
 modHasText|func(_items: Array<String>, _text: String,) -> (Bool,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_items):
         if _items[i] == _text:
             return true
@@ -962,11 +962,11 @@ modHasText|func(_items: Array<String>, _text: String,) -> (Bool,):
 ; 文本集插入排序：去重靠比较为 0 时原样返回。
 insertText|func(_items: Array<String>, _value: String,) -> (Array<String>,):
     var out: Array<String> = []
-    var placed = false
-    var i = 0
+    var placed: Bool = false
+    var i: I32 = 0
     while i < len(_items):
         if !placed:
-            let order = compareUtf8(_value, _items[i])
+            let order: I32 = compareUtf8(_value, _items[i])
             if order == 0:
                 return _items
             if order < 0:
@@ -986,7 +986,7 @@ stripShaPrefix|func(_text: String,) -> (String,):
 
 ; 字符定位：找最后一个指定码点，找不到答 -1。
 lastIndexChar|func(_text: String, _code: I32,) -> (I32,):
-    var i = len(_text) - 1
+    var i: I32 = len(_text) - 1
     while i >= 0:
         if ord(_text[i]) == _code:
             return i
@@ -995,8 +995,8 @@ lastIndexChar|func(_text: String, _code: I32,) -> (I32,):
 
 ; 占位符展开：`<name>` 逐处替换为依赖名，其余字节原样。
 expandNameToken|func(_text: String, _name: String,) -> (String,):
-    var out = ""
-    var i = 0
+    var out: String = ""
+    var i: I32 = 0
     while i < len(_text):
         if i + 6 <= len(_text) && _text.substring(i, i + 6) == "<name>":
             out = out + _name
@@ -1008,10 +1008,10 @@ expandNameToken|func(_text: String, _name: String,) -> (String,):
 
 ; tap 源展开：github: 拼 org 与仓库名，git: 原样，file: 只解析不落地。
 expandTap|func(_spec: String, _name: String,) -> (TapSource,):
-    var out = TapSource()
-    let text = package.trimSpace(_spec)
+    var out: TapSource = TapSource()
+    let text: String = package.trimSpace(_spec)
     if package.startsWith(text = text, prefix = "github:"):
-        let org = expandNameToken(text.substring(7, len(text)), _name)
+        let org: String = expandNameToken(text.substring(7, len(text)), _name)
         if len(org) == 0:
             out.failure = "tap 源 '" + _spec + "' 缺少 org（G52 D11）：github: 后必须显式书写 org，禁止从全局配置或环境变量推断"
             return out
@@ -1021,7 +1021,7 @@ expandTap|func(_spec: String, _name: String,) -> (TapSource,):
         out.display = out.url
         return out
     if package.startsWith(text = text, prefix = "git:"):
-        var rest = expandNameToken(text.substring(4, len(text)), _name)
+        var rest: String = expandNameToken(text.substring(4, len(text)), _name)
         if len(rest) == 0:
             out.failure = "tap 源 '" + _spec + "' 缺少 URL"
             return out
@@ -1043,13 +1043,13 @@ expandTap|func(_spec: String, _name: String,) -> (TapSource,):
 
 ; git 调用：关掉交互式凭据提示，远端不可达立刻失败而不是挂住等输入。
 gitRun|func(_args: Array<String>,) -> (hostproc.ProcessOutcome,):
-    var out = hostproc.ProcessOutcome()
+    var out: ProcessOutcome = hostproc.ProcessOutcome()
     if !exists("/usr/bin/git"):
         out.code = 127
         out.stderrText = "未找到可执行的 git（/usr/bin/git）——远端 tap 依赖 git 抓取"
         return out
     var argv: Array<String> = ["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/true", "/usr/bin/git"]
-    var i = 0
+    var i: I32 = 0
     while i < len(_args):
         argv = argv.append(_args[i])
         i = i + 1
@@ -1057,7 +1057,7 @@ gitRun|func(_args: Array<String>,) -> (hostproc.ProcessOutcome,):
 
 ; 会话定位：未记录答 -1；版本为空串表示「取默认分支 HEAD」这一有效选择。
 sessionIndexOf|func(_session: FetchSession, _name: String,) -> (I32,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_session.names):
         if _session.names[i] == _name:
             return i
@@ -1066,8 +1066,8 @@ sessionIndexOf|func(_session: FetchSession, _name: String,) -> (I32,):
 
 ; 记录选择：首次见到也算变化，与「已存在但无需改动」区分。
 recordSession|func(_session: FetchSession, _name: String, _version: String, _commit: String, _source: String,) -> (FetchSession,):
-    var out = _session
-    let at = sessionIndexOf(out, _name)
+    var out: FetchSession = _session
+    let at: I32 = sessionIndexOf(out, _name)
     if at >= 0:
         if out.versions[at] != _version:
             out.changed = true
@@ -1084,25 +1084,25 @@ recordSession|func(_session: FetchSession, _name: String, _version: String, _com
 
 ; 候选版本：`git ls-remote --tags` 的 tag 剥前缀后去重；file: 源没有版本图，答空表。
 availableVersionsFor|func(_name: String, _spec: String,) -> (VersionList,):
-    var out = VersionList()
-    let source = expandTap(_spec, _name)
+    var out: VersionList = VersionList()
+    let source: TapSource = expandTap(_spec, _name)
     if !source.ok:
         out.ok = false
         out.failure = source.failure
         return out
     if source.scheme == "file":
         return out
-    let run = gitRun(["-C", ".", "ls-remote", "--tags", source.url])
+    let run: ProcessOutcome = gitRun(["-C", ".", "ls-remote", "--tags", source.url])
     if run.code != 0:
         out.ok = false
         out.failure = "git ls-remote --tags " + source.url + " 失败（退出码 \(run.code)）：" + hostproc.stripTrailingNewline(text = run.stderrText)
         return out
-    let lines = run.stdoutText.split("\n")
-    var i = 0
+    let lines: Array<String> = run.stdoutText.split("\n")
+    var i: I32 = 0
     while i < len(lines):
-        let cols = lines[i].split("\t")
+        let cols: Array<String> = lines[i].split("\t")
         if len(cols) == 2 && package.startsWith(text = cols[1], prefix = "refs/tags/"):
-            var tag = cols[1].substring(10, len(cols[1]))
+            var tag: String = cols[1].substring(10, len(cols[1]))
             if !package.endsWith(text = tag, suffix = "^{}"):
                 tag = package.stripVersionPrefix(tag)
                 if len(package.versionParts(tag)) > 0 && !modHasText(out.items, tag):
@@ -1112,8 +1112,8 @@ availableVersionsFor|func(_name: String, _spec: String,) -> (VersionList,):
 
 ; 落地：首次 clone，已有 .git 则 fetch 后 checkout；版本为空表示取默认分支。
 materializeTap|func(_name: String, _spec: String, _version: String, _dir: String,) -> (Materialize,):
-    var out = Materialize()
-    let source = expandTap(_spec, _name)
+    var out: Materialize = Materialize()
+    let source: TapSource = expandTap(_spec, _name)
     if !source.ok:
         out.ok = false
         out.failure = source.failure
@@ -1127,24 +1127,24 @@ materializeTap|func(_name: String, _spec: String, _version: String, _dir: String
             out.ok = false
             out.failure = "'" + _dir + "' 已存在且不是 git 检出——工具不会代为删除，请手工处理后再重试"
             return out
-        let fetched = gitRun(["-C", _dir, "fetch", "--tags", "--quiet"])
+        let fetched: ProcessOutcome = gitRun(["-C", _dir, "fetch", "--tags", "--quiet"])
         if fetched.code != 0:
             out.ok = false
             out.failure = "git fetch 失败（" + _dir + "）：" + hostproc.stripTrailingNewline(text = fetched.stderrText)
             return out
     else:
-        let cloned = gitRun(["clone", "--quiet", source.url, _dir])
+        let cloned: ProcessOutcome = gitRun(["clone", "--quiet", source.url, _dir])
         if cloned.code != 0:
             out.ok = false
             out.failure = "git clone " + source.url + " 失败：" + hostproc.stripTrailingNewline(text = cloned.stderrText)
             return out
     if len(_version) > 0:
-        let tagged = checkoutTag(_dir, _version)
+        let tagged: Materialize = checkoutTag(_dir, _version)
         if !tagged.ok:
             out.ok = false
             out.failure = tagged.failure
             return out
-    let head = gitRun(["-C", _dir, "rev-parse", "HEAD"])
+    let head: ProcessOutcome = gitRun(["-C", _dir, "rev-parse", "HEAD"])
     if head.code != 0:
         out.ok = false
         out.failure = "git rev-parse HEAD 失败（" + _dir + "）：" + hostproc.stripTrailingNewline(text = head.stderrText)
@@ -1154,17 +1154,17 @@ materializeTap|func(_name: String, _spec: String, _version: String, _dir: String
 
 ; 检出 tag：`v` 前缀有与无各试一次，都不在才报错。
 checkoutTag|func(_dir: String, _version: String,) -> (Materialize,):
-    var out = Materialize()
-    let withV = gitRun(["-C", _dir, "rev-parse", "--verify", "--quiet", "refs/tags/v" + _version])
+    var out: Materialize = Materialize()
+    let withV: ProcessOutcome = gitRun(["-C", _dir, "rev-parse", "--verify", "--quiet", "refs/tags/v" + _version])
     if withV.code == 0:
-        let done = gitRun(["-C", _dir, "checkout", "--quiet", "refs/tags/v" + _version])
+        let done: ProcessOutcome = gitRun(["-C", _dir, "checkout", "--quiet", "refs/tags/v" + _version])
         if done.code != 0:
             out.ok = false
             out.failure = "git checkout v" + _version + " 失败：" + hostproc.stripTrailingNewline(text = done.stderrText)
         return out
-    let plain = gitRun(["-C", _dir, "rev-parse", "--verify", "--quiet", "refs/tags/" + _version])
+    let plain: ProcessOutcome = gitRun(["-C", _dir, "rev-parse", "--verify", "--quiet", "refs/tags/" + _version])
     if plain.code == 0:
-        let done = gitRun(["-C", _dir, "checkout", "--quiet", "refs/tags/" + _version])
+        let done: ProcessOutcome = gitRun(["-C", _dir, "checkout", "--quiet", "refs/tags/" + _version])
         if done.code != 0:
             out.ok = false
             out.failure = "git checkout " + _version + " 失败：" + hostproc.stripTrailingNewline(text = done.stderrText)
@@ -1175,26 +1175,26 @@ checkoutTag|func(_dir: String, _version: String,) -> (Materialize,):
 
 ; 首抓：只看当时已知的约束；已选过的不再抓，交给约束齐全后的复核。
 ensureMaterialized|func(_name: String, _spec: String, _dir: String, _constraints: Array<String>, _session: FetchSession,) -> (FetchState,):
-    var out = FetchState()
+    var out: FetchState = FetchState()
     out.session = _session
     if package.startsWith(text = _spec, prefix = "file:"):
         return out
     if sessionIndexOf(out.session, _name) >= 0:
         return out
-    let list = availableVersionsFor(_name, _spec)
+    let list: VersionList = availableVersionsFor(_name, _spec)
     if !list.ok:
         out.ok = false
         out.failure = list.failure
         return out
-    var picked = ""
+    var picked: String = ""
     if len(list.items) > 0:
-        let pick = package.selectVersion(candidates = list.items, constraints = _constraints)
+        let pick: VersionPick = package.selectVersion(candidates = list.items, constraints = _constraints)
         if !pick.ok:
             out.ok = false
             out.failure = "依赖 '" + _name + "' 可用版本 " + joinWith(list.items, ", ") + " 不满足约束：" + joinWith(_constraints, "；")
             return out
         picked = pick.version
-    let done = materializeTap(_name, _spec, picked, _dir)
+    let done: Materialize = materializeTap(_name, _spec, picked, _dir)
     if !done.ok:
         out.ok = false
         out.failure = done.failure
@@ -1204,26 +1204,26 @@ ensureMaterialized|func(_name: String, _spec: String, _dir: String, _constraints
 
 ; 复核：约束齐全后按完整约束集重选一次；选择未变即不动，变了才抓。
 reconcileSelection|func(_name: String, _spec: String, _dir: String, _constraints: Array<String>, _session: FetchSession,) -> (FetchState,):
-    var out = FetchState()
+    var out: FetchState = FetchState()
     out.session = _session
     if package.startsWith(text = _spec, prefix = "file:"):
         return out
-    let list = availableVersionsFor(_name, _spec)
+    let list: VersionList = availableVersionsFor(_name, _spec)
     if !list.ok:
         out.ok = false
         out.failure = list.failure
         return out
     if len(list.items) == 0:
         return out
-    let pick = package.selectVersion(candidates = list.items, constraints = _constraints)
+    let pick: VersionPick = package.selectVersion(candidates = list.items, constraints = _constraints)
     if !pick.ok:
         out.ok = false
         out.failure = "依赖 '" + _name + "' 可用版本 " + joinWith(list.items, ", ") + " 不满足约束：" + joinWith(_constraints, "；")
         return out
-    let at = sessionIndexOf(out.session, _name)
+    let at: I32 = sessionIndexOf(out.session, _name)
     if at >= 0 && out.session.versions[at] == pick.version:
         return out
-    let done = materializeTap(_name, _spec, pick.version, _dir)
+    let done: Materialize = materializeTap(_name, _spec, pick.version, _dir)
     if !done.ok:
         out.ok = false
         out.failure = done.failure
@@ -1242,18 +1242,18 @@ failure: String = ""
 
 ; 装载整目录：不按 target 切，与宿主 `loadDirectory` 同范围；清单错误先拦下。
 loadModuleUnits|func(_root: String,) -> (UnitLoadOutcome,):
-    var out = UnitLoadOutcome()
-    let path = _root + "/pini.toml"
-    let parse = package.parsePackageManifest(text = readFile(path), rootPath = ".", path = path)
-    let plan = package.planFromPackage(entry = _root, parse = parse)
+    var out: UnitLoadOutcome = UnitLoadOutcome()
+    let path: String = _root + "/pini.toml"
+    let parse: PackageParse = package.parsePackageManifest(text = readFile(path), rootPath = ".", path = path)
+    let plan: BuildPlan = package.planFromPackage(entry = _root, parse = parse)
     if !plan.isOK():
         out.ok = false
         out.failure = package.planText(plan)
         return out
-    let set = module_loader.collectDirectory(packageAbs = _root, packageRel = ".", excludes = plan.packages[0].excludes)
-    var i = 0
+    let set: SourceSet = module_loader.collectDirectory(packageAbs = _root, packageRel = ".", excludes = plan.packages[0].excludes)
+    var i: I32 = 0
     while i < len(set.files):
-        let loaded = module_loader.loadUnitFile(absPath = set.files[i].absPath, unitPath = set.files[i].unitPath)
+        let loaded: UnitLoad = module_loader.loadUnitFile(absPath = set.files[i].absPath, unitPath = set.files[i].unitPath)
         if loaded.failed:
             out.ok = false
             out.failure = loaded.error.path + "：" + module_loader.loadErrorName(loaded.error.kind)
@@ -1278,27 +1278,27 @@ failure: String = ""
 ; 收集导入：按文件位置折叠路径，读目标清单取模块名；同名依赖只留一条。
 ; 目标根没有 pini.toml 即报错——那类数据应写进 [resources]，不该被 import。
 collectImportFacts|func(_units: Array<module_loader.CompilationUnit>, _root: String,) -> (ImportScan,):
-    var out = ImportScan()
-    var i = 0
+    var out: ImportScan = ImportScan()
+    var i: I32 = 0
     while i < len(_units):
-        let unit = _units[i]
-        let refs = semantics.listUnitImports(unit)
-        var k = 0
+        let unit: CompilationUnit = _units[i]
+        let refs: Array<ImportRef> = semantics.listUnitImports(unit)
+        var k: I32 = 0
         while k < len(refs):
-            let target = semantics.normalizeImport(unitPath = unit.path, target = refs[k].path)
-            let dir = _root + "/" + target
-            let path = dir + "/pini.toml"
+            let target: String = semantics.normalizeImport(unitPath = unit.path, target = refs[k].path)
+            let dir: String = _root + "/" + target
+            let path: String = dir + "/pini.toml"
             if !exists(path):
                 out.ok = false
                 out.failure = unit.path + "：import 目标 '" + refs[k].path + "' 的根缺 pini.toml——不是 Pini 模块，" + "不可 import（R7 双向强制）；若是语料/数据等资源，请改写到 [resources]"
                 return out
-            let parse = package.parseModuleManifest(text = readFile(path), path = path)
+            let parse: ModuleParse = package.parseModuleManifest(text = readFile(path), path = path)
             if len(parse.errors) > 0:
                 out.ok = false
                 out.failure = package.manifestErrorText(parse.errors[0])
                 return out
             if !hasFact(out.facts, parse.manifest.name):
-                var fact = ImportFact()
+                var fact: ImportFact = ImportFact()
                 fact.alias = refs[k].alias
                 fact.depName = parse.manifest.name
                 fact.targetDir = dir
@@ -1310,7 +1310,7 @@ collectImportFacts|func(_units: Array<module_loader.CompilationUnit>, _root: Str
 
 ; 已收进来过的依赖名。
 hasFact|func(_facts: Array<ImportFact>, _name: String,) -> (Bool,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_facts):
         if _facts[i].depName == _name:
             return true
@@ -1320,7 +1320,7 @@ hasFact|func(_facts: Array<ImportFact>, _name: String,) -> (Bool,):
 ; 依赖名去重升序：tidy 的新增表按它排。
 factNames|func(_facts: Array<ImportFact>,) -> (Array<String>,):
     var out: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_facts):
         out = insertText(out, _facts[i].depName)
         i = i + 1
@@ -1343,33 +1343,33 @@ wrote: Bool = false
 
 ; tidy：让 [require] 的集合与代码 import 一致；新增条目约束写 `*`，既有约束与 tap 位置原样保留。
 tidyModule|func(_root: String,) -> (TidyOutcome,):
-    var out = TidyOutcome()
-    let path = _root + "/pini.toml"
-    let parse = package.parseModuleManifest(text = readFile(path), path = path)
+    var out: TidyOutcome = TidyOutcome()
+    let path: String = _root + "/pini.toml"
+    let parse: ModuleParse = package.parseModuleManifest(text = readFile(path), path = path)
     if len(parse.errors) > 0:
         out.ok = false
         out.failure = package.manifestErrorText(parse.errors[0])
         return out
-    let load = loadModuleUnits(_root)
+    let load: UnitLoadOutcome = loadModuleUnits(_root)
     if !load.ok:
         out.ok = false
         out.failure = load.failure
         return out
-    let scan = collectImportFacts(load.units, _root)
+    let scan: ImportScan = collectImportFacts(load.units, _root)
     if !scan.ok:
         out.ok = false
         out.failure = scan.failure
         return out
-    let desired = factNames(scan.facts)
-    let existing = tidyEntries(parse.manifest)
+    let desired: Array<String> = factNames(scan.facts)
+    let existing: Array<TidyEntry> = tidyEntries(parse.manifest)
     var added: Array<String> = []
     var removed: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(desired):
         if findTidyEntry(existing, desired[i]) < 0:
             added = added.append(desired[i])
         i = i + 1
-    var k = 0
+    var k: I32 = 0
     while k < len(existing):
         if !modHasText(desired, existing[k].name):
             removed = removed.append(existing[k].name)
@@ -1380,18 +1380,18 @@ tidyModule|func(_root: String,) -> (TidyOutcome,):
     if len(added) == 0 && len(removed) == 0:
         return out
     var next: Array<TidyEntry> = []
-    var e = 0
+    var e: I32 = 0
     while e < len(existing):
         if !modHasText(removed, existing[e].name):
             next = next.append(existing[e])
         e = e + 1
-    var a = 0
+    var a: I32 = 0
     while a < len(added):
-        var entry = TidyEntry()
+        var entry: TidyEntry = TidyEntry()
         entry.name = added[a]
         next = next.append(entry)
         a = a + 1
-    let updated = tidyManifestText(readFile(path), next)
+    let updated: String = tidyManifestText(readFile(path), next)
     writeFile(path, updated)
     out.wrote = true
     return out
@@ -1399,9 +1399,9 @@ tidyModule|func(_root: String,) -> (TidyOutcome,):
 ; 既有条目：平表在前、具名子表按解析顺序在后。
 tidyEntries|func(_manifest: package.PackageManifest,) -> (Array<TidyEntry>,):
     var out: Array<TidyEntry> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_manifest.dependencies):
-        var entry = TidyEntry()
+        var entry: TidyEntry = TidyEntry()
         entry.name = _manifest.dependencies[i].name
         entry.constraint = _manifest.dependencies[i].constraint
         entry.tap = _manifest.dependencies[i].tap
@@ -1411,7 +1411,7 @@ tidyEntries|func(_manifest: package.PackageManifest,) -> (Array<TidyEntry>,):
 
 ; 条目定位：线性查，require 只有几条。
 findTidyEntry|func(_items: Array<TidyEntry>, _name: String,) -> (I32,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_items):
         if _items[i].name == _name:
             return i
@@ -1420,11 +1420,11 @@ findTidyEntry|func(_items: Array<TidyEntry>, _name: String,) -> (I32,):
 
 ; 改写 require 区段：整个区段重写后按名字排在文末，其余区段的文本一字不动。
 tidyManifestText|func(_text: String, _entries: Array<TidyEntry>,) -> (String,):
-    let lines = splitKeepingEmpty(_text)
+    let lines: Array<String> = splitKeepingEmpty(_text)
     var kept: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(lines):
-        let trimmed = package.trimSpace(lines[i])
+        let trimmed: String = package.trimSpace(lines[i])
         if trimmed == "[require]" || package.startsWith(text = trimmed, prefix = "[require."):
             i = i + 1
             while i < len(lines):
@@ -1434,33 +1434,33 @@ tidyManifestText|func(_text: String, _entries: Array<TidyEntry>,) -> (String,):
         else:
             kept = kept.append(lines[i])
             i = i + 1
-    var tail = kept
+    var tail: Array<String> = kept
     if len(_entries) > 0 && len(tail) > 0 && len(tail[len(tail) - 1]) > 0:
         tail = tail.append("")
     var plain: Array<String> = []
-    var p = 0
+    var p: I32 = 0
     while p < len(_entries):
         if len(_entries[p].tap) == 0:
             plain = insertText(plain, _entries[p].name + " = \"" + _entries[p].constraint + "\"")
         p = p + 1
     if len(plain) > 0:
         tail = tail.append("[require]")
-        var q = 0
+        var q: I32 = 0
         while q < len(plain):
             tail = tail.append(plain[q])
             q = q + 1
         tail = tail.append("")
-    let taps = entryTaps(_entries)
-    var t = 0
+    let taps: Array<String> = entryTaps(_entries)
+    var t: I32 = 0
     while t < len(taps):
         tail = tail.append("[require." + taps[t] + "]")
         var rows: Array<String> = []
-        var r = 0
+        var r: I32 = 0
         while r < len(_entries):
             if _entries[r].tap == taps[t]:
                 rows = insertText(rows, _entries[r].name + " = \"" + _entries[r].constraint + "\"")
             r = r + 1
-        var m = 0
+        var m: I32 = 0
         while m < len(rows):
             tail = tail.append(rows[m])
             m = m + 1
@@ -1474,8 +1474,8 @@ tidyManifestText|func(_text: String, _entries: Array<TidyEntry>,) -> (String,):
 ; `split` 会略去空子串，改写清单不能用它。
 splitKeepingEmpty|func(_text: String,) -> (Array<String>,):
     var out: Array<String> = []
-    var start = 0
-    var i = 0
+    var start: I32 = 0
+    var i: I32 = 0
     while i < len(_text):
         if ord(_text[i]) == 10:
             out = out.append(_text.substring(start, i))
@@ -1487,7 +1487,7 @@ splitKeepingEmpty|func(_text: String,) -> (Array<String>,):
 ; 具名 tap 名单：去重升序。
 entryTaps|func(_entries: Array<TidyEntry>,) -> (Array<String>,):
     var out: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_entries):
         if len(_entries[i].tap) > 0:
             out = insertText(out, _entries[i].tap)
@@ -1497,7 +1497,7 @@ entryTaps|func(_entries: Array<TidyEntry>,) -> (Array<String>,):
 ; 取前 n 行：数组没有删除原语，重建一段。
 takeLines|func(_items: Array<String>, _count: I32,) -> (Array<String>,):
     var out: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < _count && i < len(_items):
         out = out.append(_items[i])
         i = i + 1
@@ -1505,9 +1505,9 @@ takeLines|func(_items: Array<String>, _count: I32,) -> (Array<String>,):
 
 ; refresh：写锁文件；工具链串与时间戳由调用方给，抓取在这里发生。
 runModRefresh|func(_root: String,) -> ():
-    let stamp = hostproc.runProcess(argv = ["/bin/date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], keepOutput = true)
-    let toolchain = "pini " + piniVersion() + " (spec 0.1)"
-    let report = refreshSummary(root = _root, toolchain = toolchain, generated = hostproc.stripTrailingNewline(text = stamp.stdoutText))
+    let stamp: ProcessOutcome = hostproc.runProcess(argv = ["/bin/date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], keepOutput = true)
+    let toolchain: String = "pini " + piniVersion() + " (spec 0.1)"
+    let report: RefreshReport = refreshSummary(root = _root, toolchain = toolchain, generated = hostproc.stripTrailingNewline(text = stamp.stdoutText))
     if !report.ok:
         print("Error: " + report.failure)
         assert(false, "模块求解失败")
@@ -1517,12 +1517,12 @@ runModRefresh|func(_root: String,) -> ():
 
 ; verify：只读比对；不符逐条列出，任一不符即非零退出。
 runModVerify|func(_root: String,) -> ():
-    let report = verifySummary(_root)
+    let report: VerifyReport = verifySummary(_root)
     if len(report.mismatches) == 0:
         print("verify：\(report.checked) 项校验和全部匹配")
         return
     print("verify：发现 \(len(report.mismatches)) 处不符：")
-    var i = 0
+    var i: I32 = 0
     while i < len(report.mismatches):
         print(" - " + report.mismatches[i])
         i = i + 1
@@ -1532,24 +1532,24 @@ runModVerify|func(_root: String,) -> ():
 ; 依赖树的一支：先打本行，再按名字升序下降；connector 只在深度大于零时出现。
 graphLines|func(_modules: Array<ResolvedModule>, _name: String, _prefix: String, _isLast: Bool, _depth: I32,) -> (Array<String>,):
     var out: Array<String> = []
-    var connector = ""
+    var connector: String = ""
     if _depth > 0:
         if _isLast:
             connector = "└─ "
         else:
             connector = "├─ "
     out = out.append(_prefix + connector + _name + moduleVersion(_modules, _name))
-    let children = childrenOf(_modules, _name)
-    var i = 0
+    let children: Array<String> = childrenOf(_modules, _name)
+    var i: I32 = 0
     while i < len(children):
-        var childPrefix = ""
+        var childPrefix: String = ""
         if _depth > 0:
             if _isLast:
                 childPrefix = _prefix + "   "
             else:
                 childPrefix = _prefix + "│  "
-        let sub = graphLines(_modules, children[i], childPrefix, i == len(children) - 1, _depth + 1)
-        var s = 0
+        let sub: Array<String> = graphLines(_modules, children[i], childPrefix, i == len(children) - 1, _depth + 1)
+        var s: I32 = 0
         while s < len(sub):
             out = out.append(sub[s])
             s = s + 1
@@ -1559,9 +1559,9 @@ graphLines|func(_modules: Array<ResolvedModule>, _name: String, _prefix: String,
 ; 谁直接引入它：去重升序。
 childrenOf|func(_modules: Array<ResolvedModule>, _name: String,) -> (Array<String>,):
     var out: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(_modules):
-        var k = 0
+        var k: I32 = 0
         while k < len(_modules[i].importedBy):
             if _modules[i].importedBy[k] == _name:
                 out = insertText(out, _modules[i].name)
@@ -1571,7 +1571,7 @@ childrenOf|func(_modules: Array<ResolvedModule>, _name: String,) -> (Array<Strin
 
 ; 版本后缀：前缀留一个空格，未知版本不留。
 moduleVersion|func(_modules: Array<ResolvedModule>, _name: String,) -> (String,):
-    var i = 0
+    var i: I32 = 0
     while i < len(_modules):
         if _modules[i].name == _name:
             return " " + _modules[i].version
@@ -1580,7 +1580,7 @@ moduleVersion|func(_modules: Array<ResolvedModule>, _name: String,) -> (String,)
 
 ; graph：默认出树与环形摘要；`--cycles` 只答环。环在求解期就被拦下，故成功解析即无环。
 runModGraph|func(_root: String, _manifest: package.PackageManifest, _cycles: Bool,) -> ():
-    let resolution = resolveModule(root = _root, fetching = false)
+    let resolution: Resolution = resolveModule(root = _root, fetching = false)
     if !resolution.ok:
         print("Error: " + resolution.failure)
         assert(false, "依赖解析失败")
@@ -1589,9 +1589,9 @@ runModGraph|func(_root: String, _manifest: package.PackageManifest, _cycles: Boo
         print("无环（require 图为 DAG）")
         return
     var roots: Array<String> = []
-    var i = 0
+    var i: I32 = 0
     while i < len(resolution.modules):
-        var k = 0
+        var k: I32 = 0
         while k < len(resolution.modules[i].importedBy):
             if resolution.modules[i].importedBy[k] == "<root>":
                 roots = insertText(roots, resolution.modules[i].name)
@@ -1600,10 +1600,10 @@ runModGraph|func(_root: String, _manifest: package.PackageManifest, _cycles: Boo
     if len(roots) == 0:
         print("（无依赖）")
     else:
-        var r = 0
+        var r: I32 = 0
         while r < len(roots):
-            let lines = graphLines(resolution.modules, roots[r], "", r == len(roots) - 1, 0)
-            var l = 0
+            let lines: Array<String> = graphLines(resolution.modules, roots[r], "", r == len(roots) - 1, 0)
+            var l: I32 = 0
             while l < len(lines):
                 print(lines[l])
                 l = l + 1
@@ -1614,8 +1614,8 @@ runModGraph|func(_root: String, _manifest: package.PackageManifest, _cycles: Boo
 
 ; 模块根定位：从进程目录向上找第一份清单，最多八层；找不到答空串。
 locateModuleRoot|func() -> (String,):
-    var prefix = "."
-    var depth = 0
+    var prefix: String = "."
+    var depth: I32 = 0
     while depth < 8:
         if exists(prefix + "/pini.toml"):
             return prefix
@@ -1629,17 +1629,17 @@ runMod|func(_args: Array<String>,) -> ():
         print("用法: pini mod {tidy|refresh|verify|graph} [--cycles] [模块根]")
         assert(false, "缺子命令")
         return
-    let sub = _args[1]
-    var cycles = false
-    var rootArg = ""
-    var i = 2
+    let sub: String = _args[1]
+    var cycles: Bool = false
+    var rootArg: String = ""
+    var i: I32 = 2
     while i < len(_args):
         if _args[i] == "--cycles":
             cycles = true
         elif !package.startsWith(text = _args[i], prefix = "--"):
             rootArg = _args[i]
         i = i + 1
-    var root = ""
+    var root: String = ""
     if len(rootArg) > 0:
         root = entryPathOf(raw = rootArg)
     else:
@@ -1648,18 +1648,18 @@ runMod|func(_args: Array<String>,) -> ():
             print("Error: 不属于任何模块（向上未找到清单）；请在模块内运行或显式指定模块根")
             assert(false, "缺模块根")
             return
-    let path = root + "/pini.toml"
+    let path: String = root + "/pini.toml"
     if !exists(path):
         print("Error: " + root + " 不含 pini.toml")
         assert(false, "模块根缺清单")
         return
-    let parse = package.parseModuleManifest(text = readFile(path), path = path)
+    let parse: ModuleParse = package.parseModuleManifest(text = readFile(path), path = path)
     if len(parse.errors) > 0:
         print("Error: " + package.manifestErrorText(parse.errors[0]))
         assert(false, "清单不可用")
         return
     if sub == "tidy":
-        let report = tidyModule(root)
+        let report: TidyOutcome = tidyModule(root)
         if !report.ok:
             print("Error: " + report.failure)
             assert(false, "tidy 未完成")
