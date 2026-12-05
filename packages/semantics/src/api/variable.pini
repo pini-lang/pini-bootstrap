@@ -336,6 +336,10 @@ checkAssignStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
     else:
         let got = storeTypeText(pool = working.pool, id = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = target, scope = working.scope, types = working.types, pool = working.pool))
         return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeBadTarget, name = "", op = "=", expected = "", got = got)
+    ; 严格模式：消费位需要的类型没有，就在给出那个类型的地方报一条。
+    ; 先看目标侧（成员与下标的接收者），再看右侧：一侧挡住另一侧时只报挡住的那条。
+    if working.strict:
+        working = noteTargetSideGap(unit = unit, unitIndex = unitIndex, target = target, out = working)
     let compound = syntax.compoundBinaryTag(stmt.op)
     if compound == 0:
         let typed = checkInitializer(unit = unit, unitIndex = unitIndex, node = value, expected = targetType, name = name, out = working)
@@ -344,9 +348,13 @@ checkAssignStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
             let expected = storeTypeText(pool = working.pool, id = targetType)
             let got = storeTypeText(pool = working.pool, id = typed.typeId)
             working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(value).start, kind = .storeValueMismatch, name = name, op = "=", expected = expected, got = got)
+        if working.strict && targetType >= 0:
+            working = noteValueSideGap(unit = unit, unitIndex = unitIndex, target = target, value = value, out = working)
         return working
     let typed = checkInitializer(unit = unit, unitIndex = unitIndex, node = value, expected = targetType, name = name, out = working)
     working = typed.check
+    if working.strict && targetType >= 0:
+        working = noteValueSideGap(unit = unit, unitIndex = unitIndex, target = target, value = value, out = working)
     if targetType < 0 || typed.typeId < 0:
         return working
     let symbol = syntax.opSymbol(compound)
@@ -358,6 +366,34 @@ checkAssignStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
         let expected = storeTypeText(pool = working.pool, id = targetType)
         let got = storeTypeText(pool = working.pool, id = result.typeId)
         return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeValueMismatch, name = name, op = symbol, expected = expected, got = got)
+    return working
+
+; 赋值位名：目标形态决定这一处记成赋值、字段写还是元素写，三者的处置是同一句。
+assignSite|func(unit: module_loader.CompilationUnit, target: I32,) -> (GapSite,):
+    if unit.ast.isMemberExpr(target):
+        return .gapFieldWrite
+    if unit.ast.isSubscriptExpr(target):
+        return .gapElementWrite
+    return .gapAssign
+
+; 目标侧缺口：成员与下标的接收者算出来的，而它的类型没定，赋值就缺了比对的一侧。
+; 名字作接收者时不报：那个名字的缺口在它的定型位报过。
+noteTargetSideGap|func(unit: module_loader.CompilationUnit, unitIndex: I32, target: I32, out: StoreCheck,) -> (StoreCheck,):
+    var working = out
+    if !unit.ast.isMemberExpr(target) && !unit.ast.isSubscriptExpr(target):
+        return working
+    if exprTypeAt(table = working.types, unit = unitIndex, node = target) != unsetTypeId():
+        return working
+    let receiver = unit.ast.childOf(id = target, index = 0)
+    working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = assignSite(unit = unit, target = target), value = receiver)
+    return working
+
+; 右侧缺口：算出来的值没有类型，可赋值判定因此没有依据。
+noteValueSideGap|func(unit: module_loader.CompilationUnit, unitIndex: I32, target: I32, value: I32, out: StoreCheck,) -> (StoreCheck,):
+    var working = out
+    if typeOfExprNode(unit = unit, unitIndex = unitIndex, node = value, scope = working.scope, types = working.types, pool = working.pool) != unsetTypeId():
+        return working
+    working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = assignSite(unit = unit, target = target), value = value)
     return working
 
 ; 走一块：进块帧后按源序逐条，退出时截断局部，槽位留给同一函数的后续块。

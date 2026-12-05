@@ -5,11 +5,17 @@ module_loader = "../../../module-loader"
 ; 严格类型的缺口：定型位上推不出类型的记录。默认模式不采集，严格模式逐条报 E4-047。
 ; 只记三处定型位；消费位的缺口不另记，由声明回溯带出，处置仍落在声明行。
 
-; 缺口位：决定名字或签名类型的三处。
+; 缺口位：定型位三处决定名字或签名类型；消费位五处只消费已有类型。
+; 消费位落的是「算出来的值没有类型」：名字的缺口必在其定型位报过，故名字不在此另报。
 [GapSite]
 gapInitializer
 gapReturn
 gapParameter
+gapAssign
+gapFieldWrite
+gapElementWrite
+gapArgument
+gapSubscript
 
 ; 缺口成因：无标注、结果未知、上游未定、名字未知。
 ; 名字未知单列：它已有 E5-001，采集处据此不报缺口，免得一句话报两遍。
@@ -36,7 +42,17 @@ gapSiteName|func(_site: GapSite,) -> (String,):
             return "返回值"
         case .gapParameter:
             return "形参"
-    return "定型位"
+        case .gapAssign:
+            return "赋值的右侧"
+        case .gapFieldWrite:
+            return "字段写的右侧"
+        case .gapElementWrite:
+            return "元素写的右侧"
+        case .gapArgument:
+            return "实参"
+        case .gapSubscript:
+            return "下标的接收者"
+    return "缺口位"
 
 ; 成因名：读数分组用，不进诊断。
 gapCauseName|func(_cause: GapCause,) -> (String,):
@@ -73,7 +89,18 @@ gapSubject|func(gap: TypeGap,) -> (String,):
     return "解构的初值类型"
 
 ; 消息：与资源表模板同一句话，读者不必在两处对照。
+; 消费位：五处都只消费已有类型，处置是说清源头，不是在这行写标注。
+isConsumerSite|func(site: GapSite,) -> (Bool,):
+    if isGapSite(site = site, expected = .gapAssign) || isGapSite(site = site, expected = .gapFieldWrite):
+        return true
+    if isGapSite(site = site, expected = .gapElementWrite) || isGapSite(site = site, expected = .gapArgument):
+        return true
+    return isGapSite(site = site, expected = .gapSubscript)
+
+; 消息：定型位要求写标注，消费位只说源头没定；两句都由位定，读者不必回头看是哪一类。
 gapMessage|func(gap: TypeGap,) -> (String,):
+    if isConsumerSite(site = gap.site):
+        return gapConsumerMessage(gap = gap)
     return "此处需要类型标注：" + gapSubject(gap = gap) + "推不出来"
 
 ; 追加：其余字段不动，采集点直接往结果上挂一条。
@@ -135,6 +162,33 @@ noteValueGap|func(items: Array<TypeGap>, unit: module_loader.CompilationUnit, of
     if isGapCause(cause = cause, expected = .gapNameUnknown):
         return items
     return appendGap(items = items, unit = unit, offset = offset, site = site, cause = cause, name = name)
+
+; 算出来的值：不是名字、也不是按上下文定型的字面量与容器字面量。
+; 名字的缺口在其定型位报过，字面量缺期望另有 E4-003，两者都不该由消费位重复。
+isComputedValue|func(unit: module_loader.CompilationUnit, node: I32,) -> (Bool,):
+    if node < 0 || node >= unit.ast.exprCount():
+        return false
+    if unit.ast.isIdentifierExpr(node) || unit.ast.isLiteralExpr(node):
+        return false
+    if unit.ast.isArrayExpr(node) || unit.ast.isSetExpr(node) || unit.ast.isDictionaryExpr(node):
+        return false
+    if unit.ast.isTupleExpr(node):
+        return false
+    return true
+
+; 消费位缺口：只有算出来的值才记；位置取该值本身，消息标源头未定。
+; 成因只看形态：调用、成员、下标是结果未知，其余是上游未定。
+noteConsumerGap|func(items: Array<TypeGap>, unit: module_loader.CompilationUnit, site: GapSite, value: I32,) -> (Array<TypeGap>,):
+    if !isComputedValue(unit = unit, node = value):
+        return items
+    var cause = .gapPropagated
+    if unit.ast.isCallExpr(value) || unit.ast.isMemberExpr(value) || unit.ast.isSubscriptExpr(value):
+        cause = .gapResultUnknown
+    return appendGap(items = items, unit = unit, offset = unit.ast.exprAt(value).start, site = site, cause = cause, name = "")
+
+; 消费位消息：定型位的处置是写标注，消费位的处置是说清源头，故两句不同。
+gapConsumerMessage|func(gap: TypeGap,) -> (String,):
+    return "源头未定：" + gapSiteName(gap.site) + "的类型推不出来"
 
 ; 形参位缺口：函数字面量的形参不进作用域，检查面的走查看不到；改由类型表反查。
 ; 字面量的函数类型里某个形参位仍未定，就是「缺标注且上下文没补上」那一种。
