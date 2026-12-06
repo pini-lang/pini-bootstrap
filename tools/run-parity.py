@@ -178,6 +178,23 @@ def example_names():
     return {name for name, _path, _shape in entries()}
 
 
+def measure_held(path, host, bootstrap, action, tries=3):
+    """处置写「保留差异」的行按多次取样判。
+
+    WHY：调度次序一类的分叉不是每次都能复现，一次读数恰好相同就写「通过」，
+    等于声称确定；之后每次子集门禁都可能翻红。只在处置已写保留差异时才重采 ——
+    其余行一次就够，多跑只是白花时间。
+    """
+    legs, diffs = measure(path, host, bootstrap)
+    if action != "保留差异" or diffs:
+        return legs, diffs
+    for _ in range(tries - 1):
+        again, again_diffs = measure(path, host, bootstrap)
+        if again_diffs:
+            return again, again_diffs
+    return legs, diffs
+
+
 def build():
     host, bootstrap = host_binary(), bootstrap_binary()
     decisions = ledger()
@@ -191,13 +208,12 @@ def build():
     started = time.monotonic()
     missing, contradicted, diverged = [], [], 0
     for name, path, shape in entries():
-        legs, diffs = measure(path, host, bootstrap)
         decision = decisions.get(name)
+        action = "缺处置" if decision is None else decision[0]
+        legs, diffs = measure_held(path, host, bootstrap, action)
         if decision is None:
             missing.append(name)
-            action = "缺处置"
         else:
-            action = decision[0]
             if not diffs and action != "通过":
                 contradicted.append(name)
             elif diffs and action == "通过":
