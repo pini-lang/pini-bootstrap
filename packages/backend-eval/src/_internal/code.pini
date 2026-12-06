@@ -302,6 +302,14 @@ evalOpTupleItem|func() -> (I32,):
 evalOpOptionalGet|func() -> (I32,):
     return 174
 
+; 字节归一：把槽里的整数按低八位取有符号字节，与发射通道的 i8 位型同口径；就地改写目标槽。
+evalOpNormalizeByte|func() -> (I32,):
+    return 175
+
+; 字节数组归一：逐元素走一次字节归一；数组元素按声明类型读取，故存储面也要一致。
+evalOpNormalizeBytes|func() -> (I32,):
+    return 176
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out: EvalEmit = emit
@@ -648,7 +656,7 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
     let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
     let tag: I32 = node.kind
     if tag == ir.irExprTag(.irIntConst):
-        return evalEmitInt(node = node, target = target, emit = out)
+        return evalEmitInt(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irFloatConst):
         return evalEmitFloat(node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irStringConst):
@@ -756,11 +764,14 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitAssert(module = module, node = node, nodeId = nodeId, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
 
-; 整数常量：值进常量表，指令里存表下标；一条指令算完一个常量。
-evalEmitInt|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+; 整数常量：值进常量表，指令里存表下标；字节面先按 i8 位型归一，与发射通道同口径。
+evalEmitInt|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     var out: EvalEmit = emit
     let index: I32 = len(out.code.constants)
-    out.code.constants = out.code.constants.append(node.intValue)
+    var value: I64 = node.intValue
+    if evalIsByteType(module = module, id = node.typeId):
+        value = evalSignedByteOf(raw = value)
+    out.code.constants = out.code.constants.append(value)
     return evalAppend(emit = out, word = evalInstruction(op = 1, a = target, b = 0, c = 0, d = index))
 
 ; 浮点常量：值进浮点常量表，指令里存表下标；与整数常量表分开，取指时不必再判类型。
@@ -800,7 +811,8 @@ evalEmitBinary|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: Eva
     out = evalEmitExpr(module = module, nodeId = node.kids[1], target = right, emit = out)
     out.nextTemp = left
     let word: I64 = evalInstruction(op = 6, a = target, b = left, c = right, d = node.op)
-    return evalAppend(emit = out, word = word)
+    out = evalAppend(emit = out, word = word)
+    return evalNormalizeByte(module = module, node = node, target = target, emit = out)
 
 ; 打印：实参算进临时槽后交打印指令；单参一码，多参在填族时另立。
 evalEmitPrint|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
@@ -939,7 +951,8 @@ evalEmitUnary|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: Eval
     out.nextTemp = source + 1
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = source, emit = out)
     out.nextTemp = source
-    return evalAppend(emit = out, word = evalInstruction(op = evalOpUnary(), a = target, b = source, c = node.op, d = 0))
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpUnary(), a = target, b = source, c = node.op, d = 0))
+    return evalNormalizeByte(module = module, node = node, target = target, emit = out)
 
 ; 转换：目标可选而操作数不是可选时才包一层；整数与浮点互转走一元指令；其余按恒等。
 ; 两侧都是可选就不包：再包一层会多出一个标签，匹配时两支互换。
@@ -960,8 +973,10 @@ evalEmitCast|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
             var face: I32 = 2
             if targetFloat:
                 face = 1
-            return evalAppend(emit = out, word = evalInstruction(op = evalOpUnary(), a = target, b = scratch, c = 5, d = face))
-        return evalEmitExpr(module = module, nodeId = operand, target = target, emit = out)
+            out = evalAppend(emit = out, word = evalInstruction(op = evalOpUnary(), a = target, b = scratch, c = 5, d = face))
+            return evalNormalizeCast(module = module, node = node, target = target, emit = out)
+        out = evalEmitExpr(module = module, nodeId = operand, target = target, emit = out)
+        return evalNormalizeCast(module = module, node = node, target = target, emit = out)
     let payload: I32 = out.nextTemp
     out.nextTemp = payload + 1
     out = evalEmitExpr(module = module, nodeId = operand, target = payload, emit = out)
@@ -981,6 +996,40 @@ evalIsOptionalType|func(module: ir.IrModule, id: I32,) -> (Bool,):
         return false
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = id)
     return ir.irTypeTag(entry.kind) == ir.irTypeTag(.irTypeOptional)
+
+; 字节类型判定：u8 与 i8 在发射通道同为 i8 位型，两者都要按有符号字节归一；越界答假。
+evalIsByteType|func(module: ir.IrModule, id: I32,) -> (Bool,):
+    if id < 0 || id >= ir.irTypeCount(module.types):
+        return false
+    let tag: I32 = ir.irTypeTag(ir.irTypeAt(pool = module.types, id = id).kind)
+    if tag == ir.irTypeTag(.irTypeU8):
+        return true
+    return tag == ir.irTypeTag(.irTypeI8)
+
+; 字节归一：按节点类型补一条归一指令；非字节类型原样返回，调用点因此不必各判一次。
+evalNormalizeByte|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    if !evalIsByteType(module = module, id = node.typeId):
+        return emit
+    return evalAppend(emit = emit, word = evalInstruction(op = evalOpNormalizeByte(), a = target, b = 0, c = 0, d = 0))
+
+; 字节数组判定：元素类型是 u8 或 i8 的数组，整段都要按 i8 位型出；越界与非数组答假。
+evalIsByteArrayType|func(module: ir.IrModule, id: I32,) -> (Bool,):
+    if id < 0 || id >= ir.irTypeCount(module.types):
+        return false
+    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = id)
+    if ir.irTypeTag(entry.kind) != ir.irTypeTag(.irTypeArray):
+        return false
+    if len(entry.kids) == 0:
+        return false
+    return evalIsByteType(module = module, id = entry.kids[0])
+
+; 转换后的归一：标量补字节归一，字节数组补逐元素归一，其余原样返回。
+evalNormalizeCast|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    if evalIsByteType(module = module, id = node.typeId):
+        return evalAppend(emit = emit, word = evalInstruction(op = evalOpNormalizeByte(), a = target, b = 0, c = 0, d = 0))
+    if evalIsByteArrayType(module = module, id = node.typeId):
+        return evalAppend(emit = emit, word = evalInstruction(op = evalOpNormalizeBytes(), a = target, b = 0, c = 0, d = 0))
+    return emit
 
 ; 构造：标签取节点 op；带载荷时载荷是唯一子节点，算进临时槽后随指令走。
 evalEmitConstruct|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
