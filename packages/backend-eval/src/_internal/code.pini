@@ -898,21 +898,26 @@ evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
         return evalAppend(emit = out, word = evalInstruction(op = evalOpBuiltin(), a = target, b = first, c = count, d = builtin))
     let callee: I32 = evalFindFunction(module = module, name = name)
     if callee < 0:
-        ; 外来符号：模块声明过、解释面也认得这个名字，就按外来内建发。
-        ; 声明与实现分两处判，缺一处都落回「值不可调用」，不静默成零。
-        let foreignCode: I32 = evalForeignOf(name = name)
-        if foreignCode > 0 && evalDeclaresExtern(module = module, name = name):
-            let first: I32 = out.nextTemp
-            let count: I32 = len(node.kids)
-            out.nextTemp = first + count
-            var k: I32 = 0
-            while k < count:
-                out = evalEmitExpr(module = module, nodeId = node.kids[k], target = first + k, emit = out)
-                k = k + 1
-            out.nextTemp = first
-            return evalAppend(emit = out, word = evalInstruction(op = evalOpBuiltin(), a = target, b = first, c = count, d = foreignCode))
-        ; 声明过却没有码：说清差在哪一层，不退回「值不可调用」那种笼统口径。
-        if evalDeclaresExtern(module = module, name = name):
+        ; 外来符号：先按声明面判形状，再查解释面认得的码。
+        ; 形状不符报专门的码 —— 不落到「值不可调用」，也不先去看符号存不存在。
+        let externIndex: I32 = evalExternIndex(module = module, name = name)
+        if externIndex >= 0:
+            if module.externs[externIndex].isVarargs:
+                return evalFail(emit = out, error = evalError(code = "E5-019", message = "变参只在原生通道成立：" + name))
+            if evalExternUsesHandle(module = module, index = externIndex):
+                return evalFail(emit = out, error = evalError(code = "E5-020", message = "字符串句柄只在原生通道与 build --shared 成立：" + name))
+            let foreignCode: I32 = evalForeignOf(name = name)
+            if foreignCode > 0:
+                let first: I32 = out.nextTemp
+                let count: I32 = len(node.kids)
+                out.nextTemp = first + count
+                var k: I32 = 0
+                while k < count:
+                    out = evalEmitExpr(module = module, nodeId = node.kids[k], target = first + k, emit = out)
+                    k = k + 1
+                out.nextTemp = first
+                return evalAppend(emit = out, word = evalInstruction(op = evalOpBuiltin(), a = target, b = first, c = count, d = foreignCode))
+            ; 声明过却没有码：说清差在哪一层，不退回「值不可调用」那种笼统口径。
             let reason: String = evalForeignUnwiredReason(name = name)
             if len(reason) > 0:
                 let message: String = "外来符号未接入解释面：" + name + "（" + reason + "）"
@@ -998,10 +1003,14 @@ evalIsOptionalType|func(module: ir.IrModule, id: I32,) -> (Bool,):
     return ir.irTypeTag(entry.kind) == ir.irTypeTag(.irTypeOptional)
 
 ; 字节类型判定：u8 与 i8 在发射通道同为 i8 位型，两者都要按有符号字节归一；越界答假。
-evalIsByteType|func(module: ir.IrModule, id: I32,) -> (Bool,):
+; 类型类别码：下标越界答负一，调用点据此区分「读不到」与「某一类」。
+evalTypeTagOf|func(module: ir.IrModule, id: I32,) -> (I32,):
     if id < 0 || id >= ir.irTypeCount(module.types):
-        return false
-    let tag: I32 = ir.irTypeTag(ir.irTypeAt(pool = module.types, id = id).kind)
+        return -1
+    return ir.irTypeTag(ir.irTypeAt(pool = module.types, id = id).kind)
+
+evalIsByteType|func(module: ir.IrModule, id: I32,) -> (Bool,):
+    let tag: I32 = evalTypeTagOf(module = module, id = id)
     if tag == ir.irTypeTag(.irTypeU8):
         return true
     return tag == ir.irTypeTag(.irTypeI8)
