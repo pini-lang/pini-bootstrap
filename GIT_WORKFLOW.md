@@ -82,6 +82,9 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
 | 驱动 / 发射 | `tools/test.sh . --target driver`、`tools/selfhost.sh` |
 | 仅语料 | `tools/conformance.py --filter <主题>` |
 
+严格标注不在上表里，也不进合并流水线：缺口随语料增减波动，逐次红绿会挤掉别的门禁的注意力。
+它是**手动**判据，要跑的时候执行 `tools/strict-gaps.sh`，读数行 `strict-gaps 0` 即通过。
+
 注意 `--target` 取包名（`semantics`），不是清单里的 target 名（`semantics-tests`）；写后者会
 得到「未收集到任何 |test 测试函数」。
 

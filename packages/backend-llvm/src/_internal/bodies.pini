@@ -35,6 +35,8 @@ held: Array<String> = []
 heldTypes: Array<I32> = []
 ownedSlots: Array<String> = []
 ownedTypes: Array<I32> = []
+; 被闭包捕获的槽号：这些槽的值落堆，闭包环境存堆地址而不是帧里的栈格。
+capturedSlots: Array<I32> = []
 pendingSlot: I32 = -1
 testExit: Bool = false
 ; 断言位置表：只在测试态非空，条目是「节点下标 → 文件:行:列」的两串平行数组。
@@ -102,6 +104,60 @@ defineSlot|func(ctx: BodyCtx, slot: I32,) -> (ExprOut,):
     out.ctx.slotNames = names
     out.ctx.slotUses = uses
     out.text = name
+    return out
+
+; 捕获槽收集：闭包字面量的捕获表记的是外层槽号，函数体内任一深度的闭包都并进来。
+collectCapturedSlots|func(module: ir.IrModule, ids: Array<I32>, seen: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = seen
+    var i: I32 = 0
+    while i < len(ids):
+        out = collectCapturedNode(module = module, nodeId = ids[i], seen = out)
+        i = i + 1
+    return out
+
+; 单个节点：闭包字面量取捕获表，其余按子节点下钻；闭包体是另一个函数，不在这里深挖。
+collectCapturedNode|func(module: ir.IrModule, nodeId: I32, seen: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = seen
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return out
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    if node.kind == 13:
+        var j: I32 = 0
+        while j < len(node.captureSlots):
+            if !hasSlot(slots = out, slot = node.captureSlots[j]):
+                out = out.append(node.captureSlots[j])
+            j = j + 1
+        return out
+    return collectCapturedSlots(module = module, ids = node.kids, seen = out)
+
+; 槽号在名单里判定：名单只放被闭包引用的槽，按号比，不按名。
+hasSlot|func(slots: Array<I32>, slot: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(slots):
+        if slots[i] == slot:
+            return true
+        i = i + 1
+    return false
+
+; 堆槽：被捕获的局部量落堆，帧退不影响闭包；尺寸用空指针步进折成字节数。
+;  不变量  返回的地址与栈格同用：读写、归还、取址都把它当值的地址，不再多一层间址。
+heapSlot|func(ctx: BodyCtx, typeName: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    useExtern(use = out.ctx.externs, name = "pini_slot_alloc")
+    let strideAt: I32 = out.ctx.temp
+    out.ctx.temp = strideAt + 1
+    let stride: String = tempName(index = strideAt)
+    out.ctx.head = out.ctx.head.append("  " + stride + " = getelementptr " + typeName + ", ptr null, i32 1")
+    let bytesAt: I32 = out.ctx.temp
+    out.ctx.temp = bytesAt + 1
+    let bytes: String = tempName(index = bytesAt)
+    out.ctx.head = out.ctx.head.append("  " + bytes + " = ptrtoint ptr " + stride + " to i64")
+    let cellAt: I32 = out.ctx.temp
+    out.ctx.temp = cellAt + 1
+    let cell: String = tempName(index = cellAt)
+    out.ctx.head = out.ctx.head.append("  " + cell + " = call ptr @pini_slot_alloc(i64 " + bytes + ")")
+    out.text = cell
     return out
 
 ; 份额账：本次求值造出、尚无接收方的新份额，语句收尾时统一归还。
@@ -402,6 +458,56 @@ releaseOwned|func(ctx: BodyCtx, module: ir.IrModule,) -> (BodyCtx,):
         out = releaseOldValue(ctx = out, module = module, at = out.ownedSlots[i], typeId = out.ownedTypes[i])
         i = i + 1
     return out
+
+; 栈余量守卫：函数入口取本帧栈址，交检查口比一次已用栈；不按调用次数判，重帧也拦得住。
+;  不变量  基址在第一帧落定后不再变；已用栈按固定预算判，行为因此不随机器栈大小漂。
+;  行不通  异步模块不装守卫：任务体跑在工作线程上，栈段与主线程不同，按地址比会误报。
+hasAsyncBody|func(module: ir.IrModule,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(module.functions):
+        if module.functions[i].isAsync:
+            return true
+        i = i + 1
+    return false
+
+stackGuard|func(ctx: BodyCtx,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let at: I32 = out.temp
+    out.temp = at + 1
+    let cur: String = tempName(index = at)
+    out.head = out.head.append("  " + cur + " = ptrtoint ptr " + boxName() + " to i64")
+    out.head = out.head.append("  call void @__pini_stack_check(i64 " + cur + ")")
+    return out
+
+; 栈基址：common 连接属性让分片发射的各份在链接时合成一格；零表示尚未落定。
+stackBaseLine|func() -> (String,):
+    return "@__pini_stack_base = common global i64 0"
+
+; 栈检查口：基址落定、比较与报错都在这里，函数体只留一次调用；分片各带一份 internal 副本。
+stackCheckHelper|func(strings: StringPool,) -> (Array<String>,):
+    var lines: Array<String> = []
+    let at: I32 = internString(pool = strings, value = "Pini runtime error: stack limit exceeded")
+    let width: String = semantics.countText(strings.lengths[at])
+    let gep: String = "getelementptr inbounds ([" + width + " x i8], ptr " + strings.names[at] + ", i32 0, i32 16)"
+    lines = lines.append("define internal void @__pini_stack_check(i64 %cur) {")
+    lines = lines.append("entry:")
+    lines = lines.append("  %base = load i64, ptr @__pini_stack_base")
+    lines = lines.append("  %unset = icmp eq i64 %base, 0")
+    lines = lines.append("  br i1 %unset, label %seed, label %compare")
+    lines = lines.append("seed:")
+    lines = lines.append("  store i64 %cur, ptr @__pini_stack_base")
+    lines = lines.append("  br label %done")
+    lines = lines.append("compare:")
+    lines = lines.append("  %used = sub i64 %base, %cur")
+    lines = lines.append("  %over = icmp sgt i64 %used, 6000000")
+    lines = lines.append("  br i1 %over, label %hit, label %done")
+    lines = lines.append("hit:")
+    lines = lines.append("  call void @pini_panic(ptr " + gep + ")")
+    lines = lines.append("  unreachable")
+    lines = lines.append("done:")
+    lines = lines.append("  ret void")
+    lines = lines.append("}")
+    return lines
 
 ; 标签名：前缀加编号，前缀只作可读性，不参与判等。
 labelName|func(prefix: String, index: I32,) -> (String,):
@@ -2107,7 +2213,7 @@ registerAggHooks|func(ctx: BodyCtx, module: ir.IrModule, handle: String, element
     appendLine(sink = out.lines, text = "  call void @pini_array_set_element_hooks(ptr " + handle + ", " + hooks + ")")
     return out
 
-; 数组字面量：先建空句柄，再逐元素追加；元素类型取自数组类型的首分量。
+; 数组字面量：按元素数一次建足，再逐个写格；新句柄本就独占，写入口原地落字节。
 emitArrayLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     var elementType: I32 = -1
@@ -2123,18 +2229,45 @@ emitArrayLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
     let at: I32 = done.ctx.temp
     done.ctx.temp = at + 1
     let head: String = tempName(index = at)
-    appendLine(sink = done.ctx.lines, text = "  " + head + " = call ptr @pini_array_create(i32 0)")
+    appendLine(sink = done.ctx.lines, text = "  " + head + " = call ptr @pini_array_create(i32 " + semantics.countText(len(node.kids)) + ")")
     done.ctx = registerAggHooks(ctx = done.ctx, module = module, handle = head, elementType = elementType)
     done.text = head
     var i: I32 = 0
     while i < len(node.kids):
-        let one: ExprOut = emitElementAppend(ctx = done.ctx, module = module, receiverText = done.text, valueId = node.kids[i], symbol = "pini_array_append")
+        let one: ExprOut = emitElementSet(ctx = done.ctx, module = module, receiverText = done.text, slot = i, valueId = node.kids[i], elementType = elementType)
         done.ctx = one.ctx
         if len(one.text) == 0:
             return done
         done.text = one.text
         i = i + 1
     return done
+
+; 元素写格：值先按元素类型整成同一拼写，再落装箱台交给运行时；句柄按返回值续用。
+emitElementSet|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, slot: I32, valueId: I32, elementType: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let valueType: I32 = ir.irNodeAt(pool = module.nodes, id = valueId).typeId
+    let width: I32 = elementWidth(pool = module.types, typeId = elementType, pointerBytes = ctx.pointerBytes)
+    let tag: I32 = arrayElementTag(pool = module.types, typeId = elementType)
+    if width == 0 || tag < 0:
+        out.ctx = addGap(ctx = out.ctx, gap = "元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = elementType)))
+        return out
+    let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = valueId)
+    out.ctx = value.ctx
+    let shaped: ExprOut = storeValue(ctx = out.ctx, module = module, text = value.text, fromType = valueType, toType = elementType)
+    out.ctx = shaped.ctx
+    let elemName: String = llvmTypeName(pool = module.types, typeId = elementType)
+    appendLine(sink = out.ctx.lines, text = "  store " + elemName + " " + shaped.text + ", ptr " + boxName() + ", align " + semantics.countText(width))
+    ; 写入口消费元素那一份，故账上那一份随之交出。
+    out.ctx = adoptValue(ctx = out.ctx, module = module, name = shaped.text, typeId = elementType, adopt = 1)
+    useExtern(use = out.ctx.externs, name = "pini_array_set")
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    let args: String = "ptr " + receiverText + ", i32 " + semantics.countText(slot) + ", ptr " + boxName() + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_array_set(" + args + ")")
+    out.text = name
+    return out
 
 ; 字典字面量：先建空句柄再逐条写入，条目在 kids 里按键、值交替排。
 ; 键走独立槽、值走共享装箱台，与下标写的装箱口径同源。
@@ -3260,12 +3393,89 @@ emitDictGet|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, containerTe
     out.text = name
     return out
 
-; 下标写：值先装箱，再交给运行时写元素；返回的新句柄写回容器所在的槽或字段。
+; 独占化：写容器前把父句柄拆成独占，逐层取独占的子句柄；内层改名由运行时就地落进父槽。
+;  不变量  返回的句柄只被本写点持有；变量与字段两层还要把拆出的句柄写回原处。
+uniqueContainer|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return out
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    if node.kind == 5:
+        let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+        out.ctx = value.ctx
+        useExtern(use = out.ctx.externs, name = "pini_handle_ensure_unique")
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_handle_ensure_unique(ptr " + value.text + ")")
+        appendLine(sink = out.ctx.lines, text = "  store ptr " + name + ", ptr " + slotNameOf(ctx = out.ctx, slot = node.intValue as I32))
+        out.text = name
+        return out
+    if node.kind == 28:
+        let baseType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+        let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
+        if len(agg) > 0:
+            let base: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+            out.ctx = base.ctx
+            let at: ExprOut = slotPtr(ctx = out.ctx, agg = agg, base = base.text, slot = ir.fieldSlotIndex(table = module.slots, fieldIndex = node.op))
+            out.ctx = at.ctx
+            let fieldName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+            let loadAt: I32 = out.ctx.temp
+            out.ctx.temp = loadAt + 1
+            let loaded: String = tempName(index = loadAt)
+            appendLine(sink = out.ctx.lines, text = "  " + loaded + " = load " + fieldName + ", ptr " + at.text)
+            useExtern(use = out.ctx.externs, name = "pini_handle_ensure_unique")
+            let uniqueAt: I32 = out.ctx.temp
+            out.ctx.temp = uniqueAt + 1
+            let unique: String = tempName(index = uniqueAt)
+            appendLine(sink = out.ctx.lines, text = "  " + unique + " = call ptr @pini_handle_ensure_unique(ptr " + loaded + ")")
+            appendLine(sink = out.ctx.lines, text = "  store ptr " + unique + ", ptr " + at.text)
+            out.text = unique
+            return out
+        let plain: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+        return plain
+    if node.kind == 21:
+        let inner: ExprOut = uniqueContainer(ctx = out.ctx, module = module, nodeId = node.kids[0])
+        out.ctx = inner.ctx
+        let parentTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+        var keyTag: I32 = -1
+        var keyWidth: I32 = 0
+        var keyName: String = ""
+        if parentTag == 16:
+            let keyType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+            keyWidth = elementWidth(pool = module.types, typeId = keyType, pointerBytes = out.ctx.pointerBytes)
+            keyTag = elementTag(pool = module.types, typeId = keyType)
+            keyName = llvmTypeName(pool = module.types, typeId = keyType)
+            if keyWidth == 0 || keyTag < 0:
+                out.ctx = addGap(ctx = out.ctx, gap = "独占化键装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = keyType)))
+                return out
+        let subscript: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+        out.ctx = subscript.ctx
+        let at: I32 = out.ctx.temp
+        out.ctx.temp = at + 1
+        let child: String = tempName(index = at)
+        if parentTag == 16:
+            let keyBox: ExprOut = allocSlot(ctx = out.ctx, typeName = keyName)
+            out.ctx = keyBox.ctx
+            appendLine(sink = out.ctx.lines, text = "  store " + keyName + " " + subscript.text + ", ptr " + keyBox.text)
+            useExtern(use = out.ctx.externs, name = "pini_dict_ensure_unique_at")
+            let args: String = "ptr " + inner.text + ", ptr " + keyBox.text + ", i32 " + semantics.countText(keyWidth) + ", i32 " + semantics.countText(keyTag)
+            appendLine(sink = out.ctx.lines, text = "  " + child + " = call ptr @pini_dict_ensure_unique_at(" + args + ")")
+        else:
+            useExtern(use = out.ctx.externs, name = "pini_array_ensure_unique_at")
+            appendLine(sink = out.ctx.lines, text = "  " + child + " = call ptr @pini_array_ensure_unique_at(ptr " + inner.text + ", i32 " + subscript.text + ")")
+        out.text = child
+        return out
+    let plain: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+    return plain
+
+; 下标写：容器先独占化，值再装箱交给运行时写元素；变量与字段两层接住换出的句柄。
 emitSubscriptStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if len(node.kids) < 3:
         return addGap(ctx = out, gap = "下标写缺操作数")
-    let container: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
+    let container: ExprOut = uniqueContainer(ctx = out, module = module, nodeId = node.kids[0])
     out = container.ctx
     let index: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[1])
     out = index.ctx
@@ -3982,11 +4192,20 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
         let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
         let defined: ExprOut = defineSlot(ctx = out, slot = slot)
         out = defined.ctx
-        out.head = out.head.append("  " + defined.text + " = alloca " + typeName)
+        var at: String = defined.text
+        if hasSlot(slots = out.capturedSlots, slot = slot):
+            ; 被捕获的槽落堆：堆格由分配入口清零，首轮读到的是空值。
+            let cell: ExprOut = heapSlot(ctx = out, typeName = typeName)
+            out = cell.ctx
+            at = cell.text
+            out = setSlotName(ctx = out, slot = slot, name = at)
+        else:
+            out.head = out.head.append("  " + defined.text + " = alloca " + typeName)
+            if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
+                ; 握份额的格子先在首块清零：提前返回时它可能还没赋值，归还空值才是安全的。
+                out.head = out.head.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + defined.text)
         if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
-            ; 握份额的格子先在首块清零：提前返回时它可能还没赋值，归还空值才是安全的。
-            out.head = out.head.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + defined.text)
-            out.ownedSlots = out.ownedSlots.append(defined.text)
+            out.ownedSlots = out.ownedSlots.append(at)
             out.ownedTypes = out.ownedTypes.append(node.typeId)
         if len(node.kids) > 0:
             let one: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
@@ -3998,8 +4217,8 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
             ; 同一条声明可能被循环再执行：槽里上一轮的值要先还，否则只留最后一轮、其余全泄。
             ; 首轮槽在入口已清零，还空值是空操作。
             if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
-                out = releaseOldValue(ctx = out, module = module, at = defined.text, typeId = node.typeId)
-            appendLine(sink = out.lines, text = "  store " + typeName + " " + adopted.text + ", ptr " + defined.text)
+                out = releaseOldValue(ctx = out, module = module, at = at, typeId = node.typeId)
+            appendLine(sink = out.lines, text = "  store " + typeName + " " + adopted.text + ", ptr " + at)
         return out
     if node.kind == 118:
         let slot: I32 = node.intValue as I32
