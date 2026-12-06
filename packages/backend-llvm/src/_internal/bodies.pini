@@ -1862,7 +1862,32 @@ emitFileWrite|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, symbol: S
     done.text = ""
     return done
 
+; 空指针守卫：句柄为空即折陷阱，非空直落；两条路各成一块，出口开在 ok 标签。
+; 少了这道守卫，缺失文件返回的 NULL 会被当串用，打出 (null) 还判通过——假绿比红贵。
+guardMissingRead|func(ctx: BodyCtx, handle: String,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    useExtern(use = out.externs, name = "pini_panic")
+    let at: I32 = out.label
+    out.label = at + 1
+    let failLabel: String = labelName(prefix = "io.read.fail.", index = at)
+    let okLabel: String = labelName(prefix = "io.read.ok.", index = at)
+    let missingAt: I32 = out.temp
+    out.temp = missingAt + 1
+    let missing: String = tempName(index = missingAt)
+    appendLine(sink = out.lines, text = "  " + missing + " = icmp eq ptr " + handle + ", null")
+    appendLine(sink = out.lines, text = "  br i1 " + missing + ", label %" + failLabel + ", label %" + okLabel)
+    appendLine(sink = out.lines, text = failLabel + ":")
+    let msgAt: I32 = internString(pool = out.strings, value = "Pini runtime error: readFile could not read the file")
+    let msgId: I32 = out.temp
+    out.temp = msgId + 1
+    let msg: String = stringValue(lines = out.lines, pool = out.strings, index = msgAt, temp = msgId)
+    appendLine(sink = out.lines, text = "  call void @pini_panic(ptr " + msg + ")")
+    appendLine(sink = out.lines, text = "  unreachable")
+    appendLine(sink = out.lines, text = okLabel + ":")
+    return out
+
 ; 整份读：结果按 C 串交回；与宿主的 `readFile` 同形，长度不在这里重算。
+; 读不到时折陷阱，与宿主的 `emitNullGuard` 同一形态：失败不可当空串继续。
 emitFileRead|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) == 0:
@@ -1875,6 +1900,7 @@ emitFileRead|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprO
     done.ctx.temp = id + 1
     let text: String = tempName(index = id)
     appendLine(sink = done.ctx.lines, text = "  " + text + " = call ptr @pini_read_file(ptr " + path.text + ")")
+    done.ctx = guardMissingRead(ctx = done.ctx, handle = text)
     done.text = text
     return done
 
