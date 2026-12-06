@@ -114,11 +114,19 @@ seedParams|func(ctx: BodyCtx, module: ir.IrModule, fn: ir.IrFunction,) -> (BodyC
     while i < len(fn.params):
         let slot: I32 = fn.params[i].slot
         let ty: String = llvmTypeName(pool = module.types, typeId = fn.params[i].typeId)
-        appendLine(sink = out.lines, text = "  " + slotName(slot = slot) + " = alloca " + ty)
-        appendLine(sink = out.lines, text = "  store " + ty + " %p" + semantics.countText(i) + ", ptr " + slotName(slot = slot))
+        var addr: String = slotName(slot = slot)
+        if hasSlot(slots = out.capturedSlots, slot = slot):
+            ; 被捕获的形参落堆：闭包拿到的必须是指向堆格的地址，不能是帧里的栈格。
+            let cell: ExprOut = heapSlot(ctx = out, typeName = ty)
+            out = cell.ctx
+            addr = cell.text
+            out = setSlotName(ctx = out, slot = slot, name = addr)
+        else:
+            appendLine(sink = out.lines, text = "  " + addr + " = alloca " + ty)
+        appendLine(sink = out.lines, text = "  store " + ty + " %p" + semantics.countText(i) + ", ptr " + addr)
         let borrowedSelf: Bool = i == 0 && isDeinitFunction(name = fn.name)
         if ir.irHoldsShare(pool = module.types, typeId = fn.params[i].typeId) && !borrowedSelf:
-            out.ownedSlots = out.ownedSlots.append(slotName(slot = slot))
+            out.ownedSlots = out.ownedSlots.append(addr)
             out.ownedTypes = out.ownedTypes.append(fn.params[i].typeId)
         i = i + 1
     if fn.isClosure && len(fn.captures) > 0:
@@ -247,6 +255,8 @@ emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.Backe
                 ; 除零 helper 跨函数累积：函数内按已生成的名单跳过，回写取本函数结束时的表。
                 ctx.divDefs = bundle.divDefs
                 ctx.divDone = bundle.divDone
+                ; 捕获槽先算：声明点在捕获点之前，落堆的决定必须早于任何槽声明。
+                ctx.capturedSlots = collectCapturedSlots(module = module, ids = fn.body, seen = [])
                 ctx = seedParams(ctx = ctx, module = module, fn = fn)
                 ctx = emitStmts(ctx = ctx, module = module, ids = fn.body)
                 ctx = closeFunction(ctx = ctx, module = module)

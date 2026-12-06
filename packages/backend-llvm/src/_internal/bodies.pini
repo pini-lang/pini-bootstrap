@@ -35,6 +35,8 @@ held: Array<String> = []
 heldTypes: Array<I32> = []
 ownedSlots: Array<String> = []
 ownedTypes: Array<I32> = []
+; 被闭包捕获的槽号：这些槽的值落堆，闭包环境存堆地址而不是帧里的栈格。
+capturedSlots: Array<I32> = []
 pendingSlot: I32 = -1
 testExit: Bool = false
 ; 断言位置表：只在测试态非空，条目是「节点下标 → 文件:行:列」的两串平行数组。
@@ -102,6 +104,60 @@ defineSlot|func(ctx: BodyCtx, slot: I32,) -> (ExprOut,):
     out.ctx.slotNames = names
     out.ctx.slotUses = uses
     out.text = name
+    return out
+
+; 捕获槽收集：闭包字面量的捕获表记的是外层槽号，函数体内任一深度的闭包都并进来。
+collectCapturedSlots|func(module: ir.IrModule, ids: Array<I32>, seen: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = seen
+    var i: I32 = 0
+    while i < len(ids):
+        out = collectCapturedNode(module = module, nodeId = ids[i], seen = out)
+        i = i + 1
+    return out
+
+; 单个节点：闭包字面量取捕获表，其余按子节点下钻；闭包体是另一个函数，不在这里深挖。
+collectCapturedNode|func(module: ir.IrModule, nodeId: I32, seen: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = seen
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return out
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    if node.kind == 13:
+        var j: I32 = 0
+        while j < len(node.captureSlots):
+            if !hasSlot(slots = out, slot = node.captureSlots[j]):
+                out = out.append(node.captureSlots[j])
+            j = j + 1
+        return out
+    return collectCapturedSlots(module = module, ids = node.kids, seen = out)
+
+; 槽号在名单里判定：名单只放被闭包引用的槽，按号比，不按名。
+hasSlot|func(slots: Array<I32>, slot: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(slots):
+        if slots[i] == slot:
+            return true
+        i = i + 1
+    return false
+
+; 堆槽：被捕获的局部量落堆，帧退不影响闭包；尺寸用空指针步进折成字节数。
+;  不变量  返回的地址与栈格同用：读写、归还、取址都把它当值的地址，不再多一层间址。
+heapSlot|func(ctx: BodyCtx, typeName: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    useExtern(use = out.ctx.externs, name = "pini_slot_alloc")
+    let strideAt: I32 = out.ctx.temp
+    out.ctx.temp = strideAt + 1
+    let stride: String = tempName(index = strideAt)
+    out.ctx.head = out.ctx.head.append("  " + stride + " = getelementptr " + typeName + ", ptr null, i32 1")
+    let bytesAt: I32 = out.ctx.temp
+    out.ctx.temp = bytesAt + 1
+    let bytes: String = tempName(index = bytesAt)
+    out.ctx.head = out.ctx.head.append("  " + bytes + " = ptrtoint ptr " + stride + " to i64")
+    let cellAt: I32 = out.ctx.temp
+    out.ctx.temp = cellAt + 1
+    let cell: String = tempName(index = cellAt)
+    out.ctx.head = out.ctx.head.append("  " + cell + " = call ptr @pini_slot_alloc(i64 " + bytes + ")")
+    out.text = cell
     return out
 
 ; 份额账：本次求值造出、尚无接收方的新份额，语句收尾时统一归还。
@@ -3982,11 +4038,20 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
         let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
         let defined: ExprOut = defineSlot(ctx = out, slot = slot)
         out = defined.ctx
-        out.head = out.head.append("  " + defined.text + " = alloca " + typeName)
+        var at: String = defined.text
+        if hasSlot(slots = out.capturedSlots, slot = slot):
+            ; 被捕获的槽落堆：堆格由分配入口清零，首轮读到的是空值。
+            let cell: ExprOut = heapSlot(ctx = out, typeName = typeName)
+            out = cell.ctx
+            at = cell.text
+            out = setSlotName(ctx = out, slot = slot, name = at)
+        else:
+            out.head = out.head.append("  " + defined.text + " = alloca " + typeName)
+            if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
+                ; 握份额的格子先在首块清零：提前返回时它可能还没赋值，归还空值才是安全的。
+                out.head = out.head.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + defined.text)
         if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
-            ; 握份额的格子先在首块清零：提前返回时它可能还没赋值，归还空值才是安全的。
-            out.head = out.head.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + defined.text)
-            out.ownedSlots = out.ownedSlots.append(defined.text)
+            out.ownedSlots = out.ownedSlots.append(at)
             out.ownedTypes = out.ownedTypes.append(node.typeId)
         if len(node.kids) > 0:
             let one: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
@@ -3998,8 +4063,8 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
             ; 同一条声明可能被循环再执行：槽里上一轮的值要先还，否则只留最后一轮、其余全泄。
             ; 首轮槽在入口已清零，还空值是空操作。
             if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
-                out = releaseOldValue(ctx = out, module = module, at = defined.text, typeId = node.typeId)
-            appendLine(sink = out.lines, text = "  store " + typeName + " " + adopted.text + ", ptr " + defined.text)
+                out = releaseOldValue(ctx = out, module = module, at = at, typeId = node.typeId)
+            appendLine(sink = out.lines, text = "  store " + typeName + " " + adopted.text + ", ptr " + at)
         return out
     if node.kind == 118:
         let slot: I32 = node.intValue as I32
