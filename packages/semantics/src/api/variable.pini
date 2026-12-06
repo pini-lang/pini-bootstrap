@@ -173,6 +173,47 @@ resolveAnnotation|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
     let resolved: TypeResolution = resolveNode(cursor = cursor, pool = out.pool, typeId = node)
     return hitType(pool = resolved.pool, id = resolved.root)
 
+; 容器字面量按目标定型：同形容器取目标的元素类型并写回表；无目标报缺少期望，形状不符报类型不符。
+; 空字面量在推断期无元素可依，只有这里拿得到目标类型，故不写回表就等于把整函数留给降载缺口。
+checkContainerInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck,) -> (TypedValue,):
+    var working: StoreCheck = out
+    var kindName: String = "Array"
+    if unit.ast.isSetExpr(node):
+        kindName = "Set"
+    elif unit.ast.isDictionaryExpr(node):
+        kindName = "Dictionary"
+    var done: TypedValue = TypedValue()
+    if expected >= 0 && containerNameOf(pool = working.pool, id = expected) != kindName:
+        ; 目标不是同形容器：按类型不符报，不报缺少期望。
+        working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(node).start, kind = .storeValueMismatch, name = name, op = "", expected = storeTypeText(pool = working.pool, id = expected), got = kindName + " 字面量")
+        done.check = working
+        done.typeId = errorTypeId()
+        return done
+    var expectation: Expectation = noExpectation()
+    if expected >= 0:
+        expectation = expectType(expected)
+    var result: ContainerResult = ContainerResult()
+    if unit.ast.isArrayExpr(node):
+        result = checkArrayLiteral(unit = unit, unitIndex = unitIndex, node = node, expectation = expectation, pool = working.pool, types = working.types)
+    elif unit.ast.isSetExpr(node):
+        result = checkSetLiteral(unit = unit, unitIndex = unitIndex, node = node, expectation = expectation, pool = working.pool, types = working.types)
+    else:
+        result = checkDictionaryLiteral(unit = unit, unitIndex = unitIndex, node = node, expectation = expectation, pool = working.pool, types = working.types)
+    working.pool = result.pool
+    working.types = result.types
+    if result.failed:
+        var kind: StoreErrorKind = .storeValueMismatch
+        if isContainerError(error = result.error, kind = .containerNeedsExpectation):
+            kind = .storeValueUnknown
+        working = appendStoreError(out = working, unit = unit, offset = result.error.offset, kind = kind, name = name, op = "", expected = result.error.expected, got = result.error.got)
+        done.check = working
+        done.typeId = errorTypeId()
+        return done
+    working.types = writeExprType(table = working.types, unit = unitIndex, node = node, typeId = result.typeId)
+    done.check = working
+    done.typeId = result.typeId
+    return done
+
 ; 初值定型：先读类型表；未写且是基本字面量时按期望补判，失败按无解或类型不符记账。
 checkInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck,) -> (TypedValue,):
     var working: StoreCheck = out
@@ -180,7 +221,11 @@ checkInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node:
     let valid: Bool = node >= 0 && node < unit.ast.exprCount()
     let isLiteral: Bool = valid && unit.ast.isLiteralExpr(node)
     let isContainer: Bool = valid && (unit.ast.isArrayExpr(node) || unit.ast.isSetExpr(node) || unit.ast.isDictionaryExpr(node))
-    ; 字面量与容器字面量按上下文定型：表里记的是推断阶段的默认宽度，拿它判值位会把 `[1]` 判成 Array<I32>。
+    ; 空容器字面量没有元素可依：目标类型是它唯一的来处，按目标定型或报错。
+    ; 非空字面量仍按推断结果走，按目标重推会把 `[65]` 判成 U8 不符。
+    if isContainer && len(unit.ast.exprAt(node).kids) == 0:
+        return checkContainerInitializer(unit = unit, unitIndex = unitIndex, node = node, expected = expected, name = name, out = working)
+    ; 字面量按上下文定型：表里记的是推断阶段的默认宽度，拿它判值位会把 `1` 判成 I32。
     if isLiteral || isContainer:
         typeId = -1
     if typeId < 0 && isLiteral:
