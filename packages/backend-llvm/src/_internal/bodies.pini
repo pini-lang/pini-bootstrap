@@ -459,6 +459,47 @@ releaseOwned|func(ctx: BodyCtx, module: ir.IrModule,) -> (BodyCtx,):
         i = i + 1
     return out
 
+; 栈余量守卫：函数入口取本帧栈址，交检查口比一次已用栈；不按调用次数判，重帧也拦得住。
+;  不变量  基址在第一帧落定后不再变；已用栈按固定预算判，行为因此不随机器栈大小漂。
+stackGuard|func(ctx: BodyCtx,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let at: I32 = out.temp
+    out.temp = at + 1
+    let cur: String = tempName(index = at)
+    out.head = out.head.append("  " + cur + " = ptrtoint ptr " + boxName() + " to i64")
+    out.head = out.head.append("  call void @__pini_stack_check(i64 " + cur + ")")
+    return out
+
+; 栈基址：common 连接属性让分片发射的各份在链接时合成一格；零表示尚未落定。
+stackBaseLine|func() -> (String,):
+    return "@__pini_stack_base = common global i64 0"
+
+; 栈检查口：基址落定、比较与报错都在这里，函数体只留一次调用；分片各带一份 internal 副本。
+stackCheckHelper|func(strings: StringPool,) -> (Array<String>,):
+    var lines: Array<String> = []
+    let at: I32 = internString(pool = strings, value = "Pini runtime error: stack limit exceeded")
+    let width: String = semantics.countText(strings.lengths[at])
+    let gep: String = "getelementptr inbounds ([" + width + " x i8], ptr " + strings.names[at] + ", i32 0, i32 16)"
+    lines = lines.append("define internal void @__pini_stack_check(i64 %cur) {")
+    lines = lines.append("entry:")
+    lines = lines.append("  %base = load i64, ptr @__pini_stack_base")
+    lines = lines.append("  %unset = icmp eq i64 %base, 0")
+    lines = lines.append("  br i1 %unset, label %seed, label %compare")
+    lines = lines.append("seed:")
+    lines = lines.append("  store i64 %cur, ptr @__pini_stack_base")
+    lines = lines.append("  br label %done")
+    lines = lines.append("compare:")
+    lines = lines.append("  %used = sub i64 %base, %cur")
+    lines = lines.append("  %over = icmp sgt i64 %used, 6000000")
+    lines = lines.append("  br i1 %over, label %hit, label %done")
+    lines = lines.append("hit:")
+    lines = lines.append("  call void @pini_panic(ptr " + gep + ")")
+    lines = lines.append("  unreachable")
+    lines = lines.append("done:")
+    lines = lines.append("  ret void")
+    lines = lines.append("}")
+    return lines
+
 ; 标签名：前缀加编号，前缀只作可读性，不参与判等。
 labelName|func(prefix: String, index: I32,) -> (String,):
     return prefix + semantics.countText(index)
