@@ -3316,12 +3316,89 @@ emitDictGet|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, containerTe
     out.text = name
     return out
 
-; 下标写：值先装箱，再交给运行时写元素；返回的新句柄写回容器所在的槽或字段。
+; 独占化：写容器前把父句柄拆成独占，逐层取独占的子句柄；内层改名由运行时就地落进父槽。
+;  不变量  返回的句柄只被本写点持有；变量与字段两层还要把拆出的句柄写回原处。
+uniqueContainer|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return out
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    if node.kind == 5:
+        let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+        out.ctx = value.ctx
+        useExtern(use = out.ctx.externs, name = "pini_handle_ensure_unique")
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_handle_ensure_unique(ptr " + value.text + ")")
+        appendLine(sink = out.ctx.lines, text = "  store ptr " + name + ", ptr " + slotNameOf(ctx = out.ctx, slot = node.intValue as I32))
+        out.text = name
+        return out
+    if node.kind == 28:
+        let baseType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+        let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
+        if len(agg) > 0:
+            let base: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+            out.ctx = base.ctx
+            let at: ExprOut = slotPtr(ctx = out.ctx, agg = agg, base = base.text, slot = ir.fieldSlotIndex(table = module.slots, fieldIndex = node.op))
+            out.ctx = at.ctx
+            let fieldName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+            let loadAt: I32 = out.ctx.temp
+            out.ctx.temp = loadAt + 1
+            let loaded: String = tempName(index = loadAt)
+            appendLine(sink = out.ctx.lines, text = "  " + loaded + " = load " + fieldName + ", ptr " + at.text)
+            useExtern(use = out.ctx.externs, name = "pini_handle_ensure_unique")
+            let uniqueAt: I32 = out.ctx.temp
+            out.ctx.temp = uniqueAt + 1
+            let unique: String = tempName(index = uniqueAt)
+            appendLine(sink = out.ctx.lines, text = "  " + unique + " = call ptr @pini_handle_ensure_unique(ptr " + loaded + ")")
+            appendLine(sink = out.ctx.lines, text = "  store ptr " + unique + ", ptr " + at.text)
+            out.text = unique
+            return out
+        let plain: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+        return plain
+    if node.kind == 21:
+        let inner: ExprOut = uniqueContainer(ctx = out.ctx, module = module, nodeId = node.kids[0])
+        out.ctx = inner.ctx
+        let parentTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+        var keyTag: I32 = -1
+        var keyWidth: I32 = 0
+        var keyName: String = ""
+        if parentTag == 16:
+            let keyType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+            keyWidth = elementWidth(pool = module.types, typeId = keyType, pointerBytes = out.ctx.pointerBytes)
+            keyTag = elementTag(pool = module.types, typeId = keyType)
+            keyName = llvmTypeName(pool = module.types, typeId = keyType)
+            if keyWidth == 0 || keyTag < 0:
+                out.ctx = addGap(ctx = out.ctx, gap = "独占化键装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = keyType)))
+                return out
+        let subscript: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+        out.ctx = subscript.ctx
+        let at: I32 = out.ctx.temp
+        out.ctx.temp = at + 1
+        let child: String = tempName(index = at)
+        if parentTag == 16:
+            let keyBox: ExprOut = allocSlot(ctx = out.ctx, typeName = keyName)
+            out.ctx = keyBox.ctx
+            appendLine(sink = out.ctx.lines, text = "  store " + keyName + " " + subscript.text + ", ptr " + keyBox.text)
+            useExtern(use = out.ctx.externs, name = "pini_dict_ensure_unique_at")
+            let args: String = "ptr " + inner.text + ", ptr " + keyBox.text + ", i32 " + semantics.countText(keyWidth) + ", i32 " + semantics.countText(keyTag)
+            appendLine(sink = out.ctx.lines, text = "  " + child + " = call ptr @pini_dict_ensure_unique_at(" + args + ")")
+        else:
+            useExtern(use = out.ctx.externs, name = "pini_array_ensure_unique_at")
+            appendLine(sink = out.ctx.lines, text = "  " + child + " = call ptr @pini_array_ensure_unique_at(ptr " + inner.text + ", i32 " + subscript.text + ")")
+        out.text = child
+        return out
+    let plain: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+    return plain
+
+; 下标写：容器先独占化，值再装箱交给运行时写元素；变量与字段两层接住换出的句柄。
 emitSubscriptStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if len(node.kids) < 3:
         return addGap(ctx = out, gap = "下标写缺操作数")
-    let container: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
+    let container: ExprOut = uniqueContainer(ctx = out, module = module, nodeId = node.kids[0])
     out = container.ctx
     let index: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[1])
     out = index.ctx
