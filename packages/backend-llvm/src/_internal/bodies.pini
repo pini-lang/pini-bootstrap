@@ -915,6 +915,147 @@ binaryOperandType|func(module: ir.IrModule, node: ir.IrNode,) -> (I32,):
         return rightType
     return leftType
 
+; 枚举比较：先比用例标签，再按标签分派到「只比该用例载荷格」的块。
+;  行不通  拿 icmp eq 比两只箱指针：两次独立构造必然不同址，值相同也判不等。
+; 分派必须是基本块：未命中用例的载荷格是无效值，提前读会按指针解一次垃圾。
+emitEnumCompare|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, left: String, right: String,) -> (ExprOut,):
+    var done: ExprOut = out
+    let typeId: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let agg: String = llvmAggregateName(pool = module.types, typeId = typeId)
+    if len(agg) == 0:
+        done.ctx = addGap(ctx = done.ctx, gap = "枚举比较的操作数没有聚合名")
+        return done
+    let decl: IrDecl = ir.declAt(table = module.decls, typeId = typeId)
+    let result: ExprOut = allocSlot(ctx = done.ctx, typeName = "i1")
+    done.ctx = result.ctx
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let noLabel: String = labelName(prefix = "enum.eq.no.", index = at)
+    let checkLabel: String = labelName(prefix = "enum.eq.check.", index = at)
+    let defaultLabel: String = labelName(prefix = "enum.eq.default.", index = at)
+    let doneLabel: String = labelName(prefix = "enum.eq.done.", index = at)
+    let lhs: ExprOut = loadEnumTag(ctx = done.ctx, module = module, agg = agg, base = left)
+    done.ctx = lhs.ctx
+    let rhs: ExprOut = loadEnumTag(ctx = done.ctx, module = module, agg = agg, base = right)
+    done.ctx = rhs.ctx
+    let sameId: I32 = done.ctx.temp
+    done.ctx.temp = sameId + 1
+    let same: String = tempName(index = sameId)
+    appendLine(sink = done.ctx.lines, text = "  " + same + " = icmp eq i32 " + lhs.text + ", " + rhs.text)
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + same + ", label %" + checkLabel + ", label %" + noLabel)
+    appendLine(sink = done.ctx.lines, text = noLabel + ":")
+    appendLine(sink = done.ctx.lines, text = "  store i1 0, ptr " + result.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + doneLabel)
+    appendLine(sink = done.ctx.lines, text = checkLabel + ":")
+    var k: I32 = 0
+    while k < len(decl.cases):
+        let hitId: I32 = done.ctx.temp
+        done.ctx.temp = hitId + 1
+        let hit: String = tempName(index = hitId)
+        let tagText: String = semantics.countText(decl.cases[k].tag)
+        appendLine(sink = done.ctx.lines, text = "  " + hit + " = icmp eq i32 " + lhs.text + ", " + tagText)
+        let caseLabel: String = labelName(prefix = "enum.eq.case.", index = at) + "." + semantics.countText(k)
+        let nextLabel: String = labelName(prefix = "enum.eq.next.", index = at) + "." + semantics.countText(k)
+        appendLine(sink = done.ctx.lines, text = "  br i1 " + hit + ", label %" + caseLabel + ", label %" + nextLabel)
+        appendLine(sink = done.ctx.lines, text = caseLabel + ":")
+        let verdict: ExprOut = enumPayloadVerdict(ctx = done.ctx, module = module, decl = decl, agg = agg, caseIndex = k, left = left, right = right)
+        done.ctx = verdict.ctx
+        appendLine(sink = done.ctx.lines, text = "  store i1 " + verdict.text + ", ptr " + result.text)
+        appendLine(sink = done.ctx.lines, text = "  br label %" + doneLabel)
+        appendLine(sink = done.ctx.lines, text = nextLabel + ":")
+        k = k + 1
+    appendLine(sink = done.ctx.lines, text = "  br label %" + defaultLabel)
+    appendLine(sink = done.ctx.lines, text = defaultLabel + ":")
+    appendLine(sink = done.ctx.lines, text = "  store i1 1, ptr " + result.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + doneLabel)
+    appendLine(sink = done.ctx.lines, text = doneLabel + ":")
+    let loadId: I32 = done.ctx.temp
+    done.ctx.temp = loadId + 1
+    let loaded: String = tempName(index = loadId)
+    appendLine(sink = done.ctx.lines, text = "  " + loaded + " = load i1, ptr " + result.text)
+    done.text = loaded
+    if node.op == 7:
+        let negId: I32 = done.ctx.temp
+        done.ctx.temp = negId + 1
+        let negated: String = tempName(index = negId)
+        appendLine(sink = done.ctx.lines, text = "  " + negated + " = xor i1 " + loaded + ", true")
+        done.text = negated
+    done.ctx.closed = false
+    return done
+
+; 取用例标签：标签紧随四格头，按 i32 读；读到的就是用例的声明序索引。
+loadEnumTag|func(ctx: BodyCtx, module: ir.IrModule, agg: String, base: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let at: ExprOut = slotPtr(ctx = ctx, agg = agg, base = base, slot = module.slots.headSlots)
+    out.ctx = at.ctx
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = load i32, ptr " + at.text)
+    out.text = name
+    return out
+
+; 用例载荷逐格比较：串走 strcmp、浮点走 fcmp、字符走字符判等，其余按拼写 icmp eq。
+; 空载荷用例答常量 1；只读命中用例的格，别处的格是无效值。
+enumPayloadVerdict|func(ctx: BodyCtx, module: ir.IrModule, decl: IrDecl, agg: String, caseIndex: I32, left: String, right: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let payload: Array<I32> = decl.cases[caseIndex].payload
+    var verdict: String = "1"
+    var i: I32 = 0
+    while i < len(payload):
+        let ty: I32 = payload[i]
+        let spelling: String = llvmTypeName(pool = module.types, typeId = ty)
+        let tag: I32 = typeTagAt(module = module, typeId = ty)
+        let leftVal: ExprOut = loadPayloadSlot(ctx = out.ctx, module = module, agg = agg, base = left, index = i, spelling = spelling)
+        out.ctx = leftVal.ctx
+        let rightVal: ExprOut = loadPayloadSlot(ctx = out.ctx, module = module, agg = agg, base = right, index = i, spelling = spelling)
+        out.ctx = rightVal.ctx
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let term: String = tempName(index = id)
+        if tag == 6:
+            appendLine(sink = out.ctx.lines, text = "  " + term + " = fcmp oeq " + spelling + " " + leftVal.text + ", " + rightVal.text)
+        elif tag == 9:
+            useExtern(use = out.ctx.externs, name = "pini_char_equal")
+            let callId: I32 = out.ctx.temp
+            out.ctx.temp = callId + 1
+            let called: String = tempName(index = callId)
+            appendLine(sink = out.ctx.lines, text = "  " + called + " = call i32 @pini_char_equal(i64 " + leftVal.text + ", i64 " + rightVal.text + ")")
+            appendLine(sink = out.ctx.lines, text = "  " + term + " = icmp eq i32 " + called + ", 1")
+        elif tag == 8:
+            useExtern(use = out.ctx.externs, name = "strcmp")
+            let cmpId: I32 = out.ctx.temp
+            out.ctx.temp = cmpId + 1
+            let compared: String = tempName(index = cmpId)
+            appendLine(sink = out.ctx.lines, text = "  " + compared + " = call i32 @strcmp(ptr " + leftVal.text + ", ptr " + rightVal.text + ")")
+            appendLine(sink = out.ctx.lines, text = "  " + term + " = icmp eq i32 " + compared + ", 0")
+        else:
+            appendLine(sink = out.ctx.lines, text = "  " + term + " = icmp eq " + spelling + " " + leftVal.text + ", " + rightVal.text)
+        if verdict == "1":
+            verdict = term
+        else:
+            let andId: I32 = out.ctx.temp
+            out.ctx.temp = andId + 1
+            let merged: String = tempName(index = andId)
+            appendLine(sink = out.ctx.lines, text = "  " + merged + " = and i1 " + verdict + ", " + term)
+            verdict = merged
+        i = i + 1
+    out.text = verdict
+    return out
+
+; 载荷格读取：格址按载荷基址加下标，类型取该用例自己的声明类型。
+loadPayloadSlot|func(ctx: BodyCtx, module: ir.IrModule, agg: String, base: String, index: I32, spelling: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let at: ExprOut = slotPtr(ctx = ctx, agg = agg, base = base, slot = module.slots.payloadBase + index)
+    out.ctx = at.ctx
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = load " + spelling + ", ptr " + at.text)
+    out.text = name
+    return out
+
 ; 二元运算：整数一套、浮点一套；min/max 用比较加选择，其余按码出指令。
 ; 两侧先按操作数类型成形，混合宽度的操作数不会把不同宽度的值塞进同一条指令。
 emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
@@ -930,6 +1071,11 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     let rhsTag: I32 = typeTagOf(module = module, nodeId = node.kids[1])
     if lhsTag == 9 || rhsTag == 9 || lhsTag == 8 || rhsTag == 8:
         return emitStringFaceBinary(out = done, module = module, node = node, left = left.text, right = right.text, lhsTag = lhsTag, rhsTag = rhsTag)
+    if lhsTag == 15 || rhsTag == 15:
+        if node.op == 6 || node.op == 7:
+            return emitEnumCompare(out = done, module = module, node = node, left = left.text, right = right.text)
+        done.ctx = addGap(ctx = done.ctx, gap = "枚举比较只支持等与不等 码 " + semantics.countText(node.op))
+        return done
     let operandType: I32 = binaryOperandType(module = module, node = node)
     let opType: String = llvmTypeName(pool = module.types, typeId = operandType)
     let shapedLeft: ExprOut = storeValue(ctx = done.ctx, module = module, text = left.text, fromType = leftType, toType = operandType)
@@ -2657,6 +2803,16 @@ emitConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Expr
         k = k + 2
     return done
 
+; 用例载荷格类型：取「本次构造那条用例」自己的声明类型。
+;  行不通  按最宽用例定型：串载荷会被截成 i32 只存四字节，读回来是指针残片。
+casePayloadType|func(module: ir.IrModule, typeId: I32, caseIndex: I32, index: I32, fallback: I32,) -> (I32,):
+    let decl: IrDecl = ir.declAt(table = module.decls, typeId = typeId)
+    if caseIndex >= 0 && caseIndex < len(decl.cases):
+        let payload: Array<I32> = decl.cases[caseIndex].payload
+        if index >= 0 && index < len(payload):
+            return payload[index]
+    return fallback
+
 ; 枚举载荷槽类型：聚合按最宽用例占位，故同一下标的槽类型取那条用例的声明类型。
 enumSlotType|func(module: ir.IrModule, typeId: I32, index: I32, fallback: I32,) -> (I32,):
     let decl: IrDecl = ir.declAt(table = module.decls, typeId = typeId)
@@ -2684,7 +2840,7 @@ emitEnumConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (
     while i < len(node.kids):
         let value: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[i])
         done.ctx = value.ctx
-        let fieldType: I32 = enumSlotType(module = module, typeId = node.typeId, index = i, fallback = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId)
+        let fieldType: I32 = casePayloadType(module = module, typeId = node.typeId, caseIndex = node.op, index = i, fallback = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId)
         let typeName: String = llvmTypeName(pool = module.types, typeId = fieldType)
         let at: ExprOut = slotPtr(ctx = done.ctx, agg = agg, base = done.text, slot = module.slots.payloadBase + i)
         done.ctx = at.ctx
