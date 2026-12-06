@@ -442,6 +442,41 @@ deinit|self() -> ():
     print("持有")
     return
 
+; 销账语料：槽被覆写时同址旧账作废。账留着时，语句边界会按旧账把槽里的新值再还一次，
+; 受牵的是槽里那只值而不是本次写入；源码层看不出这种错配，故直接摆账验规则。
+; 空机：一帧一函数，帧大小一槽，槽表两格；地址 1 因此是临时槽，可记账。
+空机|func() -> (EvalMachine,):
+    var 码: EvalFunctionCode = EvalFunctionCode()
+    码.frameSize = 1
+    var 程: EvalProgram = EvalProgram()
+    程.codes = [码]
+    程.ready = true
+    var 机: EvalMachine = EvalMachine()
+    机.program = 程
+    机.frames = [evalFrame(function = 0, returnSlot = -1, slotBase = 0, cleanBase = 0)]
+    机.slots = [EvalValue.none, EvalValue.none]
+    机.slotTop = 2
+    return 机
+
+; 写槽销账：覆写临时槽即作废旧账，边界不再按旧账归还。
+写槽销账|test() -> ():
+    var 机: EvalMachine = 空机()
+    机 = evalMarkFresh(machine = 机, address = 1, id = evalFreshAggregateId())
+    assert(len(机.freshBases) == 1, "首记一条")
+    assert(机.freshBases[0] >= 0, "首记在活位")
+    机 = evalSetSlot(machine = 机, address = 1, value = int64(0))
+    assert(机.freshBases[0] < 0, "覆写后旧账作废")
+    return
+
+; 记新账先销旧账：同址连记两次只留一条，否则边界按两条重复归还同一槽。
+记账销旧|test() -> ():
+    var 机: EvalMachine = 空机()
+    机 = evalMarkFresh(machine = 机, address = 1, id = evalFreshAggregateId())
+    机 = evalMarkFresh(machine = 机, address = 1, id = evalFreshAggregateId())
+    assert(len(机.freshBases) == 1, "同址只留一条")
+    assert(机.freshBases[0] >= 0, "新账在活位")
+    return
+
 ; 元组语料：构造、按序与按标签读、嵌套与打印拼写；成员是对象时，析构随成员份额走。
 解释元组构造|test() -> ():
     let 对: (I32, F64,) = (3, 2.5,)
@@ -815,6 +850,16 @@ deinit|self() -> ():
     print(tempByteToInt(bytes[1]))
     print(tempIntToByte(200))
     print(tempIntToByte(300))
+    return
+
+; 字节面归一：字面量与数组元素都按 i8 位型存，越过 128 的取值与发射通道同形。
+; 三个读数：字面量、数组元素、整数组；发射通道同为 -56 / -61 / [65, -61, -87]。
+字节归一|test() -> ():
+    let 高位: U8 = 200
+    print(高位)
+    let 字节: Array<U8> = [65, 195, 169]
+    print(字节[1])
+    print(字节)
     return
 
 ; 文件写读：写建立初态，追加接在末尾，整读回原文；同一路径两条通道写出同一结局。

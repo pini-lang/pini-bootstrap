@@ -699,6 +699,10 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoTupleItem(machine = out, word = word)
     if op == evalOpOptionalGet():
         return evalDoOptionalGet(machine = out, word = word)
+    if op == evalOpNormalizeByte():
+        return evalDoNormalizeByte(machine = out, word = word)
+    if op == evalOpNormalizeBytes():
+        return evalDoNormalizeBytes(machine = out, word = word)
     if op == evalOpPos():
         return evalDoPos(machine = out, word = word)
     if op == evalOpItemSet():
@@ -2316,6 +2320,43 @@ evalTruthOf|func(value: EvalValue,) -> (Bool,):
         case _:
             return false
     return false
+
+; 字节归一：取低八位后按有符号解释，槽里换回 i8 位型；非整数记缺口，不做整型兜底。
+evalDoNormalizeByte|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let held: EvalValue = evalGetSlot(machine = out, address = address)
+    match held:
+        case .int64(raw,):
+            return evalSetSlot(machine = out, address = address, value = int64(evalSignedByteOf(raw = raw)))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：字节归一")
+            return out
+
+; 字节数组归一：逐元素取低八位按有符号解释；写前分裂，别名不被改写。
+evalDoNormalizeBytes|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let held: EvalValue = evalGetSlot(machine = out, address = address)
+    match held:
+        case .collection(seq,):
+            if seq.kind != evalKindList():
+                return out
+            var one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
+            var i: I32 = 0
+            while i < len(one.items):
+                match one.items[i]:
+                    case .int64(raw,):
+                        one.items[i] = int64(evalSignedByteOf(raw = raw))
+                    case _:
+                        pass
+                i = i + 1
+            return evalSetSlot(machine = out, address = address, value = collection(one))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：字节数组归一")
+            return out
 
 ; 结论换算：失败带码与消息，成功答零；输出已在执行中直出。
 evalOutcomeOf|func(machine: EvalMachine,) -> (EvalOutcome,):
