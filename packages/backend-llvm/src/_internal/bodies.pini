@@ -4062,13 +4062,24 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
         return detached.ctx
     return addGap(ctx = out, gap = nodeGap(ctx = out, kind = node.kind))
 
+; 展开而不注销：同一份登记还要留给块尾那条路径，跳出与继续只借它一遍。
+;  行不通  展开时就注销：循环体尾那条路径随后读不到登记，每轮该跑的延迟体整轮丢失。
+runDefersKeeping|func(ctx: BodyCtx, module: ir.IrModule, floor: I32, mark: I32,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let ids: Array<I32> = out.deferIds
+    let owners: Array<I32> = out.deferOwners
+    out = runDefers(ctx = out, module = module, floor = floor, mark = mark)
+    out.deferIds = ids
+    out.deferOwners = owners
+    return out
+
 ; 跳出：帧深从一数，一即最内层循环；没有可跳的帧时报缺口，不产裸跳转。
 emitJump|func(ctx: BodyCtx, module: ir.IrModule, depth: I32, isBreak: Bool,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if depth < 1 || depth > len(out.loopEnds):
         return addGap(ctx = out, gap = "跳出深度 " + semantics.countText(depth))
     let at: I32 = len(out.loopEnds) - depth
-    out = runDefers(ctx = out, module = module, floor = at, mark = 0)
+    out = runDefersKeeping(ctx = out, module = module, floor = at, mark = 0)
     var target: String = out.loopEnds[at]
     if !isBreak:
         target = out.loopHeads[at]
@@ -4412,13 +4423,13 @@ emitReturn|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx
     var out: BodyCtx = ctx
     let fn: IrFunction = module.functions[out.fnIndex]
     if fn.name == "main" && fn.returnType < 0:
-        out = runDefers(ctx = out, module = module, floor = -1, mark = 0)
+        out = runDefersKeeping(ctx = out, module = module, floor = -1, mark = 0)
         out = releaseOwned(ctx = out, module = module)
         appendLine(sink = out.lines, text = "  ret i32 0")
         out.closed = true
         return out
     if len(node.kids) == 0:
-        out = runDefers(ctx = out, module = module, floor = -1, mark = 0)
+        out = runDefersKeeping(ctx = out, module = module, floor = -1, mark = 0)
         out = releaseOwned(ctx = out, module = module)
         let emptyType: String = llvmTypeName(pool = module.types, typeId = fn.returnType)
         if emptyType == "void":
