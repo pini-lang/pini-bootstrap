@@ -297,18 +297,24 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
         ; 聚合结果形态未定：成员是逐项 Result 还是已解包的值，照 irJoin 的载荷。
         return evalTaskGap(machine = out, name = "joinAll", reason = "聚合结果的载荷形态归 ir 定")
     if code == evalBuiltinJoinWithin():
-        ; 急切派发下任务已落定，超时无从触发，故与等待同径；限时语义要等定时堆进执行循环。
-        if len(args) < 1:
+        ; 带超时等待：已落定直通；未落定就同时挂在句柄与定时堆上，到点按取消归约成 err。
+        if len(args) < 2:
             return evalBuiltinBad(machine = out, name = "joinWithin")
         match args[0]:
             case .future(id,):
                 if id < 0 || id >= len(out.shared.futures):
                     return evalBuiltinBad(machine = out, name = "joinWithin")
                 let row: EvalFuture = out.shared.futures[id]
-                if !row.settled:
-                    return evalTaskGap(machine = out, name = "joinWithin", reason = "任务未落定，限时等待未接入")
-                out = evalRetainValue(machine = out, value = row.value)
-                return evalSetSlot(machine = out, address = target, value = row.value)
+                if row.settled:
+                    out = evalRetainValue(machine = out, value = row.value)
+                    return evalSetSlot(machine = out, address = target, value = row.value)
+                out = evalSetSlot(machine = out, address = target, value = EvalValue.none)
+                out.blocked = true
+                out.waitsOn = id
+                out.waitTarget = target
+                out.wakeDelay = evalIntOf(value = args[1]) as I32
+                out.waitTimed = true
+                return out
             case _:
                 return evalBuiltinBad(machine = out, name = "joinWithin")
     return evalBuiltinBad(machine = out, name = "任务码 " + evalTextOfInt(value = code))
