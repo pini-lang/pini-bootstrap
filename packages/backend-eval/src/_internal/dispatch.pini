@@ -54,6 +54,13 @@ closureId: I32 = -1
 ready: Bool = false
 value: EvalValue = EvalValue.none
 
+; 任务句柄：一行就是一次派发的结算记录，存任务体交回的 Result 与两个状态位。
+; 句柄值里的下标指这里；取消位只由取消内建置，落定后等待按它交出取消结果。
+(EvalFuture)
+value: EvalValue = EvalValue.none
+settled: Bool = false
+cancelled: Bool = false
+
 ; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
 ; 引用类型：逐函数传递只传一份指针，各表因此独占，写元素不再触发整表深拷。
 ; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；调试档随机器走，关闭时只多一次短路。
@@ -72,6 +79,7 @@ weaks: Array<EvalWeak> = []
 closures: Array<EvalClosure> = []
 cells: Array<EvalCell> = []
 lazyRefs: Array<EvalLazyRef> = []
+futures: Array<EvalFuture> = []
 captureStack: Array<EvalCaptureFrame> = []
 dtors: Array<I32> = []
 freshSlots: Array<I32> = []
@@ -753,6 +761,10 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoPointerLoad(machine = out, word = word)
     if op == evalOpPointerStore():
         return evalDoPointerStore(machine = out, word = word)
+    if op == evalOpSpawn():
+        return evalDoSpawn(machine = out, word = word)
+    if op == evalOpJoin():
+        return evalDoJoin(machine = out, word = word)
     out.failed = true
     out.error = evalGapInstruction(opCode = op, offset = -1)
     return out
@@ -839,6 +851,56 @@ evalDoPointerStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let source: I32 = evalSlotAddress(machine = out, offset = evalCOf(word = word))
     let held: EvalValue = evalGetSlot(machine = out, address = source)
     return evalSetSlot(machine = out, address = pointer, value = held)
+
+; 派发：实参从连续槽取，任务体当场跑到返回，返回的 Result 存进句柄行；目标槽落句柄。
+; 急切派发是结构段的口径：没有让步点，故派发到返回为止，等待时总能立刻取到结算值。
+evalDoSpawn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let callee: I32 = evalDOf(word = word)
+    let base: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let argc: I32 = evalCOf(word = word)
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    var args: Array<EvalValue> = []
+    var i: I32 = 0
+    while i < argc:
+        args = args.append(evalGetSlot(machine = out, address = base + i))
+        i = i + 1
+    let called: EvalCalled = evalCallReturning(machine = out, functionIndex = callee, args = args)
+    if out.failed:
+        ; 任务体自身的失败先照旧中止：把它归成 err 载荷要等错误载荷的可判标记定下来。
+        return out
+    var fresh: EvalFuture = EvalFuture()
+    fresh.value = called.value
+    fresh.settled = true
+    out.futures = out.futures.append(fresh)
+    let id: I32 = len(out.futures) - 1
+    return evalSetSlot(machine = out, address = target, value = future(id))
+
+; 等待：取句柄行的结算值，补一份份额后写目标槽；未落定与不是句柄各报专门原因。
+evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let operand: EvalValue = evalGetSlot(machine = out, address = source)
+    match operand:
+        case .future(id,):
+            if id < 0 || id >= len(out.futures):
+                out.failed = true
+                out.error = evalError(code = "E5-011", message = "任务句柄下标 \(id) 不在句柄表内")
+                return out
+            let row: EvalFuture = out.futures[id]
+            if !row.settled:
+                ; 结构段没有让步点，未落定只可能是时序段的半成品接线。
+                out.failed = true
+                out.error = evalError(code = "E5-011", message = "任务尚未落定，等待点未接入解释执行")
+                return out
+            out = evalRetainValue(machine = out, value = row.value)
+            return evalSetSlot(machine = out, address = target, value = row.value)
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：只能等待任务句柄")
+            return out
+    return out
 
 ; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
 evalCaptureCellOf|func(machine: EvalMachine, offset: I32,) -> (I32,):

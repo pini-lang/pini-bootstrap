@@ -310,6 +310,14 @@ evalOpNormalizeByte|func() -> (I32,):
 evalOpNormalizeBytes|func() -> (I32,):
     return 176
 
+; 派发：a 是目标槽，b 起连续槽是实参，c 是个数，d 是被派函数下标；目标槽落任务句柄。
+evalOpSpawn|func() -> (I32,):
+    return 177
+
+; 等待：a 是目标槽，b 是句柄槽，c 是形态（零为异步体内、一为同步体内）；结算值写目标槽。
+evalOpJoin|func() -> (I32,):
+    return 178
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out: EvalEmit = emit
@@ -762,7 +770,22 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitExpr(module = module, nodeId = node.kids[0], target = target, emit = out)
     if tag == ir.irExprTag(.irAssertCall):
         return evalEmitAssert(module = module, node = node, nodeId = nodeId, emit = out)
+    if tag == ir.irExprTag(.irJoin):
+        return evalEmitJoin(module = module, node = node, target = target, emit = out)
     return evalFail(emit = out, error = evalGap(kindCode = tag, offset = -1))
+
+; 等待：子节点先算进临时槽，再交给等待指令；形态按节点的 op 原样带给执行期。
+; 结算值本身已是任务体交回的 Result，故等待只搬不改，与发射通道的取值同口径。
+evalEmitJoin|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
+    var out: EvalEmit = emit
+    if len(node.kids) != 1:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let one: I32 = out.nextTemp
+    out.nextTemp = one + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = one, emit = out)
+    out.nextTemp = one
+    let word: I64 = evalInstruction(op = evalOpJoin(), a = target, b = one, c = node.op, d = 0)
+    return evalAppend(emit = out, word = word)
 
 ; 整数常量：值进常量表，指令里存表下标；字节面先按 i8 位型归一，与发射通道同口径。
 evalEmitInt|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
@@ -931,7 +954,11 @@ evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
         out = evalEmitExpr(module = module, nodeId = node.kids[i], target = base + i, emit = out)
         i = i + 1
     out.nextTemp = base
-    let word: I64 = evalInstruction(op = evalOpCall(), a = target, b = base, c = argc, d = callee)
+    var op: I32 = evalOpCall()
+    if module.functions[callee].isAsync:
+        ; 异步体调用即派发：调用方拿走句柄，任务体由派发指令推进。
+        op = evalOpSpawn()
+    let word: I64 = evalInstruction(op = op, a = target, b = base, c = argc, d = callee)
     return evalAppend(emit = out, word = word)
 
 ; 按名找函数：与函数表同序，未命中答 -1；名字只在翻译期查，指令里存下标。
