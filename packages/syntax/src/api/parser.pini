@@ -142,7 +142,7 @@ usingIsFreePosition|func(_position: UsingParamPosition,) -> (Bool,):
             return false
     return false
 
-((Parser))
+{{Parser}}
 ; 当前记号：越界答结束记号，循环判界靠 `atEnd`。
 current|self() -> (Token,):
     if self.pos >= self.total:
@@ -306,12 +306,12 @@ parseTopLevel|self() -> ():
             self.ast.addItem(id)
         return
     if self.at(.identifier) && self.isKindAt(offset = 1, kind = .opBitOr):
-        let id: I32 = self.parseFunctionDecl(position = .usingAtFreeFunction)
+        let id: I32 = self.parseFunctionDecl(position = .usingAtFreeFunction, allowEmptyBody = false)
         if id >= 0:
             self.ast.addItem(id)
         return
     if self.at(.identifier) && self.isKindAt(offset = 1, kind = .leftParen):
-        let bare: I32 = self.parseFunctionDecl(position = .usingAtFreeFunction)
+        let bare: I32 = self.parseFunctionDecl(position = .usingAtFreeFunction, allowEmptyBody = false)
         if bare >= 0:
             self.ast.addItem(bare)
         return
@@ -340,6 +340,7 @@ parseAngleDecl|self() -> (I32,):
         let id: I32 = self.newDecl(kind = .declTraitExtension, start = start, end = self.previousEnd())
         self.setDeclName(id = id, start = nameStart, end = nameEnd)
         self.setDeclGeneric(id = id, kids = generics)
+        self.setDeclBlockForm(id = id, form = .extensionFormTrait)
         self.setDeclKids(id = id, kids = self.parseTraitBody(true))
         return id
     self.advance()
@@ -506,7 +507,8 @@ parseBracketDecl|self() -> (I32,):
         let id: I32 = self.newDecl(kind = .declExtension, start = start, end = self.previousEnd())
         self.setDeclName(id = id, start = nameStart, end = nameEnd)
         self.setDeclGeneric(id = id, kids = generics)
-        self.setDeclKids(id = id, kids = self.parseMethodBlock())
+        self.setDeclBlockForm(id = id, form = .extensionFormUniversal)
+        self.setDeclKids(id = id, kids = self.parseMethodBlock(allowEmptyBody = true))
         return id
     self.advance()
     let nameStart: I32 = self.current().nameStart
@@ -708,7 +710,8 @@ parseParenDecl|self() -> (I32,):
         let id: I32 = self.newDecl(kind = .declExtension, start = start, end = self.previousEnd())
         self.setDeclName(id = id, start = nameStart, end = nameEnd)
         self.setDeclGeneric(id = id, kids = generics)
-        self.setDeclKids(id = id, kids = self.parseMethodBlock())
+        self.setDeclBlockForm(id = id, form = .extensionFormStruct)
+        self.setDeclKids(id = id, kids = self.parseMethodBlock(allowEmptyBody = false))
         return id
     self.advance()
     let nameStart: I32 = self.current().nameStart
@@ -742,7 +745,8 @@ parseBraceDecl|self() -> (I32,):
         let id: I32 = self.newDecl(kind = .declExtension, start = start, end = self.previousEnd())
         self.setDeclName(id = id, start = nameStart, end = nameEnd)
         self.setDeclGeneric(id = id, kids = generics)
-        self.setDeclKids(id = id, kids = self.parseMethodBlock())
+        self.setDeclBlockForm(id = id, form = .extensionFormObject)
+        self.setDeclKids(id = id, kids = self.parseMethodBlock(allowEmptyBody = false))
         return id
     self.advance()
     let nameStart: I32 = self.current().nameStart
@@ -960,16 +964,17 @@ isMethodLine|self() -> (Bool,):
         return false
     return self.isKindAt(offset = 2, kind = .kwSelf) || self.isKindAt(offset = 2, kind = .kwOwn)
 ; 方法体：四种扩展块的成员，缩进开闭在此成对处理；方法自身块体各开一层。
-parseMethodBlock|self() -> (Array<I32>,):
+; `allowEmptyBody` 只给通用形用：成员体可缺省，抽象签名是否有意义留给目标类别裁决。
+parseMethodBlock|self(allowEmptyBody: Bool,) -> (Array<I32>,):
     self.openIndentedBody()
-    let methods: Array<I32> = self.parseMethodLines()
+    let methods: Array<I32> = self.parseMethodLines(allowEmptyBody = allowEmptyBody)
     self.closeIndentedBody()
     return methods
-parseMethodLines|self() -> (Array<I32>,):
+parseMethodLines|self(allowEmptyBody: Bool,) -> (Array<I32>,):
     var methods: Array<I32> = []
     self.skipNewlines()
     while self.isMethodLine():
-        let id: I32 = self.parseFunctionDecl(position = .usingAtTypeBodyMethod)
+        let id: I32 = self.parseFunctionDecl(position = .usingAtTypeBodyMethod, allowEmptyBody = allowEmptyBody)
         if id >= 0 && len(self.ast.decls[id].generic) > 0:
             self.report(code = "E2-001", message = "方法不支持类型形参")
         elif id >= 0:
@@ -983,7 +988,7 @@ parseMethodLines|self() -> (Array<I32>,):
     return methods
 ; 函数声明：`名字|func|test|self|foreign(params,) -> (返回,)` 后接块体或同行语句；
 ; 返回箭头写 `=>` 即异步函数，`isAsync` 置位，其余形状不变。
-parseFunctionDecl|self(position: UsingParamPosition,) -> (I32,):
+parseFunctionDecl|self(position: UsingParamPosition, allowEmptyBody: Bool,) -> (I32,):
     let start: I32 = self.current().start
     let nameStart: I32 = self.current().nameStart
     let nameEnd: I32 = self.current().nameEnd
@@ -1057,14 +1062,17 @@ parseFunctionDecl|self(position: UsingParamPosition,) -> (I32,):
         let raw: I32 = self.parseType()
         returnType = self.collapseReturn(raw)
         returnNested = self.hasExtraParens(raw = raw, collapsed = returnType)
-    if !self.expect(kind = .colon, what = "`:`"):
+    var body: I32 = -1
+    if self.at(.colon):
+        self.advance()
+        if self.at(.newline):
+            body = self.parseIndentedBlock()
+        else:
+            body = self.parseInlineBlock()
+    elif !allowEmptyBody:
+        self.report(code = "E2-001", message = "期望`:`")
         self.recover()
         return -1
-    var body: I32 = -1
-    if self.at(.newline):
-        body = self.parseIndentedBlock()
-    else:
-        body = self.parseInlineBlock()
     let id: I32 = self.newDecl(kind = .declFunction, start = start, end = self.previousEnd())
     self.setDeclName(id = id, start = nameStart, end = nameEnd)
     self.setDeclKids(id = id, kids = params)
@@ -2346,7 +2354,7 @@ previousEnd|self() -> (I32,):
         return 0
     return self.tokens[self.pos - 1].end
 
-((Parser))
+{{Parser}}
 ; 节点构造：类别加上跨度，字段由调用方补齐。
 newType|self(kind: TypeKind, start: I32, end: I32,) -> (I32,):
     return self.ast.pushType(kind = kind, start = start, end = end)
@@ -2440,6 +2448,12 @@ setDeclBody|self(id: I32, body: I32,) -> ():
 setDeclKids|self(id: I32, kids: Array<I32>,) -> ():
     var node: DeclNode = self.ast.decls[id]
     node.kids = kids
+    self.ast.decls[id] = node
+    return
+; 扩展块形：开定界符所在的解析函数写入，打印器与语义层只读这一格。
+setDeclBlockForm|self(id: I32, form: ExtensionForm,) -> ():
+    var node: DeclNode = self.ast.decls[id]
+    node.blockForm = extensionFormTag(form)
     self.ast.decls[id] = node
     return
 pushDeclKid|self(id: I32, kid: I32,) -> ():
