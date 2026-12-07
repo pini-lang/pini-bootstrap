@@ -54,6 +54,22 @@ evalBuiltinAppendInPlace|func() -> (I32,):
 evalBuiltinCount|func() -> (I32,):
     return 14
 
+; 任务族码段：接在外来面之后，四个名字各一码；首个码是分派的分界。
+evalBuiltinTaskFirst|func() -> (I32,):
+    return 24
+
+evalBuiltinCancel|func() -> (I32,):
+    return 24
+
+evalBuiltinIsCancel|func() -> (I32,):
+    return 25
+
+evalBuiltinJoinAll|func() -> (I32,):
+    return 26
+
+evalBuiltinJoinWithin|func() -> (I32,):
+    return 27
+
 ; 字节值：取低八位后按有符号解释，范围落 -128..127。
 ; 发射通道的字节是 i8，打印又走 %d，故这里只能同口径，否则同一条读数两通道分叉。
 evalSignedByteOf|func(raw: I64,) -> (I64,):
@@ -92,6 +108,14 @@ evalBuiltinOf|func(name: String,) -> (I32,):
         return evalBuiltinIntToByte()
     if name == "moduleRoot":
         return evalBuiltinModuleRoot()
+    if name == "cancel":
+        return evalBuiltinCancel()
+    if name == "isCancel":
+        return evalBuiltinIsCancel()
+    if name == "joinAll":
+        return evalBuiltinJoinAll()
+    if name == "joinWithin":
+        return evalBuiltinJoinWithin()
     return -1
 
 ; 数组条目：不是数组答空表；是否数组另判，调用方据此报无效操作。
@@ -237,10 +261,60 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if code == evalBuiltinModuleRoot():
         ; 模块根：取机器上的程序基准，空串原样交出，不在此编造路径。
         return evalSetSlot(machine = out, address = target, value = text(out.rootPath))
+    ; 任务族：码段在外来面之后，先自己分派，免得被外来分支按码值吞掉。
+    if code >= evalBuiltinTaskFirst():
+        return evalTaskBuiltin(machine = out, code = code, args = args, target = target)
     ; 外来面：码段在内建码之后，实参已取好，交给外来分派。
     if code >= evalForeignFirst():
         return evalForeignCall(machine = out, code = code, args = args, target = target)
     return evalBuiltinBad(machine = out, name = "内建码 " + evalTextOfInt(value = code))
+
+; 任务族内建：取消只置标记，带超时等待与等待同径；判取消与聚合的结果形态另有归属。
+; 取消在恢复边界生效，结构段没有恢复边界，故此处只落标记，结果仍按任务体交回的那份。
+evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, target: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if code == evalBuiltinCancel():
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "cancel")
+        match args[0]:
+            case .future(id,):
+                if id < 0 || id >= len(out.futures):
+                    return evalBuiltinBad(machine = out, name = "cancel")
+                var row: EvalFuture = out.futures[id]
+                row.cancelled = true
+                out.futures[id] = row
+                return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+            case _:
+                return evalBuiltinBad(machine = out, name = "cancel")
+    if code == evalBuiltinIsCancel():
+        ; 判取消要能从错误值认出类：载荷现在是纯文本，Error 与 CancelError 同形。
+        return evalTaskGap(machine = out, name = "isCancel", reason = "错误载荷没有可判标记，归 ir 与 semantics 定")
+    if code == evalBuiltinJoinAll():
+        ; 聚合结果形态未定：成员是逐项 Result 还是已解包的值，照 irJoin 的载荷。
+        return evalTaskGap(machine = out, name = "joinAll", reason = "聚合结果的载荷形态归 ir 定")
+    if code == evalBuiltinJoinWithin():
+        ; 急切派发下任务已落定，超时无从触发，故与等待同径；限时语义要等定时堆进执行循环。
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "joinWithin")
+        match args[0]:
+            case .future(id,):
+                if id < 0 || id >= len(out.futures):
+                    return evalBuiltinBad(machine = out, name = "joinWithin")
+                let row: EvalFuture = out.futures[id]
+                if !row.settled:
+                    return evalTaskGap(machine = out, name = "joinWithin", reason = "任务未落定，限时等待未接入")
+                out = evalRetainValue(machine = out, value = row.value)
+                return evalSetSlot(machine = out, address = target, value = row.value)
+            case _:
+                return evalBuiltinBad(machine = out, name = "joinWithin")
+    return evalBuiltinBad(machine = out, name = "任务码 " + evalTextOfInt(value = code))
+
+; 任务族缺口：名字与卡点一起报，与类别码、指令码的缺口措辞分开。
+evalTaskGap|func(machine: EvalMachine, name: String, reason: String,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    out.failed = true
+    out.error = evalError(code = "E5-011", message = "任务族尚未接入解释面：" + name + "（" + reason + "）")
+    return out
 
 ; 内建失败：实参形态不符时报值不可调用，位置留给调用点补。
 evalBuiltinBad|func(machine: EvalMachine, name: String,) -> (EvalMachine,):
