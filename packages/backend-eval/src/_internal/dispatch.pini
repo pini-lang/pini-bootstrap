@@ -61,18 +61,13 @@ value: EvalValue = EvalValue.none
 settled: Bool = false
 cancelled: Bool = false
 
-; 机器：模块、程序、槽表、帧表与失败面；一切可变状态集中于此，不逐函数搬运。
-; 引用类型：逐函数传递只传一份指针，各表因此独占，写元素不再触发整表深拷。
-; 对象表按下标存名义记录；析构队列存待跑析构的记录下标；调试档随机器走，关闭时只多一次短路。
-{EvalMachine}
+; 共享面：一次运行里所有执行机共用的那一份——模块、程序、各值表、析构队列与发号器。
+; 值表跨任务共用，份额的增减因此落在这一层；任务机各持自己的帧、槽与失败面。
+{EvalShared}
 module: ir.IrModule = ir.IrModule()
 ; 程序基准：`moduleRoot()` 的取值，测试组切换时改写；空串表示未设，取用时原样答空。
 rootPath: String = ""
 program: EvalProgram = EvalProgram()
-slots: Array<EvalValue> = []
-; 槽表逻辑长度：物理数组只增不减，帧基址与读界都取这里；返回只改它，不搬数组。
-slotTop: I32 = 0
-frames: Array<EvalFrame> = []
 records: Array<EvalRecord> = []
 givens: Array<EvalGiven> = []
 weaks: Array<EvalWeak> = []
@@ -80,14 +75,25 @@ closures: Array<EvalClosure> = []
 cells: Array<EvalCell> = []
 lazyRefs: Array<EvalLazyRef> = []
 futures: Array<EvalFuture> = []
-captureStack: Array<EvalCaptureFrame> = []
+; 析构队列存待跑析构的记录下标；对象表按下标存名义记录。
 dtors: Array<I32> = []
+; 集合存储盒的序号发号器：写回时认「同一个盒子」用，回绕后旧号不再复用。
+seqSerial: I32 = 1
+
+; 执行机：一帧栈、一张槽表与失败面，每个任务一条；共享面随构造一并建好。
+; 引用类型：逐函数传递只传一份指针，各表因此独占，写元素不再触发整表深拷。
+; 调试档随执行机走，关闭时只多一次短路。
+{EvalMachine}
+shared: EvalShared = EvalShared()
+slots: Array<EvalValue> = []
+; 槽表逻辑长度：物理数组只增不减，帧基址与读界都取这里；返回只改它，不搬数组。
+slotTop: I32 = 0
+frames: Array<EvalFrame> = []
+captureStack: Array<EvalCaptureFrame> = []
 freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
 ; 三张同长平行表，账上位置即下标；`freshBases` 为 -1 表示该位已销，登记时复用。
 freshBases: Array<I32> = []
-; 集合存储盒的序号发号器：写回时认「同一个盒子」用，回绕后旧号不再复用。
-seqSerial: I32 = 1
 failed: Bool = false
 error: EvalError = EvalError()
 halted: Bool = false
@@ -137,11 +143,11 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     var out: EvalMachine = machine
     match value:
         case .record(id,):
-            if id >= 0 && id < len(out.records):
-                var rec: EvalRecord = out.records[id]
+            if id >= 0 && id < len(out.shared.records):
+                var rec: EvalRecord = out.shared.records[id]
                 if !rec.dead && rec.refs > 0:
                     rec.refs = rec.refs + 1
-                    out.records[id] = rec
+                    out.shared.records[id] = rec
         case .collection(seq,):
             ; 存储盒按份共享：复制只加一份，元素份额由盒子统一持有一次。
             if seq.shares > 0:
@@ -160,18 +166,18 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
     var out: EvalMachine = machine
     match value:
         case .record(id,):
-            if id < 0 || id >= len(out.records):
+            if id < 0 || id >= len(out.shared.records):
                 return out
-            var rec: EvalRecord = out.records[id]
+            var rec: EvalRecord = out.shared.records[id]
             if rec.dead || rec.refs <= 0:
                 return out
             rec.refs = rec.refs - 1
-            out.records[id] = rec
+            out.shared.records[id] = rec
             if rec.refs == 0:
                 if rec.kind == evalRecordObject():
                     rec.refs = -1
-                    out.records[id] = rec
-                    out.dtors = out.dtors.append(id)
+                    out.shared.records[id] = rec
+                    out.shared.dtors = out.shared.dtors.append(id)
                     return out
                 return evalSweepRecord(machine = out, id = id)
         case .collection(seq,):
@@ -219,8 +225,8 @@ evalEnsureUniqueSeq|func(machine: EvalMachine, seq: EvalSeq,) -> (EvalSeq,):
 ; 接收者在这里是借出的值，就地改会连带改到同名的旧变量，故追加一律产出新盒。
 evalSeqAppend|func(machine: EvalMachine, seq: EvalSeq, value: EvalValue,) -> (EvalSeq,):
     var fresh: EvalSeq = EvalSeq()
-    fresh.serial = machine.seqSerial
-    machine.seqSerial = machine.seqSerial + 1
+    fresh.serial = machine.shared.seqSerial
+    machine.shared.seqSerial = machine.shared.seqSerial + 1
     fresh.kind = seq.kind
     fresh.items = seq.items
     fresh.counted = seq.counted
@@ -251,27 +257,27 @@ evalSameSeqOf|func(left: EvalValue, right: EvalValue,) -> (Bool,):
 ; 扫字段：逐个归还字段份额后置回收位；对象由析构排空在跑完 deinit 之后调它。
 evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if id < 0 || id >= len(out.records):
+    if id < 0 || id >= len(out.shared.records):
         return out
-    let rec: EvalRecord = out.records[id]
+    let rec: EvalRecord = out.shared.records[id]
     var i: I32 = 0
     while i < len(rec.fields):
         out = evalReleaseValue(machine = out, value = rec.fields[i])
         i = i + 1
-    var done: EvalRecord = out.records[id]
+    var done: EvalRecord = out.shared.records[id]
     let lifted: Array<EvalValue> = []
     done.fields = lifted
     done.dead = true
-    out.records[id] = done
+    out.shared.records[id] = done
     return out
 
 ; 结构体拷贝：逐字段深拷，结构体字段递归、对象字段保留原箱；对象本身只加计数。
 evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
     var built: EvalCopied = EvalCopied()
     var out: EvalMachine = machine
-    if id < 0 || id >= len(out.records):
+    if id < 0 || id >= len(out.shared.records):
         return built
-    let rec: EvalRecord = out.records[id]
+    let rec: EvalRecord = out.shared.records[id]
     if rec.kind != evalRecordStruct():
         out = evalRetainValue(machine = out, value = record(id))
         built.id = id
@@ -288,8 +294,8 @@ evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
     fresh.kind = evalRecordStruct()
     fresh.refs = 1
     fresh.fields = fields
-    out.records = out.records.append(fresh)
-    built.id = len(out.records) - 1
+    out.shared.records = out.shared.records.append(fresh)
+    built.id = len(out.shared.records) - 1
     return built
 
 ; 值拷贝：记录整份复制；容器只加一份存储份额，靠写前分裂取得独立，故复制是常数。
@@ -329,7 +335,7 @@ evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAd
         return built
     match value:
         case .record(id,):
-            if id < 0 || id >= len(out.records):
+            if id < 0 || id >= len(out.shared.records):
                 return built
             if adopt == 1:
                 let at: I32 = evalFreshIndex(machine = out, address = sourceAddress, id = id)
@@ -407,7 +413,7 @@ evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine
     if len(out.frames) == 0:
         return out
     let frame: EvalFrame = out.frames[len(out.frames) - 1]
-    let size: I32 = out.program.codes[frame.function].frameSize
+    let size: I32 = out.shared.program.codes[frame.function].frameSize
     if address < frame.slotBase + size:
         return out
     out = evalDropFreshAt(machine = out, base = frame.slotBase, address = address)
@@ -470,21 +476,21 @@ evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
 ; 排空析构：逐条弹出，先跑 deinit 再扫字段；deinit 里新投递的条目在同一轮继续跑。
 evalDrainDtors|func(machine: EvalMachine,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    while len(out.dtors) > 0:
-        let last: I32 = len(out.dtors) - 1
-        let id: I32 = out.dtors[last]
+    while len(out.shared.dtors) > 0:
+        let last: I32 = len(out.shared.dtors) - 1
+        let id: I32 = out.shared.dtors[last]
         var kept: Array<I32> = []
         var i: I32 = 0
         while i < last:
-            kept = kept.append(out.dtors[i])
+            kept = kept.append(out.shared.dtors[i])
             i = i + 1
-        out.dtors = kept
-        if id >= 0 && id < len(out.records):
-            let rec: EvalRecord = out.records[id]
+        out.shared.dtors = kept
+        if id >= 0 && id < len(out.shared.records):
+            let rec: EvalRecord = out.shared.records[id]
             if !rec.dead && rec.refs < 0:
-                let decl: IrDecl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+                let decl: IrDecl = ir.declAt(table = out.shared.module.decls, typeId = rec.typeId)
                 let symbol: String = ir.instanceMethodName(method = "deinit", owner = decl.name)
-                let fn: I32 = evalFindFunction(module = out.module, name = symbol)
+                let fn: I32 = evalFindFunction(module = out.shared.module, name = symbol)
                 if fn >= 0:
                     let selfArg: Array<EvalValue> = [record(id)]
                     out = evalCallDirect(machine = out, functionIndex = fn, args = selfArg, retainArgs = false)
@@ -494,14 +500,14 @@ evalDrainDtors|func(machine: EvalMachine,) -> (EvalMachine,):
 ; 直接调用：按实参逐位绑定形参槽，跑到调用前深度回到原值为止；析构体走不保留的一路。
 evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>, retainArgs: Bool,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if functionIndex < 0 || functionIndex >= len(out.module.functions):
+    if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
     out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
     if out.failed:
         return out
-    let size: I32 = out.program.codes[functionIndex].frameSize
+    let size: I32 = out.shared.program.codes[functionIndex].frameSize
     let base: I32 = out.slotTop
     if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
@@ -510,7 +516,7 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
     out.slots = evalReserve(slots = out.slots, want = base + size)
     out.slotTop = base + size
     out = evalClearFrameSlots(machine = out, base = base, size = size)
-    let params: Array<IrParam> = out.module.functions[functionIndex].params
+    let params: Array<IrParam> = out.shared.module.functions[functionIndex].params
     var i: I32 = 0
     while i < len(args) && i < len(params):
         let at: I32 = base + params[i].slot
@@ -539,7 +545,7 @@ evalClearFrameSlots|func(machine: EvalMachine, base: I32, size: I32,) -> (EvalMa
 ; 帧出口归还：只还本帧的声明槽与形参，临时槽不在此列，故被搬走的值不会二次归还。
 evalReleaseFrame|func(machine: EvalMachine, functionIndex: I32, base: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let size: I32 = out.program.codes[functionIndex].frameSize
+    let size: I32 = out.shared.program.codes[functionIndex].frameSize
     var i: I32 = 0
     while i < size:
         let at: I32 = base + i
@@ -563,30 +569,30 @@ evalBuildProgram|func(machine: EvalMachine,) -> (EvalMachine,):
     var out: EvalMachine = machine
     var codes: Array<EvalFunctionCode> = []
     var i: I32 = 0
-    while i < len(out.module.functions):
+    while i < len(out.shared.module.functions):
         codes = codes.append(EvalFunctionCode())
         i = i + 1
     var program: EvalProgram = EvalProgram()
     program.codes = codes
     program.ready = true
-    out.program = program
+    out.shared.program = program
     return out
 
 ; 按需翻译：首次调用时建这一份，失败即记缺口；已就绪的原样返回。
 evalEnsureTranslated|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if functionIndex < 0 || functionIndex >= len(out.program.codes):
+    if functionIndex < 0 || functionIndex >= len(out.shared.program.codes):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
-    if out.program.codes[functionIndex].ready:
+    if out.shared.program.codes[functionIndex].ready:
         return out
-    let translated: EvalTranslation = evalTranslate(module = out.module, functionIndex = functionIndex)
+    let translated: EvalTranslation = evalTranslate(module = out.shared.module, functionIndex = functionIndex)
     if translated.failed:
         out.failed = true
         out.error = translated.error
         return out
-    out.program.codes[functionIndex] = translated.code
+    out.shared.program.codes[functionIndex] = translated.code
     return out
 
 ; 进入函数：按需翻译、查帧数与槽表预算、压入口帧；不跑循环，调试入口据此先停再续。
@@ -594,14 +600,14 @@ evalEnterFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachin
     var out: EvalMachine = machine
     if out.failed:
         return out
-    if !out.program.ready:
+    if !out.shared.program.ready:
         out = evalBuildProgram(machine = out)
         if out.failed:
             return out
     out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
     if out.failed:
         return out
-    let size: I32 = out.program.codes[functionIndex].frameSize
+    let size: I32 = out.shared.program.codes[functionIndex].frameSize
     let base: I32 = out.slotTop
     if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
@@ -631,7 +637,7 @@ evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     while !out.halted && !out.failed && len(out.frames) > depth:
         let top: I32 = len(out.frames) - 1
         let frame: EvalFrame = out.frames[top]
-        let code: EvalFunctionCode = out.program.codes[frame.function]
+        let code: EvalFunctionCode = out.shared.program.codes[frame.function]
         if frame.pc < 0 || frame.pc >= len(code.words):
             out = evalDoReturn(machine = out, value = EvalValue.none)
             continue
@@ -798,7 +804,7 @@ evalGetSlot|func(machine: EvalMachine, address: I32,) -> (EvalValue,):
 evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let top: I32 = len(out.frames) - 1
-    let code: EvalFunctionCode = out.program.codes[out.frames[top].function]
+    let code: EvalFunctionCode = out.shared.program.codes[out.frames[top].function]
     let index: I32 = evalDOf(word = word)
     if index < 0 || index >= len(code.constants):
         out.failed = true
@@ -811,7 +817,7 @@ evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 evalDoFloatConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let top: I32 = len(out.frames) - 1
-    let code: EvalFunctionCode = out.program.codes[out.frames[top].function]
+    let code: EvalFunctionCode = out.shared.program.codes[out.frames[top].function]
     let index: I32 = evalDOf(word = word)
     if index < 0 || index >= len(code.floats):
         out.failed = true
@@ -872,8 +878,8 @@ evalDoSpawn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var fresh: EvalFuture = EvalFuture()
     fresh.value = called.value
     fresh.settled = true
-    out.futures = out.futures.append(fresh)
-    let id: I32 = len(out.futures) - 1
+    out.shared.futures = out.shared.futures.append(fresh)
+    let id: I32 = len(out.shared.futures) - 1
     return evalSetSlot(machine = out, address = target, value = future(id))
 
 ; 等待：取句柄行的结算值，补一份份额后写目标槽；未落定与不是句柄各报专门原因。
@@ -884,11 +890,11 @@ evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let operand: EvalValue = evalGetSlot(machine = out, address = source)
     match operand:
         case .future(id,):
-            if id < 0 || id >= len(out.futures):
+            if id < 0 || id >= len(out.shared.futures):
                 out.failed = true
                 out.error = evalError(code = "E5-011", message = "任务句柄下标 \(id) 不在句柄表内")
                 return out
-            let row: EvalFuture = out.futures[id]
+            let row: EvalFuture = out.shared.futures[id]
             if !row.settled:
                 ; 结构段没有让步点，未落定只可能是时序段的半成品接线。
                 out.failed = true
@@ -923,13 +929,13 @@ evalDoLoad|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let offset: I32 = evalBOf(word = word)
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let cell: I32 = evalCaptureCellOf(machine = out, offset = offset)
-    if cell >= 0 && cell < len(out.cells):
-        return evalSetSlot(machine = out, address = target, value = out.cells[cell].value)
+    if cell >= 0 && cell < len(out.shared.cells):
+        return evalSetSlot(machine = out, address = target, value = out.shared.cells[cell].value)
     let source: I32 = evalSlotAddress(machine = out, offset = offset)
     let held: EvalValue = evalGetSlot(machine = out, address = source)
     let boxed: I32 = evalHeldSlotRefOf(value = held)
-    if boxed >= 0 && boxed < len(out.cells):
-        return evalSetSlot(machine = out, address = target, value = out.cells[boxed].value)
+    if boxed >= 0 && boxed < len(out.shared.cells):
+        return evalSetSlot(machine = out, address = target, value = out.shared.cells[boxed].value)
     return evalSetSlot(machine = out, address = target, value = held)
 
 ; 二元：两源读出后按算子码算，结果写目标槽；算子码取自 ir 的 op。
@@ -1027,7 +1033,7 @@ evalDoBoolConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let top: I32 = len(out.frames) - 1
-    let code: EvalFunctionCode = out.program.codes[out.frames[top].function]
+    let code: EvalFunctionCode = out.shared.program.codes[out.frames[top].function]
     let index: I32 = evalDOf(word = word)
     var message: String = "match 未穷尽"
     if index >= 0 && index < len(code.texts):
@@ -1046,7 +1052,7 @@ evalDoAssert|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if evalTruthOf(value = evalGetSlot(machine = out, address = address)):
         return out
     let top: I32 = len(out.frames) - 1
-    let code: EvalFunctionCode = out.program.codes[out.frames[top].function]
+    let code: EvalFunctionCode = out.shared.program.codes[out.frames[top].function]
     let index: I32 = evalDOf(word = word)
     var message: String = "assert failed"
     if index >= 0 && index < len(code.texts):
@@ -1144,7 +1150,7 @@ evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let typeId: I32 = evalBOf(word = word)
     let kind: I32 = evalCOf(word = word)
-    let decl: IrDecl = ir.declAt(table = out.module.decls, typeId = typeId)
+    let decl: IrDecl = ir.declAt(table = out.shared.module.decls, typeId = typeId)
     if decl.typeId != typeId:
         ; 缺声明就报缺口：造一张零字段的记录会让后续字段读写落到不存在的槽上。
         out.failed = true
@@ -1160,8 +1166,8 @@ evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     rec.kind = kind
     rec.refs = 1
     rec.fields = fields
-    out.records = out.records.append(rec)
-    let id: I32 = len(out.records) - 1
+    out.shared.records = out.shared.records.append(rec)
+    let id: I32 = len(out.shared.records) - 1
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     out = evalSetSlot(machine = out, address = target, value = record(id))
     return evalMarkFresh(machine = out, address = target, id = id)
@@ -1172,15 +1178,15 @@ evalDoFieldGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let receiver: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let id: I32 = evalHeldIdOf(value = receiver)
-    if id < 0 || id >= len(out.records):
+    if id < 0 || id >= len(out.shared.records):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：字段读的接收者不是名义实例")
         return out
-    let rec: EvalRecord = out.records[id]
+    let rec: EvalRecord = out.shared.records[id]
     let field: I32 = evalCOf(word = word)
     if field < 0 || field >= len(rec.fields):
         out.failed = true
-        let owner: IrDecl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+        let owner: IrDecl = ir.declAt(table = out.shared.module.decls, typeId = rec.typeId)
         let detail: String = "字段读越界：类型 " + owner.name + "，字段数 " + evalTextOfInt(value = len(rec.fields))
         out.error = evalError(code = "E5-005", message = detail + "，字段号 " + evalTextOfInt(value = field))
         return out
@@ -1192,23 +1198,23 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let receiverAt: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let receiver: EvalValue = evalGetSlot(machine = out, address = receiverAt)
     let id: I32 = evalHeldIdOf(value = receiver)
-    if id < 0 || id >= len(out.records):
+    if id < 0 || id >= len(out.shared.records):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：字段写的接收者不是名义实例")
         return out
     let field: I32 = evalCOf(word = word)
-    let rec: EvalRecord = out.records[id]
+    let rec: EvalRecord = out.shared.records[id]
     if field < 0 || field >= len(rec.fields):
         out.failed = true
-        let owner: IrDecl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+        let owner: IrDecl = ir.declAt(table = out.shared.module.decls, typeId = rec.typeId)
         let detail: String = "字段写越界：类型 " + owner.name + "，字段数 " + evalTextOfInt(value = len(rec.fields))
         out.error = evalError(code = "E5-005", message = detail + "，字段号 " + evalTextOfInt(value = field))
         return out
-    let decl: IrDecl = ir.declAt(table = out.module.decls, typeId = rec.typeId)
+    let decl: IrDecl = ir.declAt(table = out.shared.module.decls, typeId = rec.typeId)
     let adopt: I32 = evalDOf(word = word)
     let sourceAt: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let willHold: EvalValue = evalGetSlot(machine = out, address = sourceAt)
-    if field < len(decl.fields) && ir.irHoldsShare(pool = out.module.types, typeId = decl.fields[field].typeId):
+    if field < len(decl.fields) && ir.irHoldsShare(pool = out.shared.module.types, typeId = decl.fields[field].typeId):
         let sameBox: Bool = evalSameSeqOf(left = rec.fields[field], right = willHold)
         if evalStoreReleasesOld(adopt = adopt, sameBox = sameBox):
             out = evalReleaseValue(machine = out, value = rec.fields[field])
@@ -1217,9 +1223,9 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         ; 写回与存槽同口径：不还旧、保留新，旧容器的成员份额随新值接着持有。
         code = 0
     let adopted: EvalAdopted = evalAdoptValue(machine = out, value = willHold, adopt = code, sourceAddress = sourceAt)
-    var written: EvalRecord = out.records[id]
+    var written: EvalRecord = out.shared.records[id]
     written.fields[field] = adopted.value
-    out.records[id] = written
+    out.shared.records[id] = written
     return out
 
 ; 覆盖写前的归还口径：移交档遇同盒不还旧值，这份份额由新值接着持有；
@@ -1237,31 +1243,31 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let offset: I32 = evalAOf(word = word)
     let source: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let cell: I32 = evalCaptureCellOf(machine = out, offset = offset)
-    if cell >= 0 && cell < len(out.cells):
+    if cell >= 0 && cell < len(out.shared.cells):
         if evalCOf(word = word) != 0:
-            let wasHeld: EvalValue = out.cells[cell].value
+            let wasHeld: EvalValue = out.shared.cells[cell].value
             let willHold: EvalValue = evalGetSlot(machine = out, address = source)
             let sameBox: Bool = evalSameSeqOf(left = wasHeld, right = willHold)
             if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
                 out = evalReleaseValue(machine = out, value = wasHeld)
         let adopted: EvalAdopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
-        var box: EvalCell = out.cells[cell]
+        var box: EvalCell = out.shared.cells[cell]
         box.value = adopted.value
-        out.cells[cell] = box
+        out.shared.cells[cell] = box
         return out
     let target: I32 = evalSlotAddress(machine = out, offset = offset)
     let boxed: I32 = evalHeldSlotRefOf(value = evalGetSlot(machine = out, address = target))
-    if boxed >= 0 && boxed < len(out.cells):
+    if boxed >= 0 && boxed < len(out.shared.cells):
         if evalCOf(word = word) != 0:
-            let wasHeld: EvalValue = out.cells[boxed].value
+            let wasHeld: EvalValue = out.shared.cells[boxed].value
             let willHold: EvalValue = evalGetSlot(machine = out, address = source)
             let sameBox: Bool = evalSameSeqOf(left = wasHeld, right = willHold)
             if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
                 out = evalReleaseValue(machine = out, value = wasHeld)
         let anchored: EvalAdopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
-        var box: EvalCell = out.cells[boxed]
+        var box: EvalCell = out.shared.cells[boxed]
         box.value = anchored.value
-        out.cells[boxed] = box
+        out.shared.cells[boxed] = box
         return out
     if evalCOf(word = word) != 0 && target != source:
         let wasHeld: EvalValue = evalGetSlot(machine = out, address = target)
@@ -1278,20 +1284,20 @@ evalDoReleaseSlot|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let offset: I32 = evalAOf(word = word)
     let cell: I32 = evalCaptureCellOf(machine = out, offset = offset)
-    if cell >= 0 && cell < len(out.cells):
-        out = evalReleaseValue(machine = out, value = out.cells[cell].value)
-        var box: EvalCell = out.cells[cell]
+    if cell >= 0 && cell < len(out.shared.cells):
+        out = evalReleaseValue(machine = out, value = out.shared.cells[cell].value)
+        var box: EvalCell = out.shared.cells[cell]
         box.value = EvalValue.none
-        out.cells[cell] = box
+        out.shared.cells[cell] = box
         return out
     let at: I32 = evalSlotAddress(machine = out, offset = offset)
     let held: EvalValue = evalGetSlot(machine = out, address = at)
     let boxed: I32 = evalHeldSlotRefOf(value = held)
-    if boxed >= 0 && boxed < len(out.cells):
-        out = evalReleaseValue(machine = out, value = out.cells[boxed].value)
-        var box: EvalCell = out.cells[boxed]
+    if boxed >= 0 && boxed < len(out.shared.cells):
+        out = evalReleaseValue(machine = out, value = out.shared.cells[boxed].value)
+        var box: EvalCell = out.shared.cells[boxed]
         box.value = EvalValue.none
-        out.cells[boxed] = box
+        out.shared.cells[boxed] = box
         return out
     out = evalReleaseValue(machine = out, value = held)
     return evalSetSlot(machine = out, address = at, value = EvalValue.none)
@@ -1308,7 +1314,7 @@ evalDoStmtEnd|func(machine: EvalMachine,) -> (EvalMachine,):
 evalDoTextConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let top: I32 = len(out.frames) - 1
-    let code: EvalFunctionCode = out.program.codes[out.frames[top].function]
+    let code: EvalFunctionCode = out.shared.program.codes[out.frames[top].function]
     let index: I32 = evalDOf(word = word)
     if index < 0 || index >= len(code.texts):
         out.failed = true
@@ -1702,11 +1708,11 @@ evalDoGiven|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let typeId: I32 = evalBOf(word = word)
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     var i: I32 = 0
-    while i < len(out.givens):
-        if out.givens[i].typeId == typeId:
-            let id: I32 = evalHeldIdOf(value = out.givens[i].value)
+    while i < len(out.shared.givens):
+        if out.shared.givens[i].typeId == typeId:
+            let id: I32 = evalHeldIdOf(value = out.shared.givens[i].value)
             if id < 0:
-                return evalSetSlot(machine = out, address = target, value = out.givens[i].value)
+                return evalSetSlot(machine = out, address = target, value = out.shared.givens[i].value)
             let copied: EvalCopied = evalCopyRecord(machine = out, id = id)
             return evalSetSlot(machine = out, address = target, value = record(copied.id))
         i = i + 1
@@ -1717,7 +1723,7 @@ evalDoGiven|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var entry: EvalGiven = EvalGiven()
     entry.typeId = typeId
     entry.value = called.value
-    out.givens = out.givens.append(entry)
+    out.shared.givens = out.shared.givens.append(entry)
     let id: I32 = evalHeldIdOf(value = called.value)
     if id < 0:
         return evalSetSlot(machine = out, address = target, value = called.value)
@@ -1730,14 +1736,14 @@ evalDoWeakRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let id: I32 = evalHeldIdOf(value = source)
-    if id < 0 || id >= len(out.records):
+    if id < 0 || id >= len(out.shared.records):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：弱引用的目标不是名义实例")
         return out
     var entry: EvalWeak = EvalWeak()
     entry.target = id
-    out.weaks = out.weaks.append(entry)
-    return evalSetSlot(machine = out, address = target, value = weakRef(len(out.weaks) - 1))
+    out.shared.weaks = out.shared.weaks.append(entry)
+    return evalSetSlot(machine = out, address = target, value = weakRef(len(out.shared.weaks) - 1))
 
 ; 弱引用取值：目标仍在世包成 some，已回收或已归零包成 none；标签按可选约定。
 evalDoWeakValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1746,10 +1752,10 @@ evalDoWeakValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     match source:
         case .weakRef(id,):
-            if id >= 0 && id < len(out.weaks):
-                let held: I32 = out.weaks[id].target
-                if held >= 0 && held < len(out.records):
-                    let rec: EvalRecord = out.records[held]
+            if id >= 0 && id < len(out.shared.weaks):
+                let held: I32 = out.shared.weaks[id].target
+                if held >= 0 && held < len(out.shared.records):
+                    let rec: EvalRecord = out.shared.records[held]
                     if !rec.dead && rec.refs > 0:
                         let payload: Array<EvalValue> = [record(held)]
                         return evalSetSlot(machine = out, address = target, value = tagged(0, payload))
@@ -1794,8 +1800,8 @@ evalHeldLazyOf|func(value: EvalValue,) -> (I32,):
 ; 创建点记的是外层槽号，体内读的是自己的槽号；不按这条配对就会读错格子。
 evalCaptureFrameOf|func(machine: EvalMachine, closureId: I32, callee: I32,) -> (EvalCaptureFrame,):
     var cap: EvalCaptureFrame = EvalCaptureFrame()
-    let fnCaptures: Array<IrCaptureSlot> = machine.module.functions[callee].captures
-    let entry: EvalClosure = machine.closures[closureId]
+    let fnCaptures: Array<IrCaptureSlot> = machine.shared.module.functions[callee].captures
+    let entry: EvalClosure = machine.shared.closures[closureId]
     var i: I32 = 0
     while i < len(fnCaptures) && i < len(entry.captureCells):
         cap.slots = cap.slots.append(fnCaptures[i].localSlot)
@@ -1863,14 +1869,14 @@ evalDoClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let functionIndex: I32 = evalBOf(word = word)
-    if functionIndex < 0 || functionIndex >= len(out.module.functions):
+    if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
     var entry: EvalClosure = EvalClosure()
     entry.functionIndex = functionIndex
-    out.closures = out.closures.append(entry)
-    return evalSetSlot(machine = out, address = target, value = closure(len(out.closures) - 1))
+    out.shared.closures = out.shared.closures.append(entry)
+    return evalSetSlot(machine = out, address = target, value = closure(len(out.shared.closures) - 1))
 
 ; 捕获：外层槽存引用盒（已是引用就复用），并在闭包条目里记下槽号与盒下标。
 ; 先装箱再记表：外层槽此后的读写都穿透到盒里，闭包与外层共享同一格，逃逸也不悬垂。
@@ -1878,7 +1884,7 @@ evalDoCapture|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let holder: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let closureId: I32 = evalHeldClosureOf(value = evalGetSlot(machine = out, address = holder))
-    if closureId < 0 || closureId >= len(out.closures):
+    if closureId < 0 || closureId >= len(out.shared.closures):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：捕获的目标不是闭包")
         return out
@@ -1893,13 +1899,13 @@ evalDoCapture|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if cell < 0:
         var box: EvalCell = EvalCell()
         box.value = current
-        out.cells = out.cells.append(box)
-        cell = len(out.cells) - 1
+        out.shared.cells = out.shared.cells.append(box)
+        cell = len(out.shared.cells) - 1
         out = evalSetSlot(machine = out, address = address, value = slotRef(cell))
-    var entry: EvalClosure = out.closures[closureId]
+    var entry: EvalClosure = out.shared.closures[closureId]
     entry.captureSlots = entry.captureSlots.append(slot)
     entry.captureCells = entry.captureCells.append(cell)
-    out.closures[closureId] = entry
+    out.shared.closures[closureId] = entry
     return out
 
 ; 间接调用：被调方是闭包值；压帧后按捕获表建立读穿，实参从 c 起连续槽。
@@ -1910,12 +1916,12 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let argsBase: I32 = evalSlotAddress(machine = out, offset = evalCOf(word = word))
     let argc: I32 = evalDOf(word = word)
     let closureId: I32 = evalHeldClosureOf(value = evalGetSlot(machine = out, address = calleeAt))
-    if closureId < 0 || closureId >= len(out.closures):
+    if closureId < 0 || closureId >= len(out.shared.closures):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
-    let callee: I32 = out.closures[closureId].functionIndex
-    if callee < 0 || callee >= len(out.module.functions):
+    let callee: I32 = out.shared.closures[closureId].functionIndex
+    if callee < 0 || callee >= len(out.shared.module.functions):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
@@ -1926,7 +1932,7 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out = evalEnsureTranslated(machine = out, functionIndex = callee)
     if out.failed:
         return out
-    let size: I32 = out.program.codes[callee].frameSize
+    let size: I32 = out.shared.program.codes[callee].frameSize
     let baseAddress: I32 = out.slotTop
     if baseAddress + size > evalSlotCapacity():
         out.failed = true
@@ -1935,7 +1941,7 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
     out.slotTop = baseAddress + size
     out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
-    let params: Array<IrParam> = out.module.functions[callee].params
+    let params: Array<IrParam> = out.shared.module.functions[callee].params
     var i: I32 = 0
     while i < argc && i < len(params):
         let at: I32 = baseAddress + params[i].slot
@@ -1959,14 +1965,14 @@ evalDoLazyRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let closureId: I32 = evalHeldClosureOf(value = source)
-    if closureId < 0 || closureId >= len(out.closures):
+    if closureId < 0 || closureId >= len(out.shared.closures):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：惰性引用的初值不是闭包")
         return out
     var entry: EvalLazyRef = EvalLazyRef()
     entry.closureId = closureId
-    out.lazyRefs = out.lazyRefs.append(entry)
-    return evalSetSlot(machine = out, address = target, value = lazyRef(len(out.lazyRefs) - 1))
+    out.shared.lazyRefs = out.shared.lazyRefs.append(entry)
+    return evalSetSlot(machine = out, address = target, value = lazyRef(len(out.shared.lazyRefs) - 1))
 
 ; 惰性取值：首访跑闭包并缓存，此后直接交缓存；每次取值都另留一份份额给调用方。
 evalDoLazyValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1974,20 +1980,20 @@ evalDoLazyValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let id: I32 = evalHeldLazyOf(value = source)
-    if id < 0 || id >= len(out.lazyRefs):
+    if id < 0 || id >= len(out.shared.lazyRefs):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：取值的不是惰性引用")
         return out
-    if !out.lazyRefs[id].ready:
+    if !out.shared.lazyRefs[id].ready:
         let empty: Array<EvalValue> = []
-        let called: EvalCalled = evalCallClosureReturning(machine = out, closureId = out.lazyRefs[id].closureId, args = empty)
+        let called: EvalCalled = evalCallClosureReturning(machine = out, closureId = out.shared.lazyRefs[id].closureId, args = empty)
         if out.failed:
             return out
-        var entry: EvalLazyRef = out.lazyRefs[id]
+        var entry: EvalLazyRef = out.shared.lazyRefs[id]
         entry.value = called.value
         entry.ready = true
-        out.lazyRefs[id] = entry
-    let cached: EvalValue = out.lazyRefs[id].value
+        out.shared.lazyRefs[id] = entry
+    let cached: EvalValue = out.shared.lazyRefs[id].value
     out = evalRetainValue(machine = out, value = cached)
     return evalSetSlot(machine = out, address = target, value = cached)
 
@@ -1995,19 +2001,19 @@ evalDoLazyValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<EvalValue>,) -> (EvalCalled,):
     var built: EvalCalled = EvalCalled()
     var out: EvalMachine = machine
-    if closureId < 0 || closureId >= len(out.closures):
+    if closureId < 0 || closureId >= len(out.shared.closures):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return built
-    let callee: I32 = out.closures[closureId].functionIndex
-    if callee < 0 || callee >= len(out.module.functions):
+    let callee: I32 = out.shared.closures[closureId].functionIndex
+    if callee < 0 || callee >= len(out.shared.module.functions):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return built
     out = evalEnsureTranslated(machine = out, functionIndex = callee)
     if out.failed:
         return built
-    let size: I32 = out.program.codes[callee].frameSize
+    let size: I32 = out.shared.program.codes[callee].frameSize
     let baseAddress: I32 = out.slotTop
     if len(out.frames) >= evalFrameLimit() || baseAddress + size > evalSlotCapacity():
         out.failed = true
@@ -2016,7 +2022,7 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
     out.slotTop = baseAddress + size
     out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
-    let params: Array<IrParam> = out.module.functions[callee].params
+    let params: Array<IrParam> = out.shared.module.functions[callee].params
     var i: I32 = 0
     while i < len(args) && i < len(params):
         let at: I32 = baseAddress + params[i].slot
@@ -2038,14 +2044,14 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
 evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>,) -> (EvalCalled,):
     var built: EvalCalled = EvalCalled()
     var out: EvalMachine = machine
-    if functionIndex < 0 || functionIndex >= len(out.module.functions):
+    if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return built
     out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
     if out.failed:
         return built
-    let size: I32 = out.program.codes[functionIndex].frameSize
+    let size: I32 = out.shared.program.codes[functionIndex].frameSize
     let base: I32 = out.slotTop
     if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
         out.failed = true
@@ -2054,7 +2060,7 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
     out.slots = evalReserve(slots = out.slots, want = base + size)
     out.slotTop = base + size
     out = evalClearFrameSlots(machine = out, base = base, size = size)
-    let params: Array<IrParam> = out.module.functions[functionIndex].params
+    let params: Array<IrParam> = out.shared.module.functions[functionIndex].params
     var i: I32 = 0
     while i < len(args) && i < len(params):
         let at: I32 = base + params[i].slot
@@ -2077,7 +2083,7 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let base: I32 = evalBOf(word = word)
     let argc: I32 = evalCOf(word = word)
     let target: I32 = evalAOf(word = word)
-    if callee < 0 || callee >= len(out.program.codes):
+    if callee < 0 || callee >= len(out.shared.program.codes):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
@@ -2088,7 +2094,7 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out = evalEnsureTranslated(machine = out, functionIndex = callee)
     if out.failed:
         return out
-    let size: I32 = out.program.codes[callee].frameSize
+    let size: I32 = out.shared.program.codes[callee].frameSize
     let baseAddress: I32 = out.slotTop
     if baseAddress + size > evalSlotCapacity():
         out.failed = true
@@ -2098,7 +2104,7 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
     out.slotTop = baseAddress + size
     out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
-    let params: Array<IrParam> = out.module.functions[callee].params
+    let params: Array<IrParam> = out.shared.module.functions[callee].params
     var i: I32 = 0
     while i < argc && i < len(params):
         let sourceAddress: I32 = callerAddress + base + i
@@ -2123,7 +2129,7 @@ evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if len(out.frames) == 0:
         out.halted = true
         return out
-    let function: IrFunction = out.module.functions[out.frames[len(out.frames) - 1].function]
+    let function: IrFunction = out.shared.module.functions[out.frames[len(out.frames) - 1].function]
     if function.returnType < 0:
         return evalDoReturn(machine = out, value = EvalValue.none)
     let source: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
