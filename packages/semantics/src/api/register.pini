@@ -197,7 +197,19 @@ registerParams|func(table: SymbolTable, unit: module_loader.CompilationUnit, byt
         i = i + 1
     return out
 
-; 名义类别登记：结构 / 对象 / 枚举 / 给定块 / 特征各记一条，供块形互斥判定查。
+; 参数登记（覆盖型）：同名方法被后声明者覆盖时，旧参数整组让位，不再撞成成员重名。
+redefineParams|func(table: SymbolTable, unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode, owner: String,) -> (SymbolTable,):
+    var kept: Array<Symbol> = []
+    var out: SymbolTable = table
+    var i: I32 = 0
+    while i < len(out.symbols):
+        if out.symbols[i].owner != owner:
+            kept = kept.append(out.symbols[i])
+        i = i + 1
+    out.symbols = kept
+    return registerParams(table = out, unit = unit, bytes = bytes, decl = decl, owner = owner)
+
+; 名义类别登记：结构 / 对象 / 枚举 / 给定块 / 特征各记一条，供块形收受面判定查。
 registerNominal|func(table: SymbolTable, name: String, decl: syntax.DeclNode,) -> (SymbolTable,):
     var kind: NominalKind = .nominalStruct
     if syntax.isObjectDeclCode(decl.kind):
@@ -238,46 +250,48 @@ extensionFormSpelling|func(_form: I32, target: String,) -> (String,):
         return "<<" + target + ">>"
     return "((" + target + "))"
 
-; 抽象签名（无体成员）只在特征目标上成立：其余目标的成员必须是完整方法。
-; 块内只报首条，余下同因条目不再刷屏；登记照常进行，便于一次看全。
-checkAbstractMembers|func(table: SymbolTable, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, target: String,) -> (SymbolTable,):
+; 内建扩展目标：只有 `String` 与 `Array` 有成员通道，其余内建类型与容器没有。
+isBuiltinExtensionTarget|func(target: String,) -> (Bool,):
+    return target == "String" || target == "Array"
+
+; 排异：按收受面拒掉目标，记一条带类别与写法的错；成员登记照常，便于一次看全。
+rejectExtension|func(table: SymbolTable, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, target: String, kind: SymbolErrorKind, detail: String,) -> (SymbolTable,):
+    var error: SymbolError = makeSymbolError(kind = kind, file = unit.path, offset = decl.start, name = target)
+    error.detail = detail
+    return addError(table = table, error = error)
+
+; 形式准入：每形只收本形目标，收到面外的目标即排异，不再对成员做别的审查。
+; 目标先在场的判据是名义表，或内建 `String` / `Array`；通用形收全部在场目标，
+; 无体成员（抽象签名）只有特征收得下。
+admitExtension|func(table: SymbolTable, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, target: String,) -> (SymbolTable,):
     let at: I32 = table.nominalIndex(target)
-    if at < 0:
+    let spelling: String = extensionFormSpelling(decl.blockForm, target = target)
+    if at < 0 && !isBuiltinExtensionTarget(target = target):
+        return rejectExtension(table = table, unit = unit, decl = decl, target = target, kind = .symbolExtensionTargetUnknown, detail = spelling)
+    if formFixesNominal(decl.blockForm):
+        if at >= 0 && isNominalKind(kind = table.nominals[at].kind, expected = formNominalKind(decl.blockForm)):
+            return table
+        var detail: String = spelling
+        if at >= 0:
+            detail = spelling + "；目标是" + nominalKindName(table.nominals[at].kind)
+        return rejectExtension(table = table, unit = unit, decl = decl, target = target, kind = .symbolExtensionFormRejectsTarget, detail = detail)
+    if at < 0 || isNominalKind(kind = table.nominals[at].kind, expected = .nominalTrait):
         return table
-    if isNominalKind(kind = table.nominals[at].kind, expected = .nominalTrait):
-        return table
-    var out: SymbolTable = table
     var i: I32 = 0
     while i < len(decl.kids):
         let member: syntax.DeclNode = unit.ast.decls[decl.kids[i]]
         if syntax.isFunctionDeclCode(member.kind) && member.body < 0:
             let name: String = decodeRange(bytes = module_loader.unitBytes(unit), start = member.nameStart, end = member.nameEnd)
-            var error: SymbolError = makeSymbolError(kind = .symbolAbstractMemberWithoutTrait, file = unit.path, offset = member.start, name = target)
-            error.detail = "成员 " + name + " 没有方法体"
-            return addError(table = out, error = error)
+            return rejectExtension(table = table, unit = unit, decl = decl, target = target, kind = .symbolAbstractMemberWithoutTrait, detail = "成员 " + name + " 没有方法体")
         i = i + 1
-    return out
-
-; 块形与目标类别互斥：目标未登记名义类别时不在此判，留给扩展目标缺失的既有判据。
-checkExtensionForm|func(table: SymbolTable, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, target: String,) -> (SymbolTable,):
-    if !formFixesNominal(decl.blockForm):
-        return table
-    let at: I32 = table.nominalIndex(target)
-    if at < 0:
-        return table
-    if isNominalKind(kind = table.nominals[at].kind, expected = formNominalKind(decl.blockForm)):
-        return table
-    var error: SymbolError = makeSymbolError(kind = .symbolExtensionKindMismatch, file = unit.path, offset = decl.start, name = target)
-    error.detail = extensionFormSpelling(decl.blockForm, target = target) + "；目标是" + nominalKindName(table.nominals[at].kind)
-    return addError(table = table, error = error)
+    return table
 
 ; 扩展块：成员挂到目标类型名下；块内同名报错，跨块同名按「后声明者覆盖」替换原位。
 ; 先把块形与目标类别对一遍：块形写死了类别时，类别不符即报，成员照常登记以便一次看全。
 registerExtension|func(table: SymbolTable, unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode,) -> (SymbolTable,):
     let target: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
     var out: SymbolTable = table
-    out = checkExtensionForm(table = out, unit = unit, decl = decl, target = target)
-    out = checkAbstractMembers(table = out, unit = unit, decl = decl, target = target)
+    out = admitExtension(table = out, unit = unit, decl = decl, target = target)
     var seen: Array<Symbol> = []
     var i: I32 = 0
     while i < len(decl.kids):
@@ -290,7 +304,7 @@ registerExtension|func(table: SymbolTable, unit: module_loader.CompilationUnit, 
             else:
                 seen = seen.append(symbol)
                 out = redefineMember(table = out, symbol = symbol)
-            out = registerParams(table = out, unit = unit, bytes = bytes, decl = member, owner = target + "." + symbol.spelling)
+            out = redefineParams(table = out, unit = unit, bytes = bytes, decl = member, owner = target + "." + symbol.spelling)
         i = i + 1
     return out
 
