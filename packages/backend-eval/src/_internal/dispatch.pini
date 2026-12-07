@@ -61,6 +61,37 @@ value: EvalValue = EvalValue.none
 settled: Bool = false
 cancelled: Bool = false
 
+; 任务状态：就绪待跑、正在跑、等定时、已结算；跑过的任务不再回就绪面。
+[EvalTaskState]
+evalTaskReady
+evalTaskRunning
+evalTaskWaiting
+evalTaskDone
+
+; 任务：一条子执行机与它在调度里的状态；等定时时 wakeAt 是逻辑时钟上的到期点。
+(EvalTask)
+machine: EvalMachine = EvalMachine()
+state: EvalTaskState = .evalTaskReady
+wakeAt: I64 = 0
+
+; 调度器：任务表、就绪队列、定时堆与逻辑时钟；两个队列都存任务下标。
+; 定时堆按唤醒时刻升序、同刻按入表先后；逻辑时钟只在就绪队列空时推进到最近到期。
+(EvalScheduler)
+tasks: Array<EvalTask> = []
+ready: Array<I32> = []
+timers: Array<I32> = []
+clock: I64 = 0
+
+; 入表结论：改过的调度器与新任务下标；调用方一律拿新表覆盖旧表。
+(EvalAdmit)
+scheduler: EvalScheduler = EvalScheduler()
+id: I32 = -1
+
+; 取用结论：改过的调度器与取到的任务下标；-1 表示两处都空。
+(EvalTake)
+scheduler: EvalScheduler = EvalScheduler()
+id: I32 = -1
+
 ; 共享面：一次运行里所有执行机共用的那一份——模块、程序、各值表、析构队列与发号器。
 ; 值表跨任务共用，份额的增减因此落在这一层；任务机各持自己的帧、槽与失败面。
 {EvalShared}
@@ -79,6 +110,8 @@ futures: Array<EvalFuture> = []
 dtors: Array<I32> = []
 ; 集合存储盒的序号发号器：写回时认「同一个盒子」用，回绕后旧号不再复用。
 seqSerial: I32 = 1
+; 调度器：一次运行一份，任务表里的执行机共用这一层。
+scheduler: EvalScheduler = EvalScheduler()
 
 ; 执行机：一帧栈、一张槽表与失败面，每个任务一条；共享面随构造一并建好。
 ; 引用类型：逐函数传递只传一份指针，各表因此独占，写元素不再触发整表深拷。
@@ -906,6 +939,108 @@ evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：只能等待任务句柄")
             return out
+    return out
+
+; 入表：任务追加到表尾并排进就绪队列；表与队列一并交回，新任务下标在 id。
+evalScheduleAdmit|func(scheduler: EvalScheduler, machine: EvalMachine,) -> (EvalAdmit,):
+    var out: EvalAdmit = EvalAdmit()
+    var sched: EvalScheduler = scheduler
+    var task: EvalTask = EvalTask()
+    task.machine = machine
+    task.state = .evalTaskReady
+    sched.tasks = sched.tasks.append(task)
+    let id: I32 = len(sched.tasks) - 1
+    sched.ready = sched.ready.append(id)
+    out.scheduler = sched
+    out.id = id
+    return out
+
+; 等定时：任务移出就绪面，按唤醒时刻升序插进定时堆；同刻排在先入者之后。
+; 定时堆只存下标，次序一律回表里取 wakeAt 判，堆内不另存时刻。
+evalSchedulePark|func(scheduler: EvalScheduler, id: I32, delay: I32,) -> (EvalScheduler,):
+    var out: EvalScheduler = scheduler
+    if id < 0 || id >= len(out.tasks):
+        return out
+    var kept: Array<I32> = []
+    var i: I32 = 0
+    while i < len(out.ready):
+        if out.ready[i] != id:
+            kept = kept.append(out.ready[i])
+        i = i + 1
+    out.ready = kept
+    var task: EvalTask = out.tasks[id]
+    task.state = .evalTaskWaiting
+    task.wakeAt = out.clock + delay as I64
+    out.tasks[id] = task
+    var at: I32 = 0
+    while at < len(out.timers) && out.tasks[out.timers[at]].wakeAt <= task.wakeAt:
+        at = at + 1
+    var next: Array<I32> = []
+    var j: I32 = 0
+    while j < len(out.timers):
+        if j == at:
+            next = next.append(id)
+        next = next.append(out.timers[j])
+        j = j + 1
+    if at >= len(out.timers):
+        next = next.append(id)
+    out.timers = next
+    return out
+
+; 取下一个：就绪队列非空则先入先跑；空且定时堆有货时，时钟推进到最近到期，到期者搬回就绪。
+; 两处都空才答 -1；就绪队列有货时时钟不动，故跑得再久也不改到期点的相对次序。
+evalScheduleNext|func(scheduler: EvalScheduler,) -> (EvalTake,):
+    var out: EvalTake = EvalTake()
+    var sched: EvalScheduler = scheduler
+    if len(sched.ready) == 0:
+        if len(sched.timers) == 0:
+            out.scheduler = sched
+            return out
+        let nearest: EvalTask = sched.tasks[sched.timers[0]]
+        if nearest.wakeAt > sched.clock:
+            sched.clock = nearest.wakeAt
+        var due: Array<I32> = []
+        var kept: Array<I32> = []
+        var i: I32 = 0
+        while i < len(sched.timers):
+            let one: I32 = sched.timers[i]
+            if sched.tasks[one].wakeAt <= sched.clock:
+                due = due.append(one)
+            else:
+                kept = kept.append(one)
+            i = i + 1
+        sched.timers = kept
+        sched.ready = due
+    let id: I32 = sched.ready[0]
+    sched.ready = sched.ready.slice(1, len(sched.ready))
+    var task: EvalTask = sched.tasks[id]
+    task.state = .evalTaskRunning
+    sched.tasks[id] = task
+    out.scheduler = sched
+    out.id = id
+    return out
+
+; 跑一步：从上次停下的位置继续，跑到让步点或跑完；本段没有让步点，故一次跑到帧表清空。
+; 任务体失败记在它自己的失败面上，不并进调度器；调用方按需从任务表取。
+evalScheduleStep|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):
+    var out: EvalScheduler = scheduler
+    if id < 0 || id >= len(out.tasks):
+        return out
+    var task: EvalTask = out.tasks[id]
+    task.machine = evalLoop(machine = task.machine)
+    task.state = .evalTaskDone
+    out.tasks[id] = task
+    return out
+
+; 跑空：反复取下一个并跑，直到两处都空；空转时由取用点推进时钟，任务不因队列空被丢。
+evalScheduleRun|func(scheduler: EvalScheduler,) -> (EvalScheduler,):
+    var out: EvalScheduler = scheduler
+    while true:
+        let take: EvalTake = evalScheduleNext(scheduler = out)
+        out = take.scheduler
+        if take.id < 0:
+            return out
+        out = evalScheduleStep(scheduler = out, id = take.id)
     return out
 
 ; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
