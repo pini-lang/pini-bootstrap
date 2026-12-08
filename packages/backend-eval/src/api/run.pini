@@ -12,10 +12,63 @@ failed: Bool = false
 detail: String = ""
 message: String = ""
 
+; 进程单例：共享面挂在给定块上 —— 顶层没有变量声明这一形，给定块就是它的落点。
+; 面板是引用类型，取用点各拿一份外壳、里面同一个对象，故一次运行全进程一份。
+; 无参入口（线程入口一类）因此不必靠参数传递，直接取得到共享面。
+[执行共享|given]
+面板: EvalShared = EvalShared()
+
+; 取面板：默认实例由给定机制物化一次。
+evalSharedPanel|func(using 配: 执行共享,) -> (EvalShared,):
+    return 配.面板
+
+; 装面板：先清干净再挂模块。早退路径不经过收尾，故取用这一侧也清一次。
+evalSharedAcquire|func(module: ir.IrModule,) -> (EvalShared,):
+    let panel: EvalShared = evalSharedReset(panel = evalSharedPanel())
+    var out: EvalShared = panel
+    out.module = module
+    return out
+
+; 还面板：表与模块一并清掉，下一次运行从这里起，不继承上一轮的残留。
+evalSharedRelease|func() -> ():
+    let panel: EvalShared = evalSharedReset(panel = evalSharedPanel())
+    return
+
+; 清面板：模块、程序与各表归零，发号器回到起点；份额与锁不在共享面上，不在此列。
+evalSharedReset|func(panel: EvalShared,) -> (EvalShared,):
+    var out: EvalShared = panel
+    let noSlots: Array<I32> = []
+    let noRecords: Array<EvalRecord> = []
+    let noGivens: Array<EvalGiven> = []
+    let noWeaks: Array<EvalWeak> = []
+    let noClosures: Array<EvalClosure> = []
+    let noCells: Array<EvalCell> = []
+    let noLazy: Array<EvalLazyRef> = []
+    let noFutures: Array<EvalFuture> = []
+    let noAtomics: Array<EvalAtomicCell> = []
+    out.module = ir.IrModule()
+    out.rootPath = ""
+    out.program = EvalProgram()
+    out.records = noRecords
+    out.givens = noGivens
+    out.weaks = noWeaks
+    out.closures = noClosures
+    out.cells = noCells
+    out.lazyRefs = noLazy
+    out.futures = noFutures
+    out.atomics = noAtomics
+    out.dtors = noSlots
+    out.seqSerial = 1
+    out.scheduler = EvalScheduler()
+    out.abort = false
+    out.abortError = EvalError()
+    out.yieldCount = 0
+    return out
+
 ; 跑模块：找 main 后执行；没有 main 报 E5-007。
 evalRunModule|func(module: ir.IrModule,) -> (EvalOutcome,):
     var machine: EvalMachine = EvalMachine()
-    machine.shared.module = module
+    machine.shared = evalSharedAcquire(module = module)
     let at: I32 = evalFindFunction(module = module, name = "main")
     if at < 0:
         let missing: EvalError = evalNoEntryError()
@@ -23,9 +76,12 @@ evalRunModule|func(module: ir.IrModule,) -> (EvalOutcome,):
         out.exitCode = 1
         out.failed = true
         out.detail = missing.code + " " + missing.message
+        evalSharedRelease()
         return out
     let done: EvalMachine = evalRunFunction(machine = machine, functionIndex = at)
-    return evalOutcomeOf(machine = done)
+    let verdict: EvalOutcome = evalOutcomeOf(machine = done)
+    evalSharedRelease()
+    return verdict
 
 ; 单条用例的结论：失败位、消息与断言节点下标；下标供驱动换算位置。
 (EvalTestResult)
@@ -46,10 +102,11 @@ yields: I32 = 0
 evalRunTest|func(module: ir.IrModule, names: Array<String>, bases: Array<String>,) -> (EvalTestReport,):
     var report: EvalTestReport = EvalTestReport()
     var machine: EvalMachine = EvalMachine()
-    machine.shared.module = module
+    machine.shared = evalSharedAcquire(module = module)
     machine = evalBuildProgram(machine = machine)
     if machine.failed:
         report.outcome = evalOutcomeOf(machine = machine)
+        evalSharedRelease()
         return report
     var results: Array<EvalTestResult> = []
     var i: I32 = 0
@@ -103,6 +160,7 @@ evalRunTest|func(module: ir.IrModule, names: Array<String>, bases: Array<String>
                 report.outcome = evalOutcomeOf(machine = machine)
                 report.results = results
                 report.yields = machine.shared.yieldCount
+                evalSharedRelease()
                 return report
             var row: EvalTestResult = EvalTestResult()
             row.failed = machine.testFailed
@@ -114,6 +172,7 @@ evalRunTest|func(module: ir.IrModule, names: Array<String>, bases: Array<String>
         i = i + 1
     report.results = results
     report.yields = machine.shared.yieldCount
+    evalSharedRelease()
     return report
 
 ; 调试入口：开一次会话、不设断点一路跑完；结论与直接执行相同，验的是调试路径不改语义。
@@ -130,4 +189,6 @@ evalRunModuleDebug|func(module: ir.IrModule,) -> (EvalOutcome,):
     var session: EvalDebugSession = evalDebugOpen(module = module, functionIndex = at)
     while session.stopped:
         session = evalDebugRun(session = session, mode = evalStepNone())
-    return evalOutcomeOf(machine = session.machine)
+    let verdict: EvalOutcome = evalOutcomeOf(machine = session.machine)
+    evalSharedRelease()
+    return verdict
