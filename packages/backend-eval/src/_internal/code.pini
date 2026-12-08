@@ -335,6 +335,13 @@ evalOpSpawn|func() -> (I32,):
 evalOpJoin|func() -> (I32,):
     return 178
 
+; 取锁与释锁：a 是锁句柄所在的槽；两段由带锁调用在闭包前后各插一条。
+evalOpLock|func() -> (I32,):
+    return 181
+
+evalOpUnlock|func() -> (I32,):
+    return 182
+
 ; 追加一条指令：失败位已置时不再追加，后续语句因此不会写进半份代码。
 evalAppend|func(emit: EvalEmit, word: I64,) -> (EvalEmit,):
     var out: EvalEmit = emit
@@ -949,6 +956,23 @@ evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
             k = k + 1
         out.nextTemp = first
         return evalAppend(emit = out, word = evalInstruction(op = evalOpBuiltin(), a = target, b = first, c = count, d = builtin))
+    ; 同步族：类别对上才收，名字再普通也不会吞掉用户函数 —— 与发射通道查表的次序同一条。
+    let syncCode: I32 = evalSyncBuiltinOf(module = module, node = node, name = name)
+    if syncCode > 0:
+        let firstSync: I32 = out.nextTemp
+        let syncCount: I32 = len(node.kids)
+        out.nextTemp = firstSync + syncCount
+        var s: I32 = 0
+        while s < syncCount:
+            out = evalEmitExpr(module = module, nodeId = node.kids[s], target = firstSync + s, emit = out)
+            s = s + 1
+        out.nextTemp = firstSync
+        return evalAppend(emit = out, word = evalInstruction(op = evalOpBuiltin(), a = target, b = firstSync, c = syncCount, d = syncCode))
+    ; 带锁调用：接收者是锁才装配三段；用户自写的同名函数因此照旧走普通调用。
+    if name == "withLock" && len(node.kids) == 2:
+        let lockType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+        if evalIsMutexClass(module = module, id = lockType):
+            return evalEmitWithLock(module = module, node = node, emit = out)
     let callee: I32 = evalFindFunction(module = module, name = name)
     if callee < 0:
         ; 外来符号：先按声明面判形状，再查解释面认得的码。
@@ -1545,6 +1569,26 @@ evalEmitIndirectCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emi
         i = i + 1
     out.nextTemp = callee
     return evalAppend(emit = out, word = evalInstruction(op = evalOpCallClosure(), a = target, b = callee, c = argsBase, d = argc))
+
+; 带锁调用：取锁、调闭包、释锁三段落成三条指令；闭包的任何出口都回到这里，故释锁盖住全部出口。
+; 句柄与闭包各占一个临时槽，交回值再占一个 —— 三槽分开，调用写回不覆盖句柄。
+evalEmitWithLock|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
+    var out: EvalEmit = emit
+    if len(node.kids) != 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let lockSlot: I32 = out.nextTemp
+    out.nextTemp = lockSlot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = lockSlot, emit = out)
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpLock(), a = lockSlot, b = 0, c = 0, d = 0))
+    let bodySlot: I32 = lockSlot + 1
+    out.nextTemp = bodySlot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[1], target = bodySlot, emit = out)
+    let retSlot: I32 = bodySlot + 1
+    out.nextTemp = retSlot + 1
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpCallClosure(), a = retSlot, b = bodySlot, c = bodySlot, d = 0))
+    out = evalAppend(emit = out, word = evalInstruction(op = evalOpUnlock(), a = lockSlot, b = 0, c = 0, d = 0))
+    out.nextTemp = lockSlot
+    return out
 
 ; 惰性引用构造：初值算进临时槽，只包不跑。
 evalEmitLazyRef|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):

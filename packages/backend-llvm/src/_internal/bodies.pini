@@ -1476,8 +1476,49 @@ emitBuiltinCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, row: Bu
         return emitJoinAllCall(ctx = done.ctx, module = module, node = node)
     if row.shape == shapeJoinWithin() && len(node.kids) == 2:
         return emitJoinWithinCall(ctx = done.ctx, module = module, node = node)
+    ; 同步族五形状：kids 数即实参个数，接收者含在 kids 里，故原子读是一、写与加是二、比较交换是三。
+    if row.shape == shapeSyncMake() && len(node.kids) <= 1:
+        return emitSyncMake(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
+    if row.shape == shapeAtomicLoad() && len(node.kids) == 1:
+        return emitAtomicLoad(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
+    if row.shape == shapeAtomicStore() && len(node.kids) == 2:
+        return emitAtomicStore(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
+    if row.shape == shapeAtomicAdd() && len(node.kids) == 2:
+        return emitAtomicAdd(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
+    if row.shape == shapeAtomicCas() && len(node.kids) == 3:
+        return emitAtomicCas(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
+    if row.shape == shapeLockCall() && len(node.kids) == 2:
+        return emitWithLockCall(ctx = done.ctx, module = module, node = node)
     done.ctx = addGap(ctx = done.ctx, gap = "内建形状 " + row.name + " " + semantics.countText(row.shape))
     return done
+
+; 带锁调用：取锁、调闭包、释锁三段；闭包的出口一律回到这里，故释锁盖住全部出口。
+; 锁句柄在 IR 里是 ptr，运行时段按 i64 收发，故调用点各换一次类型。
+emitWithLockCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let lockValue: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = lockValue.ctx
+    let rawId: I32 = out.ctx.temp
+    out.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    appendLine(sink = out.ctx.lines, text = "  " + raw + " = ptrtoint ptr " + lockValue.text + " to i64")
+    useExtern(use = out.ctx.externs, name = "pini_mutex_lock")
+    appendLine(sink = out.ctx.lines, text = "  call i32 @pini_mutex_lock(i64 " + raw + ")")
+    let closure: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+    out.ctx = closure.ctx
+    let codeId: I32 = out.ctx.temp
+    out.ctx.temp = codeId + 1
+    let code: String = tempName(index = codeId)
+    appendLine(sink = out.ctx.lines, text = "  " + code + " = extractvalue { ptr, ptr } " + closure.text + ", 0")
+    let envId: I32 = out.ctx.temp
+    out.ctx.temp = envId + 1
+    let env: String = tempName(index = envId)
+    appendLine(sink = out.ctx.lines, text = "  " + env + " = extractvalue { ptr, ptr } " + closure.text + ", 1")
+    appendLine(sink = out.ctx.lines, text = "  call void " + code + "(ptr " + env + ")")
+    useExtern(use = out.ctx.externs, name = "pini_mutex_unlock")
+    appendLine(sink = out.ctx.lines, text = "  call i32 @pini_mutex_unlock(i64 " + raw + ")")
+    out.text = ""
+    return out
 
 ; 聚合等待：数组盒交给运行时逐槽取句柄，结算值写三槽后整块读回。
 emitJoinAllCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
@@ -1733,6 +1774,168 @@ emitZeroCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: St
     out.ctx.temp = id + 1
     let name: String = tempName(index = id)
     appendLine(sink = out.ctx.lines, text = "  " + name + " = call " + retType + " @" + symbol + "()")
+    out.text = name
+    return out
+
+; 同步句柄构造：运行时答 i64 地址，IR 侧持 ptr，故这里换一次类型。
+; 锁零实参、原子一实参；实参按符号宽度加宽到 i64。
+emitSyncMake|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    useExtern(use = out.ctx.externs, name = symbol)
+    var argText: String = ""
+    if len(node.kids) == 1:
+        let arg: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+        out.ctx = arg.ctx
+        let argType: String = llvmTypeName(pool = module.types, typeId = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId)
+        if argType == "i64":
+            argText = arg.text
+        if argType == "i32":
+            let wid: I32 = out.ctx.temp
+            out.ctx.temp = wid + 1
+            argText = tempName(index = wid)
+            appendLine(sink = out.ctx.lines, text = "  " + argText + " = sext i32 " + arg.text + " to i64")
+        if argType == "i1":
+            let wid: I32 = out.ctx.temp
+            out.ctx.temp = wid + 1
+            argText = tempName(index = wid)
+            appendLine(sink = out.ctx.lines, text = "  " + argText + " = zext i1 " + arg.text + " to i64")
+    let callId: I32 = out.ctx.temp
+    out.ctx.temp = callId + 1
+    let callName: String = tempName(index = callId)
+    if len(node.kids) == 1:
+        appendLine(sink = out.ctx.lines, text = "  " + callName + " = call i64 @" + symbol + "(i64 " + argText + ")")
+    if len(node.kids) == 0:
+        appendLine(sink = out.ctx.lines, text = "  " + callName + " = call i64 @" + symbol + "()")
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = inttoptr i64 " + callName + " to ptr")
+    out.text = name
+    return out
+
+; 原子读：接收者是格地址（ptr），运行时答 i64；返回按节点类型收窄。
+; 布尔与整数都从同一个 i64 截下，`i1` 走「非零即真」而不是截断——截断会把 2 读成假。
+emitAtomicLoad|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let cell: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = cell.ctx
+    useExtern(use = out.ctx.externs, name = symbol)
+    let rawId: I32 = out.ctx.temp
+    out.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i64 @" + symbol + "(ptr " + cell.text + ")")
+    let retType: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    if retType == "i64":
+        out.text = raw
+        return out
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    if retType == "i1":
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = icmp ne i64 " + raw + ", 0")
+        out.text = name
+        return out
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = trunc i64 " + raw + " to " + retType)
+    out.text = name
+    return out
+
+; 原子写：值加宽到 i64 再交给运行时；无返回，故只出 `call void`。
+emitAtomicStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let cell: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = cell.ctx
+    let val: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+    out.ctx = val.ctx
+    useExtern(use = out.ctx.externs, name = symbol)
+    let valType: String = llvmTypeName(pool = module.types, typeId = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId)
+    var valText: String = val.text
+    if valType == "i1":
+        let wid: I32 = out.ctx.temp
+        out.ctx.temp = wid + 1
+        valText = tempName(index = wid)
+        appendLine(sink = out.ctx.lines, text = "  " + valText + " = zext i1 " + val.text + " to i64")
+    if valType == "i32" || valType == "i8":
+        let wid: I32 = out.ctx.temp
+        out.ctx.temp = wid + 1
+        valText = tempName(index = wid)
+        appendLine(sink = out.ctx.lines, text = "  " + valText + " = sext " + valType + " " + val.text + " to i64")
+    appendLine(sink = out.ctx.lines, text = "  call void @" + symbol + "(ptr " + cell.text + ", i64 " + valText + ")")
+    out.text = ""
+    return out
+
+; 原子加：同写的加宽，但运行时答**加完之后**的 i64，故返回按节点类型收窄。
+emitAtomicAdd|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let cell: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = cell.ctx
+    let val: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+    out.ctx = val.ctx
+    useExtern(use = out.ctx.externs, name = symbol)
+    let valType: String = llvmTypeName(pool = module.types, typeId = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId)
+    var valText: String = val.text
+    if valType == "i32" || valType == "i8":
+        let wid: I32 = out.ctx.temp
+        out.ctx.temp = wid + 1
+        valText = tempName(index = wid)
+        appendLine(sink = out.ctx.lines, text = "  " + valText + " = sext " + valType + " " + val.text + " to i64")
+    let rawId: I32 = out.ctx.temp
+    out.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i64 @" + symbol + "(ptr " + cell.text + ", i64 " + valText + ")")
+    let retType: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    if retType == "i64":
+        out.text = raw
+        return out
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = trunc i64 " + raw + " to " + retType)
+    out.text = name
+    return out
+
+; 原子比较交换：两实参各加宽，运行时答 i32 标志，本层收成 i1。
+emitAtomicCas|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let cell: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = cell.ctx
+    let want: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+    out.ctx = want.ctx
+    let next: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[2])
+    out.ctx = next.ctx
+    useExtern(use = out.ctx.externs, name = symbol)
+    var wantText: String = want.text
+    var nextText: String = next.text
+    let wantType: String = llvmTypeName(pool = module.types, typeId = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId)
+    if wantType == "i1":
+        let wid: I32 = out.ctx.temp
+        out.ctx.temp = wid + 1
+        wantText = tempName(index = wid)
+        appendLine(sink = out.ctx.lines, text = "  " + wantText + " = zext i1 " + want.text + " to i64")
+    if wantType == "i32" || wantType == "i8":
+        let wid: I32 = out.ctx.temp
+        out.ctx.temp = wid + 1
+        wantText = tempName(index = wid)
+        appendLine(sink = out.ctx.lines, text = "  " + wantText + " = sext " + wantType + " " + want.text + " to i64")
+    let nextType: String = llvmTypeName(pool = module.types, typeId = ir.irNodeAt(pool = module.nodes, id = node.kids[2]).typeId)
+    if nextType == "i1":
+        let wid: I32 = out.ctx.temp
+        out.ctx.temp = wid + 1
+        nextText = tempName(index = wid)
+        appendLine(sink = out.ctx.lines, text = "  " + nextText + " = zext i1 " + next.text + " to i64")
+    if nextType == "i32" || nextType == "i8":
+        let wid: I32 = out.ctx.temp
+        out.ctx.temp = wid + 1
+        nextText = tempName(index = wid)
+        appendLine(sink = out.ctx.lines, text = "  " + nextText + " = sext " + nextType + " " + next.text + " to i64")
+    let rawId: I32 = out.ctx.temp
+    out.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i32 @" + symbol + "(ptr " + cell.text + ", i64 " + wantText + ", i64 " + nextText + ")")
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = icmp ne i32 " + raw + ", 0")
     out.text = name
     return out
 

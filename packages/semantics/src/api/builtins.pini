@@ -29,6 +29,12 @@ builtinResultVoid
 builtinError
 builtinCancelError
 builtinPointerU8
+builtinI64
+builtinMutex
+builtinAtomicI32
+builtinAtomicI64
+builtinAtomicBool
+builtinSyncClosure
 
 ; 内建形参：名字服务标签与诊断，形状决定类型；sized 表示实参须是可取长的类型。
 (BuiltinParam)
@@ -103,6 +109,18 @@ builtinShapeName|func(_shape: BuiltinShape,) -> (String,):
             return "取消错误"
         case .builtinPointerU8:
             return "字节指针"
+        case .builtinI64:
+            return "长整数"
+        case .builtinMutex:
+            return "锁"
+        case .builtinAtomicI32:
+            return "原子整数"
+        case .builtinAtomicI64:
+            return "原子长整数"
+        case .builtinAtomicBool:
+            return "原子布尔"
+        case .builtinSyncClosure:
+            return "同步闭包"
     return "未知形状"
 
 ; 同一形状判定：枚举相等比较不可用，按名称比。
@@ -165,7 +183,7 @@ makeFunction|func(name: String, params: Array<BuiltinParam>, ret: BuiltinShape, 
     out.variadic = variadic
     return out
 
-; 成员表：四类所有者按字符串、数组、字典、任务句柄顺序排。
+; 成员表：五类所有者按字符串、数组、字典、任务句柄、同步原语的次序排。
 builtinMemberTable|func() -> (Array<BuiltinMember>,):
     var out: Array<BuiltinMember> = []
     out = out.append(makeBuiltin(owner = "String", name = "upper", params = noParams(), ret = .builtinString))
@@ -190,6 +208,20 @@ builtinMemberTable|func() -> (Array<BuiltinMember>,):
     out = out.append(makeBuiltin(owner = "Dictionary", name = "getUnchecked", params = oneParam(name = "key", shape = .builtinDictKey), ret = .builtinDictValue))
     ; 任务句柄：取消是句柄上的动作，返回空元组；等待与超时归自由函数，不在这里。
     out = out.append(makeBuiltin(owner = "Future", name = "cancel", params = noParams(), ret = .builtinVoid))
+    ; 同步原语：锁只有 `withLock` 一个入口，闭包是同步函数值，故持锁期内不可能让出。
+    ; 原子各带读、写、加、比较交换四法；布尔没有 `add` —— 加在布尔上没有意义。
+    out = out.append(makeBuiltin(owner = "Mutex", name = "withLock", params = oneParam(name = "f", shape = .builtinSyncClosure), ret = .builtinVoid))
+    out = out.append(makeBuiltin(owner = "AtomicI32", name = "load", params = noParams(), ret = .builtinI32))
+    out = out.append(makeBuiltin(owner = "AtomicI32", name = "store", params = oneParam(name = "value", shape = .builtinI32), ret = .builtinVoid))
+    out = out.append(makeBuiltin(owner = "AtomicI32", name = "add", params = oneParam(name = "delta", shape = .builtinI32), ret = .builtinI32))
+    out = out.append(makeBuiltin(owner = "AtomicI32", name = "cas", params = twoParams(first = "expected", firstShape = .builtinI32, second = "new", secondShape = .builtinI32), ret = .builtinBool))
+    out = out.append(makeBuiltin(owner = "AtomicI64", name = "load", params = noParams(), ret = .builtinI64))
+    out = out.append(makeBuiltin(owner = "AtomicI64", name = "store", params = oneParam(name = "value", shape = .builtinI64), ret = .builtinVoid))
+    out = out.append(makeBuiltin(owner = "AtomicI64", name = "add", params = oneParam(name = "delta", shape = .builtinI64), ret = .builtinI64))
+    out = out.append(makeBuiltin(owner = "AtomicI64", name = "cas", params = twoParams(first = "expected", firstShape = .builtinI64, second = "new", secondShape = .builtinI64), ret = .builtinBool))
+    out = out.append(makeBuiltin(owner = "AtomicBool", name = "load", params = noParams(), ret = .builtinBool))
+    out = out.append(makeBuiltin(owner = "AtomicBool", name = "store", params = oneParam(name = "value", shape = .builtinBool), ret = .builtinVoid))
+    out = out.append(makeBuiltin(owner = "AtomicBool", name = "cas", params = twoParams(first = "expected", firstShape = .builtinBool, second = "new", secondShape = .builtinBool), ret = .builtinBool))
     return out
 
 ; 函数表：按收集、值、字符、读写、数学、并发、C 边界的次序排。
@@ -236,8 +268,21 @@ builtinFunctionTable|func() -> (Array<BuiltinFunction>,):
     out = out.append(makeFunction(name = "isCancel", params = oneParam(name = "e", shape = .builtinError), ret = .builtinBool, variadic = false))
     out = out.append(makeFunction(name = "joinAll", params = oneParam(name = "futures", shape = .builtinAny), ret = .builtinAny, variadic = false))
     out = out.append(makeFunction(name = "joinWithin", params = twoParams(first = "future", firstShape = .builtinAny, second = "ms", secondShape = .builtinI32), ret = .builtinAny, variadic = false))
+    ; 同步原语构造：锁无形参；原子各收一个初值，构造后就是那个值。
+    out = out.append(makeFunction(name = "Mutex", params = noParams(), ret = .builtinMutex, variadic = false))
+    out = out.append(makeFunction(name = "AtomicI32", params = oneParam(name = "value", shape = .builtinI32), ret = .builtinAtomicI32, variadic = false))
+    out = out.append(makeFunction(name = "AtomicI64", params = oneParam(name = "value", shape = .builtinI64), ret = .builtinAtomicI64, variadic = false))
+    out = out.append(makeFunction(name = "AtomicBool", params = oneParam(name = "value", shape = .builtinBool), ret = .builtinAtomicBool, variadic = false))
     out = out.append(makeFunction(name = "fromCString", params = oneParam(name = "p", shape = .builtinPointerU8), ret = .builtinString, variadic = false))
     return out
+
+; 内建成员的所有者：这些标量名在成员面上只认内建表，没有名义成员表可查。
+hasBuiltinMembers|func(name: String,) -> (Bool,):
+    if name == "String":
+        return true
+    if name == "Mutex" || name == "AtomicI32" || name == "AtomicI64" || name == "AtomicBool":
+        return true
+    return false
 
 ; 查表：所有者与成员名都按整串比；未命中答 -1。
 findBuiltin|func(members: Array<BuiltinMember>, owner: String, name: String,) -> (I32,):
@@ -382,6 +427,19 @@ builtinShapeType|func(pool: TypePool, shape: BuiltinShape, kids: Array<I32>,) ->
         return scalarType(pool = pool, name = "CancelError")
     if isBuiltinShape(shape = shape, expected = .builtinPointerU8):
         return pointerU8(pool)
+    if isBuiltinShape(shape = shape, expected = .builtinI64):
+        return scalarType(pool = pool, name = "I64")
+    if isBuiltinShape(shape = shape, expected = .builtinMutex):
+        return scalarType(pool = pool, name = "Mutex")
+    if isBuiltinShape(shape = shape, expected = .builtinAtomicI32):
+        return scalarType(pool = pool, name = "AtomicI32")
+    if isBuiltinShape(shape = shape, expected = .builtinAtomicI64):
+        return scalarType(pool = pool, name = "AtomicI64")
+    if isBuiltinShape(shape = shape, expected = .builtinAtomicBool):
+        return scalarType(pool = pool, name = "AtomicBool")
+    if isBuiltinShape(shape = shape, expected = .builtinSyncClosure):
+        let unit: TypeInsert = intern(pool = pool, kind = .typeClassTuple, name = "", kids = [], ret = -1)
+        return intern(pool = unit.pool, kind = .typeClassFunction, name = "", kids = [], ret = unit.id)
     return hitType(pool = pool, id = -1)
 
 ; 成员签名：形参与返回各按形状定型，占位取接收者实参；无形参时给零参函数类型。

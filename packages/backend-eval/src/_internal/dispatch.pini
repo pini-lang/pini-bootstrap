@@ -43,6 +43,12 @@ captureCells: Array<I32> = []
 (EvalCell)
 value: EvalValue = EvalValue.none
 
+; 原子格：值与位宽；位宽一、三十二、六十四，窄类型按它收放，与发射通道的 i1 / i32 同口径。
+; 解释面的值层没有真实地址，格因此落在本表，句柄是下标；线程化之后由执行期那把全局锁保序。
+(EvalAtomicCell)
+value: I64 = 0
+bits: I32 = 64
+
 ; 捕获栈条目：一次闭包调用的槽号与盒下标；帧退出即弹，嵌套调用各自一条。
 (EvalCaptureFrame)
 slots: Array<I32> = []
@@ -61,41 +67,22 @@ value: EvalValue = EvalValue.none
 settled: Bool = false
 cancelled: Bool = false
 
-; 任务状态：就绪待跑、正在跑、等定时、已结算；跑过的任务不再回就绪面。
+; 任务状态：在跑与已结算两态；取消与收场都看它，就绪与等定时已无对应物。
 [EvalTaskState]
-evalTaskReady
 evalTaskRunning
-evalTaskWaiting
 evalTaskDone
 
-; 任务：一条子执行机与它在调度里的状态；等定时时 wakeAt 是逻辑时钟上的到期点。
-; handle 是这条任务的结算行下标，根任务为 -1：跑完即把结果落进那一行并唤醒等待者。
-; detached 是分离位：置位后它的失败不上浮，结局也不归父任务所有。
+; 任务：一条执行机与它的结算行；下标就是线程入口收到的那个数。
+; handle 是结算行下标，根任务为 -1；detached 置位后失败不上浮，结局也不归父任务。
 (EvalTask)
 machine: EvalMachine = EvalMachine()
-state: EvalTaskState = .evalTaskReady
-wakeAt: I64 = 0
+state: EvalTaskState = .evalTaskRunning
 handle: I32 = -1
 detached: Bool = false
 
-; 调度器：任务表、就绪队列、定时堆与逻辑时钟；两个队列都存任务下标。
-; 定时堆按唤醒时刻升序、同刻按入表先后；逻辑时钟只在就绪队列空时推进到最近到期。
-; 引用类型：共享面里只有一份，逐函数传递只传指针，派发时加的任务不会被旧副本盖掉。
-{EvalScheduler}
+; 任务表：一次运行里所有任务的登记处；下标即线程入口的实参，引用类型故就地追加。
+{EvalTasks}
 tasks: Array<EvalTask> = []
-ready: Array<I32> = []
-timers: Array<I32> = []
-clock: I64 = 0
-
-; 入表结论：改过的调度器与新任务下标；调用方一律拿新表覆盖旧表。
-(EvalAdmit)
-scheduler: EvalScheduler = EvalScheduler()
-id: I32 = -1
-
-; 取用结论：改过的调度器与取到的任务下标；-1 表示两处都空。
-(EvalTake)
-scheduler: EvalScheduler = EvalScheduler()
-id: I32 = -1
 
 ; 共享面：一次运行里所有执行机共用的那一份——模块、程序、各值表、析构队列与发号器。
 ; 值表跨任务共用，份额的增减因此落在这一层；任务机各持自己的帧、槽与失败面。
@@ -111,15 +98,23 @@ closures: Array<EvalClosure> = []
 cells: Array<EvalCell> = []
 lazyRefs: Array<EvalLazyRef> = []
 futures: Array<EvalFuture> = []
+; 原子格表：格按下标进这里，句柄就是下标；只增不减，进程收尾一并弃掉。
+atomics: Array<EvalAtomicCell> = []
 ; 析构队列存待跑析构的记录下标；对象表按下标存名义记录。
 dtors: Array<I32> = []
 ; 集合存储盒的序号发号器：写回时认「同一个盒子」用，回绕后旧号不再复用。
 seqSerial: I32 = 1
 ; 调度器：一次运行一份，任务表里的执行机共用这一层。
-scheduler: EvalScheduler = EvalScheduler()
+tasks: EvalTasks = EvalTasks()
 ; 中止面：任一条任务失败即整轮收场，各执行机靠自己那份失败面看见它。
 abort: Bool = false
 abortError: EvalError = EvalError()
+; 全局锁：执行机与各表都放在共享面上，任务落真线程后靠它串起来；进程一份，取用时造。
+lock: I64 = 0
+; 条件变量：与全局锁配对，结算、取消与收场各广播一次；等待方据此醒来重看自己那一行。
+cond: I64 = 0
+; 在跑任务数：入口收尾等它归零，分离出去的任务也因此跑完才收场。
+busy: I32 = 0
 ; 让出计数：只数异步体里 `await` 未落定而挂起的那一种，与发射通道 `bodies-suspended` 同口径。
 yieldCount: I32 = 0
 
@@ -678,16 +673,17 @@ evalEnterFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachin
     out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0))
     return out
 
-; 执行一个函数：进帧后作为根任务进调度器，跑到任务表推不动为止。
-; 帧数或槽表不足即报递归太深；根任务没跑完又无货可推，报任务互等而不是当作跑完。
+; 跑入口函数：进帧后登记成根任务，由本线程推进，跑完再等子孙任务收场。
+; 帧数或槽表不足即报递归太深；结论取根任务那一份，失败与中止照旧上浮。
 evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
     var out: EvalMachine = evalEnterFunction(machine = machine, functionIndex = functionIndex)
     if out.failed:
         return out
-    let admit: EvalAdmit = evalScheduleAdmit(scheduler = out.shared.scheduler, machine = out, handle = -1)
-    out.shared.scheduler = admit.scheduler
-    out.shared.scheduler = evalScheduleRun(scheduler = out.shared.scheduler, home = out)
-    let root: EvalMachine = out.shared.scheduler.tasks[admit.id].machine
+    let rootId: I32 = evalTaskAdmit(tasks = out.shared.tasks, machine = out, handle = -1)
+    out.shared.busy = out.shared.busy + 1
+    out = evalTaskDrive(machine = out, index = rootId)
+    out = evalAwaitQuiet(machine = out)
+    let root: EvalMachine = out.shared.tasks.tasks[rootId].machine
     if root.failed:
         out.failed = true
         out.error = root.error
@@ -695,10 +691,6 @@ evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,
     if out.shared.abort:
         out.failed = true
         out.error = out.shared.abortError
-        return out
-    if out.shared.scheduler.tasks[admit.id].state != .evalTaskDone:
-        out.failed = true
-        out.error = evalError(code = "E5-011", message = "所有任务都在等，无法推进")
         return out
     return root
 
@@ -852,6 +844,10 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoSpawn(machine = out, word = word)
     if op == evalOpJoin():
         return evalDoJoin(machine = out, word = word)
+    if op == evalOpLock():
+        return evalDoLock(machine = out, word = word)
+    if op == evalOpUnlock():
+        return evalDoUnlock(machine = out, word = word)
     out.failed = true
     out.error = evalGapInstruction(opCode = op, offset = -1)
     return out
@@ -962,14 +958,10 @@ evalDoSpawn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = child.error
         return out
-    let admit: EvalAdmit = evalScheduleAdmit(scheduler = out.shared.scheduler, machine = child, handle = handle)
-    out.shared.scheduler = admit.scheduler
-    out.shared.scheduler = evalScheduleStep(scheduler = out.shared.scheduler, id = admit.id)
-    if out.shared.abort:
-        ; 任务体自身的失败先照旧中止：把它归成 err 载荷要等错误载荷的可判标记定下来。
-        out.failed = true
-        out.error = out.shared.abortError
-        return out
+    let childId: I32 = evalTaskAdmit(tasks = out.shared.tasks, machine = child, handle = handle)
+    out.shared.busy = out.shared.busy + 1
+    ; 派到线程池：派发只入队，子任务等父任务放开全局锁才真正开跑。
+    let _ = unsafe pini_thread_spawn(evalTaskEntry, childId as I64)
     return evalSetSlot(machine = out, address = target, value = future(handle))
 
 ; 任务入口：在子机上压被调函数的帧并绑定实参；子机槽表从零起，故基址恒为零。
@@ -1034,184 +1026,212 @@ evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             return out
     return out
 
-; 入表：任务追加到表尾并排进就绪队列；handle 是它的结算行，根任务给 -1。
-evalScheduleAdmit|func(scheduler: EvalScheduler, machine: EvalMachine, handle: I32,) -> (EvalAdmit,):
-    var out: EvalAdmit = EvalAdmit()
-    var sched: EvalScheduler = scheduler
+; 取锁：句柄由运行时段发；取不到即记缺口 —— 静默继续会让后面的释锁落空。
+; 锁不重入：同一把锁再取一次就阻塞在这里，与规范「不检测、不诊断」同一条。
+evalDoLock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let handle: I64 = evalIntOf(value = evalGetSlot(machine = out, address = address))
+    let status: I32 = unsafe pini_mutex_lock(handle)
+    if status != 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：取锁失败")
+        return out
+    return out
+
+; 释锁：与取锁同一个句柄；失败同样记缺口，不吞。
+evalDoUnlock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let handle: I64 = evalIntOf(value = evalGetSlot(machine = out, address = address))
+    let status: I32 = unsafe pini_mutex_unlock(handle)
+    if status != 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：释锁失败")
+        return out
+    return out
+
+; 全局锁：执行机的每一步都在这把锁里，故两张表不会有两条任务同时改。
+; 取用点都落在不会阻塞的位置：阻塞前先放开，醒来再取回。
+evalGlobalLock|func(panel: EvalShared,) -> ():
+    if panel.lock == 0:
+        return
+    let _ = unsafe pini_mutex_lock(panel.lock)
+    return
+
+evalGlobalUnlock|func(panel: EvalShared,) -> ():
+    if panel.lock == 0:
+        return
+    let _ = unsafe pini_mutex_unlock(panel.lock)
+    return
+
+; 广播一次：条件变量只有一条，等待方醒来各自重看自己那一行；没造出来就跳过。
+evalSignal|func(panel: EvalShared,) -> ():
+    if panel.cond == 0:
+        return
+    unsafe pini_cond_broadcast(panel.cond)
+    return
+
+; 线程入口：只收任务下标这一个标量 —— 共享面与执行机都在进程单例上，不必随参传。
+evalTaskEntry|func(index: I64,) -> ():
+    let panel: EvalShared = evalSharedPanel()
+    let id: I32 = index as I32
+    if id < 0 || id >= len(panel.tasks.tasks):
+        return
+    let machine: EvalMachine = panel.tasks.tasks[id].machine
+    let _ = evalTaskDrive(machine = machine, index = id)
+    return
+
+; 推进一条任务：持锁跑到让步点或收场；让步时放开锁去等，回来再取锁。
+; 收场即把结果落进句柄行、在跑计数减一；失败分「分离」与「上浮」两支。
+evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let panel: EvalShared = out.shared
+    while true:
+        evalGlobalLock(panel = panel)
+        if panel.abort:
+            out.shared.busy = out.shared.busy - 1
+            evalGlobalUnlock(panel = panel)
+            return out
+        if out.cancelRequested:
+            ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
+            out = evalUnwindCancel(machine = out)
+            out = evalTaskFinish(machine = out, index = index)
+            evalGlobalUnlock(panel = panel)
+            return out
+        out = evalRunUntil(machine = out, depth = 0)
+        if out.failed:
+            out = evalTaskFail(machine = out, index = index)
+            evalGlobalUnlock(panel = panel)
+            return out
+        if !out.blocked:
+            out = evalTaskFinish(machine = out, index = index)
+            evalGlobalUnlock(panel = panel)
+            return out
+        out.blocked = false
+        evalGlobalUnlock(panel = panel)
+        out = evalTaskAwait(machine = out)
+    return out
+
+; 正常收场：状态记完成，结果落进句柄行；根任务没有行，故只减计数。
+evalTaskFinish|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if index < 0 || index >= len(out.shared.tasks.tasks):
+        return out
+    var task: EvalTask = out.shared.tasks.tasks[index]
+    task.state = .evalTaskDone
+    task.machine = out
+    out.shared.tasks.tasks[index] = task
+    if task.handle >= 0:
+        out = evalRowSettle(machine = out, handle = task.handle, value = out.result)
+    out.shared.busy = out.shared.busy - 1
+    evalSignal(panel = out.shared)
+    return out
+
+; 失败收场：分离出去的任务只把 err 落进自己的行，整轮继续；其余记进中止位一起收场。
+evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if index < 0 || index >= len(out.shared.tasks.tasks):
+        return out
+    var task: EvalTask = out.shared.tasks.tasks[index]
+    task.state = .evalTaskDone
+    task.machine = out
+    out.shared.tasks.tasks[index] = task
+    if task.detached:
+        if task.handle >= 0:
+            let failure: EvalValue = tagged(evalResultErrTag(), [tagged(1, [text(out.error.message)])])
+            out = evalRowSettle(machine = out, handle = task.handle, value = failure)
+        out.shared.busy = out.shared.busy - 1
+        evalSignal(panel = out.shared)
+        return out
+    out.shared.abort = true
+    out.shared.abortError = out.error
+    out.shared.busy = out.shared.busy - 1
+    evalSignal(panel = out.shared)
+    return out
+
+; 落行：只写未落定的行 —— 取消先落行，故等待方读到的始终是行里那一份。
+evalRowSettle|func(machine: EvalMachine, handle: I32, value: EvalValue,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if handle < 0 || handle >= len(out.shared.futures):
+        return out
+    var row: EvalFuture = out.shared.futures[handle]
+    if row.settled:
+        return out
+    row.value = value
+    row.settled = true
+    out.shared.futures[handle] = row
+    evalSignal(panel = out.shared)
+    return out
+
+; 等一行落定或等一段时间；无句柄的等待是真睡。
+; 无时限的等在条件变量上睡，结算、取消与收场各广播一次；带时限的按毫秒轮询，条件变量没有超时形。
+evalTaskAwait|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.waitsOn < 0:
+        unsafe pini_sleep(out.wakeDelay)
+        return out
+    let deadline: I64 = unsafe pini_monotonic_millis() + out.wakeDelay as I64
+    while true:
+        evalGlobalLock(panel = out.shared)
+        if out.shared.abort || out.cancelRequested:
+            evalGlobalUnlock(panel = out.shared)
+            return out
+        let row: EvalFuture = out.shared.futures[out.waitsOn]
+        if row.settled:
+            out = evalAdoptRow(machine = out, value = row.value)
+            evalGlobalUnlock(panel = out.shared)
+            return out
+        if out.waitTimed:
+            evalGlobalUnlock(panel = out.shared)
+            if unsafe pini_monotonic_millis() >= deadline:
+                evalCancelHandle(panel = out.shared, handle = out.waitsOn, message = "任务超时: " + evalTextOfInt(value = out.wakeDelay as I64) + "ms")
+            else:
+                unsafe pini_sleep(1)
+            continue
+        ; 条件变量上等：它原子地放开锁，醒来时锁又回到手上。
+        if out.shared.cond != 0 && out.shared.lock != 0:
+            let _ = unsafe pini_cond_wait(out.shared.cond, out.shared.lock)
+        evalGlobalUnlock(panel = out.shared)
+    return out
+
+; 收下一行的值：有目标槽就写槽，没有就退格重跑那条指令；等待位一并清掉。
+evalAdoptRow|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let at: I32 = out.waitTarget
+    let retry: I32 = out.retryPc
+    out = evalRetainValue(machine = out, value = value)
+    if at >= 0:
+        out = evalSetSlot(machine = out, address = at, value = value)
+    else:
+        out = evalRewindTo(machine = out, pc = retry)
+    out.waitsOn = -1
+    out.waitTarget = -1
+    out.waitTimed = false
+    out.retryPc = -1
+    return out
+
+; 等收场：根任务跑完后，子孙任务（含分离出去的）也要跑完才交结论。
+evalAwaitQuiet|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    while true:
+        evalGlobalLock(panel = out.shared)
+        if out.shared.busy <= 0:
+            evalGlobalUnlock(panel = out.shared)
+            return out
+        if out.shared.cond != 0 && out.shared.lock != 0:
+            let _ = unsafe pini_cond_wait(out.shared.cond, out.shared.lock)
+        evalGlobalUnlock(panel = out.shared)
+    return out
+
+; 入表：任务追加到表尾，答它的下标 —— 下标就是线程入口收到的那个数；handle 是结算行。
+evalTaskAdmit|func(tasks: EvalTasks, machine: EvalMachine, handle: I32,) -> (I32,):
     var task: EvalTask = EvalTask()
     task.machine = machine
-    task.state = .evalTaskReady
-    task.handle = handle
-    sched.tasks = sched.tasks.append(task)
-    let id: I32 = len(sched.tasks) - 1
-    sched.ready = sched.ready.append(id)
-    out.scheduler = sched
-    out.id = id
-    return out
-
-; 等定时：任务移出就绪面，按唤醒时刻升序插进定时堆；同刻排在先入者之后。
-; 定时堆只存下标，次序一律回表里取 wakeAt 判，堆内不另存时刻。
-evalSchedulePark|func(scheduler: EvalScheduler, id: I32, delay: I32,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    if id < 0 || id >= len(out.tasks):
-        return out
-    var kept: Array<I32> = []
-    var i: I32 = 0
-    while i < len(out.ready):
-        if out.ready[i] != id:
-            kept = kept.append(out.ready[i])
-        i = i + 1
-    out.ready = kept
-    var task: EvalTask = out.tasks[id]
-    task.state = .evalTaskWaiting
-    task.wakeAt = out.clock + delay as I64
-    out.tasks[id] = task
-    var at: I32 = 0
-    while at < len(out.timers) && out.tasks[out.timers[at]].wakeAt <= task.wakeAt:
-        at = at + 1
-    var next: Array<I32> = []
-    var j: I32 = 0
-    while j < len(out.timers):
-        if j == at:
-            next = next.append(id)
-        next = next.append(out.timers[j])
-        j = j + 1
-    if at >= len(out.timers):
-        next = next.append(id)
-    out.timers = next
-    return out
-
-; 取下一个：就绪队列非空则先入先跑；空且定时堆有货时，时钟推进到最近到期，到期者搬回就绪。
-; 两处都空才答 -1；就绪队列有货时时钟不动，故跑得再久也不改到期点的相对次序。
-evalScheduleNext|func(scheduler: EvalScheduler,) -> (EvalTake,):
-    var out: EvalTake = EvalTake()
-    var sched: EvalScheduler = scheduler
-    if len(sched.ready) == 0:
-        if len(sched.timers) == 0:
-            out.scheduler = sched
-            return out
-        let nearest: EvalTask = sched.tasks[sched.timers[0]]
-        if nearest.wakeAt > sched.clock:
-            sched.clock = nearest.wakeAt
-        var due: Array<I32> = []
-        var kept: Array<I32> = []
-        var i: I32 = 0
-        while i < len(sched.timers):
-            let one: I32 = sched.timers[i]
-            if sched.tasks[one].wakeAt <= sched.clock:
-                due = due.append(one)
-            else:
-                kept = kept.append(one)
-            i = i + 1
-        sched.timers = kept
-        var j: I32 = 0
-        while j < len(due):
-            let one: I32 = due[j]
-            if sched.tasks[one].machine.waitsOn >= 0 && sched.tasks[one].machine.waitTimed:
-                ; 带超时的等待到点：归约为取消，等待方由结算那一支放回就绪面。
-                sched = evalScheduleExpire(scheduler = sched, id = one)
-            else:
-                sched.ready = sched.ready.append(one)
-            j = j + 1
-        if len(sched.ready) == 0:
-            out.scheduler = sched
-            return out
-    let id: I32 = sched.ready[0]
-    sched.ready = sched.ready.slice(1, len(sched.ready))
-    var task: EvalTask = sched.tasks[id]
     task.state = .evalTaskRunning
-    sched.tasks[id] = task
-    out.scheduler = sched
-    out.id = id
-    return out
-
-; 跑一步：跑到让步点或跑完。等定时进定时堆，等句柄就留在表里等结算方唤醒。
-; 跑完即结算句柄、唤醒等它的任务；任务体失败记进共享面的中止位，整轮一起收场。
-evalScheduleStep|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    if id < 0 || id >= len(out.tasks):
-        return out
-    var task: EvalTask = out.tasks[id]
-    var machine: EvalMachine = task.machine
-    machine.blocked = false
-    if machine.cancelRequested:
-        ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
-        machine = evalUnwindCancel(machine = machine)
-        task.machine = machine
-        task.state = .evalTaskDone
-        out.tasks[id] = task
-        if task.handle >= 0:
-            return evalScheduleSettle(scheduler = out, home = machine, handle = task.handle, value = machine.result)
-        return out
-    machine = evalRunUntil(machine = machine, depth = 0)
-    task.machine = machine
-    if machine.failed:
-        task.state = .evalTaskDone
-        out.tasks[id] = task
-        if task.detached:
-            ; 分离出去的失败不上浮：只按 err 落进自己的句柄行，整轮继续跑。
-            if task.handle >= 0:
-                let failure: EvalValue = tagged(evalResultErrTag(), [tagged(1, [text(machine.error.message)])])
-                return evalScheduleSettle(scheduler = out, home = machine, handle = task.handle, value = failure)
-            return out
-        machine.shared.abort = true
-        machine.shared.abortError = machine.error
-        return out
-    if machine.blocked:
-        machine.blocked = false
-        task.state = .evalTaskWaiting
-        out.tasks[id] = task
-        if machine.waitsOn >= 0 && !machine.waitTimed:
-            return out
-        return evalSchedulePark(scheduler = out, id = id, delay = machine.wakeDelay)
-    task.state = .evalTaskDone
-    out.tasks[id] = task
-    if task.handle >= 0:
-        return evalScheduleSettle(scheduler = out, home = machine, handle = task.handle, value = machine.result)
-    return out
-
-; 结算：行未落定时写入结果，随后唤醒等这一行的任务；已落定的行不再改写。
-; 取消先落行再走同一条唤醒路，故等待方拿到的始终是行里那一份。
-evalScheduleSettle|func(scheduler: EvalScheduler, home: EvalMachine, handle: I32, value: EvalValue,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    if handle < 0 || handle >= len(home.shared.futures):
-        return out
-    var row: EvalFuture = home.shared.futures[handle]
-    if !row.settled:
-        row.value = value
-        row.settled = true
-        home.shared.futures[handle] = row
-    return evalScheduleWake(scheduler = out, home = home, handle = handle)
-
-; 唤醒：等这一行的任务搬回就绪面，值写回各自的目标槽，定时堆里那一份一并撤掉。
-; 份额落在等待方那条执行机上，故写回要经它自己的槽表；唤醒后等待位与超时位都清掉。
-evalScheduleWake|func(scheduler: EvalScheduler, home: EvalMachine, handle: I32,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    let row: EvalFuture = home.shared.futures[handle]
-    var i: I32 = 0
-    while i < len(out.tasks):
-        let one: EvalTask = out.tasks[i]
-        if one.state == .evalTaskWaiting && one.machine.waitsOn == handle:
-            var holder: EvalMachine = one.machine
-            let at: I32 = holder.waitTarget
-            holder = evalRetainValue(machine = holder, value = row.value)
-            if at >= 0:
-                holder = evalSetSlot(machine = holder, address = at, value = row.value)
-            else:
-                ; 没有目标槽即「重跑」：把帧计数器退回那条指令，它会再看一遍全局再定。
-                holder = evalRewindTo(machine = holder, pc = holder.retryPc)
-            holder.waitsOn = -1
-            holder.waitTarget = -1
-            holder.waitTimed = false
-            holder.retryPc = -1
-            var woke: EvalTask = one
-            woke.machine = holder
-            woke.state = .evalTaskReady
-            out.tasks[i] = woke
-            out.ready = out.ready.append(i)
-            out = evalScheduleUntime(scheduler = out, id = i)
-        i = i + 1
-    return out
+    task.handle = handle
+    tasks.tasks = tasks.tasks.append(task)
+    return len(tasks.tasks) - 1
 
 ; 重跑到指定指令：帧计数器退回那一格；没有帧或没有重跑点时原样返回。
 evalRewindTo|func(machine: EvalMachine, pc: I32,) -> (EvalMachine,):
@@ -1223,46 +1243,27 @@ evalRewindTo|func(machine: EvalMachine, pc: I32,) -> (EvalMachine,):
     machine.frames[top] = frame
     return machine
 
-; 撤定时：把任务从定时堆里摘掉；不在堆里就原样返回。
-evalScheduleUntime|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    var kept: Array<I32> = []
-    var i: I32 = 0
-    while i < len(out.timers):
-        if out.timers[i] != id:
-            kept = kept.append(out.timers[i])
-        i = i + 1
-    out.timers = kept
-    return out
-
-; 取消：句柄行按 err 落定、等待方当即唤醒；持有这条任务置取消位并排回就绪面。
-; 它下一次被取到时在恢复边界退帧，槽区归还与析构都在那一支里走。
-evalScheduleCancel|func(scheduler: EvalScheduler, home: EvalMachine, handle: I32, message: String,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    if handle < 0 || handle >= len(home.shared.futures):
-        return out
-    var row: EvalFuture = home.shared.futures[handle]
-    if row.settled:
-        return out
+; 取消：句柄行按 err 落定、持有这条任务置取消位，随后广播一次叫醒等待方。
+; 不碰等待位与超时位 —— 等待方正拿它们读行，改写会把它指到空处。
+evalCancelHandle|func(panel: EvalShared, handle: I32, message: String,) -> ():
+    if handle < 0 || handle >= len(panel.futures):
+        return
+    if panel.futures[handle].settled:
+        return
+    var row: EvalFuture = panel.futures[handle]
     row.value = tagged(evalResultErrTag(), [tagged(2, [text(message)])])
     row.settled = true
     row.cancelled = true
-    home.shared.futures[handle] = row
+    panel.futures[handle] = row
     var i: I32 = 0
-    while i < len(out.tasks):
-        if out.tasks[i].handle == handle && out.tasks[i].state != .evalTaskDone:
-            var one: EvalTask = out.tasks[i]
+    while i < len(panel.tasks.tasks):
+        if panel.tasks.tasks[i].handle == handle && panel.tasks.tasks[i].state != .evalTaskDone:
+            var one: EvalTask = panel.tasks.tasks[i]
             one.machine.cancelRequested = true
-            one.machine.waitsOn = -1
-            one.machine.waitTimed = false
-            ; 只有停着的任务要叫醒；正在跑或已就绪的置位即可，别排两次就绪。
-            if one.state == .evalTaskWaiting:
-                one.state = .evalTaskReady
-                out = evalScheduleUntime(scheduler = out, id = i)
-                out.ready = out.ready.append(i)
-            out.tasks[i] = one
+            panel.tasks.tasks[i] = one
         i = i + 1
-    return evalScheduleWake(scheduler = out, home = home, handle = handle)
+    unsafe pini_cond_broadcast(panel.cond)
+    return
 
 ; 取消退出：帧逐层弹掉，槽区归还、析构随队列跑；结果按 err(CancelError) 收场。
 ; `defer` 体在降载期已内联到各出口，运行期没有待跑清单，故这条路不重跑它们。
@@ -1277,28 +1278,6 @@ evalUnwindCancel|func(machine: EvalMachine,) -> (EvalMachine,):
     out.blocked = false
     out.halted = false
     out.result = tagged(evalResultErrTag(), [tagged(2, [text("任务已取消")])])
-    return out
-
-; 到期：带超时的等待到点即取消被等任务，等待方按行里那份 err 醒来。
-; 措辞与发射通道同形：任务超时: Nms。
-evalScheduleExpire|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    if id < 0 || id >= len(out.tasks):
-        return out
-    let task: EvalTask = out.tasks[id]
-    let handle: I32 = task.machine.waitsOn
-    let message: String = "任务超时: " + evalTextOfInt(value = task.machine.wakeDelay) + "ms"
-    return evalScheduleCancel(scheduler = out, home = task.machine, handle = handle, message = message)
-
-; 跑空：反复取下一个并跑，直到没有货或整轮中止；空转时由取用点推进时钟，任务不因队列空被丢。
-evalScheduleRun|func(scheduler: EvalScheduler, home: EvalMachine,) -> (EvalScheduler,):
-    var out: EvalScheduler = scheduler
-    while !home.shared.abort:
-        let take: EvalTake = evalScheduleNext(scheduler = out)
-        out = take.scheduler
-        if take.id < 0:
-            return out
-        out = evalScheduleStep(scheduler = out, id = take.id)
     return out
 
 ; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
@@ -2058,11 +2037,11 @@ evalDoDetach|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     match evalGetSlot(machine = out, address = at):
         case .future(id,):
             var i: I32 = 0
-            while i < len(out.shared.scheduler.tasks):
-                if out.shared.scheduler.tasks[i].handle == id:
-                    var one: EvalTask = out.shared.scheduler.tasks[i]
+            while i < len(out.shared.tasks.tasks):
+                if out.shared.tasks.tasks[i].handle == id:
+                    var one: EvalTask = out.shared.tasks.tasks[i]
                     one.detached = true
-                    out.shared.scheduler.tasks[i] = one
+                    out.shared.tasks.tasks[i] = one
                 i = i + 1
         case _:
             return out

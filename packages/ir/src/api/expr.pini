@@ -1689,6 +1689,9 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
                     builtinType = recvType
                     if builtinType < 0:
                         builtinType = map.stringId
+                elif isSyncMember(memberName = memberName, receiverType = recvType, map = map):
+                    builtinMember = memberName
+                    builtinType = recvType
                 else:
                     return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + memberName)
             if resolved.found && !resolved.takesReceiver:
@@ -1768,6 +1771,8 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
         done.frame = noteExternFunction(frame = done.frame, map = map, symbol = resolved.symbol, sigId = resolved.sigId, name = resolved.name)
         return lowerForeignCall(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = resolved.name, actuals = actuals, leading = receiver, ret = resolved.ret)
     if len(builtinMember) > 0:
+        if isSyncReceiver(receiverType = builtinType, map = map):
+            return lowerSyncMember(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, member = builtinMember, receiver = receiver, actuals = actuals)
         if builtinType >= 0 && builtinType < irTypeCount(map.pool) && irTypeTag(irTypeAt(pool = map.pool, id = builtinType).kind) == irTypeTag(.irTypeString):
             return lowerStringMember(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, member = builtinMember, receiver = receiver, actuals = actuals)
         return lowerArrayMember(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, member = builtinMember, receiver = receiver, receiverType = builtinType, actuals = actuals)
@@ -1852,6 +1857,59 @@ lowerArrayMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes
         done.id = inserted.id
         return done
     return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + member)
+
+; 同步接收者判定：类别是锁或三种原子之一；锁上的成员另属控制流，不走四法这条。
+isSyncReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
+    if receiverType < 0 || receiverType >= irTypeCount(map.pool):
+        return false
+    let tag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind)
+    if tag == irTypeTag(.irTypeMutex):
+        return true
+    if tag == irTypeTag(.irTypeAtomicI32):
+        return true
+    if tag == irTypeTag(.irTypeAtomicI64):
+        return true
+    return tag == irTypeTag(.irTypeAtomicBool)
+
+; 锁判定：类别是锁才答真，越界答假。
+isMutexReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
+    if receiverType < 0 || receiverType >= irTypeCount(map.pool):
+        return false
+    return irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind) == irTypeTag(.irTypeMutex)
+
+; 同步成员判定：原子四法各一条，布尔没有 `add`；锁只有 `withLock` 一个入口，两族不互串。
+isSyncMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bool,):
+    if memberName == "withLock":
+        return isMutexReceiver(receiverType = receiverType, map = map)
+    if memberName != "load" && memberName != "store" && memberName != "add" && memberName != "cas":
+        return false
+    return isSyncReceiver(receiverType = receiverType, map = map)
+
+; 同步成员降载：四法各发一条命名调用，接收者作首个实参，实参按序跟在它后面。
+; 带锁调用同形：闭包作第二个实参，取锁与释锁由后端在调用前后补，故这里只发一条普通调用。
+; 名字不带所有者前缀 —— 原子三类的类别码不同，发射面按接收者类别分得开。
+lowerSyncMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, member: String, receiver: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
+    var done: LowerExpr = out
+    if member != "withLock" && member != "load" && member != "store" && member != "add" && member != "cas":
+        return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + member)
+    let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+    if typeId < 0:
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    let placed: TextInsert = internText(texts = done.texts, value = member)
+    var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = typeId)
+    node.text = placed.id
+    var kids: Array<I32> = []
+    kids = kids.append(receiver)
+    var i: I32 = 0
+    while i < len(actuals):
+        kids = kids.append(actuals[i].id)
+        i = i + 1
+    node.kids = kids
+    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+    done.texts = placed.texts
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
 
 ; 字符串成员判定：名字在十类之内；upper/lower/trimLeft/trimRight 只属字串，接收者未定时也认。
 isStringMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bool,):

@@ -1029,30 +1029,6 @@ labs: (I64,) -> (I64,)
             print("等待失败")
     return
 
-; 调度环：任务表、就绪队列与定时堆三样各按条数核；就绪面空时时钟推进到最近到期。
-; 判据落在「不丢」上：只挂定时的任务必须被取出并跑完，不能因就绪队列空而答没有任务。
-空转不丢任务|test() -> ():
-    var 调: EvalScheduler = EvalScheduler()
-    let 甲: EvalAdmit = evalScheduleAdmit(scheduler = 调, machine = EvalMachine(), handle = -1)
-    调 = 甲.scheduler
-    let 乙: EvalAdmit = evalScheduleAdmit(scheduler = 调, machine = EvalMachine(), handle = -1)
-    调 = 乙.scheduler
-    assert(甲.id == 0 && 乙.id == 1, "任务按下标入表")
-    assert(len(调.ready) == 2, "入表即排进就绪队列")
-    调 = evalSchedulePark(scheduler = 调, id = 甲.id, delay = 30)
-    调 = evalSchedulePark(scheduler = 调, id = 乙.id, delay = 10)
-    assert(len(调.ready) == 0, "等定时的移出就绪面")
-    assert(len(调.timers) == 2, "定时堆收两条")
-    assert(调.timers[0] == 乙.id && 调.timers[1] == 甲.id, "定时堆按到期先后排")
-    assert(调.clock == 0, "登记定时不动时钟")
-    调 = evalScheduleRun(scheduler = 调, home = 调.tasks[0].machine)
-    assert(调.clock == 30, "时钟推进到最晚到期")
-    assert(调.tasks[0].state == .evalTaskDone, "先排的任务没有丢")
-    assert(调.tasks[1].state == .evalTaskDone, "后排的任务没有丢")
-    let 空: EvalTake = evalScheduleNext(scheduler = 调)
-    assert(空.id < 0, "跑空后不再有任务")
-    return
-
 ; 让步点：异步体里 sleep 登记定时后交回控制权，派发方先往下走，等结果时再回到那条任务。
 ; 判据是 42 —— 走的是「派发到让步点 → 等 → 定时到期 → 恢复 → 结算 → 唤醒」整条路。
 睡眠三倍|func(基数: I32,) => (I32,):
@@ -1075,6 +1051,22 @@ labs: (I64,) -> (I64,)
 
 快回|func() => (I32,):
     return ok(9)
+
+; 阻塞不占锁：慢任务睡下去时不持全局锁，故别条任务能在十毫秒内跑完并结算。
+; 反证：若睡着的任务占着锁，快任务连开跑都要等它睡醒，十毫秒的时限必到。
+阻塞不占锁|test() -> ():
+    let 慢 = 久等()
+    match joinWithin(快回(), 10):
+        case .ok(值,):
+            print(值)
+        case .err(错,):
+            print("堵住了")
+    match wait 慢:
+        case .ok(值,):
+            print("慢通道通")
+        case .err(错,):
+            print("慢通道断")
+    return
 
 限时超时|test() -> ():
     match joinWithin(久睡(), 10):
@@ -1208,4 +1200,79 @@ labs: (I64,) -> (I64,)
             print(值)
         case .err(错,):
             print("失败")
+    return
+
+; 原子整数四法：读、写、加、比较交换各一次，交换走失败与成功两支。
+原子整数四法|test() -> ():
+    let 计数 = AtomicI32(5)
+    print(计数.load())
+    计数.store(7)
+    print(计数.load())
+    print(计数.add(3))
+    print(计数.cas(1, 99))
+    print(计数.cas(10, 20))
+    print(计数.load())
+    return
+
+; 长整数与布尔：初值走有类型变量 —— 裸字面量停在 I32，发射面按首实参类别会查空。
+原子长整数与布尔|test() -> ():
+    var 起点: I64 = 100
+    let 长计数 = AtomicI64(起点)
+    print(长计数.add(5 as I64))
+    print(长计数.load())
+    let 开关 = AtomicBool(true)
+    print(开关.load())
+    开关.store(false)
+    print(开关.load())
+    print(开关.cas(false, true))
+    print(开关.load())
+    return
+
+; 窄宽回绕：I32 加过界按三十二位回绕，与发射通道的 i32 同口径。
+原子窄宽回绕|test() -> ():
+    let 顶 = AtomicI32(2147483647)
+    print(顶.add(1))
+    print(顶.load())
+    return
+
+; 同名让路：用户自写的 `add` 先认领名字，不许被同步族的四法吞掉。
+add|func(a: I32, b: I32,) -> (I32,):
+    return a + b
+
+同名让路|test() -> ():
+    print(add(a = 2, b = 3))
+    return
+
+; 锁内加减：取锁、跑闭包、释锁三段；闭包改的是外层变量，锁外读得到结果。
+锁内加减|test() -> ():
+    var 计数: I32 = 0
+    let 锁 = Mutex()
+    锁.withLock(func () -> ():
+        capture 计数
+        var i: I32 = 0
+        while i < 3:
+            计数 = 计数 + 1
+            i = i + 1
+    )
+    print(计数)
+    return
+
+; 不重入即自死锁：同一把锁嵌套取锁，语言不检测也不诊断。
+; 注意  本例只让它过检查，不调用 —— 真跑会阻塞在这里，那是设计而不是缺陷。
+双重取锁|func(锁: Mutex,) -> ():
+    锁.withLock(func () -> ():
+        capture 锁
+        锁.withLock(func () -> (): print("锁内"))
+    )
+    return
+
+; 进程单例：无参取到的面板与入口装的那一份是同一个对象 —— 换个新对象这里就会答空串。
+; 注意  取用与归还会清程序与模块，跑在用例里会拆掉当前这一轮，故只在此验同源。
+共享面同源|test() -> ():
+    let 甲: EvalShared = evalSharedPanel()
+    let 旧: String = 甲.rootPath
+    甲.rootPath = "同源"
+    let 乙: EvalShared = evalSharedPanel()
+    assert(乙.rootPath == "同源")
+    甲.rootPath = 旧
     return
