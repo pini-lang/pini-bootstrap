@@ -70,11 +70,13 @@ evalTaskDone
 
 ; 任务：一条子执行机与它在调度里的状态；等定时时 wakeAt 是逻辑时钟上的到期点。
 ; handle 是这条任务的结算行下标，根任务为 -1：跑完即把结果落进那一行并唤醒等待者。
+; detached 是分离位：置位后它的失败不上浮，结局也不归父任务所有。
 (EvalTask)
 machine: EvalMachine = EvalMachine()
 state: EvalTaskState = .evalTaskReady
 wakeAt: I64 = 0
 handle: I32 = -1
+detached: Bool = false
 
 ; 调度器：任务表、就绪队列、定时堆与逻辑时钟；两个队列都存任务下标。
 ; 定时堆按唤醒时刻升序、同刻按入表先后；逻辑时钟只在就绪队列空时推进到最近到期。
@@ -826,6 +828,8 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoLazyRef(machine = out, word = word)
     if op == evalOpSeqOwn():
         return evalDoSeqOwn(machine = out, word = word)
+    if op == evalOpDetach():
+        return evalDoDetach(machine = out, word = word)
     if op == evalOpLazyValue():
         return evalDoLazyValue(machine = out, word = word)
     if op == evalOpPrintMulti():
@@ -1139,6 +1143,12 @@ evalScheduleStep|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):
     if machine.failed:
         task.state = .evalTaskDone
         out.tasks[id] = task
+        if task.detached:
+            ; 分离出去的失败不上浮：只按 err 落进自己的句柄行，整轮继续跑。
+            if task.handle >= 0:
+                let failure: EvalValue = tagged(evalResultErrTag(), [tagged(1, [text(machine.error.message)])])
+                return evalScheduleSettle(scheduler = out, home = machine, handle = task.handle, value = failure)
+            return out
         machine.shared.abort = true
         machine.shared.abortError = machine.error
         return out
@@ -2033,6 +2043,24 @@ evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             return out
     out.failed = true
     out.error = evalError(code = "E5-006", message = "无效操作：遍历目标不是容器")
+    return out
+
+; 分离：把槽里句柄指的那条任务标成脱离父树；句柄本身不动，照旧可等。
+; 不是句柄的值照旧返回 —— 分离只认句柄，别的形状无从剪枝。
+evalDoDetach|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let at: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    match evalGetSlot(machine = out, address = at):
+        case .future(id,):
+            var i: I32 = 0
+            while i < len(out.shared.scheduler.tasks):
+                if out.shared.scheduler.tasks[i].handle == id:
+                    var one: EvalTask = out.shared.scheduler.tasks[i]
+                    one.detached = true
+                    out.shared.scheduler.tasks[i] = one
+                i = i + 1
+        case _:
+            return out
     return out
 
 ; 占为己有：共享容器换一块独占存储并写回本槽；独占或非容器原样返回。
