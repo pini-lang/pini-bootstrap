@@ -70,6 +70,35 @@ evalBuiltinJoinAll|func() -> (I32,):
 evalBuiltinJoinWithin|func() -> (I32,):
     return 27
 
+; 同步族码段：接在任务族之后，构造三码、四法五码 —— 布尔读另立一码，答案要是布尔而不是整数。
+; 码段分界取首个码，分派按降序判段，故同步族先于任务族认领。
+evalBuiltinAtomicI32|func() -> (I32,):
+    return 28
+
+evalBuiltinAtomicI64|func() -> (I32,):
+    return 29
+
+evalBuiltinAtomicBool|func() -> (I32,):
+    return 30
+
+evalBuiltinAtomicLoad|func() -> (I32,):
+    return 31
+
+evalBuiltinAtomicLoadBool|func() -> (I32,):
+    return 32
+
+evalBuiltinAtomicStore|func() -> (I32,):
+    return 33
+
+evalBuiltinAtomicAdd|func() -> (I32,):
+    return 34
+
+evalBuiltinAtomicCas|func() -> (I32,):
+    return 35
+
+evalBuiltinSyncFirst|func() -> (I32,):
+    return 28
+
 ; 字节值：取低八位后按有符号解释，范围落 -128..127。
 ; 发射通道的字节是 i8，打印又走 %d，故这里只能同口径，否则同一条读数两通道分叉。
 evalSignedByteOf|func(raw: I64,) -> (I64,):
@@ -116,6 +145,28 @@ evalBuiltinOf|func(name: String,) -> (I32,):
         return evalBuiltinJoinAll()
     if name == "joinWithin":
         return evalBuiltinJoinWithin()
+    return -1
+
+; 同步族查表：八个名字各一码，构造三码、四法五码。
+; 名字太普通（`load` / `store` / `add` / `cas`），故调用点先让用户函数认领，没人认才落到这里；
+; 接收者类别不靠这里判 —— 格自己记着位宽，读出来就是类别，翻译期不必再猜一次。
+evalSyncBuiltinOf|func(name: String,) -> (I32,):
+    if name == "AtomicI32":
+        return evalBuiltinAtomicI32()
+    if name == "AtomicI64":
+        return evalBuiltinAtomicI64()
+    if name == "AtomicBool":
+        return evalBuiltinAtomicBool()
+    if name == "load":
+        return evalBuiltinAtomicLoad()
+    if name == "loadBool":
+        return evalBuiltinAtomicLoadBool()
+    if name == "store":
+        return evalBuiltinAtomicStore()
+    if name == "add":
+        return evalBuiltinAtomicAdd()
+    if name == "cas":
+        return evalBuiltinAtomicCas()
     return -1
 
 ; 数组条目：不是数组答空表；是否数组另判，调用方据此报无效操作。
@@ -265,6 +316,9 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     if code == evalBuiltinModuleRoot():
         ; 模块根：取机器上的程序基准，空串原样交出，不在此编造路径。
         return evalSetSlot(machine = out, address = target, value = text(out.shared.rootPath))
+    ; 同步族：码段在任务族之后，故先于任务族认领；判段一律按降序，段与段之间不留重叠。
+    if code >= evalBuiltinSyncFirst():
+        return evalSyncBuiltin(machine = out, code = code, args = args, target = target)
     ; 任务族：码段在外来面之后，先自己分派，免得被外来分支按码值吞掉。
     if code >= evalBuiltinTaskFirst():
         return evalTaskBuiltin(machine = out, code = code, args = args, target = target)
@@ -393,6 +447,96 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
             case _:
                 return evalBuiltinBad(machine = out, name = "joinWithin")
     return evalBuiltinBad(machine = out, name = "任务码 " + evalTextOfInt(value = code))
+
+; 同步族执行：构造落格、四法读写格；格内一律六十四位，窄类型在进出时按位宽收放。
+; 布尔格答布尔而不是整数 —— 打印与发射通道同口径，`true` 与 `1` 不能混。
+evalSyncBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, target: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if code == evalBuiltinAtomicI32():
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "AtomicI32")
+        return evalAtomicMake(machine = out, initial = evalIntOf(value = args[0]), bits = 32, target = target)
+    if code == evalBuiltinAtomicI64():
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "AtomicI64")
+        return evalAtomicMake(machine = out, initial = evalIntOf(value = args[0]), bits = 64, target = target)
+    if code == evalBuiltinAtomicBool():
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "AtomicBool")
+        return evalAtomicMake(machine = out, initial = evalIntOf(value = args[0]), bits = 1, target = target)
+    if len(args) < 1:
+        return evalBuiltinBad(machine = out, name = "原子格")
+    let index: I32 = evalAtomicIndexOf(machine = out, value = args[0])
+    if index < 0:
+        return evalBuiltinBad(machine = out, name = "原子格")
+    let bits: I32 = out.shared.atomics[index].bits
+    if code == evalBuiltinAtomicLoad() || code == evalBuiltinAtomicLoadBool():
+        let held: I64 = out.shared.atomics[index].value
+        if bits == 1:
+            return evalSetSlot(machine = out, address = target, value = boolean(held != 0))
+        return evalSetSlot(machine = out, address = target, value = int64(held))
+    if code == evalBuiltinAtomicStore():
+        if len(args) < 2:
+            return evalBuiltinBad(machine = out, name = "store")
+        var cell: EvalAtomicCell = out.shared.atomics[index]
+        cell.value = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[1]))
+        out.shared.atomics[index] = cell
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    if code == evalBuiltinAtomicAdd():
+        ; 布尔没有加法：加法在布尔上没有意义，按无效操作报，不静默折成异或。
+        if bits == 1 || len(args) < 2:
+            return evalBuiltinBad(machine = out, name = "add")
+        var cell: EvalAtomicCell = out.shared.atomics[index]
+        cell.value = evalAtomicTruncate(bits = bits, raw = cell.value + evalIntOf(value = args[1]))
+        out.shared.atomics[index] = cell
+        return evalSetSlot(machine = out, address = target, value = int64(cell.value))
+    if code == evalBuiltinAtomicCas():
+        if len(args) < 3:
+            return evalBuiltinBad(machine = out, name = "cas")
+        let expected: I64 = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[1]))
+        let next: I64 = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[2]))
+        var cell: EvalAtomicCell = out.shared.atomics[index]
+        if cell.value != expected:
+            return evalSetSlot(machine = out, address = target, value = boolean(false))
+        cell.value = next
+        out.shared.atomics[index] = cell
+        return evalSetSlot(machine = out, address = target, value = boolean(true))
+    return evalBuiltinBad(machine = out, name = "同步码 " + evalTextOfInt(value = code))
+
+; 造格：按下标进表，句柄就是下标；位宽随格记下，四法据此收放。
+evalAtomicMake|func(machine: EvalMachine, initial: I64, bits: I32, target: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    var cell: EvalAtomicCell = EvalAtomicCell()
+    cell.bits = bits
+    cell.value = evalAtomicTruncate(bits = bits, raw = initial)
+    let index: I32 = len(out.shared.atomics)
+    out.shared.atomics = out.shared.atomics.append(cell)
+    return evalSetSlot(machine = out, address = target, value = int64(index as I64))
+
+; 格下标：句柄是整数下标，越界或非整数答负一，调用点据此报值不可调用。
+evalAtomicIndexOf|func(machine: EvalMachine, value: EvalValue,) -> (I32,):
+    match value:
+        case .int64(handle,):
+            let total: I64 = len(machine.shared.atomics) as I64
+            if handle < 0 || handle >= total:
+                return -1
+            return handle as I32
+        case _:
+            return -1
+    return -1
+
+; 截断：三十二位取低半段后按有符号解释，一位归成零或一，六十四位原样。
+evalAtomicTruncate|func(bits: I32, raw: I64,) -> (I64,):
+    if bits == 32:
+        let low: I64 = raw & 4294967295
+        if low > 2147483647:
+            return low - 4294967296
+        return low
+    if bits == 1:
+        if raw == 0:
+            return 0
+        return 1
+    return raw
 
 ; 任务族缺口：名字与卡点一起报，与类别码、指令码的缺口措辞分开。
 evalTaskGap|func(machine: EvalMachine, name: String, reason: String,) -> (EvalMachine,):
