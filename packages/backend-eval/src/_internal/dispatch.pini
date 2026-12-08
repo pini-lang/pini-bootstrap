@@ -144,7 +144,7 @@ testFailed: Bool = false
 testMessage: String = ""
 testNode: I32 = -1
 ; 让出位与让出事由：置位即交回调度器。wakeDelay 是定时毫秒数，waitsOn 是等的句柄。
-; 等句柄时 waitTarget 记结果该落哪个槽；waitTimed 表示这一等同时挂在定时堆上。
+; waitTarget 记结果该落哪个槽；waitTimed 表示同时挂在定时堆上；retryPc 是唤醒后的重跑点。
 ; cancelRequested 是取消位：置位后本任务在下一个恢复边界退帧收场，不再往下跑。
 blocked: Bool = false
 wakeDelay: I32 = 0
@@ -152,6 +152,7 @@ waitsOn: I32 = -1
 waitTarget: I32 = -1
 waitTimed: Bool = false
 cancelRequested: Bool = false
+retryPc: I32 = -1
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -1181,9 +1182,13 @@ evalScheduleWake|func(scheduler: EvalScheduler, home: EvalMachine, handle: I32,)
             holder = evalRetainValue(machine = holder, value = row.value)
             if at >= 0:
                 holder = evalSetSlot(machine = holder, address = at, value = row.value)
+            else:
+                ; 没有目标槽即「重跑」：把帧计数器退回那条指令，它会再看一遍全局再定。
+                holder = evalRewindTo(machine = holder, pc = holder.retryPc)
             holder.waitsOn = -1
             holder.waitTarget = -1
             holder.waitTimed = false
+            holder.retryPc = -1
             var woke: EvalTask = one
             woke.machine = holder
             woke.state = .evalTaskReady
@@ -1192,6 +1197,16 @@ evalScheduleWake|func(scheduler: EvalScheduler, home: EvalMachine, handle: I32,)
             out = evalScheduleUntime(scheduler = out, id = i)
         i = i + 1
     return out
+
+; 重跑到指定指令：帧计数器退回那一格；没有帧或没有重跑点时原样返回。
+evalRewindTo|func(machine: EvalMachine, pc: I32,) -> (EvalMachine,):
+    if pc < 0 || len(machine.frames) == 0:
+        return machine
+    let top: I32 = len(machine.frames) - 1
+    var frame: EvalFrame = machine.frames[top]
+    frame.pc = pc
+    machine.frames[top] = frame
+    return machine
 
 ; 撤定时：把任务从定时堆里摘掉；不在堆里就原样返回。
 evalScheduleUntime|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):

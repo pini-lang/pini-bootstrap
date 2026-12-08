@@ -302,8 +302,75 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
                 cancelled = false
         return evalSetSlot(machine = out, address = target, value = boolean(cancelled))
     if code == evalBuiltinJoinAll():
-        ; 聚合结果形态未定：成员是逐项 Result 还是已解包的值，照 irJoin 的载荷。
-        return evalTaskGap(machine = out, name = "joinAll", reason = "聚合结果的载荷形态归 ir 定")
+        ; 聚合等待：全落定且无失败即按实参次序收成 ok(载荷数组)；有失败取首个错、取消其余。
+        ; 未全落定时挂在第一个未落定的句柄上，唤醒后退回本指令重看一遍，逐轮往前推。
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "joinAll")
+        match args[0]:
+            case .collection(seq,):
+                var pending: I32 = -1
+                var firstError: EvalValue = EvalValue.none
+                var hasError: Bool = false
+                var payloads: Array<EvalValue> = []
+                var i: I32 = 0
+                while i < len(seq.items):
+                    match seq.items[i]:
+                        case .future(id,):
+                            if id < 0 || id >= len(out.shared.futures):
+                                return evalBuiltinBad(machine = out, name = "joinAll")
+                            let row: EvalFuture = out.shared.futures[id]
+                            if !row.settled:
+                                if pending < 0:
+                                    pending = id
+                            else:
+                                match row.value:
+                                    case .tagged(tag, kids,):
+                                        if tag == evalResultErrTag():
+                                            if !hasError:
+                                                hasError = true
+                                                if len(kids) > 0:
+                                                    firstError = kids[0]
+                                        else:
+                                            if len(kids) > 0:
+                                                payloads = payloads.append(kids[0])
+                                            else:
+                                                payloads = payloads.append(EvalValue.none)
+                                    case _:
+                                        payloads = payloads.append(row.value)
+                        case _:
+                            return evalBuiltinBad(machine = out, name = "joinAll")
+                    i = i + 1
+                if hasError:
+                    var j: I32 = 0
+                    while j < len(seq.items):
+                        match seq.items[j]:
+                            case .future(id2,):
+                                let row2: EvalFuture = out.shared.futures[id2]
+                                if !row2.settled:
+                                    out.shared.scheduler = evalScheduleCancel(scheduler = out.shared.scheduler, home = out, handle = id2, message = "任务已取消")
+                            case _:
+                                let skip: I32 = 0
+                        j = j + 1
+                    out = evalRetainValue(machine = out, value = firstError)
+                    return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [firstError]))
+                if pending >= 0:
+                    out.blocked = true
+                    out.waitsOn = pending
+                    out.waitTarget = -1
+                    out.wakeDelay = 0
+                    out.waitTimed = false
+                    if len(out.frames) > 0:
+                        out.retryPc = out.frames[len(out.frames) - 1].pc - 1
+                    return out
+                var k: I32 = 0
+                while k < len(payloads):
+                    out = evalRetainValue(machine = out, value = payloads[k])
+                    k = k + 1
+                let packed: EvalValue = evalCollection(machine = out, kind = evalKindList(), items = payloads)
+                out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [packed]))
+                return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+            case _:
+                return evalBuiltinBad(machine = out, name = "joinAll")
     if code == evalBuiltinJoinWithin():
         ; 带超时等待：已落定直通；未落定就同时挂在句柄与定时堆上，到点按取消归约成 err。
         if len(args) < 2:
