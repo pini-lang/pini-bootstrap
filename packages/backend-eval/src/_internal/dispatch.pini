@@ -860,6 +860,10 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoSpawn(machine = out, word = word)
     if op == evalOpJoin():
         return evalDoJoin(machine = out, word = word)
+    if op == evalOpLock():
+        return evalDoLock(machine = out, word = word)
+    if op == evalOpUnlock():
+        return evalDoUnlock(machine = out, word = word)
     out.failed = true
     out.error = evalGapInstruction(opCode = op, offset = -1)
     return out
@@ -1040,6 +1044,31 @@ evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：只能等待任务句柄")
             return out
+    return out
+
+; 取锁：句柄由运行时段发；取不到即记缺口 —— 静默继续会让后面的释锁落空。
+; 锁不重入：同一把锁再取一次就阻塞在这里，与规范「不检测、不诊断」同一条。
+evalDoLock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let handle: I64 = evalIntOf(value = evalGetSlot(machine = out, address = address))
+    let status: I32 = unsafe pini_mutex_lock(handle)
+    if status != 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：取锁失败")
+        return out
+    return out
+
+; 释锁：与取锁同一个句柄；失败同样记缺口，不吞。
+evalDoUnlock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let handle: I64 = evalIntOf(value = evalGetSlot(machine = out, address = address))
+    let status: I32 = unsafe pini_mutex_unlock(handle)
+    if status != 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：释锁失败")
+        return out
     return out
 
 ; 入表：任务追加到表尾并排进就绪队列；handle 是它的结算行，根任务给 -1。

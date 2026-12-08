@@ -96,6 +96,10 @@ evalBuiltinAtomicAdd|func() -> (I32,):
 evalBuiltinAtomicCas|func() -> (I32,):
     return 35
 
+; 锁构造：句柄由运行时段持有，解释面只存地址；`withLock` 不占码，走翻译期的三段装配。
+evalBuiltinMutex|func() -> (I32,):
+    return 36
+
 evalBuiltinSyncFirst|func() -> (I32,):
     return 28
 
@@ -147,16 +151,32 @@ evalBuiltinOf|func(name: String,) -> (I32,):
         return evalBuiltinJoinWithin()
     return -1
 
-; 同步族查表：八个名字各一码，构造三码、四法五码。
-; 名字太普通（`load` / `store` / `add` / `cas`），故调用点先让用户函数认领，没人认才落到这里；
-; 接收者类别不靠这里判 —— 格自己记着位宽，读出来就是类别，翻译期不必再猜一次。
-evalSyncBuiltinOf|func(name: String,) -> (I32,):
+; 同步族查表：构造看调用结果类别、成员看首实参类别 —— 名字太普通，类别也对上才算命中。
+; 锁只认构造一条；`withLock` 是控制流，翻译期另装取锁与释锁两段，不在这里出码。
+evalSyncBuiltinOf|func(module: ir.IrModule, node: ir.IrNode, name: String,) -> (I32,):
+    if name == "Mutex":
+        if evalIsTypeClass(module = module, id = node.typeId, want = ir.irTypeTag(.irTypeMutex)):
+            return evalBuiltinMutex()
+        return -1
     if name == "AtomicI32":
-        return evalBuiltinAtomicI32()
+        if evalIsTypeClass(module = module, id = node.typeId, want = ir.irTypeTag(.irTypeAtomicI32)):
+            return evalBuiltinAtomicI32()
+        return -1
     if name == "AtomicI64":
-        return evalBuiltinAtomicI64()
+        if evalIsTypeClass(module = module, id = node.typeId, want = ir.irTypeTag(.irTypeAtomicI64)):
+            return evalBuiltinAtomicI64()
+        return -1
     if name == "AtomicBool":
-        return evalBuiltinAtomicBool()
+        if evalIsTypeClass(module = module, id = node.typeId, want = ir.irTypeTag(.irTypeAtomicBool)):
+            return evalBuiltinAtomicBool()
+        return -1
+    if name != "load" && name != "loadBool" && name != "store" && name != "add" && name != "cas":
+        return -1
+    if len(node.kids) == 0:
+        return -1
+    let receiverType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    if !evalIsAtomicClass(module = module, id = receiverType):
+        return -1
     if name == "load":
         return evalBuiltinAtomicLoad()
     if name == "loadBool":
@@ -165,9 +185,23 @@ evalSyncBuiltinOf|func(name: String,) -> (I32,):
         return evalBuiltinAtomicStore()
     if name == "add":
         return evalBuiltinAtomicAdd()
-    if name == "cas":
-        return evalBuiltinAtomicCas()
-    return -1
+    return evalBuiltinAtomicCas()
+
+; 类别判定：类型池里类别码等于期望值才答真，越界答假。
+evalIsTypeClass|func(module: ir.IrModule, id: I32, want: I32,) -> (Bool,):
+    return evalTypeTagOf(module = module, id = id) == want
+
+; 原子判定：三种原子任一都算，锁不在此列 —— 锁上的成员属控制流，不走四法。
+evalIsAtomicClass|func(module: ir.IrModule, id: I32,) -> (Bool,):
+    if evalIsTypeClass(module = module, id = id, want = ir.irTypeTag(.irTypeAtomicI32)):
+        return true
+    if evalIsTypeClass(module = module, id = id, want = ir.irTypeTag(.irTypeAtomicI64)):
+        return true
+    return evalIsTypeClass(module = module, id = id, want = ir.irTypeTag(.irTypeAtomicBool))
+
+; 锁判定：类别是锁才答真，`withLock` 的翻译据此认接收者。
+evalIsMutexClass|func(module: ir.IrModule, id: I32,) -> (Bool,):
+    return evalIsTypeClass(module = module, id = id, want = ir.irTypeTag(.irTypeMutex))
 
 ; 数组条目：不是数组答空表；是否数组另判，调用方据此报无效操作。
 evalListOf|func(value: EvalValue,) -> (Array<EvalValue>,):
@@ -452,6 +486,12 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
 ; 布尔格答布尔而不是整数 —— 打印与发射通道同口径，`true` 与 `1` 不能混。
 evalSyncBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, target: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
+    if code == evalBuiltinMutex():
+        ; 锁句柄走运行时段：它是 I64，不经指针，故解释面接得住。
+        let handle: I64 = unsafe pini_mutex_new()
+        if handle == 0:
+            return evalBuiltinBad(machine = out, name = "Mutex")
+        return evalSetSlot(machine = out, address = target, value = int64(handle))
     if code == evalBuiltinAtomicI32():
         if len(args) < 1:
             return evalBuiltinBad(machine = out, name = "AtomicI32")

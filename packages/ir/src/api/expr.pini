@@ -1863,23 +1863,34 @@ isSyncReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
     if receiverType < 0 || receiverType >= irTypeCount(map.pool):
         return false
     let tag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind)
+    if tag == irTypeTag(.irTypeMutex):
+        return true
     if tag == irTypeTag(.irTypeAtomicI32):
         return true
     if tag == irTypeTag(.irTypeAtomicI64):
         return true
     return tag == irTypeTag(.irTypeAtomicBool)
 
-; 同步成员判定：原子四法各一条，布尔没有 `add`，故名字与接收者都要对上才认。
+; 锁判定：类别是锁才答真，越界答假。
+isMutexReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
+    if receiverType < 0 || receiverType >= irTypeCount(map.pool):
+        return false
+    return irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind) == irTypeTag(.irTypeMutex)
+
+; 同步成员判定：原子四法各一条，布尔没有 `add`；锁只有 `withLock` 一个入口，两族不互串。
 isSyncMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bool,):
+    if memberName == "withLock":
+        return isMutexReceiver(receiverType = receiverType, map = map)
     if memberName != "load" && memberName != "store" && memberName != "add" && memberName != "cas":
         return false
     return isSyncReceiver(receiverType = receiverType, map = map)
 
 ; 同步成员降载：四法各发一条命名调用，接收者作首个实参，实参按序跟在它后面。
+; 带锁调用同形：闭包作第二个实参，取锁与释锁由后端在调用前后补，故这里只发一条普通调用。
 ; 名字不带所有者前缀 —— 原子三类的类别码不同，发射面按接收者类别分得开。
 lowerSyncMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, member: String, receiver: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
     var done: LowerExpr = out
-    if member != "load" && member != "store" && member != "add" && member != "cas":
+    if member != "withLock" && member != "load" && member != "store" && member != "add" && member != "cas":
         return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + member)
     let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
     if typeId < 0:

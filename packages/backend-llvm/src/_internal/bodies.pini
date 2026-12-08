@@ -1487,8 +1487,38 @@ emitBuiltinCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, row: Bu
         return emitAtomicAdd(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
     if row.shape == shapeAtomicCas() && len(node.kids) == 3:
         return emitAtomicCas(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
+    if row.shape == shapeLockCall() && len(node.kids) == 2:
+        return emitWithLockCall(ctx = done.ctx, module = module, node = node)
     done.ctx = addGap(ctx = done.ctx, gap = "内建形状 " + row.name + " " + semantics.countText(row.shape))
     return done
+
+; 带锁调用：取锁、调闭包、释锁三段；闭包的出口一律回到这里，故释锁盖住全部出口。
+; 锁句柄在 IR 里是 ptr，运行时段按 i64 收发，故调用点各换一次类型。
+emitWithLockCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let lockValue: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = lockValue.ctx
+    let rawId: I32 = out.ctx.temp
+    out.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    appendLine(sink = out.ctx.lines, text = "  " + raw + " = ptrtoint ptr " + lockValue.text + " to i64")
+    useExtern(use = out.ctx.externs, name = "pini_mutex_lock")
+    appendLine(sink = out.ctx.lines, text = "  call i32 @pini_mutex_lock(i64 " + raw + ")")
+    let closure: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+    out.ctx = closure.ctx
+    let codeId: I32 = out.ctx.temp
+    out.ctx.temp = codeId + 1
+    let code: String = tempName(index = codeId)
+    appendLine(sink = out.ctx.lines, text = "  " + code + " = extractvalue { ptr, ptr } " + closure.text + ", 0")
+    let envId: I32 = out.ctx.temp
+    out.ctx.temp = envId + 1
+    let env: String = tempName(index = envId)
+    appendLine(sink = out.ctx.lines, text = "  " + env + " = extractvalue { ptr, ptr } " + closure.text + ", 1")
+    appendLine(sink = out.ctx.lines, text = "  call void " + code + "(ptr " + env + ")")
+    useExtern(use = out.ctx.externs, name = "pini_mutex_unlock")
+    appendLine(sink = out.ctx.lines, text = "  call i32 @pini_mutex_unlock(i64 " + raw + ")")
+    out.text = ""
+    return out
 
 ; 聚合等待：数组盒交给运行时逐槽取句柄，结算值写三槽后整块读回。
 emitJoinAllCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
