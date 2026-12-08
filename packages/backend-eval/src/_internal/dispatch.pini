@@ -144,13 +144,14 @@ testFailed: Bool = false
 testMessage: String = ""
 testNode: I32 = -1
 ; 让出位与让出事由：置位即交回调度器。wakeDelay 是定时毫秒数，waitsOn 是等的句柄。
-; 等句柄时 waitTarget 记结果该落哪个槽，唤醒方按它写回；不等的任务不看这两个字段。
-; waitTimed 表示这一等带超时：任务同时挂在定时堆上，到点按取消归约。
+; 等句柄时 waitTarget 记结果该落哪个槽；waitTimed 表示这一等同时挂在定时堆上。
+; cancelRequested 是取消位：置位后本任务在下一个恢复边界退帧收场，不再往下跑。
 blocked: Bool = false
 wakeDelay: I32 = 0
 waitsOn: I32 = -1
 waitTarget: I32 = -1
 waitTimed: Bool = false
+cancelRequested: Bool = false
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -1123,6 +1124,15 @@ evalScheduleStep|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):
     var task: EvalTask = out.tasks[id]
     var machine: EvalMachine = task.machine
     machine.blocked = false
+    if machine.cancelRequested:
+        ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
+        machine = evalUnwindCancel(machine = machine)
+        task.machine = machine
+        task.state = .evalTaskDone
+        out.tasks[id] = task
+        if task.handle >= 0:
+            return evalScheduleSettle(scheduler = out, home = machine, handle = task.handle, value = machine.result)
+        return out
     machine = evalRunUntil(machine = machine, depth = 0)
     task.machine = machine
     if machine.failed:
@@ -1195,8 +1205,8 @@ evalScheduleUntime|func(scheduler: EvalScheduler, id: I32,) -> (EvalScheduler,):
     out.timers = kept
     return out
 
-; 取消：句柄行按 err 落定，持有这条任务的不再跑；等待方由唤醒那一支一并放回。
-; 本段只把任务从表上摘掉，退帧与逆序展开 defer 归取消退出那片补。
+; 取消：句柄行按 err 落定、等待方当即唤醒；持有这条任务置取消位并排回就绪面。
+; 它下一次被取到时在恢复边界退帧，槽区归还与析构都在那一支里走。
 evalScheduleCancel|func(scheduler: EvalScheduler, home: EvalMachine, handle: I32, message: String,) -> (EvalScheduler,):
     var out: EvalScheduler = scheduler
     if handle < 0 || handle >= len(home.shared.futures):
@@ -1212,11 +1222,32 @@ evalScheduleCancel|func(scheduler: EvalScheduler, home: EvalMachine, handle: I32
     while i < len(out.tasks):
         if out.tasks[i].handle == handle && out.tasks[i].state != .evalTaskDone:
             var one: EvalTask = out.tasks[i]
-            one.state = .evalTaskDone
+            one.machine.cancelRequested = true
+            one.machine.waitsOn = -1
+            one.machine.waitTimed = false
+            ; 只有停着的任务要叫醒；正在跑或已就绪的置位即可，别排两次就绪。
+            if one.state == .evalTaskWaiting:
+                one.state = .evalTaskReady
+                out = evalScheduleUntime(scheduler = out, id = i)
+                out.ready = out.ready.append(i)
             out.tasks[i] = one
-            out = evalScheduleUntime(scheduler = out, id = i)
         i = i + 1
     return evalScheduleWake(scheduler = out, home = home, handle = handle)
+
+; 取消退出：帧逐层弹掉，槽区归还、析构随队列跑；结果按 err(CancelError) 收场。
+; `defer` 体在降载期已内联到各出口，运行期没有待跑清单，故这条路不重跑它们。
+evalUnwindCancel|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    var guard: I32 = 0
+    let limit: I32 = evalFrameLimit()
+    while len(out.frames) > 0 && !out.failed && guard < limit:
+        out = evalDoReturn(machine = out, value = EvalValue.none)
+        guard = guard + 1
+    out.cancelRequested = false
+    out.blocked = false
+    out.halted = false
+    out.result = tagged(evalResultErrTag(), [tagged(2, [text("任务已取消")])])
+    return out
 
 ; 到期：带超时的等待到点即取消被等任务，等待方按行里那份 err 醒来。
 ; 措辞与发射通道同形：任务超时: Nms。
