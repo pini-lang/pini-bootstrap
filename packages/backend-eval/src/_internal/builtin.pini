@@ -370,7 +370,7 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
             return evalBuiltinBad(machine = out, name = "cancel")
         match args[0]:
             case .future(id,):
-                if id < 0 || id >= len(out.shared.futures):
+                if id < 0 || id >= evalFuturesLen(machine = out):
                     return evalBuiltinBad(machine = out, name = "cancel")
                 ; 行按 err(CancelError) 落定、等待方当即醒来；任务本身置位，恢复时退帧。
                 evalCancelHandle(panel = out.shared, handle = id, message = "任务已取消")
@@ -404,9 +404,9 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
                 while i < len(seq.items):
                     match seq.items[i]:
                         case .future(id,):
-                            if id < 0 || id >= len(out.shared.futures):
+                            if id < 0 || id >= evalFuturesLen(machine = out):
                                 return evalBuiltinBad(machine = out, name = "joinAll")
-                            let row: EvalFuture = out.shared.futures[id]
+                            let row: EvalFuture = evalFuturesAt(machine = out, id = id)
                             if !row.settled:
                                 if pending < 0:
                                     pending = id
@@ -433,7 +433,7 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
                     while j < len(seq.items):
                         match seq.items[j]:
                             case .future(id2,):
-                                let row2: EvalFuture = out.shared.futures[id2]
+                                let row2: EvalFuture = evalFuturesAt(machine = out, id = id2)
                                 if !row2.settled:
                                     evalCancelHandle(panel = out.shared, handle = id2, message = "任务已取消")
                             case _:
@@ -465,9 +465,9 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
             return evalBuiltinBad(machine = out, name = "joinWithin")
         match args[0]:
             case .future(id,):
-                if id < 0 || id >= len(out.shared.futures):
+                if id < 0 || id >= evalFuturesLen(machine = out):
                     return evalBuiltinBad(machine = out, name = "joinWithin")
-                let row: EvalFuture = out.shared.futures[id]
+                let row: EvalFuture = evalFuturesAt(machine = out, id = id)
                 if row.settled:
                     out = evalRetainValue(machine = out, value = row.value)
                     return evalSetSlot(machine = out, address = target, value = row.value)
@@ -509,37 +509,37 @@ evalSyncBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
     let index: I32 = evalAtomicIndexOf(machine = out, value = args[0])
     if index < 0:
         return evalBuiltinBad(machine = out, name = "原子格")
-    let bits: I32 = out.shared.atomics[index].bits
+    let bits: I32 = evalAtomicsAt(machine = out, id = index).bits
     if code == evalBuiltinAtomicLoad() || code == evalBuiltinAtomicLoadBool():
-        let held: I64 = out.shared.atomics[index].value
+        let held: I64 = evalAtomicsAt(machine = out, id = index).value
         if bits == 1:
             return evalSetSlot(machine = out, address = target, value = boolean(held != 0))
         return evalSetSlot(machine = out, address = target, value = int64(held))
     if code == evalBuiltinAtomicStore():
         if len(args) < 2:
             return evalBuiltinBad(machine = out, name = "store")
-        var cell: EvalAtomicCell = out.shared.atomics[index]
+        var cell: EvalAtomicCell = evalAtomicsAt(machine = out, id = index)
         cell.value = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[1]))
-        out.shared.atomics[index] = cell
+        evalAtomicsSet(machine = out, id = index, value = cell)
         return evalSetSlot(machine = out, address = target, value = EvalValue.none)
     if code == evalBuiltinAtomicAdd():
         ; 布尔没有加法：加法在布尔上没有意义，按无效操作报，不静默折成异或。
         if bits == 1 || len(args) < 2:
             return evalBuiltinBad(machine = out, name = "add")
-        var cell: EvalAtomicCell = out.shared.atomics[index]
+        var cell: EvalAtomicCell = evalAtomicsAt(machine = out, id = index)
         cell.value = evalAtomicTruncate(bits = bits, raw = cell.value + evalIntOf(value = args[1]))
-        out.shared.atomics[index] = cell
+        evalAtomicsSet(machine = out, id = index, value = cell)
         return evalSetSlot(machine = out, address = target, value = int64(cell.value))
     if code == evalBuiltinAtomicCas():
         if len(args) < 3:
             return evalBuiltinBad(machine = out, name = "cas")
         let expected: I64 = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[1]))
         let next: I64 = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[2]))
-        var cell: EvalAtomicCell = out.shared.atomics[index]
+        var cell: EvalAtomicCell = evalAtomicsAt(machine = out, id = index)
         if cell.value != expected:
             return evalSetSlot(machine = out, address = target, value = boolean(false))
         cell.value = next
-        out.shared.atomics[index] = cell
+        evalAtomicsSet(machine = out, id = index, value = cell)
         return evalSetSlot(machine = out, address = target, value = boolean(true))
     return evalBuiltinBad(machine = out, name = "同步码 " + evalTextOfInt(value = code))
 
@@ -549,15 +549,14 @@ evalAtomicMake|func(machine: EvalMachine, initial: I64, bits: I32, target: I32,)
     var cell: EvalAtomicCell = EvalAtomicCell()
     cell.bits = bits
     cell.value = evalAtomicTruncate(bits = bits, raw = initial)
-    let index: I32 = len(out.shared.atomics)
-    out.shared.atomics = out.shared.atomics.append(cell)
+    let index: I32 = evalAtomicsAdd(machine = out, value = cell)
     return evalSetSlot(machine = out, address = target, value = int64(index as I64))
 
 ; 格下标：句柄是整数下标，越界或非整数答负一，调用点据此报值不可调用。
 evalAtomicIndexOf|func(machine: EvalMachine, value: EvalValue,) -> (I32,):
     match value:
         case .int64(handle,):
-            let total: I64 = len(machine.shared.atomics) as I64
+            let total: I64 = evalAtomicsLen(machine = machine) as I64
             if handle < 0 || handle >= total:
                 return -1
             return handle as I32

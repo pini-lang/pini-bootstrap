@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""分锁施工的机械判据：取放成对、档位一致与共享面访问台账。
+"""分锁施工的机械判据：访问器越界、取放成对、档位一致与台账。
 
-取放按函数体成对检查：同一函数里取锁与放锁次数须相等。漏放一把的下场是死锁，
-不是报错，所以这一条必须机械查。台账只报读数，供施工前后对照。
+表访问一律经 `tables.pini` 的访问器，故 `shared.<表>` 出现在别处即绕过唯一落点，直接报。
+取放按函数体成对检查：漏放一把锁的下场是死锁而不是报错。台账只报读数，供施工前后对照。
 """
 
 import re
@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "packages" / "backend-eval" / "src"
+TABLES = "tables.pini"
+INIT_FUNC = "evalSharedReset"
 
 GROUPS = (
     ("登记", ("records", "givens", "weaks", "closures", "cells", "lazyRefs")),
@@ -21,10 +23,30 @@ GROUPS = (
     ("格表", ("atomics",)),
 )
 
+KIND_OF = {
+    "records": "Records",
+    "givens": "Givens",
+    "weaks": "Weaks",
+    "closures": "Closures",
+    "cells": "Cells",
+    "lazyRefs": "LazyRefs",
+    "futures": "Futures",
+    "dtors": "Dtors",
+    "atomics": "Atomics",
+    "program": "Program",
+    "seqSerial": "SeqSerial",
+}
+
 FIELD_GROUP = {field: group for group, fields in GROUPS for field in fields}
 FIELDS = "|".join(FIELD_GROUP)
+TABLE_FIELDS = "|".join(KIND_OF)
 
-ACCESS_RE = re.compile(r"shared\.(" + FIELDS + r")[^A-Za-z0-9_]")
+BYPASS_RE = re.compile(r"shared\.(" + TABLE_FIELDS + r")[^A-Za-z0-9_]")
+CALL_RE = re.compile(
+    r"\beval(Records|Givens|Weaks|Closures|Cells|LazyRefs|Futures|Dtors|Atomics"
+    r"|ProgramCode|Program|SeqSerial)"
+    r"(At|Set|Add|Len|Count|Ready|Take|Reset)\("
+)
 LOCK_RE = re.compile(r"\bevalLockGroup\(")
 UNLOCK_RE = re.compile(r"\bevalUnlockGroup\(")
 GLOBAL_LOCK_RE = re.compile(r"\bevalGlobal(?:Lock|Unlock)\(")
@@ -34,13 +56,15 @@ COMMENT_PREFIX = (";", "#")
 
 
 def scan(path):
-    """逐函数体累计取放次数，同时记字段访问行数与整片锁调用数。"""
+    """逐函数体累计取放次数，同时记访问器调用数、越界访问与整片锁调用数。"""
     pairs = []
-    hits = {}
+    calls = {}
+    bypass = []
     global_locked = 0
     name = None
     locked = unlocked = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    is_tables = path.name == TABLES
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         body = line.strip()
         if not body or body.startswith(COMMENT_PREFIX):
             continue
@@ -50,15 +74,18 @@ def scan(path):
             found = DEF_RE.match(line)
             name = found.group(1).strip() if found else None
             locked = unlocked = 0
-        for field in ACCESS_RE.findall(line):
-            hits[field] = hits.get(field, 0) + 1
+        if not is_tables and name != INIT_FUNC and BYPASS_RE.search(line):
+            bypass.append((path.relative_to(ROOT).as_posix(), lineno, body))
+        for kind, op in CALL_RE.findall(line):
+            key = kind + op
+            calls[key] = calls.get(key, 0) + 1
         global_locked += len(GLOBAL_LOCK_RE.findall(line))
         if name is not None:
             locked += len(LOCK_RE.findall(line))
             unlocked += len(UNLOCK_RE.findall(line))
     if name is not None:
         pairs.append((name, locked, unlocked))
-    return pairs, hits, global_locked
+    return pairs, calls, bypass, global_locked
 
 
 def read_stage():
@@ -76,33 +103,49 @@ def main():
         print(f" 行不通  [锁审计] 未找到源文件 {SRC}", file=sys.stderr)
         return 2
 
-    hits = {}
+    calls = {}
     broken = []
+    bypass = []
     global_locked = 0
-    calls = [0, 0]
+    pair_counts = [0, 0]
     for path in files:
-        pairs, file_hits, file_global = scan(path)
+        pairs, file_calls, file_bypass, file_global = scan(path)
         global_locked += file_global
-        for field, count in file_hits.items():
-            hits[field] = hits.get(field, 0) + count
+        bypass.extend(file_bypass)
+        for key, count in file_calls.items():
+            calls[key] = calls.get(key, 0) + count
         for name, locked, unlocked in pairs:
-            calls[0] += locked
-            calls[1] += unlocked
+            pair_counts[0] += locked
+            pair_counts[1] += unlocked
             if locked != unlocked:
                 broken.append((path.relative_to(ROOT).as_posix(), name, locked, unlocked))
 
     stage = read_stage()
-    print("lock-audit 共享面台账")
+    print("lock-audit 访问面台账")
     total = 0
     for group, fields in GROUPS:
-        parts = [f"{field} {hits.get(field, 0)}" for field in fields]
-        subtotal = sum(hits.get(field, 0) for field in fields)
+        detail = []
+        subtotal = 0
+        for field in fields:
+            kind = KIND_OF.get(field)
+            if kind is None:
+                continue
+            count = sum(value for key, value in calls.items() if key.startswith(kind))
+            if count:
+                detail.append(f"{kind} {count}")
+                subtotal += count
         total += subtotal
-        print(f"  {group}  {subtotal:4d}  " + " · ".join(parts))
-    print(f"  合计  {total:4d}")
-    print(f"档位 {stage} · 取锁 {calls[0]} 次 · 放锁 {calls[1]} 次 · 整片锁取放 {global_locked} 次")
+        line = " · ".join(detail) if detail else "—"
+        print(f"  {group}  {subtotal:4d}  {line}")
+    print(f"  访问器调用合计 {total} 次")
+    print(f"档位 {stage} · 取锁 {pair_counts[0]} 次 · 放锁 {pair_counts[1]} 次 · 整片锁取放 {global_locked} 次")
 
     failed = False
+    if bypass:
+        print(" 行不通  [锁审计] 绕过访问器直接访问表：", file=sys.stderr)
+        for where, lineno, body in bypass:
+            print(f"  {where}:{lineno}  {body}", file=sys.stderr)
+        failed = True
     if broken:
         print(" 行不通  [锁审计] 取放不成对：", file=sys.stderr)
         for where, name, locked, unlocked in broken:
@@ -111,8 +154,8 @@ def main():
     if stage < 0:
         print(" 行不通  [锁审计] 读不到 evalLockStage", file=sys.stderr)
         failed = True
-    if stage >= 1 and calls[0] == 0:
-        print(" 行不通  [锁审计] 档位已升而组锁无调用点；先接管调用点再升档", file=sys.stderr)
+    if stage >= 1 and pair_counts[0] == 0:
+        print(" 行不通  [锁审计] 档位已升而组锁无调用点", file=sys.stderr)
         failed = True
     if stage == 1 and global_locked > 0:
         print(" 行不通  [锁审计] 档一复用整片锁，仍有整片锁取用即自死锁", file=sys.stderr)
