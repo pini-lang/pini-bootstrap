@@ -260,6 +260,7 @@ emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.Backe
                 ; 异步体的体层局部量改走运行时块：让出后帧栈不复存在，靠这几块重放。
                 if fn.isAsync:
                     ctx = pinBodySlots(ctx = ctx, module = module, ids = fn.body, skip = ctx.capturedSlots)
+                    ctx = pinAwaitChunks(ctx = ctx, module = module, ids = fn.body)
                 ctx = seedParams(ctx = ctx, module = module, fn = fn)
                 ctx = emitStmts(ctx = ctx, module = module, ids = fn.body)
                 ctx = closeFunction(ctx = ctx, module = module)
@@ -270,23 +271,36 @@ emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.Backe
                 bundle.givenDefs = ctx.givenDefs
                 bundle.divDefs = ctx.divDefs
                 bundle.divDone = ctx.divDone
+                copyLines(sink = sink, from = ctx.entryChunks)
+                copyLines(sink = sink, from = ctx.head)
                 if fn.isAsync:
-                    ; 取块每次进入都走：续跑时游标归零，序列一致才落在同一地址。
-                    copyLines(sink = sink, from = ctx.entryChunks)
+                    ; 取块与声明都已在入口块；只有清零与体身分到首次进入那一支。
                     appendLine(sink = sink, text = "  %resume = load i64, ptr %env")
                     appendLine(sink = sink, text = "  %fresh = icmp eq i64 %resume, 0")
-                    appendLine(sink = sink, text = "  br i1 %fresh, label %start, label %resumed")
+                    appendLine(sink = sink, text = "  br i1 %fresh, label %clear, label %resumed")
+                    appendLine(sink = sink, text = "clear:")
+                    copyLines(sink = sink, from = ctx.freshOnly)
+                    appendLine(sink = sink, text = "  br label %start")
                     appendLine(sink = sink, text = "start:")
-                copyLines(sink = sink, from = ctx.head)
                 copyLines(sink = sink, from = body.lines)
+                if fn.isAsync:
+                    ; 续跑块：按帧首字的序号分派到各让出点的重发入口。
+                    appendLine(sink = sink, text = "resumed:")
+                    appendLine(sink = sink, text = "  %resumenum = load i64, ptr %env")
+                    var cases: String = ""
+                    var a: I32 = 0
+                    while a < ctx.awaitIndex:
+                        if len(cases) > 0:
+                            cases = cases + " "
+                        cases = cases + "i64 " + semantics.countText(a + 1) + ", label %await." + semantics.countText(a)
+                        a = a + 1
+                    appendLine(sink = sink, text = "  switch i64 %resumenum, label %badresume [ " + cases + " ]")
+                    appendLine(sink = sink, text = "badresume:")
+                    appendLine(sink = sink, text = "  unreachable")
                 var k: I32 = 0
                 while k < len(ctx.gaps):
                     bundle.gaps = mergeGap(gaps = bundle.gaps, gap = ctx.gaps[k])
                     k = k + 1
-            if fn.isAsync && !outOfRange && needsBody(fn = fn) && !skip && len(fn.adapterTarget) == 0:
-                ; 续跑块：由让出点编号分派，编号尚未产出，故先不落任何入口。
-                appendLine(sink = sink, text = "resumed:")
-                appendLine(sink = sink, text = "  unreachable")
             appendLine(sink = sink, text = "}")
         i = i + 1
     return

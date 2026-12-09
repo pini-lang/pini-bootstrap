@@ -41,6 +41,12 @@ capturedSlots: Array<I32> = []
 pinnedSlots: Array<I32> = []
 ; 每次进入都要走的取块行：续跑时游标归零，同一序列因此落在同一地址；与只走首次的清零分开。
 entryChunks: Array<String> = []
+; 只走首次进入的清零行：续跑时重跑会把上一轮的值冲掉，故单独成块。
+freshOnly: Array<String> = []
+; 让出点的句柄块与序号：让出后栈没了，句柄靠块重放，序号选中续跑入口。
+awaitChunks: Array<String> = []
+awaitResults: Array<String> = []
+awaitIndex: I32 = 0
 pendingSlot: I32 = -1
 testExit: Bool = false
 ; 断言位置表：只在测试态非空，条目是「节点下标 → 文件:行:列」的两串平行数组。
@@ -198,9 +204,57 @@ pinOneSlot|func(ctx: BodyCtx, module: ir.IrModule, slot: I32, typeId: I32,) -> (
     out.entryChunks = out.entryChunks.append("  " + cell + " = call ptr @pini_task_slot(i64 " + bytes + ")")
     out = setSlotName(ctx = out, slot = slot, name = cell)
     if ir.irHoldsShare(pool = module.types, typeId = typeId):
-        out.head = out.head.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + cell)
+        out.freshOnly = out.freshOnly.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + cell)
     out.pinnedSlots = out.pinnedSlots.append(slot)
     return out
+
+; 让出点的句柄块与结果槽：块按序取、续跑时读回句柄；结果槽在入口块分配，续跑路径才支配得到。
+;  不变量  计数与实际发射同序 —— 嵌套让出在语义层已被拒，故前序计数即发射序。
+pinAwaitChunks|func(ctx: BodyCtx, module: ir.IrModule, ids: Array<I32>,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let count: I32 = countAwaitSites(module = module, ids = ids)
+    if count > 0:
+        useExtern(use = out.externs, name = "pini_task_slot")
+    var i: I32 = 0
+    while i < count:
+        let cellAt: I32 = out.temp
+        out.temp = cellAt + 1
+        let cell: String = tempName(index = cellAt)
+        out.entryChunks = out.entryChunks.append("  " + cell + " = call ptr @pini_task_slot(i64 8)")
+        out.awaitChunks = out.awaitChunks.append(cell)
+        let resAt: I32 = out.temp
+        out.temp = resAt + 1
+        let res: String = tempName(index = resAt)
+        out.entryChunks = out.entryChunks.append("  " + res + " = alloca { i64, i64, i64 }, align 8")
+        out.awaitResults = out.awaitResults.append(res)
+        i = i + 1
+    return out
+
+countAwaitSites|func(module: ir.IrModule, ids: Array<I32>,) -> (I32,):
+    var total: I32 = 0
+    var i: I32 = 0
+    while i < len(ids):
+        total = total + countAwaitNode(module = module, nodeId = ids[i])
+        i = i + 1
+    return total
+
+; 单个节点：本节点是让出形态即计一，再逐子节点下钻。
+countAwaitNode|func(module: ir.IrModule, nodeId: I32,) -> (I32,):
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return 0
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    var total: I32 = 0
+    if node.kind == irJoinKind() && node.op == 0:
+        total = 1
+    var i: I32 = 0
+    while i < len(node.kids):
+        total = total + countAwaitNode(module = module, nodeId = node.kids[i])
+        i = i + 1
+    return total
+
+; 等待节点的类别码：与表达式内核的派分同源，避免两处各写一个数。
+irJoinKind|func() -> (I32,):
+    return 52
 
 ; 份额账：本次求值造出、尚无接收方的新份额，语句收尾时统一归还。
 ; 只记类型不记类码：归还入口与释放胶水都按类型查表，多记一份类码就有两处会走偏。

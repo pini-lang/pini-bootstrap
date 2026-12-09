@@ -194,17 +194,51 @@ emitTaskSpawn|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, target: I
     done.text = handle
     return done
 
-; 等待：三槽落栈交给运行时段归一化，再装配成 Result；本后端不让出，await 与 wait 同一条。
+; 等待：三槽落栈交给运行时段归一化，再装配成 Result。
+; 异步体里的让出形态走可让出的入口；同步体的 wait 与已无让出点的场合仍是阻塞等待。
 emitTaskJoin|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     let one: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = one.ctx
+    let fnAt: I32 = done.ctx.fnIndex
+    if node.op == 0 && fnAt >= 0 && fnAt < len(module.functions):
+        if module.functions[fnAt].isAsync && done.ctx.awaitIndex < len(done.ctx.awaitChunks):
+            return emitTaskAwait(out = done, module = module, node = node, handle = one.text)
     useExtern(use = done.ctx.externs, name = "pini_task_join")
     let slotId: I32 = done.ctx.temp
     done.ctx.temp = slotId + 1
     let slot: String = tempName(index = slotId)
     appendLine(sink = done.ctx.lines, text = "  " + slot + " = alloca { i64, i64, i64 }, align 8")
     appendLine(sink = done.ctx.lines, text = "  %joinrc" + semantics.countText(slotId) + " = call i32 @pini_task_join(ptr " + one.text + ", ptr " + slot + ")")
+    return collectTaskResult(out = done, module = module, typeId = node.typeId, slot = slot)
+
+; 可让出的等待：句柄先落可重放块，让出后靠它重发同一条等待。
+; 目标已决时运行时段走直线取值，故续跑只是再发一次，不做别的。
+emitTaskAwait|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, handle: String,) -> (ExprOut,):
+    var done: ExprOut = out
+    useExtern(use = done.ctx.externs, name = "pini_task_await")
+    let index: I32 = done.ctx.awaitIndex
+    done.ctx.awaitIndex = index + 1
+    let num: String = semantics.countText(index)
+    let chunk: String = done.ctx.awaitChunks[index]
+    let slot: String = done.ctx.awaitResults[index]
+    appendLine(sink = done.ctx.lines, text = "  store ptr " + handle + ", ptr " + chunk)
+    appendLine(sink = done.ctx.lines, text = "  br label %await." + num)
+    appendLine(sink = done.ctx.lines, text = "await." + num + ":")
+    let back: String = "%awaitback" + num
+    appendLine(sink = done.ctx.lines, text = "  " + back + " = load ptr, ptr " + chunk)
+    let rc: String = "%awaitrc" + num
+    appendLine(sink = done.ctx.lines, text = "  " + rc + " = call i32 @pini_task_await(ptr " + back + ", ptr " + slot + ")")
+    let willyield: String = "%awaityield" + num
+    appendLine(sink = done.ctx.lines, text = "  " + willyield + " = icmp eq i32 " + rc + ", 2")
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + willyield + ", label %yield." + num + ", label %settled." + num)
+    appendLine(sink = done.ctx.lines, text = "yield." + num + ":")
+    appendLine(sink = done.ctx.lines, text = "  store i64 " + semantics.countText(index + 1) + ", ptr %env")
+    let retType: String = llvmReturnType(pool = module.types, fn = module.functions[done.ctx.fnIndex])
+    appendLine(sink = done.ctx.lines, text = "  ret " + retType + " zeroinitializer")
+    appendLine(sink = done.ctx.lines, text = "settled." + num + ":")
+    ; 结算即清续跑号：不清的话包装层会把「跑完」再读成「又让出」，任务原地打转。
+    appendLine(sink = done.ctx.lines, text = "  store i64 0, ptr %env")
     return collectTaskResult(out = done, module = module, typeId = node.typeId, slot = slot)
 
 ; 分离：把任务从父剪枝，父返回时不再取消它；返回值丢弃。
