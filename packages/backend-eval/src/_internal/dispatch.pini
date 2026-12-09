@@ -203,11 +203,7 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     var out: EvalMachine = machine
     match value:
         case .record(id,):
-            if id >= 0 && id < evalRecordsLen(machine = out):
-                var rec: EvalRecord = evalRecordsAt(machine = out, id = id)
-                if !rec.dead && rec.refs > 0:
-                    rec.refs = rec.refs + 1
-                    evalRecordsSet(machine = out, id = id, value = rec)
+            evalRecordsGain(machine = out, id = id)
         case .collection(seq,):
             ; 存储盒按份共享：复制只加一份，元素份额由盒子统一持有一次。
             if seq.shares > 0:
@@ -226,20 +222,12 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,)
     var out: EvalMachine = machine
     match value:
         case .record(id,):
-            if id < 0 || id >= evalRecordsLen(machine = out):
+            let drop: EvalRecord = evalRecordsDrop(machine = out, id = id)
+            if drop.dead || drop.refs != 0:
                 return out
-            var rec: EvalRecord = evalRecordsAt(machine = out, id = id)
-            if rec.dead || rec.refs <= 0:
+            if drop.kind == evalRecordObject():
                 return out
-            rec.refs = rec.refs - 1
-            evalRecordsSet(machine = out, id = id, value = rec)
-            if rec.refs == 0:
-                if rec.kind == evalRecordObject():
-                    rec.refs = -1
-                    evalRecordsSet(machine = out, id = id, value = rec)
-                    let _ = evalDtorsAdd(machine = out, value = id)
-                    return out
-                return evalSweepRecord(machine = out, id = id)
+            return evalSweepRecord(machine = out, id = id)
         case .collection(seq,):
             ; 与保留同口径：份额归零才逐元素还给元素一次，此后盒子作废。
             if seq.shares <= 0:
@@ -323,11 +311,7 @@ evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
     while i < len(rec.fields):
         out = evalReleaseValue(machine = out, value = rec.fields[i])
         i = i + 1
-    var done: EvalRecord = evalRecordsAt(machine = out, id = id)
-    let lifted: Array<EvalValue> = []
-    done.fields = lifted
-    done.dead = true
-    evalRecordsSet(machine = out, id = id, value = done)
+    evalRecordsClear(machine = out, id = id)
     return out
 
 ; 结构体拷贝：逐字段深拷，结构体字段递归、对象字段保留原箱；对象本身只加计数。
@@ -1241,15 +1225,8 @@ evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
 ; 落行：只写未落定的行 —— 取消先落行，故等待方读到的始终是行里那一份。
 evalRowSettle|func(machine: EvalMachine, handle: I32, value: EvalValue,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if handle < 0 || handle >= evalFuturesLen(machine = out):
-        return out
-    var row: EvalFuture = evalFuturesAt(machine = out, id = handle)
-    if row.settled:
-        return out
-    row.value = value
-    row.settled = true
-    evalFuturesSet(machine = out, id = handle, value = row)
-    evalSignal(panel = out.shared)
+    if evalFuturesClaim(machine = out, id = handle, value = value):
+        evalSignal(panel = out.shared)
     return out
 
 ; 等一行落定或等一段时间；无句柄的等待是真睡。

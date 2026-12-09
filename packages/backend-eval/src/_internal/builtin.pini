@@ -509,38 +509,31 @@ evalSyncBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
     let index: I32 = evalAtomicIndexOf(machine = out, value = args[0])
     if index < 0:
         return evalBuiltinBad(machine = out, name = "原子格")
-    let bits: I32 = evalAtomicsAt(machine = out, id = index).bits
+    let snapshot: EvalAtomicCell = evalAtomicsAt(machine = out, id = index)
+    let bits: I32 = snapshot.bits
     if code == evalBuiltinAtomicLoad() || code == evalBuiltinAtomicLoadBool():
-        let held: I64 = evalAtomicsAt(machine = out, id = index).value
+        let held: I64 = snapshot.value
         if bits == 1:
             return evalSetSlot(machine = out, address = target, value = boolean(held != 0))
         return evalSetSlot(machine = out, address = target, value = int64(held))
     if code == evalBuiltinAtomicStore():
         if len(args) < 2:
             return evalBuiltinBad(machine = out, name = "store")
-        var cell: EvalAtomicCell = evalAtomicsAt(machine = out, id = index)
-        cell.value = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[1]))
-        evalAtomicsSet(machine = out, id = index, value = cell)
+        evalAtomicsStore(machine = out, id = index, bits = bits, raw = evalIntOf(value = args[1]))
         return evalSetSlot(machine = out, address = target, value = EvalValue.none)
     if code == evalBuiltinAtomicAdd():
         ; 布尔没有加法：加法在布尔上没有意义，按无效操作报，不静默折成异或。
         if bits == 1 || len(args) < 2:
             return evalBuiltinBad(machine = out, name = "add")
-        var cell: EvalAtomicCell = evalAtomicsAt(machine = out, id = index)
-        cell.value = evalAtomicTruncate(bits = bits, raw = cell.value + evalIntOf(value = args[1]))
-        evalAtomicsSet(machine = out, id = index, value = cell)
-        return evalSetSlot(machine = out, address = target, value = int64(cell.value))
+        let total: I64 = evalAtomicsFetchAdd(machine = out, id = index, bits = bits, delta = evalIntOf(value = args[1]))
+        return evalSetSlot(machine = out, address = target, value = int64(total))
     if code == evalBuiltinAtomicCas():
         if len(args) < 3:
             return evalBuiltinBad(machine = out, name = "cas")
         let expected: I64 = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[1]))
         let next: I64 = evalAtomicTruncate(bits = bits, raw = evalIntOf(value = args[2]))
-        var cell: EvalAtomicCell = evalAtomicsAt(machine = out, id = index)
-        if cell.value != expected:
-            return evalSetSlot(machine = out, address = target, value = boolean(false))
-        cell.value = next
-        evalAtomicsSet(machine = out, id = index, value = cell)
-        return evalSetSlot(machine = out, address = target, value = boolean(true))
+        let swapped: Bool = evalAtomicsCompareSwap(machine = out, id = index, bits = bits, expected = expected, next = next)
+        return evalSetSlot(machine = out, address = target, value = boolean(swapped))
     return evalBuiltinBad(machine = out, name = "同步码 " + evalTextOfInt(value = code))
 
 ; 造格：按下标进表，句柄就是下标；位宽随格记下，四法据此收放。

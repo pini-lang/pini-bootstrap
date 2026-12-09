@@ -32,6 +32,51 @@ evalRecordsAdd|func(machine: EvalMachine, value: EvalRecord,) -> (I32,):
     evalUnlockGroup(machine = out, group = evalLockRegGroup())
     return at
 
+; 保留一份：锁内判定并加一。判定与写入必须同段，分开会让两条线程各读到旧计数而各加一次。
+evalRecordsGain|func(machine: EvalMachine, id: I32,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockRegGroup())
+    if id >= 0 && id < len(out.shared.records):
+        var rec: EvalRecord = out.shared.records[id]
+        if !rec.dead && rec.refs > 0:
+            rec.refs = rec.refs + 1
+            out.shared.records[id] = rec
+    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    return
+
+; 归还一份：锁内减一，归零且为对象时置回收位。入析构放在锁外，免得登记锁里再取析构锁。
+; 答改后的记录，调用方据它决定扫字段还是收场；归零之后这条不会再被别的线程改。
+evalRecordsDrop|func(machine: EvalMachine, id: I32,) -> (EvalRecord,):
+    var out: EvalMachine = machine
+    var queue: Bool = false
+    evalLockGroup(machine = out, group = evalLockRegGroup())
+    var rec: EvalRecord = EvalRecord()
+    if id >= 0 && id < len(out.shared.records):
+        rec = out.shared.records[id]
+        if !rec.dead && rec.refs > 0:
+            rec.refs = rec.refs - 1
+            if rec.refs == 0 && rec.kind == evalRecordObject():
+                rec.refs = -1
+                queue = true
+            out.shared.records[id] = rec
+    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    if queue:
+        let _ = evalDtorsAdd(machine = out, value = id)
+    return rec
+
+; 清空置回收位：锁内摘下字段并置位。字段的归还由调用方在锁外逐条做，故这一段不含递归。
+evalRecordsClear|func(machine: EvalMachine, id: I32,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockRegGroup())
+    if id >= 0 && id < len(out.shared.records):
+        var rec: EvalRecord = out.shared.records[id]
+        let lifted: Array<EvalValue> = []
+        rec.fields = lifted
+        rec.dead = true
+        out.shared.records[id] = rec
+    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    return
+
 ; 给定缓存：取用点各复制一份，默认字段只求值一次。
 evalGivensLen|func(machine: EvalMachine,) -> (I32,):
     var out: EvalMachine = machine
@@ -218,6 +263,22 @@ evalFuturesAtHeld|func(machine: EvalMachine, id: I32,) -> (EvalFuture,):
     var out: EvalMachine = machine
     return out.shared.futures[id]
 
+; 结算一行：锁内「未结算才写」，答是否本线程抢到。判定与写入必须同段，
+; 分开会让两条线程都判未结算而各写一次，先写的那份被后写的盖掉。
+evalFuturesClaim|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (Bool,):
+    var out: EvalMachine = machine
+    var claimed: Bool = false
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    if id >= 0 && id < len(out.shared.futures):
+        var row: EvalFuture = out.shared.futures[id]
+        if !row.settled:
+            row.value = value
+            row.settled = true
+            out.shared.futures[id] = row
+            claimed = true
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return claimed
+
 ; 析构队列：存待跑析构的记录下标，语句边界出入。
 evalDtorsLen|func(machine: EvalMachine,) -> (I32,):
     var out: EvalMachine = machine
@@ -285,6 +346,44 @@ evalAtomicsAdd|func(machine: EvalMachine, value: EvalAtomicCell,) -> (I32,):
     let at: I32 = len(out.shared.atomics) - 1
     evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
     return at
+
+; 原子写：锁内截断后写入；位宽在构造时定，故调用方在锁外读出它是对的口径。
+evalAtomicsStore|func(machine: EvalMachine, id: I32, bits: I32, raw: I64,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    if id >= 0 && id < len(out.shared.atomics):
+        var cell: EvalAtomicCell = out.shared.atomics[id]
+        cell.value = evalAtomicTruncate(bits = bits, raw = raw)
+        out.shared.atomics[id] = cell
+    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    return
+
+; 原子加：锁内读加写一段，答加后的值。分两段会让两次加读到同一旧值，合起来少一次。
+evalAtomicsFetchAdd|func(machine: EvalMachine, id: I32, bits: I32, delta: I64,) -> (I64,):
+    var out: EvalMachine = machine
+    var result: I64 = 0
+    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    if id >= 0 && id < len(out.shared.atomics):
+        var cell: EvalAtomicCell = out.shared.atomics[id]
+        cell.value = evalAtomicTruncate(bits = bits, raw = cell.value + delta)
+        out.shared.atomics[id] = cell
+        result = cell.value
+    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    return result
+
+; 原子比较交换：锁内比完即写，答是否换成功。比较与写入同段，否则两线程会都判等。
+evalAtomicsCompareSwap|func(machine: EvalMachine, id: I32, bits: I32, expected: I64, next: I64,) -> (Bool,):
+    var out: EvalMachine = machine
+    var swapped: Bool = false
+    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    if id >= 0 && id < len(out.shared.atomics):
+        var cell: EvalAtomicCell = out.shared.atomics[id]
+        if cell.value == expected:
+            cell.value = evalAtomicTruncate(bits = bits, raw = next)
+            out.shared.atomics[id] = cell
+            swapped = true
+    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    return swapped
 
 ; 程序面：每个函数一份译好的代码，与模块函数表同序；首次调用时按函数建。
 evalProgramReady|func(machine: EvalMachine,) -> (Bool,):
