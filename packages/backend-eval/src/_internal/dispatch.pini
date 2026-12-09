@@ -164,9 +164,6 @@ cancelRequested: Bool = false
 retryPc: I32 = -1
 ; 已持有的锁组位掩码：组号减一即位序，取锁置位、放锁清位；逆序即计一次违例。
 heldGroups: I32 = 0
-; 世界锁的重入计数：执行循环递归，同一条线程在一条指令内再进循环时不能重复取锁。
-; 归零才真放；它按机器计，故跨线程天然不共享，无需另判线程号。
-worldDepth: I32 = 0
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -717,13 +714,11 @@ evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
 evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     while !out.halted && !out.failed && !out.blocked && !out.shared.abort && len(out.frames) > depth:
-        out = evalLockWorld(machine = out)
         let top: I32 = len(out.frames) - 1
         let frame: EvalFrame = out.frames[top]
         let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = frame.function)
         if frame.pc < 0 || frame.pc >= len(code.words):
             out = evalDoReturn(machine = out, value = EvalValue.none)
-            out = evalUnlockWorld(machine = out)
             continue
         if out.debug.enabled:
             let checked: EvalStopCheck = evalCheckStop(debug = out.debug, points = out.breakpoints, code = code, pc = frame.pc, depth = len(out.frames))
@@ -733,14 +728,12 @@ evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
                 out.debug.reason = checked.reason
                 out.debug.stopPc = frame.pc
                 out.debug.stopDepth = len(out.frames)
-                out = evalUnlockWorld(machine = out)
                 return out
         let word: I64 = code.words[frame.pc]
         var advanced: EvalFrame = frame
         advanced.pc = frame.pc + 1
         out.frames[top] = advanced
         out = evalStep(machine = out, word = word)
-        out = evalUnlockWorld(machine = out)
     return out
 
 ; 分派：按指令码走 if 链，没有兜底分支；未登记的码即缺口。
@@ -1130,49 +1123,27 @@ evalLockForget|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
     out.heldGroups = out.heldGroups & (63 ^ (1 << group - 1))
     return out
 
-; 取一组：先记账再取锁。句柄为零只跳过真加锁，记账照走。
-evalLockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+; 取一组：先记账再取锁。句柄为零只跳过真加锁，记账照走；机器是引用类型，故不改返回值。
+evalLockGroup|func(machine: EvalMachine, group: I32,) -> ():
     var out: EvalMachine = evalLockRecord(machine = machine, group = group)
     let handle: I64 = evalLockHandleOf(panel = out.shared, group = group)
     if handle == 0:
-        return out
+        return
     let _ = unsafe pini_mutex_guard(handle, 0)
-    return out
+    return
 
 ; 放一组：先销记再放锁，次序与取锁相反。
-evalUnlockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+evalUnlockGroup|func(machine: EvalMachine, group: I32,) -> ():
     var out: EvalMachine = evalLockForget(machine = machine, group = group)
     let handle: I64 = evalLockHandleOf(panel = out.shared, group = group)
     if handle == 0:
-        return out
+        return
     let _ = unsafe pini_mutex_guard(handle, 1)
-    return out
+    return
 
 ; 违例读数：分锁自检的判据入口，包内测试据此断言零。
 evalLockViolationsOf|func(machine: EvalMachine,) -> (I32,):
     return machine.shared.lockViolations
-
-; 世界锁：整片执行那一条，按机器计重入。执行循环递归，故一条指令内再进循环不得重复取锁；
-; 计数归零才真放，中间各层只加减计，配平由取放成对保证。
-evalLockWorld|func(machine: EvalMachine,) -> (EvalMachine,):
-    var out: EvalMachine = machine
-    if out.worldDepth == 0:
-        let panel: EvalShared = out.shared
-        if panel.lock != 0:
-            let _ = unsafe pini_mutex_guard(panel.lock, 0)
-    out.worldDepth = out.worldDepth + 1
-    return out
-
-evalUnlockWorld|func(machine: EvalMachine,) -> (EvalMachine,):
-    var out: EvalMachine = machine
-    if out.worldDepth <= 0:
-        return out
-    out.worldDepth = out.worldDepth - 1
-    if out.worldDepth == 0:
-        let panel: EvalShared = out.shared
-        if panel.lock != 0:
-            let _ = unsafe pini_mutex_guard(panel.lock, 1)
-    return out
 
 ; 全局锁：执行机与各表都放在共享面上，进程一份，取用时造；取用点都落在不会阻塞的位置。
 ; 阻塞前先放开，醒来再取回。
@@ -1205,36 +1176,28 @@ evalTaskEntry|func(index: I64,) -> ():
     let _ = evalTaskDrive(machine = machine, index = id)
     return
 
-; 推进一条任务：结算段持整片锁，执行段交给执行循环按指令取放。
-; 让步时放开锁去等，回来再取锁；收场把结果落进句柄行、在跑计数减一。
+; 推进一条任务：取活与结算都不持整片锁，表访问各经访问器取放。
+; 让步时等条件变量，回来再推进；收场把结果落进句柄行、在跑计数减一。
 evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let panel: EvalShared = out.shared
     while true:
-        evalGlobalLock(panel = panel)
         if panel.abort:
             out.shared.busy = out.shared.busy - 1
-            evalGlobalUnlock(panel = panel)
             return out
         if out.cancelRequested:
             ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
             out = evalUnwindCancel(machine = out)
             out = evalTaskFinish(machine = out, index = index)
-            evalGlobalUnlock(panel = panel)
             return out
-        evalGlobalUnlock(panel = panel)
         out = evalRunUntil(machine = out, depth = 0)
-        evalGlobalLock(panel = panel)
         if out.failed:
             out = evalTaskFail(machine = out, index = index)
-            evalGlobalUnlock(panel = panel)
             return out
         if !out.blocked:
             out = evalTaskFinish(machine = out, index = index)
-            evalGlobalUnlock(panel = panel)
             return out
         out.blocked = false
-        evalGlobalUnlock(panel = panel)
         out = evalTaskAwait(machine = out)
     return out
 
@@ -1297,27 +1260,37 @@ evalTaskAwait|func(machine: EvalMachine,) -> (EvalMachine,):
         unsafe pini_sleep(out.wakeDelay)
         return out
     let deadline: I64 = unsafe pini_monotonic_millis() + out.wakeDelay as I64
+    let handle: I64 = evalLockHandleOf(panel = out.shared, group = evalLockHandleGroup())
+    let cond: I64 = out.shared.cond
     while true:
-        evalGlobalLock(panel = out.shared)
+        if handle != 0:
+            let _ = unsafe pini_mutex_guard(handle, 0)
         if out.shared.abort || out.cancelRequested:
-            evalGlobalUnlock(panel = out.shared)
+            if handle != 0:
+                let _ = unsafe pini_mutex_guard(handle, 1)
             return out
-        let row: EvalFuture = evalFuturesAt(machine = out, id = out.waitsOn)
-        if row.settled:
-            out = evalAdoptRow(machine = out, value = row.value)
-            evalGlobalUnlock(panel = out.shared)
+        ; 持锁查行：这里用「已持锁」入口，普通访问器会再取同一把锁，档一即自死锁。
+        let row: EvalFuture = evalFuturesAtHeld(machine = out, id = out.waitsOn)
+        let settled: Bool = row.settled
+        let carried: EvalValue = row.value
+        if settled:
+            if handle != 0:
+                let _ = unsafe pini_mutex_guard(handle, 1)
+            out = evalAdoptRow(machine = out, value = carried)
             return out
         if out.waitTimed:
-            evalGlobalUnlock(panel = out.shared)
+            if handle != 0:
+                let _ = unsafe pini_mutex_guard(handle, 1)
             if unsafe pini_monotonic_millis() >= deadline:
                 evalCancelHandle(panel = out.shared, handle = out.waitsOn, message = "任务超时: " + evalTextOfInt(value = out.wakeDelay as I64) + "ms")
             else:
                 unsafe pini_sleep(1)
             continue
         ; 条件变量上等：它原子地放开锁，醒来时锁又回到手上。
-        if out.shared.cond != 0 && out.shared.lock != 0:
-            let _ = unsafe pini_cond_wait(out.shared.cond, out.shared.lock)
-        evalGlobalUnlock(panel = out.shared)
+        if cond != 0 && handle != 0:
+            let _ = unsafe pini_cond_wait(cond, handle)
+        if handle != 0:
+            let _ = unsafe pini_mutex_guard(handle, 1)
     return out
 
 ; 收下一行的值：有目标槽就写槽，没有就退格重跑那条指令；等待位一并清掉。
@@ -1339,14 +1312,19 @@ evalAdoptRow|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
 ; 等收场：根任务跑完后，子孙任务（含分离出去的）也要跑完才交结论。
 evalAwaitQuiet|func(machine: EvalMachine,) -> (EvalMachine,):
     var out: EvalMachine = machine
+    let handle: I64 = evalLockHandleOf(panel = out.shared, group = evalLockHandleGroup())
+    let cond: I64 = out.shared.cond
     while true:
-        evalGlobalLock(panel = out.shared)
+        if handle != 0:
+            let _ = unsafe pini_mutex_guard(handle, 0)
         if out.shared.busy <= 0:
-            evalGlobalUnlock(panel = out.shared)
+            if handle != 0:
+                let _ = unsafe pini_mutex_guard(handle, 1)
             return out
-        if out.shared.cond != 0 && out.shared.lock != 0:
-            let _ = unsafe pini_cond_wait(out.shared.cond, out.shared.lock)
-        evalGlobalUnlock(panel = out.shared)
+        if cond != 0 && handle != 0:
+            let _ = unsafe pini_cond_wait(cond, handle)
+        if handle != 0:
+            let _ = unsafe pini_mutex_guard(handle, 1)
     return out
 
 ; 入表：任务追加到表尾，答它的下标 —— 下标就是线程入口收到的那个数；handle 是结算行。
