@@ -1108,27 +1108,39 @@ evalLockHigherMask|func(group: I32,) -> (I32,):
         return 63
     return 63 ^ (1 << group) - 1
 
-; 取一组：先记次序再取锁。句柄为零时原样返回，掩码不动，免得留下永远清不掉的位。
-evalLockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+; 记账：判逆序、置位，不碰锁。它单独成函数，故解释面可单测，不必经外来面。
+evalLockRecord|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let handle: I64 = evalLockHandleOf(panel = out.shared, group = group)
-    if handle == 0:
+    if group < 1 || group > 6:
         return out
     if out.heldGroups & evalLockHigherMask(group = group) != 0:
         out.shared.lockViolations = out.shared.lockViolations + 1
     out.heldGroups = out.heldGroups | (1 << group - 1)
-    let _ = unsafe pini_mutex_lock(handle)
     return out
 
-; 放一组：先清位再放锁；组号越界时不动掩码，只放句柄为零那条空路径。
-evalUnlockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+; 销记：只清位。与记账成对，故调用方须按同一组号取放。
+evalLockForget|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if group < 1 || group > 6:
         return out
+    out.heldGroups = out.heldGroups & (63 ^ (1 << group - 1))
+    return out
+
+; 取一组：先记账再取锁。句柄为零只跳过真加锁，记账照走。
+evalLockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+    var out: EvalMachine = evalLockRecord(machine = machine, group = group)
     let handle: I64 = evalLockHandleOf(panel = out.shared, group = group)
     if handle == 0:
         return out
-    out.heldGroups = out.heldGroups & (63 ^ (1 << group - 1))
+    let _ = unsafe pini_mutex_lock(handle)
+    return out
+
+; 放一组：先销记再放锁，次序与取锁相反。
+evalUnlockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+    var out: EvalMachine = evalLockForget(machine = machine, group = group)
+    let handle: I64 = evalLockHandleOf(panel = out.shared, group = group)
+    if handle == 0:
+        return out
     let _ = unsafe pini_mutex_unlock(handle)
     return out
 
