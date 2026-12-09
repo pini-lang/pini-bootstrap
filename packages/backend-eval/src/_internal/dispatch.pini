@@ -2697,6 +2697,17 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
         out = evalMarkFresh(machine = out, address = target, id = evalFreshTagOf(value = value))
     return out
 
+; 整数面只认整数与布尔。盒引用、闭包、句柄、容器落在算术位上是不变量破了：
+; 这里报无效操作并收回，不静默取零 —— 后者会把「槽里是盒引用」伪装成算出一个数。
+evalIntOperandOk|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .int64(_,):
+            return true
+        case .boolean(_,):
+            return true
+        case _:
+            return false
+
 ; 二元求值：文本先走串面（拼接与比较），其余按算术与比较两族；未登记即缺口。
 evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
     if evalHeldTextOf(value = left) >= 0 || evalHeldTextOf(value = right) >= 0:
@@ -2704,14 +2715,25 @@ evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,)
     if evalIsFloatValue(value = left) || evalIsFloatValue(value = right):
         return evalFloatCompute(op = op, left = left, right = right)
     if op >= 1 && op <= 5:
+        if !evalIntOperandOk(value = left) || !evalIntOperandOk(value = right):
+            return evalOperandError(op = op)
         return evalArithmetic(op = op, left = left, right = right)
     if op >= 6 && op <= 11:
         return evalCompare(op = op, left = left, right = right)
     if op >= 12 && op <= 16:
+        if !evalIntOperandOk(value = left) || !evalIntOperandOk(value = right):
+            return evalOperandError(op = op)
         return evalBitwise(op = op, left = left, right = right)
     var out: EvalComputed = EvalComputed()
     out.failed = true
     out.error = evalGapOperator(opCode = op, offset = -1)
+    return out
+
+; 操作数错：点名算子码，便于与「算子未登记」分开；两种错不互借措辞。
+evalOperandError|func(op: I32,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = "无效操作：算术位上不是整数（算子 " + evalTextOfInt(value = op as I64) + "）")
     return out
 
 ; 位运算：与、或、异或、左移、右移，全在整数面。
