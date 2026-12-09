@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""分锁施工的机械判据：访问器越界、取放成对、档位一致与台账。
+"""分锁施工的机械判据：访问器越界、取放成对、锁档对齐与台账。
 
 表访问一律经 `tables.pini` 的访问器，故 `shared.<表>` 出现在别处即绕过唯一落点，直接报。
 取放按函数体成对检查：漏放一把锁的下场是死锁而不是报错。台账只报读数，供施工前后对照。
@@ -52,6 +52,7 @@ UNLOCK_RE = re.compile(r"\bevalUnlockGroup\(")
 GLOBAL_LOCK_RE = re.compile(r"\bevalGlobal(?:Lock|Unlock)\(")
 DEF_RE = re.compile(r"^([^\s#;\[\|]+)\|(?:self|own|func|test|unsafe|foreign)\b")
 STAGE_RE = re.compile(r"evalLockStage\|func\(\)\s*->\s*\(I32,\):\s*return\s+(\d+)")
+STAGE_NAME = {0: "整片锁", 1: "共指锁", 2: "分族锁"}
 COMMENT_PREFIX = (";", "#")
 
 
@@ -89,7 +90,7 @@ def scan(path):
 
 
 def read_stage():
-    """读档位：定义缺席答 -1，免得脚本静默按档零放过。"""
+    """读锁档：定义缺席答 -1，免得脚本静默按整片锁放过。"""
     path = SRC / "api" / "run.pini"
     if not path.is_file():
         return -1
@@ -138,7 +139,7 @@ def main():
         line = " · ".join(detail) if detail else "—"
         print(f"  {group}  {subtotal:4d}  {line}")
     print(f"  访问器调用合计 {total} 次")
-    print(f"档位 {stage} · 取锁 {pair_counts[0]} 次 · 放锁 {pair_counts[1]} 次 · 整片锁取放 {global_locked} 次")
+    print(f"锁档 {stage} {STAGE_NAME.get(stage, '未知')} · 取锁 {pair_counts[0]} 次 · 放锁 {pair_counts[1]} 次 · 整片锁取放 {global_locked} 次")
 
     failed = False
     if bypass:
@@ -155,10 +156,10 @@ def main():
         print(" 行不通  [锁审计] 读不到 evalLockStage", file=sys.stderr)
         failed = True
     if stage >= 1 and pair_counts[0] == 0:
-        print(" 行不通  [锁审计] 档位已升而组锁无调用点", file=sys.stderr)
+        print(" 行不通  [锁审计] 锁档已过整片锁而组锁无调用点", file=sys.stderr)
         failed = True
     if stage == 1 and global_locked > 0:
-        print(" 行不通  [锁审计] 档一复用整片锁，仍有整片锁取用即自死锁", file=sys.stderr)
+        print(" 行不通  [锁审计] 共指锁复用整片锁，仍有整片锁取用即自死锁", file=sys.stderr)
         failed = True
 
     if failed:
