@@ -164,6 +164,9 @@ cancelRequested: Bool = false
 retryPc: I32 = -1
 ; 已持有的锁组位掩码：组号减一即位序，取锁置位、放锁清位；逆序即计一次违例。
 heldGroups: I32 = 0
+; 世界锁的重入计数：执行循环递归，同一条线程在一条指令内再进循环时不能重复取锁。
+; 归零才真放；它按机器计，故跨线程天然不共享，无需另判线程号。
+worldDepth: I32 = 0
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -716,11 +719,13 @@ evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
 evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     while !out.halted && !out.failed && !out.blocked && !out.shared.abort && len(out.frames) > depth:
+        out = evalLockWorld(machine = out)
         let top: I32 = len(out.frames) - 1
         let frame: EvalFrame = out.frames[top]
         let code: EvalFunctionCode = out.shared.program.codes[frame.function]
         if frame.pc < 0 || frame.pc >= len(code.words):
             out = evalDoReturn(machine = out, value = EvalValue.none)
+            out = evalUnlockWorld(machine = out)
             continue
         if out.debug.enabled:
             let checked: EvalStopCheck = evalCheckStop(debug = out.debug, points = out.breakpoints, code = code, pc = frame.pc, depth = len(out.frames))
@@ -730,12 +735,14 @@ evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
                 out.debug.reason = checked.reason
                 out.debug.stopPc = frame.pc
                 out.debug.stopDepth = len(out.frames)
+                out = evalUnlockWorld(machine = out)
                 return out
         let word: I64 = code.words[frame.pc]
         var advanced: EvalFrame = frame
         advanced.pc = frame.pc + 1
         out.frames[top] = advanced
         out = evalStep(machine = out, word = word)
+        out = evalUnlockWorld(machine = out)
     return out
 
 ; 分派：按指令码走 if 链，没有兜底分支；未登记的码即缺口。
@@ -1148,6 +1155,28 @@ evalUnlockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
 evalLockViolationsOf|func(machine: EvalMachine,) -> (I32,):
     return machine.shared.lockViolations
 
+; 世界锁：整片执行那一条，按机器计重入。执行循环递归，故一条指令内再进循环不得重复取锁；
+; 计数归零才真放，中间各层只加减计，配平由取放成对保证。
+evalLockWorld|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.worldDepth == 0:
+        let panel: EvalShared = out.shared
+        if panel.lock != 0:
+            let _ = unsafe pini_mutex_guard(panel.lock, 0)
+    out.worldDepth = out.worldDepth + 1
+    return out
+
+evalUnlockWorld|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.worldDepth <= 0:
+        return out
+    out.worldDepth = out.worldDepth - 1
+    if out.worldDepth == 0:
+        let panel: EvalShared = out.shared
+        if panel.lock != 0:
+            let _ = unsafe pini_mutex_guard(panel.lock, 1)
+    return out
+
 ; 全局锁：执行机与各表都放在共享面上，进程一份，取用时造；取用点都落在不会阻塞的位置。
 ; 阻塞前先放开，醒来再取回。
 evalGlobalLock|func(panel: EvalShared,) -> ():
@@ -1179,8 +1208,8 @@ evalTaskEntry|func(index: I64,) -> ():
     let _ = evalTaskDrive(machine = machine, index = id)
     return
 
-; 推进一条任务：持锁跑到让步点或收场；让步时放开锁去等，回来再取锁。
-; 收场即把结果落进句柄行、在跑计数减一；失败分「分离」与「上浮」两支。
+; 推进一条任务：结算段持整片锁，执行段交给执行循环按指令取放。
+; 让步时放开锁去等，回来再取锁；收场把结果落进句柄行、在跑计数减一。
 evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let panel: EvalShared = out.shared
@@ -1196,7 +1225,9 @@ evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
             out = evalTaskFinish(machine = out, index = index)
             evalGlobalUnlock(panel = panel)
             return out
+        evalGlobalUnlock(panel = panel)
         out = evalRunUntil(machine = out, depth = 0)
+        evalGlobalLock(panel = panel)
         if out.failed:
             out = evalTaskFail(machine = out, index = index)
             evalGlobalUnlock(panel = panel)
