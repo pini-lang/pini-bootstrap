@@ -113,6 +113,16 @@ abortError: EvalError = EvalError()
 lock: I64 = 0
 ; 条件变量：与全局锁配对，结算、取消与收场各广播一次；等待方据此醒来重看自己那一行。
 cond: I64 = 0
+; 分锁骨架：六把表族锁，次序即编号，数字小的先取、跨组不许回退。
+; 与整片锁并存：整片锁仍护全部访问，这六把等换锁那一笔才接管调用点。
+; 违例计数在自检发现逆序时自增，由包内测试断言为零。
+lockReg: I64 = 0
+lockProgram: I64 = 0
+lockHandle: I64 = 0
+lockDispatch: I64 = 0
+lockDtor: I64 = 0
+lockAtomics: I64 = 0
+lockViolations: I32 = 0
 ; 在跑任务数：入口收尾等它归零，分离出去的任务也因此跑完才收场。
 busy: I32 = 0
 ; 让出计数：只数异步体里 `await` 未落定而挂起的那一种，与发射通道 `bodies-suspended` 同口径。
@@ -152,6 +162,8 @@ waitTarget: I32 = -1
 waitTimed: Bool = false
 cancelRequested: Bool = false
 retryPc: I32 = -1
+; 已持有的锁组位掩码：组号减一即位序，取锁置位、放锁清位；逆序即计一次违例。
+heldGroups: I32 = 0
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -1051,8 +1063,81 @@ evalDoUnlock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     return out
 
-; 全局锁：执行机的每一步都在这把锁里，故两张表不会有两条任务同时改。
-; 取用点都落在不会阻塞的位置：阻塞前先放开，醒来再取回。
+; 锁组号：次序即编号，一登记、二程序、三句柄、四派发、五析构、六格表。
+; 跨组只许按编号前进；回退即逆序，自检计违例而不中断，便于一次跑出全部违例点。
+evalLockRegGroup|func() -> (I32,):
+    return 1
+
+evalLockProgramGroup|func() -> (I32,):
+    return 2
+
+evalLockHandleGroup|func() -> (I32,):
+    return 3
+
+evalLockDispatchGroup|func() -> (I32,):
+    return 4
+
+evalLockDtorGroup|func() -> (I32,):
+    return 5
+
+evalLockAtomicsGroup|func() -> (I32,):
+    return 6
+
+; 组号取句柄：未造或越界答零，调用方据此跳过，不落到别的锁上。
+evalLockHandleOf|func(panel: EvalShared, group: I32,) -> (I64,):
+    if group == 1:
+        return panel.lockReg
+    if group == 2:
+        return panel.lockProgram
+    if group == 3:
+        return panel.lockHandle
+    if group == 4:
+        return panel.lockDispatch
+    if group == 5:
+        return panel.lockDtor
+    if group == 6:
+        return panel.lockAtomics
+    return 0
+
+; 逆序掩码：编号大于本组的那些位；末组答零，故末组永不判逆序。
+; 组号越界时答全六位，任何取锁都算逆序——越界是调用方写错，不该静默放行。
+evalLockHigherMask|func(group: I32,) -> (I32,):
+    if group >= 6:
+        return 0
+    if group < 1:
+        return 63
+    return 63 ^ (1 << group) - 1
+
+; 取一组：先记次序再取锁。句柄为零时原样返回，掩码不动，免得留下永远清不掉的位。
+evalLockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let handle: I64 = evalLockHandleOf(panel = out.shared, group = group)
+    if handle == 0:
+        return out
+    if out.heldGroups & evalLockHigherMask(group = group) != 0:
+        out.shared.lockViolations = out.shared.lockViolations + 1
+    out.heldGroups = out.heldGroups | (1 << group - 1)
+    let _ = unsafe pini_mutex_lock(handle)
+    return out
+
+; 放一组：先清位再放锁；组号越界时不动掩码，只放句柄为零那条空路径。
+evalUnlockGroup|func(machine: EvalMachine, group: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if group < 1 || group > 6:
+        return out
+    let handle: I64 = evalLockHandleOf(panel = out.shared, group = group)
+    if handle == 0:
+        return out
+    out.heldGroups = out.heldGroups & (63 ^ (1 << group - 1))
+    let _ = unsafe pini_mutex_unlock(handle)
+    return out
+
+; 违例读数：分锁自检的判据入口，包内测试据此断言零。
+evalLockViolationsOf|func(machine: EvalMachine,) -> (I32,):
+    return machine.shared.lockViolations
+
+; 全局锁：执行机与各表都放在共享面上，进程一份，取用时造；取用点都落在不会阻塞的位置。
+; 阻塞前先放开，醒来再取回。
 evalGlobalLock|func(panel: EvalShared,) -> ():
     if panel.lock == 0:
         return

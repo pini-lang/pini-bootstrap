@@ -30,7 +30,43 @@ evalSharedAcquire|func(module: ir.IrModule,) -> (EvalShared,):
         out.lock = unsafe pini_mutex_new()
     if out.cond == 0:
         out.cond = unsafe pini_cond_new()
+    out = evalSharedMakeGroupLocks(panel = out)
     out.module = module
+    return out
+
+; 锁档：零是整片锁护全部访问，六把不造；一是六组共指整片锁，先验分锁代码；
+; 二是六把各自独立，真并行。换档只改本函数与整片锁取用，别处不随之改。
+evalLockStage|func() -> (I32,):
+    return 0
+
+; 造六把表族锁：一次运行造齐，收尾不释放（与整片锁同规）；已造的原样留。
+; 档一复用整片锁的句柄，故此刻六把是同一把：换到档一前须先撤掉整片锁的取用，
+; 否则同锁嵌套即自死锁。档零不造，取放函数因此全走空路径。
+evalSharedMakeGroupLocks|func(panel: EvalShared,) -> (EvalShared,):
+    var out: EvalShared = panel
+    let stage: I32 = evalLockStage()
+    if stage < 1:
+        return out
+    if stage == 1:
+        out.lockReg = out.lock
+        out.lockProgram = out.lock
+        out.lockHandle = out.lock
+        out.lockDispatch = out.lock
+        out.lockDtor = out.lock
+        out.lockAtomics = out.lock
+        return out
+    if out.lockReg == 0:
+        out.lockReg = unsafe pini_mutex_new()
+    if out.lockProgram == 0:
+        out.lockProgram = unsafe pini_mutex_new()
+    if out.lockHandle == 0:
+        out.lockHandle = unsafe pini_mutex_new()
+    if out.lockDispatch == 0:
+        out.lockDispatch = unsafe pini_mutex_new()
+    if out.lockDtor == 0:
+        out.lockDtor = unsafe pini_mutex_new()
+    if out.lockAtomics == 0:
+        out.lockAtomics = unsafe pini_mutex_new()
     return out
 
 ; 还面板：表与模块一并清掉，下一次运行从这里起，不继承上一轮的残留。
@@ -68,6 +104,7 @@ evalSharedReset|func(panel: EvalShared,) -> (EvalShared,):
     out.abortError = EvalError()
     out.yieldCount = 0
     out.busy = 0
+    out.lockViolations = 0
     return out
 
 ; 跑模块：找 main 后执行；没有 main 报 E5-007。
