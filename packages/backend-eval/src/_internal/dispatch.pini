@@ -5,8 +5,10 @@ ir = "../../../ir"
 ; 控制流不靠返回值传播：跳转目标在翻译期已定，循环只管改程序计数器。
 
 ; 程序：每个函数一份译好的代码，与模块函数表同序；首次调用时按函数建。
+; 指令字单列一张平行表，与 codes 同长：取指只读它，免得每步复制整份代码结构。
 (EvalProgram)
 codes: Array<EvalFunctionCode> = []
+words: Array<Array<I64> > = []
 ready: Bool = false
 
 ; 计算结论：值与失败面分开，调用方据此写槽或中止。
@@ -616,12 +618,15 @@ evalReserve|func(slots: Array<EvalValue>, want: I32,) -> (Array<EvalValue>,):
 evalBuildProgram|func(machine: EvalMachine,) -> (EvalMachine,):
     var out: EvalMachine = machine
     var codes: Array<EvalFunctionCode> = []
+    var words: Array<Array<I64> > = []
     var i: I32 = 0
     while i < len(out.shared.module.functions):
         codes = codes.append(EvalFunctionCode())
+        words = words.append([])
         i = i + 1
     var program: EvalProgram = EvalProgram()
     program.codes = codes
+    program.words = words
     program.ready = true
     evalProgramSet(machine = out, program = program)
     return out
@@ -700,11 +705,12 @@ evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     while !out.halted && !out.failed && !out.blocked && !out.shared.abort && len(out.frames) > depth:
         let top: I32 = len(out.frames) - 1
         let frame: EvalFrame = out.frames[top]
-        let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = frame.function)
-        if frame.pc < 0 || frame.pc >= len(code.words):
+        let fetched: (Bool, I64,) = evalProgramWordAt(machine = out, functionIndex = frame.function, pc = frame.pc)
+        if !fetched.0:
             out = evalDoReturn(machine = out, value = EvalValue.none)
             continue
         if out.debug.enabled:
+            let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = frame.function)
             let checked: EvalStopCheck = evalCheckStop(debug = out.debug, points = out.breakpoints, code = code, pc = frame.pc, depth = len(out.frames))
             out.debug = checked.debug
             if checked.reason != 0:
@@ -713,7 +719,7 @@ evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
                 out.debug.stopPc = frame.pc
                 out.debug.stopDepth = len(out.frames)
                 return out
-        let word: I64 = code.words[frame.pc]
+        let word: I64 = fetched.1
         var advanced: EvalFrame = frame
         advanced.pc = frame.pc + 1
         out.frames[top] = advanced
