@@ -1494,3 +1494,119 @@ add|func(a: I32, b: I32,) -> (I32,):
     assert(乙.rootPath == "同源")
     甲.rootPath = 旧
     return
+
+; 并发收场语料：闭包下标、聚合份额、析构排空与故障补释四处，都只在两条任务并行时才露头。
+; 记账资源只在析构里累计到自带的计数盒，不打印 —— 行数与次序因此都是定的。
+{记账资源}
+计: 计数盒 = 计数盒()
+
+{{记账资源}}
+deinit|self() -> ():
+    self.计.数值 = self.计.数值 + 1
+    return
+
+; 闭包下标：两条任务各建一批闭包、各捕获自己的那个变量。
+; 判据是每条任务的和恰为本任务两个分量之和；下标串号时两条都会读到对方那份。
+串号体|func(起点: I32,) => (I32,):
+    var 甲: I32 = 起点
+    var 乙: I32 = 起点 + 1000
+    var 累计: I32 = 0
+    var i: I32 = 0
+    while i < 100:
+        var 取甲 = func () -> (I32,):
+            capture 甲
+            return 甲
+        var 取乙 = func () -> (I32,):
+            capture 乙
+            return 乙
+        累计 = 累计 + 取甲() + 取乙()
+        i = i + 1
+    return ok(累计)
+
+并发闭包下标|test() -> ():
+    match joinAll([串号体(起点 = 1), 串号体(起点 = 2)]):
+        case .ok(值列,):
+            print(值列[0])
+            print(值列[1])
+            assert(值列[0] == 100200, "闭包下标串号：第一条读到对方那份")
+            assert(值列[1] == 100400, "闭包下标串号：第二条读到对方那份")
+        case .err(错,):
+            print("聚合失败")
+            assert(false, "聚合失败")
+    return
+
+; 重跑支不补份额：唤醒后要退回指令重看时结算值不落槽，补了那份无人归还。
+; 白盒判据：一条 record 的计数在两次重跑前后不变 —— 补了会各加一。
+重跑不记份额|test() -> ():
+    var 机: EvalMachine = 空机()
+    var 记: EvalRecord = EvalRecord()
+    记.kind = evalRecordObject()
+    记.refs = 1
+    let 下标: I32 = evalRecordsAdd(machine = 机, value = 记)
+    let 前值: I32 = evalRecordsAt(machine = 机, id = 下标).refs
+    机.retryPc = 0
+    机 = evalAdoptRow(machine = 机, value = record(下标))
+    机.retryPc = 0
+    机 = evalAdoptRow(machine = 机, value = record(下标))
+    let 后值: I32 = evalRecordsAt(machine = 机, id = 下标).refs
+    print(后值)
+    assert(后值 == 前值, "重跑支为结算值补了份额，那份无人归还")
+    return
+
+; 并发排空：两条任务各造一批、各弃一批；排空吞条或少跑，计数就对不上。
+; 计数盒是任务私有的，故两条任务各数各的，判据不受跨任务时序影响。
+造一件|func(计: 计数盒,) -> ():
+    var 件: 记账资源 = 记账资源()
+    件.计 = 计
+    return
+
+析构体|func(个数: I32,) => (I32,):
+    var 计: 计数盒 = 计数盒()
+    var i: I32 = 0
+    while i < 个数:
+        造一件(计 = 计)
+        i = i + 1
+    return ok(计.数值)
+
+并发析构排空|test() -> ():
+    match joinAll([析构体(个数 = 200), 析构体(个数 = 200)]):
+        case .ok(值列,):
+            print(值列[0])
+            print(值列[1])
+            assert(值列[0] == 200, "并发排空吞了析构")
+            assert(值列[1] == 200, "并发排空吞了析构")
+        case .err(错,):
+            print("聚合失败")
+            assert(false, "聚合失败")
+    return
+
+; 故障补释：故障与取消两条出口不走释锁指令，收场要按持锁栈补齐。
+; 白盒判据：持锁栈清空，且同一句柄再取仍答零 —— 没补释时那句取锁会一直阻塞。
+锁故障补释|test() -> ():
+    let 锁: I64 = Mutex()
+    var 机: EvalMachine = 空机()
+    机.heldLocks = [锁]
+    机 = evalTaskFail(machine = 机, index = -1)
+    print(len(机.heldLocks))
+    let 再取: I32 = unsafe pini_mutex_guard(锁, 0)
+    print(再取)
+    let _ = unsafe pini_mutex_guard(锁, 1)
+    assert(len(机.heldLocks) == 0, "故障收场没清持锁栈")
+    assert(再取 == 0, "故障收场没放开锁，后续任务会阻塞在它上面")
+    return
+
+; 陷阱吸收：分离出去的任务在体里除零，进程不退出，失败只落进它自己的句柄行。
+; 判据一行 收场 —— 两通道都把它归成该任务的 err；发射通道不吸收时进程直接退出，汇总行都没有。
+陷阱体|func() => (I32,):
+    var 零: I32 = 0
+    return ok(1 / 零)
+
+陷阱吸收|test() -> ():
+    var 句柄 = 陷阱体()
+    detach 句柄
+    match wait 句柄:
+        case .ok(值,):
+            print("不该成功")
+        case .err(错,):
+            print("收场")
+    return

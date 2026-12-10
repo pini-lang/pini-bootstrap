@@ -166,6 +166,9 @@ cancelRequested: Bool = false
 retryPc: I32 = -1
 ; 已持有的锁组位掩码：组号减一即位序，取锁置位、放锁清位；逆序即计一次违例。
 heldGroups: I32 = 0
+; 已持有的用户锁句柄：`withLock` 取到就入栈，释锁出栈，收场时按栈补齐。
+; 故障出口不走释锁指令，栈不空就说明有锁还握着，靠收场这一趟放开。
+heldLocks: Array<I64> = []
 
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
 evalRecordObject|func() -> (I32,):
@@ -517,19 +520,15 @@ evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
         i = i + 1
     return out
 
-; 排空析构：逐条弹出，先跑 deinit 再扫字段；deinit 里新投递的条目在同一轮继续跑。
+; 排空析构：逐条从尾弹出，先跑 deinit 再扫字段；deinit 里新投递的条目在同一轮继续跑。
+; 弹出走表访问器的一段锁，本函数不碰队列本身；两条线程同排不会各取走同一条。
 evalDrainDtors|func(machine: EvalMachine,) -> (EvalMachine,):
     var out: EvalMachine = machine
     while evalDtorsLen(machine = out) > 0:
-        let last: I32 = evalDtorsLen(machine = out) - 1
-        let id: I32 = evalDtorsAt(machine = out, id = last)
-        var kept: Array<I32> = []
-        var i: I32 = 0
-        while i < last:
-            kept = kept.append(evalDtorsAt(machine = out, id = i))
-            i = i + 1
-        evalDtorsReset(machine = out, values = kept)
-        if id >= 0 && id < evalRecordsLen(machine = out):
+        let id: I32 = evalDtorsPop(machine = out)
+        if id < 0:
+            return out
+        if id < evalRecordsLen(machine = out):
             let rec: EvalRecord = evalRecordsAt(machine = out, id = id)
             if !rec.dead && rec.refs < 0:
                 let decl: IrDecl = ir.declAt(table = out.shared.module.decls, typeId = rec.typeId)
@@ -1029,6 +1028,7 @@ evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 
 ; 取锁：句柄由运行时段发；取不到即记缺口 —— 静默继续会让后面的释锁落空。
 ; 锁不重入：同一把锁再取一次就阻塞在这里，与规范「不检测、不诊断」同一条。
+; 取到就入持锁栈，收场时据此补释。
 evalDoLock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -1038,9 +1038,11 @@ evalDoLock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：取锁失败")
         return out
+    out.heldLocks = out.heldLocks.append(handle)
     return out
 
 ; 释锁：与取锁同一个句柄；失败同样记缺口，不吞。
+; 成功后按同一句柄出栈，只摘一条 —— 同一把锁至多持有一份。
 evalDoUnlock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -1050,6 +1052,29 @@ evalDoUnlock|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：释锁失败")
         return out
+    var kept: Array<I64> = []
+    var left: Bool = false
+    var i: I32 = 0
+    while i < len(out.heldLocks):
+        if !left && out.heldLocks[i] == handle:
+            left = true
+        else:
+            kept = kept.append(out.heldLocks[i])
+        i = i + 1
+    out.heldLocks = kept
+    return out
+
+; 补释：收场时把还持着的用户锁逐条放开，按后取先放退。
+; 故障与取消两条出口不经过释锁指令；不补这一趟，锁留在持有态，其余任务在该锁上永久阻塞。
+; 走取放合一的入口：按名分发只认它，直接调 release 的那个名字在降载期解析不到。
+evalReleaseHeldLocks|func(machine: EvalMachine,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    var i: I32 = len(out.heldLocks) - 1
+    while i >= 0:
+        let _ = unsafe pini_mutex_guard(out.heldLocks[i], 1)
+        i = i - 1
+    let none: Array<I64> = []
+    out.heldLocks = none
     return out
 
 ; 锁组号：次序即编号，一登记、二程序、三句柄、四派发、五析构、六格表。
@@ -1209,8 +1234,9 @@ evalTaskFinish|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     return out
 
 ; 失败收场：分离出去的任务只把 err 落进自己的行，整轮继续；其余记进中止位一起收场。
+; 先补释还持着的用户锁，免得中止位传到别的任务时它正阻塞在那一把上。
 evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
-    var out: EvalMachine = machine
+    var out: EvalMachine = evalReleaseHeldLocks(machine = machine)
     if index < 0 || index >= evalTasksLen(machine = out):
         return out
     var task: EvalTask = evalTasksAt(machine = out, id = index)
@@ -1276,12 +1302,13 @@ evalTaskAwait|func(machine: EvalMachine,) -> (EvalMachine,):
     return out
 
 ; 收下一行的值：有目标槽就写槽，没有就退格重跑那条指令；等待位一并清掉。
+; 份额只为写槽那一支补：重跑支不接手这份值，补了无人归还。
 evalAdoptRow|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let at: I32 = out.waitTarget
     let retry: I32 = out.retryPc
-    out = evalRetainValue(machine = out, value = value)
     if at >= 0:
+        out = evalRetainValue(machine = out, value = value)
         out = evalSetSlot(machine = out, address = at, value = value)
     else:
         out = evalRewindTo(machine = out, pc = retry)
@@ -1351,8 +1378,9 @@ evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String,) -> ()
 
 ; 取消退出：帧逐层弹掉，槽区归还、析构随队列跑；结果按 err(CancelError) 收场。
 ; `defer` 体在降载期已内联到各出口，运行期没有待跑清单，故这条路不重跑它们。
+; 退帧前先补释用户锁：退帧会把释锁指令一并弹掉，而析构体可能正要用同一把。
 evalUnwindCancel|func(machine: EvalMachine,) -> (EvalMachine,):
-    var out: EvalMachine = machine
+    var out: EvalMachine = evalReleaseHeldLocks(machine = machine)
     var guard: I32 = 0
     let limit: I32 = evalFrameLimit()
     while len(out.frames) > 0 && !out.failed && guard < limit:
@@ -2220,6 +2248,7 @@ evalDoGiven|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return evalSetSlot(machine = out, address = target, value = record(copied.id))
 
 ; 弱引用构造：目标必须是名义记录；只记目标下标，不动强计数。
+; 下标取添表的答值：另取一次长度再减一，两条线程各添一条时会互拿对方的条目。
 evalDoWeakRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -2231,8 +2260,8 @@ evalDoWeakRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     var entry: EvalWeak = EvalWeak()
     entry.target = id
-    let _ = evalWeaksAdd(machine = out, value = entry)
-    return evalSetSlot(machine = out, address = target, value = weakRef(evalWeaksLen(machine = out) - 1))
+    let at: I32 = evalWeaksAdd(machine = out, value = entry)
+    return evalSetSlot(machine = out, address = target, value = weakRef(at))
 
 ; 弱引用取值：目标仍在世包成 some，已回收或已归零包成 none；标签按可选约定。
 evalDoWeakValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -2354,6 +2383,7 @@ evalDoPrintMulti|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return out
 
 ; 闭包：先建空捕获表，再由逐条捕获指令装箱；函数下标取自降载期的合成函数。
+; 下标取添表的答值：另取一次长度再减一，两条线程各添一条时会互拿对方的条目。
 evalDoClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -2364,8 +2394,8 @@ evalDoClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     var entry: EvalClosure = EvalClosure()
     entry.functionIndex = functionIndex
-    let _ = evalClosuresAdd(machine = out, value = entry)
-    return evalSetSlot(machine = out, address = target, value = closure(evalClosuresLen(machine = out) - 1))
+    let at: I32 = evalClosuresAdd(machine = out, value = entry)
+    return evalSetSlot(machine = out, address = target, value = closure(at))
 
 ; 捕获：外层槽存引用盒（已是引用就复用），并在闭包条目里记下槽号与盒下标。
 ; 先装箱再记表：外层槽此后的读写都穿透到盒里，闭包与外层共享同一格，逃逸也不悬垂。
@@ -2448,6 +2478,7 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return out
 
 ; 惰性引用：构造只包闭包，不求值；复制共享同一条目。
+; 下标取添表的答值：另取一次长度再减一，两条线程各添一条时会互拿对方的条目。
 evalDoLazyRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -2459,8 +2490,8 @@ evalDoLazyRef|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     var entry: EvalLazyRef = EvalLazyRef()
     entry.closureId = closureId
-    let _ = evalLazyRefsAdd(machine = out, value = entry)
-    return evalSetSlot(machine = out, address = target, value = lazyRef(evalLazyRefsLen(machine = out) - 1))
+    let at: I32 = evalLazyRefsAdd(machine = out, value = entry)
+    return evalSetSlot(machine = out, address = target, value = lazyRef(at))
 
 ; 惰性取值：首访跑闭包并缓存，此后直接交缓存；每次取值都另留一份份额给调用方。
 evalDoLazyValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
