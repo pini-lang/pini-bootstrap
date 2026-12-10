@@ -93,7 +93,8 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
 - **合并前**：分支上跑完 §4.1 的门禁，`git fetch` 确认 `main` 最新。
 - **合并**：`git merge --no-ff <branch>`。合并提交由 `pre-merge-commit` 转交 `pre-commit`，
   在容器里跑 `ci/run.sh` 的 full 档（构建 + 工作区全量用例）；Docker 不在就拒绝，不降级放行。
-- **推送**：合并通过后推 `origin main`。推送档只到构建冒烟，用例在合并与 PR 档。
+- **推送**：合并通过后推 `origin main`。推送不另设本地门禁 —— 同一棵树已在合并那一步过了容器全量；
+  远端在 push 上只跑构建冒烟，用例在合并与 PR 档。
 - **回退**：合并在钩子上失败就回分支修；已推送的 `main` 出错用新提交前滚，不在 `main` 上
   rebase 或 force push。
 - **合并批次**：提交按 §4.1 即时，合并按主题成批——一个工作段落合一次，不按提交笔数。
