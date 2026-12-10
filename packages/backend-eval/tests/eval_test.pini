@@ -1328,6 +1328,98 @@ labs: (I64,) -> (I64,)
             print("失败")
     return
 
+; 捕获跨让出：体层局部量被闭包捕获后，让出再恢复仍要读得回、写得进。
+; 判据八行：1 / 2 / 7 / 2 / 3 / 3 / 3 / 33；全量同进程跑时末两行落成 2 / 23（闭包读不到新值）。
+; 注意  等的那条睡两百毫秒，确保 await 时尚未落定、真走到让出与续跑；睡二十毫秒会走直线取值。
+慢值长|func() => (I32,):
+    sleep(200)
+    return ok(3)
+
+捕获工作|func() => (I32,):
+    var 哨兵: I32 = 7
+    var 基数: I32 = 1
+    var 取基数 = func () -> (I32,):
+        capture 基数
+        return 基数
+    print(基数)
+    基数 = 2
+    print(取基数())
+    let 取到 = await 慢值长()
+    match 取到:
+        case .ok(值,):
+            print(哨兵)
+            print(取基数())
+            基数 = 值
+            print(基数)
+            print(基数 + 0)
+            print(取基数())
+            return ok(取基数() * 10 + 基数)
+        case .err(错,):
+            print("取值失败")
+    return ok(0)
+
+捕获跨让出|test() -> ():
+    match wait 捕获工作():
+        case .ok(值,):
+            print(值)
+            assert(值 == 33)
+        case .err(错,):
+            print("失败")
+            assert(false)
+    return
+
+; 变体二：被捕获的是形参 —— 形参在入口就地装盒，盒指针同样要跨让出存活。
+; 判据：结算值 55 —— 让出后由闭包读形参再乘十加本体读到的形参；读不回只会落成 55 之外的值。
+形参捕获工作|func(_n: I32,) => (I32,):
+    var 取 = func () -> (I32,):
+        capture _n
+        return _n
+    let 取到 = await 慢值长()
+    match 取到:
+        case .ok(值,):
+            print(取())
+            return ok(取() * 10 + _n)
+        case .err(错,):
+            print("取值失败")
+    return ok(0)
+
+捕获形参跨让出|test() -> ():
+    match wait 形参捕获工作(5):
+        case .ok(值,):
+            print(值)
+            assert(值 == 55)
+        case .err(错,):
+            print("失败")
+            assert(false)
+    return
+
+; 变体三：闭包在让出之后才创建 —— 装盒发生在续跑之后的区域。
+; 判据：结算值 44 —— 与变体一同值，验的是装盒点落在续跑点之后的情形。
+后建捕获工作|func() => (I32,):
+    var 基数: I32 = 1
+    let 取到 = await 慢值长()
+    var 取基数 = func () -> (I32,):
+        capture 基数
+        return 基数
+    match 取到:
+        case .ok(值,):
+            基数 = 基数 + 值
+            print(取基数())
+            return ok(取基数() * 10 + 基数)
+        case .err(错,):
+            print("取值失败")
+    return ok(0)
+
+捕获后建跨让出|test() -> ():
+    match wait 后建捕获工作():
+        case .ok(值,):
+            print(值)
+            assert(值 == 44)
+        case .err(错,):
+            print("失败")
+            assert(false)
+    return
+
 ; 原子整数四法：读、写、加、比较交换各一次，交换走失败与成功两支。
 原子整数四法|test() -> ():
     let 计数 = AtomicI32(5)
