@@ -1667,18 +1667,16 @@ evalDoFieldSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let adopt: I32 = evalDOf(word = word)
     let sourceAt: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let willHold: EvalValue = evalGetSlot(machine = out, address = sourceAt)
-    if field < len(decl.fields) && ir.irHoldsShare(pool = out.shared.module.types, typeId = decl.fields[field].typeId):
-        let sameBox: Bool = evalSameSeqOf(left = rec.fields[field], right = willHold)
-        if evalStoreReleasesOld(adopt = adopt, sameBox = sameBox):
-            out = evalReleaseValue(machine = out, value = rec.fields[field])
+    let holdsShare: Bool = field < len(decl.fields) && ir.irHoldsShare(pool = out.shared.module.types, typeId = decl.fields[field].typeId)
     var code: I32 = adopt
     if adopt == evalAdoptKeepOld():
         ; 写回与存槽同口径：不还旧、保留新，旧容器的成员份额随新值接着持有。
         code = 0
     let adopted: EvalAdopted = evalAdoptValue(machine = out, value = willHold, adopt = code, sourceAddress = sourceAt)
-    var written: EvalRecord = evalRecordsAt(machine = out, id = id)
-    written.fields[field] = adopted.value
-    evalRecordsSet(machine = out, id = id, value = written)
+    ; 换出与写入锁内一段：分开会让两条线程各读到同一份旧值而各还一次。
+    let wasHeld: EvalValue = evalRecordFieldSwap(machine = out, id = id, field = field, next = adopted.value)
+    if holdsShare && evalStoreReleasesOld(adopt = adopt, sameBox = evalSameSeqOf(left = wasHeld, right = willHold)):
+        out = evalReleaseValue(machine = out, value = wasHeld)
     return out
 
 ; 覆盖写前的归还口径：移交档遇同盒不还旧值，这份份额由新值接着持有；
@@ -1697,30 +1695,23 @@ evalDoStore|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let source: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let cell: I32 = evalCaptureCellOf(machine = out, offset = offset)
     if cell >= 0 && cell < evalCellsLen(machine = out):
-        if evalCOf(word = word) != 0:
-            let wasHeld: EvalValue = evalCellsAt(machine = out, id = cell).value
-            let willHold: EvalValue = evalGetSlot(machine = out, address = source)
-            let sameBox: Bool = evalSameSeqOf(left = wasHeld, right = willHold)
-            if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
-                out = evalReleaseValue(machine = out, value = wasHeld)
-        let adopted: EvalAdopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
-        var box: EvalCell = evalCellsAt(machine = out, id = cell)
-        box.value = adopted.value
-        evalCellsSet(machine = out, id = cell, value = box)
+        let willHold: EvalValue = evalGetSlot(machine = out, address = source)
+        let adopt: I32 = evalDOf(word = word)
+        let adopted: EvalAdopted = evalAdoptValue(machine = out, value = willHold, adopt = adopt, sourceAddress = source)
+        ; 换出与写入锁内一段：分开会让两条线程各读到同一份旧值而各还一次。
+        let wasHeld: EvalValue = evalCellsSwap(machine = out, id = cell, next = adopted.value)
+        if evalCOf(word = word) != 0 && evalStoreReleasesOld(adopt = adopt, sameBox = evalSameSeqOf(left = wasHeld, right = willHold)):
+            out = evalReleaseValue(machine = out, value = wasHeld)
         return out
     let target: I32 = evalSlotAddress(machine = out, offset = offset)
     let boxed: I32 = evalHeldSlotRefOf(value = evalGetSlot(machine = out, address = target))
     if boxed >= 0 && boxed < evalCellsLen(machine = out):
-        if evalCOf(word = word) != 0:
-            let wasHeld: EvalValue = evalCellsAt(machine = out, id = boxed).value
-            let willHold: EvalValue = evalGetSlot(machine = out, address = source)
-            let sameBox: Bool = evalSameSeqOf(left = wasHeld, right = willHold)
-            if evalStoreReleasesOld(adopt = evalDOf(word = word), sameBox = sameBox):
-                out = evalReleaseValue(machine = out, value = wasHeld)
-        let anchored: EvalAdopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = evalDOf(word = word), sourceAddress = source)
-        var box: EvalCell = evalCellsAt(machine = out, id = boxed)
-        box.value = anchored.value
-        evalCellsSet(machine = out, id = boxed, value = box)
+        let willHold: EvalValue = evalGetSlot(machine = out, address = source)
+        let adopt: I32 = evalDOf(word = word)
+        let adopted: EvalAdopted = evalAdoptValue(machine = out, value = willHold, adopt = adopt, sourceAddress = source)
+        let wasHeld: EvalValue = evalCellsSwap(machine = out, id = boxed, next = adopted.value)
+        if evalCOf(word = word) != 0 && evalStoreReleasesOld(adopt = adopt, sameBox = evalSameSeqOf(left = wasHeld, right = willHold)):
+            out = evalReleaseValue(machine = out, value = wasHeld)
         return out
     if evalCOf(word = word) != 0 && target != source:
         let wasHeld: EvalValue = evalGetSlot(machine = out, address = target)
@@ -1738,19 +1729,15 @@ evalDoReleaseSlot|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let offset: I32 = evalAOf(word = word)
     let cell: I32 = evalCaptureCellOf(machine = out, offset = offset)
     if cell >= 0 && cell < evalCellsLen(machine = out):
-        out = evalReleaseValue(machine = out, value = evalCellsAt(machine = out, id = cell).value)
-        var box: EvalCell = evalCellsAt(machine = out, id = cell)
-        box.value = EvalValue.none
-        evalCellsSet(machine = out, id = cell, value = box)
+        let wasHeld: EvalValue = evalCellsSwap(machine = out, id = cell, next = EvalValue.none)
+        out = evalReleaseValue(machine = out, value = wasHeld)
         return out
     let at: I32 = evalSlotAddress(machine = out, offset = offset)
     let held: EvalValue = evalGetSlot(machine = out, address = at)
     let boxed: I32 = evalHeldSlotRefOf(value = held)
     if boxed >= 0 && boxed < evalCellsLen(machine = out):
-        out = evalReleaseValue(machine = out, value = evalCellsAt(machine = out, id = boxed).value)
-        var box: EvalCell = evalCellsAt(machine = out, id = boxed)
-        box.value = EvalValue.none
-        evalCellsSet(machine = out, id = boxed, value = box)
+        let wasHeld: EvalValue = evalCellsSwap(machine = out, id = boxed, next = EvalValue.none)
+        out = evalReleaseValue(machine = out, value = wasHeld)
         return out
     out = evalReleaseValue(machine = out, value = held)
     return evalSetSlot(machine = out, address = at, value = EvalValue.none)
