@@ -43,14 +43,20 @@ hasTaskBody|func(defs: TaskDefs, name: String,) -> (Bool,):
 taskBodyName|func(fnName: String,) -> (String,):
     return "__task_body_" + ir.mangleName(name = fnName)
 
+; 陷阱体名：拆参调体的那一层，由外层的壳经 `pini_trap_run` 调用。
+taskTrapName|func(fnName: String,) -> (String,):
+    return "__task_trap_" + ir.mangleName(name = fnName)
+
 ; 体包装：运行时要「一个 C 函数指针 + 一段实参缓冲」，被调方的 IR 签名是它自己的形参表。
-; 这里拆缓冲、调体、把返回摊进三槽；体跑在别的线程，故实参一律按字宽搬运。
+; 拆参、调体、摊三槽归陷阱体；壳只把它套进 `pini_trap_run`，体里任一处陷阱据此收成 err。
+; 体跑在别的线程，故实参一律按字宽搬运。
 ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32,) -> (TaskDefs,):
     var out: TaskDefs = defs
     if target < 0 || target >= len(module.functions):
         return out
     let callee: IrFunction = module.functions[target]
     let name: String = taskBodyName(fnName = callee.name)
+    let trap: String = taskTrapName(fnName = callee.name)
     if hasTaskBody(defs = out, name = name):
         return out
     if callee.returnType < 0:
@@ -114,7 +120,13 @@ ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32,) -> (TaskD
     body = body + "  %es = getelementptr i8, ptr %out, i64 16\n"
     body = body + "  store i64 " + err + ", ptr %es\n"
     body = body + "  ret i32 0\n"
-    out.lines = out.lines.append("define i32 @" + name + "(ptr %code, ptr %env, ptr %out) {\n" + body + "}\n\n")
+    if len(out.names) == 0:
+        out.lines = out.lines.append("declare i32 @pini_trap_run(ptr, ptr, ptr, ptr)\n\n")
+    out.lines = out.lines.append("define i32 @" + trap + "(ptr %code, ptr %env, ptr %out) {\n" + body + "}\n\n")
+    var shell: String = "define i32 @" + name + "(ptr %code, ptr %env, ptr %out) {\n"
+    shell = shell + "  %st = call i32 @pini_trap_run(ptr @" + trap + ", ptr %code, ptr %env, ptr %out)\n"
+    shell = shell + "  ret i32 %st\n}\n\n"
+    out.lines = out.lines.append(shell)
     out.names = out.names.append(name)
     return out
 
