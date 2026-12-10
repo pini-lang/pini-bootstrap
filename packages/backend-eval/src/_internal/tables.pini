@@ -1,6 +1,6 @@
-; 表访问器：九张共享表各一组「长度、读、写、追加」，程序面另给读码与就绪，发号器单独一条。
-; 每个体内按族取放锁，故调用点一律不持锁；机器是引用类型，丢了取放函数的返回值仍然生效。
-; 要求：体内不得再调另一个访问器 —— 那会在同一把锁上重入，共指锁下即死锁。
+; 访问器：九张表各一组「长度、读、写、追加」，程序面给读码与就绪，发号器与控制面各给专用入口。
+; 控制面指在跑计数、中止位与任务表：不是表，却同样跨任务共用，故与表同规，只许在本件读写。
+; 机器是引用类型，返回值丢了仍生效；体内按族取放锁，故调用点不持锁，且不得再调本件入口。
 
 ; 名义记录：分配即追加，元素落地后仍会被写（计数、回收位）。
 evalRecordsLen|func(machine: EvalMachine,) -> (I32,):
@@ -278,6 +278,121 @@ evalFuturesClaim|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (Bool
             claimed = true
     evalUnlockGroup(machine = out, group = evalLockHandleGroup())
     return claimed
+
+; 结算一行并记取消：锁内「未结算才写」，与认领同一不变量。
+; 另立入口而不复用认领：取消要连取消位一起置，两者同段才不会留下「已结算但未取消」的行。
+evalFuturesCancel|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (Bool,):
+    var out: EvalMachine = machine
+    var claimed: Bool = false
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    if id >= 0 && id < len(out.shared.futures):
+        var row: EvalFuture = out.shared.futures[id]
+        if !row.settled:
+            row.value = value
+            row.settled = true
+            row.cancelled = true
+            out.shared.futures[id] = row
+            claimed = true
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return claimed
+
+; 在跑计数：入表加一，收场减一。减一与广播必须同段 ——
+; 等待方持同一把锁查计数再等，广播落在锁外就会被它错过，此后无人再叫它。
+evalBusyTake|func(machine: EvalMachine,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    out.shared.busy = out.shared.busy + 1
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return
+
+evalBusyDrop|func(machine: EvalMachine,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    out.shared.busy = out.shared.busy - 1
+    evalSignal(panel = out.shared)
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return
+
+evalBusyReset|func(machine: EvalMachine,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    out.shared.busy = 0
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return
+
+; 中止面：任一任务失败即整轮收场，故与结算同族取锁；各任务读到的因此是同一个值。
+; 读侧每步一次、走热路，代价落在每一步上；是否换原子位见计划件的待决项。
+evalAbortRaised|func(machine: EvalMachine,) -> (Bool,):
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    let value: Bool = out.shared.abort
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return value
+
+; 中止原因：只在已确认中止之后读，故不进热路；与置位同一把锁，读到的是同一个值。
+evalAbortErrorOf|func(machine: EvalMachine,) -> (EvalError,):
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    let value: EvalError = out.shared.abortError
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return value
+
+; 置中止位：置位、写原因与广播同段，等待方醒来才能看到同一个原因。
+evalAbortRaise|func(machine: EvalMachine, error: EvalError,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    out.shared.abort = true
+    out.shared.abortError = error
+    evalSignal(panel = out.shared)
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return
+
+evalAbortClear|func(machine: EvalMachine,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    out.shared.abort = false
+    out.shared.abortError = EvalError()
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return
+
+; 任务表：线程入口按入表下标取执行机，收场按同一行写下标写状态。
+; 表在派发组锁内，入表与取行因此分先后，取不到半截的追加。
+evalTasksLen|func(machine: EvalMachine,) -> (I32,):
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    let value: I32 = len(out.shared.tasks.tasks)
+    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    return value
+
+evalTasksAt|func(machine: EvalMachine, id: I32,) -> (EvalTask,):
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    let value: EvalTask = out.shared.tasks.tasks[id]
+    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    return value
+
+evalTasksSet|func(machine: EvalMachine, id: I32, value: EvalTask,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    out.shared.tasks.tasks[id] = value
+    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    return
+
+evalTasksAdd|func(machine: EvalMachine, value: EvalTask,) -> (I32,):
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    out.shared.tasks.tasks = out.shared.tasks.tasks.append(value)
+    let at: I32 = len(out.shared.tasks.tasks) - 1
+    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    return at
+
+evalTasksReset|func(machine: EvalMachine,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    let empty: Array<EvalTask> = []
+    out.shared.tasks.tasks = empty
+    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    return
 
 ; 析构队列：存待跑析构的记录下标，语句边界出入。
 evalDtorsLen|func(machine: EvalMachine,) -> (I32,):
