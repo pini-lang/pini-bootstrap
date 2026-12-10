@@ -12,7 +12,7 @@ import tempfile
 
 EXTS = {".swift": "swift", ".pini": "pini", ".toml": "toml", ".py": "hash", ".sh": "hash"}
 DEFAULT_ROOTS = ["packages", "stdlib", "fixtures", "tests", "tools", "hooks", "seed"]
-EXTENSIONLESS = {"pre-commit", "commit-msg", "pre-push"}
+EXTENSIONLESS = {"pre-commit", "commit-msg"}
 
 MAX_LINES = 3
 MAX_WIDTH = 120
