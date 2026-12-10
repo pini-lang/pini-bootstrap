@@ -33,6 +33,8 @@ failed: Bool = false
 error: EvalError = EvalError()
 loops: Array<EvalLoop> = []
 deferIds: Array<I32> = []
+; 已分配的声明槽号：同槽出现两次即后写顶掉前者的值或它的盒引用，翻译期当场报。
+declSlots: Array<I32> = []
 ; 测试位：本函数带 |test 时断言只置位返回，其余位置按陷阱中止。
 isTest: Bool = false
 
@@ -537,11 +539,25 @@ evalEmitReturn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (E
     return evalAppend(emit = out, word = evalInstruction(op = evalOpReturn(), a = slot, b = node.adopt, c = 0, d = 0))
 
 ; 声明变量：有初值先算进临时槽；声明槽握份额时先还旧值（循环会重复执行同一条），再按接收动作落槽。
+; 声明槽查重：同一函数里两个声明落到同一槽号，后写会把前者的值或它的盒引用顶掉。
+evalHasDeclared|func(slots: Array<I32>, slot: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(slots):
+        if slots[i] == slot:
+            return true
+        i = i + 1
+    return false
+
 evalEmitAlloc|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
     var out: EvalEmit = emit
     if len(node.kids) == 0:
         return out
     let slot: I32 = node.intValue as I32
+    if evalHasDeclared(slots = out.declSlots, slot = slot):
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = "同一函数里两个声明落到同一槽：" + evalTextOfInt(value = slot as I64))
+        return out
+    out.declSlots = out.declSlots.append(slot)
     let temp: I32 = out.nextTemp
     out.nextTemp = temp + 1
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = temp, emit = out)
