@@ -678,18 +678,18 @@ evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,
     var out: EvalMachine = evalEnterFunction(machine = machine, functionIndex = functionIndex)
     if out.failed:
         return out
-    let rootId: I32 = evalTaskAdmit(tasks = out.shared.tasks, machine = out, handle = -1)
-    out.shared.busy = out.shared.busy + 1
+    let rootId: I32 = evalTaskAdmit(machine = out, task = out, handle = -1)
+    evalBusyTake(machine = out)
     out = evalTaskDrive(machine = out, index = rootId)
     out = evalAwaitQuiet(machine = out)
-    let root: EvalMachine = out.shared.tasks.tasks[rootId].machine
+    let root: EvalMachine = evalTasksAt(machine = out, id = rootId).machine
     if root.failed:
         out.failed = true
         out.error = root.error
         return out
-    if out.shared.abort:
+    if evalAbortRaised(machine = out):
         out.failed = true
-        out.error = out.shared.abortError
+        out.error = evalAbortErrorOf(machine = out)
         return out
     return root
 
@@ -702,7 +702,7 @@ evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
 ; 调试档打开时先问停点：命中即原样返回，程序计数器留在本条，续跑靠跳过位越过它。
 evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    while !out.halted && !out.failed && !out.blocked && !out.shared.abort && len(out.frames) > depth:
+    while !out.halted && !out.failed && !out.blocked && !evalAbortRaised(machine = out) && len(out.frames) > depth:
         let top: I32 = len(out.frames) - 1
         let frame: EvalFrame = out.frames[top]
         let fetched: (Bool, I64,) = evalProgramWordAt(machine = out, functionIndex = frame.function, pc = frame.pc)
@@ -957,8 +957,8 @@ evalDoSpawn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = child.error
         return out
-    let childId: I32 = evalTaskAdmit(tasks = out.shared.tasks, machine = child, handle = handle)
-    out.shared.busy = out.shared.busy + 1
+    let childId: I32 = evalTaskAdmit(machine = out, task = child, handle = handle)
+    evalBusyTake(machine = out)
     ; 派到线程池：派发只入队，子任务等父任务放开全局锁才真正开跑。
     let _ = unsafe pini_thread_spawn(evalTaskEntry, childId as I64)
     return evalSetSlot(machine = out, address = target, value = future(handle))
@@ -1157,12 +1157,14 @@ evalSignal|func(panel: EvalShared,) -> ():
     return
 
 ; 线程入口：只收任务下标这一个标量 —— 共享面与执行机都在进程单例上，不必随参传。
+; 取行经派发组锁：入表那一侧也在锁内，故这里读到的一定是登记完成的整行。
 evalTaskEntry|func(index: I64,) -> ():
-    let panel: EvalShared = evalSharedPanel()
+    var probe: EvalMachine = EvalMachine()
+    probe.shared = evalSharedPanel()
     let id: I32 = index as I32
-    if id < 0 || id >= len(panel.tasks.tasks):
+    if id < 0 || id >= evalTasksLen(machine = probe):
         return
-    let machine: EvalMachine = panel.tasks.tasks[id].machine
+    let machine: EvalMachine = evalTasksAt(machine = probe, id = id).machine
     let _ = evalTaskDrive(machine = machine, index = id)
     return
 
@@ -1170,10 +1172,9 @@ evalTaskEntry|func(index: I64,) -> ():
 ; 让步时等条件变量，回来再推进；收场把结果落进句柄行、在跑计数减一。
 evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let panel: EvalShared = out.shared
     while true:
-        if panel.abort:
-            out.shared.busy = out.shared.busy - 1
+        if evalAbortRaised(machine = out):
+            evalBusyDrop(machine = out)
             return out
         if out.cancelRequested:
             ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
@@ -1194,38 +1195,34 @@ evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
 ; 正常收场：状态记完成，结果落进句柄行；根任务没有行，故只减计数。
 evalTaskFinish|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if index < 0 || index >= len(out.shared.tasks.tasks):
+    if index < 0 || index >= evalTasksLen(machine = out):
         return out
-    var task: EvalTask = out.shared.tasks.tasks[index]
+    var task: EvalTask = evalTasksAt(machine = out, id = index)
     task.state = .evalTaskDone
     task.machine = out
-    out.shared.tasks.tasks[index] = task
+    evalTasksSet(machine = out, id = index, value = task)
     if task.handle >= 0:
         out = evalRowSettle(machine = out, handle = task.handle, value = out.result)
-    out.shared.busy = out.shared.busy - 1
-    evalSignal(panel = out.shared)
+    evalBusyDrop(machine = out)
     return out
 
 ; 失败收场：分离出去的任务只把 err 落进自己的行，整轮继续；其余记进中止位一起收场。
 evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if index < 0 || index >= len(out.shared.tasks.tasks):
+    if index < 0 || index >= evalTasksLen(machine = out):
         return out
-    var task: EvalTask = out.shared.tasks.tasks[index]
+    var task: EvalTask = evalTasksAt(machine = out, id = index)
     task.state = .evalTaskDone
     task.machine = out
-    out.shared.tasks.tasks[index] = task
+    evalTasksSet(machine = out, id = index, value = task)
     if task.detached:
         if task.handle >= 0:
             let failure: EvalValue = tagged(evalResultErrTag(), [tagged(1, [text(out.error.message)])])
             out = evalRowSettle(machine = out, handle = task.handle, value = failure)
-        out.shared.busy = out.shared.busy - 1
-        evalSignal(panel = out.shared)
+        evalBusyDrop(machine = out)
         return out
-    out.shared.abort = true
-    out.shared.abortError = out.error
-    out.shared.busy = out.shared.busy - 1
-    evalSignal(panel = out.shared)
+    evalAbortRaise(machine = out, error = out.error)
+    evalBusyDrop(machine = out)
     return out
 
 ; 落行：只写未落定的行 —— 取消先落行，故等待方读到的始终是行里那一份。
@@ -1265,7 +1262,7 @@ evalTaskAwait|func(machine: EvalMachine,) -> (EvalMachine,):
             if handle != 0:
                 let _ = unsafe pini_mutex_guard(handle, 1)
             if unsafe pini_monotonic_millis() >= deadline:
-                evalCancelHandle(panel = out.shared, handle = out.waitsOn, message = "任务超时: " + evalTextOfInt(value = out.wakeDelay as I64) + "ms")
+                evalCancelHandle(machine = out, handle = out.waitsOn, message = "任务超时: " + evalTextOfInt(value = out.wakeDelay as I64) + "ms")
             else:
                 unsafe pini_sleep(1)
             continue
@@ -1311,13 +1308,13 @@ evalAwaitQuiet|func(machine: EvalMachine,) -> (EvalMachine,):
     return out
 
 ; 入表：任务追加到表尾，答它的下标 —— 下标就是线程入口收到的那个数；handle 是结算行。
-evalTaskAdmit|func(tasks: EvalTasks, machine: EvalMachine, handle: I32,) -> (I32,):
-    var task: EvalTask = EvalTask()
-    task.machine = machine
-    task.state = .evalTaskRunning
-    task.handle = handle
-    tasks.tasks = tasks.tasks.append(task)
-    return len(tasks.tasks) - 1
+; machine 只用来取共享面；被登记的执行机另给，因为子任务的执行机不是发起方那一台。
+evalTaskAdmit|func(machine: EvalMachine, task: EvalMachine, handle: I32,) -> (I32,):
+    var task_row: EvalTask = EvalTask()
+    task_row.machine = task
+    task_row.state = .evalTaskRunning
+    task_row.handle = handle
+    return evalTasksAdd(machine = machine, value = task_row)
 
 ; 重跑到指定指令：帧计数器退回那一格；没有帧或没有重跑点时原样返回。
 evalRewindTo|func(machine: EvalMachine, pc: I32,) -> (EvalMachine,):
@@ -1331,24 +1328,23 @@ evalRewindTo|func(machine: EvalMachine, pc: I32,) -> (EvalMachine,):
 
 ; 取消：句柄行按 err 落定、持有这条任务置取消位，随后广播一次叫醒等待方。
 ; 不碰等待位与超时位 —— 等待方正拿它们读行，改写会把它指到空处。
-evalCancelHandle|func(panel: EvalShared, handle: I32, message: String,) -> ():
-    if handle < 0 || handle >= len(panel.futures):
+; 落行走认领同一条锁内判写的口令；本处另开一把锁写，就会与真结算互盖。
+evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String,) -> ():
+    var out: EvalMachine = machine
+    if handle < 0 || handle >= evalFuturesLen(machine = out):
         return
-    if panel.futures[handle].settled:
+    let row: EvalValue = tagged(evalResultErrTag(), [tagged(2, [text(message)])])
+    if !evalFuturesCancel(machine = out, id = handle, value = row):
         return
-    var row: EvalFuture = panel.futures[handle]
-    row.value = tagged(evalResultErrTag(), [tagged(2, [text(message)])])
-    row.settled = true
-    row.cancelled = true
-    panel.futures[handle] = row
     var i: I32 = 0
-    while i < len(panel.tasks.tasks):
-        if panel.tasks.tasks[i].handle == handle && panel.tasks.tasks[i].state != .evalTaskDone:
-            var one: EvalTask = panel.tasks.tasks[i]
+    let total: I32 = evalTasksLen(machine = out)
+    while i < total:
+        var one: EvalTask = evalTasksAt(machine = out, id = i)
+        if one.handle == handle && one.state != .evalTaskDone:
             one.machine.cancelRequested = true
-            panel.tasks.tasks[i] = one
+            evalTasksSet(machine = out, id = i, value = one)
         i = i + 1
-    unsafe pini_cond_broadcast(panel.cond)
+    evalSignal(panel = out.shared)
     return
 
 ; 取消退出：帧逐层弹掉，槽区归还、析构随队列跑；结果按 err(CancelError) 收场。
@@ -2122,11 +2118,12 @@ evalDoDetach|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     match evalGetSlot(machine = out, address = at):
         case .future(id,):
             var i: I32 = 0
-            while i < len(out.shared.tasks.tasks):
-                if out.shared.tasks.tasks[i].handle == id:
-                    var one: EvalTask = out.shared.tasks.tasks[i]
+            let total: I32 = evalTasksLen(machine = out)
+            while i < total:
+                var one: EvalTask = evalTasksAt(machine = out, id = i)
+                if one.handle == id:
                     one.detached = true
-                    out.shared.tasks.tasks[i] = one
+                    evalTasksSet(machine = out, id = i, value = one)
                 i = i + 1
         case _:
             return out
