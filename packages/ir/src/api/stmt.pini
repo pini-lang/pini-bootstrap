@@ -15,6 +15,7 @@ texts: IrTextPool = IrTextPool()
 frame: LowerFrame = LowerFrame()
 loops: Array<String> = []
 ids: Array<I32> = []
+lastId: I32 = -1
 positions: Array<IrPosition> = []
 failed: Bool = false
 detail: String = ""
@@ -53,7 +54,11 @@ lowerVariableStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, byte
             return missStmt(out = done, unit = unit, stmtId = stmtId, what = "标注类型不可映射")
     var valueId: I32 = -1
     if init >= 0:
-        if typeId >= 0 && unit.ast.isArrayExpr(init) && len(unit.ast.exprAt(init).kids) == 0:
+        if unit.ast.isTryExpr(init) && typeId >= 0:
+            let zero: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irIntConst), typeId = typeId, op = 0, kids = [])
+            done.pool = zero.pool
+            valueId = zero.id
+        elif typeId >= 0 && unit.ast.isArrayExpr(init) && len(unit.ast.exprAt(init).kids) == 0:
             let empty: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irArrayLiteral), typeId = typeId, op = 0, kids = [])
             done.pool = empty.pool
             valueId = empty.id
@@ -94,6 +99,19 @@ lowerVariableStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, byte
     done.texts = placed.texts
     done = appendStmtNode(out = done, node = node, offset = stmt.start)
     done.frame = declareIrLocal(frame = done.frame, name = name, typeId = typeId, mutable = mutable)
+    if init >= 0 && unit.ast.isTryExpr(init):
+        let landedSlot: I32 = done.frame.locals[len(done.frame.locals) - 1].slot
+        ; 占位声明与 try 两条都要留：appendStmtNode 每次都重置 ids，直接返回会丢掉前一条。
+        let kept: Array<I32> = done.ids
+        let tried: LowerStmt = lowerTryCore(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, exprId = init, targetSlot = landedSlot, failStmtId = stmtId)
+        var merged: LowerStmt = tried
+        var all: Array<I32> = kept
+        var k: I32 = 0
+        while k < len(tried.ids):
+            all = all.append(tried.ids[k])
+            k = k + 1
+        merged.ids = all
+        return merged
     return done
 
 ; 右值结果：池、文本池、帧、节点下标与失败原因；六条写路共用一次右值降载。
@@ -133,6 +151,7 @@ appendStmtNode|func(out: LowerStmt, node: IrNode, offset: I32,) -> (LowerStmt,):
     done.pool = inserted.pool
     var fresh: Array<I32> = [inserted.id]
     done.ids = fresh
+    done.lastId = inserted.id
     done.positions = recordPosition(positions = done.positions, node = inserted.id, offset = offset)
     return done
 
