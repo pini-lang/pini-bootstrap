@@ -175,7 +175,7 @@ resolveAnnotation|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
 
 ; 容器字面量按目标定型：同形容器取目标的元素类型并写回表；无目标报缺少期望，形状不符报类型不符。
 ; 空字面量在推断期无元素可依，只有这里拿得到目标类型，故不写回表就等于把整函数留给降载缺口。
-checkContainerInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck,) -> (TypedValue,):
+checkContainerInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck, using et: TypeIds,) -> (TypedValue,):
     var working: StoreCheck = out
     var kindName: String = "Array"
     if unit.ast.isSetExpr(node):
@@ -187,7 +187,7 @@ checkContainerInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I
         ; 目标不是同形容器：按类型不符报，不报缺少期望。
         working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(node).start, kind = .storeValueMismatch, name = name, op = "", expected = storeTypeText(pool = working.pool, id = expected), got = kindName + " 字面量")
         done.check = working
-        done.typeId = errorTypeId()
+        done.typeId = et.errorTypeId
         return done
     var expectation: Expectation = noExpectation()
     if expected >= 0:
@@ -207,7 +207,7 @@ checkContainerInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I
             kind = .storeValueUnknown
         working = appendStoreError(out = working, unit = unit, offset = result.error.offset, kind = kind, name = name, op = "", expected = result.error.expected, got = result.error.got)
         done.check = working
-        done.typeId = errorTypeId()
+        done.typeId = et.errorTypeId
         return done
     working.types = writeExprType(table = working.types, unit = unitIndex, node = node, typeId = result.typeId)
     done.check = working
@@ -215,7 +215,7 @@ checkContainerInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I
     return done
 
 ; 初值定型：先读类型表；未写且是基本字面量时按期望补判，失败按无解或类型不符记账。
-checkInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck,) -> (TypedValue,):
+checkInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, expected: I32, name: String, out: StoreCheck, using et: TypeIds,) -> (TypedValue,):
     var working: StoreCheck = out
     var typeId: I32 = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = node, scope = working.scope, types = working.types, pool = working.pool)
     let valid: Bool = node >= 0 && node < unit.ast.exprCount()
@@ -240,7 +240,7 @@ checkInitializer|func(unit: module_loader.CompilationUnit, unitIndex: I32, node:
                 working = appendStoreError(out = working, unit = unit, offset = typed.error.offset, kind = .storeValueUnknown, name = name, op = "", expected = "", got = "")
             else:
                 working = appendStoreError(out = working, unit = unit, offset = typed.error.offset, kind = .storeValueMismatch, name = name, op = "", expected = typed.error.expected, got = typed.error.got)
-            typeId = errorTypeId()
+            typeId = et.errorTypeId
         else:
             typeId = typed.typeId
     var done: TypedValue = TypedValue()
@@ -263,7 +263,7 @@ declareStoreAs|func(out: StoreCheck, unit: module_loader.CompilationUnit, kind: 
     return done
 
 ; 元组解构：按初值元组的分量逐位声明；个数不符报一条，非名字位各报一条。
-checkDestructure|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, pattern: I32, init: I32, mutable: Bool, offset: I32, out: StoreCheck,) -> (StoreCheck,):
+checkDestructure|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, pattern: I32, init: I32, mutable: Bool, offset: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
     let kids: Array<I32> = unit.ast.exprAt(pattern).kids
     let bytes: Array<U8> = storeBytes(unit = unit, out = out)
     var working: StoreCheck = out
@@ -300,7 +300,7 @@ checkDestructure|func(world: MemberWorld, unit: module_loader.CompilationUnit, u
                 if knownTuple && i < len(components):
                     typeId = components[i]
                 elif poisoned:
-                    typeId = errorTypeId()
+                    typeId = et.errorTypeId
                 working = declareStore(out = working, unit = unit, name = name, typeId = typeId, mutable = mutable, offset = expr.start)
         else:
             working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprAt(kid).start, kind = .storeBadPattern, name = "", op = "", expected = "名字", got = "其他形态")
@@ -308,7 +308,7 @@ checkDestructure|func(world: MemberWorld, unit: module_loader.CompilationUnit, u
     return working
 
 ; 变量声明：单名或元组解构，标注与初值先判一致再入作用域。
-checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
     let stmt: StmtNode = unit.ast.stmtAt(stmtId)
     let mutable: Bool = unit.ast.isMutableVariableStmt(stmtId)
     let pattern: I32 = unit.ast.stmtChild(id = stmtId, index = 0)
@@ -341,9 +341,9 @@ checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
     ; 那是值位比对的旧口径，拿它判缺口会把 `let xs = [1]` 全报成缺口。
     if working.strict && annotation < 0 && init >= 0:
         let known: I32 = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = init, scope = working.scope, types = working.types, pool = working.pool)
-        if known == unsetTypeId():
+        if known == et.unsetTypeId:
             working.gaps = noteValueGap(items = working.gaps, unit = unit, offset = stmt.start, site = .gapInitializer, value = init, name = name, scope = working.scope)
-            initType = errorTypeId()
+            initType = et.errorTypeId
         elif known >= 0 && known < len(working.pool.entries):
             working.gaps = noteMissingAnnotation(items = working.gaps, unit = unit, offset = stmt.start, name = name, detail = typeSpelling(pool = working.pool, id = known), at = expr.nameEnd)
     if name == "_":
@@ -426,20 +426,20 @@ assignSite|func(unit: module_loader.CompilationUnit, target: I32,) -> (GapSite,)
 
 ; 目标侧缺口：成员与下标的接收者算出来的，而它的类型没定，赋值就缺了比对的一侧。
 ; 名字作接收者时不报：那个名字的缺口在它的定型位报过。
-noteTargetSideGap|func(unit: module_loader.CompilationUnit, unitIndex: I32, target: I32, out: StoreCheck,) -> (StoreCheck,):
+noteTargetSideGap|func(unit: module_loader.CompilationUnit, unitIndex: I32, target: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
     var working: StoreCheck = out
     if !unit.ast.isMemberExpr(target) && !unit.ast.isSubscriptExpr(target):
         return working
-    if exprTypeAt(table = working.types, unit = unitIndex, node = target) != unsetTypeId():
+    if exprTypeAt(table = working.types, unit = unitIndex, node = target) != et.unsetTypeId:
         return working
     let receiver: I32 = unit.ast.childOf(id = target, index = 0)
     working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = assignSite(unit = unit, target = target), value = receiver)
     return working
 
 ; 右侧缺口：算出来的值没有类型，可赋值判定因此没有依据。
-noteValueSideGap|func(unit: module_loader.CompilationUnit, unitIndex: I32, target: I32, value: I32, out: StoreCheck,) -> (StoreCheck,):
+noteValueSideGap|func(unit: module_loader.CompilationUnit, unitIndex: I32, target: I32, value: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
     var working: StoreCheck = out
-    if typeOfExprNode(unit = unit, unitIndex = unitIndex, node = value, scope = working.scope, types = working.types, pool = working.pool) != unsetTypeId():
+    if typeOfExprNode(unit = unit, unitIndex = unitIndex, node = value, scope = working.scope, types = working.types, pool = working.pool) != et.unsetTypeId:
         return working
     working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = assignSite(unit = unit, target = target), value = value)
     return working

@@ -148,10 +148,10 @@ evalIsMutexClass|func(module: ir.IrModule, id: I32,) -> (Bool,):
     return evalIsTypeClass(module = module, id = id, want = ir.irTypeTag(.irTypeMutex))
 
 ; 数组条目：不是数组答空表；是否数组另判，调用方据此报无效操作。
-evalListOf|func(value: EvalValue,) -> (Array<EvalValue>,):
+evalListOf|func(value: EvalValue, using vk: KindCodes,) -> (Array<EvalValue>,):
     match value:
         case .collection(seq,):
-            if seq.kind == evalKindList():
+            if seq.kind == vk.kindList:
                 return seq.items
             let blank: Array<EvalValue> = []
             return blank
@@ -162,16 +162,16 @@ evalListOf|func(value: EvalValue,) -> (Array<EvalValue>,):
     return blank
 
 ; 数组判定：种类码为数组才答真。
-evalIsList|func(value: EvalValue,) -> (Bool,):
+evalIsList|func(value: EvalValue, using vk: KindCodes,) -> (Bool,):
     match value:
         case .collection(seq,):
-            return seq.kind == evalKindList()
+            return seq.kind == vk.kindList
         case _:
             return false
     return false
 
 ; 内建调用：实参从连续槽取，结果写目标槽；失败置错误面，不写半条结果。
-evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, using fc: ForeignCodes,) -> (EvalMachine,):
+evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, using fc: ForeignCodes, using dk: DispatchCodes, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let code: I32 = evalDOf(word = word)
     let base: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
@@ -191,7 +191,7 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
             case .collection(seq,):
                 let grown: EvalSeq = evalSeqAppend(machine = out, seq = seq, value = args[1])
                 out = evalSetSlot(machine = out, address = target, value = collection(grown))
-                return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
             case _:
                 return evalBuiltinBad(machine = out, name = "Array.append")
     if code == 码.appendInPlace:
@@ -208,7 +208,7 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
                     one.counted = true
                     out = evalRetainValue(machine = out, value = args[1])
                 out = evalSetSlot(machine = out, address = target, value = collection(one))
-                return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
             case _:
                 return evalBuiltinBad(machine = out, name = "Array.appendInPlace")
     if code == 码.ord:
@@ -233,8 +233,8 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
             let spelled: String = "" + pieces[k]
             items = items.append(text(spelled))
             k = k + 1
-        out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = items))
-        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+        out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = vk.kindList, items = items))
+        return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
     if code == 码.listDir:
         if argc < 1:
             return evalBuiltinBad(machine = out, name = "listDir")
@@ -244,8 +244,8 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
         while k < len(names):
             items = items.append(text(names[k]))
             k = k + 1
-        out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = items))
-        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+        out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = vk.kindList, items = items))
+        return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
     if code == 码.exists:
         if argc < 1:
             return evalBuiltinBad(machine = out, name = "exists")
@@ -278,8 +278,8 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
         while k < len(bytes):
             items = items.append(int64(evalSignedByteOf(raw = bytes[k] as I64)))
             k = k + 1
-        out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = items))
-        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+        out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = vk.kindList, items = items))
+        return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
     if code == 码.byteToInt:
         ; 字节取整：零扩展，结果落在 0..255；存的是有符号字节，故按位与还原。
         if argc < 1:
@@ -307,7 +307,7 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
 
 ; 任务族内建：取消只置标记，带超时等待与等待同径；判取消与聚合的结果形态另有归属。
 ; 取消在恢复边界生效，结构段没有恢复边界，故此处只落标记，结果仍按任务体交回的那份。
-evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, target: I32, using 码: BuiltinCodes,) -> (EvalMachine,):
+evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, target: I32, using 码: BuiltinCodes, using dk: DispatchCodes, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if code == 码.cancel:
         if len(args) < 1:
@@ -358,7 +358,7 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
                             else:
                                 match row.value:
                                     case .tagged(tag, kids,):
-                                        if tag == evalResultErrTag():
+                                        if tag == dk.resultErrTag:
                                             if !hasError:
                                                 hasError = true
                                                 if len(kids) > 0:
@@ -385,7 +385,7 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
                                 let skip: I32 = 0
                         j = j + 1
                     out = evalRetainValue(machine = out, value = firstError)
-                    return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [firstError]))
+                    return evalSetSlot(machine = out, address = target, value = tagged(dk.resultErrTag, [firstError]))
                 if pending >= 0:
                     out.blocked = true
                     out.waitsOn = pending
@@ -399,9 +399,9 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
                 while k < len(payloads):
                     out = evalRetainValue(machine = out, value = payloads[k])
                     k = k + 1
-                let packed: EvalValue = evalCollection(machine = out, kind = evalKindList(), items = payloads)
-                out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [packed]))
-                return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+                let packed: EvalValue = evalCollection(machine = out, kind = vk.kindList, items = payloads)
+                out = evalSetSlot(machine = out, address = target, value = tagged(dk.resultOkTag, [packed]))
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
             case _:
                 return evalBuiltinBad(machine = out, name = "joinAll")
     if code == 码.joinWithin:

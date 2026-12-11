@@ -173,25 +173,40 @@ heldGroups: I32 = 0
 ; 故障出口不走释锁指令，栈不空就说明有锁还握着，靠收场这一趟放开。
 heldLocks: Array<I64> = []
 
+[DispatchCodes|given]
 ; 记录种类码：一对象、二结构体；零表示不是名义类型。
-evalRecordObject|func() -> (I32,):
-    return 1
-
-evalRecordStruct|func() -> (I32,):
-    return 2
+recordObject: I32 = 1
+recordStruct: I32 = 2
+; 聚合的新鲜哨兵：容器与标签没有自己的计数，账上记这个值，语句边界按值释放元素份额。
+freshAggregateId: I32 = -2
+; 锁组号：次序即编号，一登记、二程序、三句柄、四派发、五析构、六格表。
+; 跨组只许按编号前进；回退即逆序，自检计违例而不中断，便于一次跑出全部违例点。
+lockRegGroup: I32 = 1
+lockProgramGroup: I32 = 2
+lockHandleGroup: I32 = 3
+lockDispatchGroup: I32 = 4
+lockDtorGroup: I32 = 5
+lockAtomicsGroup: I32 = 6
+; 结果标签：与降载同源，ok 零、err 一；写反会让 match 两臂互换。
+resultOkTag: I32 = 0
+; 结果的错误档码：与 ok 档配成一对。
+resultErrTag: I32 = 1
+; 可选标签：零为 some（带一份载荷）、一为 none（空载荷）；与降载的构造标签同源。
+optionalSomeTag: I32 = 0
+optionalNoneTag: I32 = 1
 
 ; 名义判定：值语义箱是结构体，计数族里的名义类型是对象；其余答零。
-evalRecordKindOf|func(module: ir.IrModule, typeId: I32,) -> (I32,):
+evalRecordKindOf|func(module: ir.IrModule, typeId: I32, using dk: DispatchCodes,) -> (I32,):
     if typeId < 0 || typeId >= ir.irTypeCount(module.types):
         return 0
     let classTag: I32 = ir.irShareClassOf(pool = module.types, typeId = typeId)
     if classTag == 3:
-        return evalRecordStruct()
+        return dk.recordStruct
     if classTag != 4:
         return 0
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
     if ir.irTypeTag(entry.kind) == ir.irTypeTag(.irTypeNominal):
-        return evalRecordObject()
+        return dk.recordObject
     return 0
 
 ; 直接调用的返回值结论：只带交回的值；机器是引用，不随结论搬运。
@@ -226,14 +241,14 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     return out
 
 ; 归还：计数减一；对象归零入析构队列，结构体归零立刻扫字段；已回收或已入队即空操作。
-evalReleaseValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
+evalReleaseValue|func(machine: EvalMachine, value: EvalValue, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     match value:
         case .record(id,):
             let drop: EvalRecord = evalRecordsDrop(machine = out, id = id)
             if drop.dead || drop.refs != 0:
                 return out
-            if drop.kind == evalRecordObject():
+            if drop.kind == dk.recordObject:
                 return out
             return evalSweepRecord(machine = out, id = id)
         case .collection(seq,):
@@ -323,13 +338,13 @@ evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
     return out
 
 ; 结构体拷贝：逐字段深拷，结构体字段递归、对象字段保留原箱；对象本身只加计数。
-evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
+evalCopyRecord|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalCopied,):
     var built: EvalCopied = EvalCopied()
     var out: EvalMachine = machine
     if id < 0 || id >= evalRecordsLen(machine = out):
         return built
     let rec: EvalRecord = evalRecordsAt(machine = out, id = id)
-    if rec.kind != evalRecordStruct():
+    if rec.kind != dk.recordStruct:
         out = evalRetainValue(machine = out, value = record(id))
         built.id = id
         return built
@@ -342,7 +357,7 @@ evalCopyRecord|func(machine: EvalMachine, id: I32,) -> (EvalCopied,):
         i = i + 1
     var fresh: EvalRecord = EvalRecord()
     fresh.typeId = rec.typeId
-    fresh.kind = evalRecordStruct()
+    fresh.kind = dk.recordStruct
     fresh.refs = 1
     fresh.fields = fields
     built.id = evalRecordsAdd(machine = out, value = fresh)
@@ -377,7 +392,7 @@ evalCopyValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalCopiedValue,
     return out
 
 ; 接收动作：移交只对本语句造出的份额生效，否则退为保留；拷贝只对结构体生效。
-evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAddress: I32,) -> (EvalAdopted,):
+evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAddress: I32, using dk: DispatchCodes,) -> (EvalAdopted,):
     var out: EvalMachine = machine
     var built: EvalAdopted = EvalAdopted()
     built.value = value
@@ -402,7 +417,7 @@ evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAd
             return built
         case .collection(_,):
             if adopt == 1:
-                let at: I32 = evalFreshIndex(machine = out, address = sourceAddress, id = evalFreshAggregateId())
+                let at: I32 = evalFreshIndex(machine = out, address = sourceAddress, id = dk.freshAggregateId)
                 if at >= 0:
                     out = evalDropFresh(machine = out, index = at)
                     return built
@@ -410,7 +425,7 @@ evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAd
             return built
         case .tagged(_, _,):
             if adopt == 1:
-                let at: I32 = evalFreshIndex(machine = out, address = sourceAddress, id = evalFreshAggregateId())
+                let at: I32 = evalFreshIndex(machine = out, address = sourceAddress, id = dk.freshAggregateId)
                 if at >= 0:
                     out = evalDropFresh(machine = out, index = at)
                     return built
@@ -420,19 +435,15 @@ evalAdoptValue|func(machine: EvalMachine, value: EvalValue, adopt: I32, sourceAd
             return built
     return built
 
-; 聚合的新鲜哨兵：容器与标签没有自己的计数，账上记这个值，语句边界按值释放元素份额。
-evalFreshAggregateId|func() -> (I32,):
-    return -2
-
 ; 新鲜标签：记录答下标，容器与标签答哨兵，其余答 -1（不记账）。
-evalFreshTagOf|func(value: EvalValue,) -> (I32,):
+evalFreshTagOf|func(value: EvalValue, using dk: DispatchCodes,) -> (I32,):
     match value:
         case .record(id,):
             return id
         case .collection(_,):
-            return evalFreshAggregateId()
+            return dk.freshAggregateId
         case .tagged(_, _,):
-            return evalFreshAggregateId()
+            return dk.freshAggregateId
         case _:
             return -1
     return -1
@@ -508,13 +519,13 @@ evalHeldIdOf|func(value: EvalValue,) -> (I32,):
 
 ; 清账：语句边界或帧出口，把本帧还没交出去的份额逐条归还；槽里已不是那只箱即跳过。
 ; 归还后该位标墓碑，不搬表。
-evalFlushFresh|func(machine: EvalMachine, base: I32,) -> (EvalMachine,):
+evalFlushFresh|func(machine: EvalMachine, base: I32, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     var i: I32 = 0
     while i < len(out.freshSlots):
         if out.freshBases[i] == base:
             let held: EvalValue = evalGetSlot(machine = out, address = out.freshSlots[i])
-            if out.freshIds[i] == evalFreshAggregateId():
+            if out.freshIds[i] == dk.freshAggregateId:
                 out = evalReleaseValue(machine = out, value = held)
             else:
                 if evalHeldIdOf(value = held) == out.freshIds[i]:
@@ -1083,26 +1094,6 @@ evalReleaseHeldLocks|func(machine: EvalMachine,) -> (EvalMachine,):
     out.heldLocks = none
     return out
 
-; 锁组号：次序即编号，一登记、二程序、三句柄、四派发、五析构、六格表。
-; 跨组只许按编号前进；回退即逆序，自检计违例而不中断，便于一次跑出全部违例点。
-evalLockRegGroup|func() -> (I32,):
-    return 1
-
-evalLockProgramGroup|func() -> (I32,):
-    return 2
-
-evalLockHandleGroup|func() -> (I32,):
-    return 3
-
-evalLockDispatchGroup|func() -> (I32,):
-    return 4
-
-evalLockDtorGroup|func() -> (I32,):
-    return 5
-
-evalLockAtomicsGroup|func() -> (I32,):
-    return 6
-
 ; 组号取句柄：未造或越界答零，调用方据此跳过，不落到别的锁上。
 evalLockHandleOf|func(panel: EvalShared, group: I32,) -> (I64,):
     if group == 1:
@@ -1224,13 +1215,13 @@ evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
 
 ; 正常收场：状态记完成，结果落进句柄行；根任务没有行，故只减计数。
 ; 边界上浮在这一步：已落定而无人取走的子任务失败，把本任务的 ok 结果翻成 err。
-evalTaskFinish|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
+evalTaskFinish|func(machine: EvalMachine, index: I32, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if index < 0 || index >= evalTasksLen(machine = out):
         return out
     let leaked: Array<EvalError> = evalLeakedFailures(machine = out, parent = index)
     if len(leaked) > 0 && evalIsOkResult(value = out.result):
-        out.result = tagged(evalResultErrTag(), [tagged(1, [text(evalUpfloatText(leaked = leaked))])])
+        out.result = tagged(dk.resultErrTag, [tagged(1, [text(evalUpfloatText(leaked = leaked))])])
     var task: EvalTask = evalTasksAt(machine = out, id = index)
     task.state = .evalTaskDone
     task.machine = out
@@ -1242,7 +1233,7 @@ evalTaskFinish|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
 
 ; 失败收场：失败落进自己的结算行，取走与否交给边界判；根任务没有行，失败位由入口读。
 ; 先补释还持着的用户锁，免得其余任务在那一把上永久阻塞。
-evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
+evalTaskFail|func(machine: EvalMachine, index: I32, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = evalReleaseHeldLocks(machine = machine)
     if index < 0 || index >= evalTasksLen(machine = out):
         return out
@@ -1251,7 +1242,7 @@ evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     task.machine = out
     evalTasksSet(machine = out, id = index, value = task)
     if task.handle >= 0:
-        let failure: EvalValue = tagged(evalResultErrTag(), [tagged(1, [text(out.error.message)])])
+        let failure: EvalValue = tagged(dk.resultErrTag, [tagged(1, [text(out.error.message)])])
         out = evalRowSettle(machine = out, handle = task.handle, value = failure)
     evalBusyDrop(machine = out)
     return out
@@ -1264,28 +1255,28 @@ evalRowSettle|func(machine: EvalMachine, handle: I32, value: EvalValue,) -> (Eva
     return out
 
 ; 标记取走：等待或聚合读走这一行之后置位；边界上浮只数没人取走的失败行。
-evalFuturesJoin|func(machine: EvalMachine, id: I32,) -> ():
+evalFuturesJoin|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     if id >= 0 && id < len(out.shared.futures):
         var row: EvalFuture = out.shared.futures[id]
         row.joined = true
         out.shared.futures[id] = row
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return
 
 ; 结果标签判定：ok 只用来看要不要翻，err 只看要不要算失败。
-evalIsOkResult|func(value: EvalValue,) -> (Bool,):
+evalIsOkResult|func(value: EvalValue, using dk: DispatchCodes,) -> (Bool,):
     match value:
         case .tagged(tag, kids,):
-            return tag == evalResultOkTag()
+            return tag == dk.resultOkTag
         case _:
             return false
 
-evalIsErrResult|func(value: EvalValue,) -> (Bool,):
+evalIsErrResult|func(value: EvalValue, using dk: DispatchCodes,) -> (Bool,):
     match value:
         case .tagged(tag, kids,):
-            return tag == evalResultErrTag()
+            return tag == dk.resultErrTag
         case _:
             return false
 
@@ -1318,13 +1309,13 @@ evalUpfloatText|func(leaked: Array<EvalError>,) -> (String,):
 
 ; 等一行落定或等一段时间；无句柄的等待是真睡。
 ; 无时限的等在条件变量上睡，结算、取消与收场各广播一次；带时限的按毫秒轮询，条件变量没有超时形。
-evalTaskAwait|func(machine: EvalMachine,) -> (EvalMachine,):
+evalTaskAwait|func(machine: EvalMachine, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if out.waitsOn < 0:
         unsafe pini_sleep(out.wakeDelay)
         return out
     let deadline: I64 = unsafe pini_monotonic_millis() + out.wakeDelay as I64
-    let handle: I64 = evalLockHandleOf(panel = out.shared, group = evalLockHandleGroup())
+    let handle: I64 = evalLockHandleOf(panel = out.shared, group = dk.lockHandleGroup)
     let cond: I64 = out.shared.cond
     while true:
         if handle != 0:
@@ -1376,9 +1367,9 @@ evalAdoptRow|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     return out
 
 ; 等收场：根任务跑完后，子孙任务（含分离出去的）也要跑完才交结论。
-evalAwaitQuiet|func(machine: EvalMachine,) -> (EvalMachine,):
+evalAwaitQuiet|func(machine: EvalMachine, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let handle: I64 = evalLockHandleOf(panel = out.shared, group = evalLockHandleGroup())
+    let handle: I64 = evalLockHandleOf(panel = out.shared, group = dk.lockHandleGroup)
     let cond: I64 = out.shared.cond
     while true:
         if handle != 0:
@@ -1417,11 +1408,11 @@ evalRewindTo|func(machine: EvalMachine, pc: I32,) -> (EvalMachine,):
 ; 取消：句柄行按 err 落定、持有这条任务置取消位，随后广播一次叫醒等待方。
 ; 不碰等待位与超时位 —— 等待方正拿它们读行，改写会把它指到空处。
 ; 落行走认领同一条锁内判写的口令；本处另开一把锁写，就会与真结算互盖。
-evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String,) -> ():
+evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
     if handle < 0 || handle >= evalFuturesLen(machine = out):
         return
-    let row: EvalValue = tagged(evalResultErrTag(), [tagged(2, [text(message)])])
+    let row: EvalValue = tagged(dk.resultErrTag, [tagged(2, [text(message)])])
     if !evalFuturesCancel(machine = out, id = handle, value = row):
         return
     var i: I32 = 0
@@ -1438,7 +1429,7 @@ evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String,) -> ()
 ; 取消退出：帧逐层弹掉，槽区归还、析构随队列跑；结果按 err(CancelError) 收场。
 ; `defer` 体在降载期已内联到各出口，运行期没有待跑清单，故这条路不重跑它们。
 ; 退帧前先补释用户锁：退帧会把释锁指令一并弹掉，而析构体可能正要用同一把。
-evalUnwindCancel|func(machine: EvalMachine, using fl: FrameLimits,) -> (EvalMachine,):
+evalUnwindCancel|func(machine: EvalMachine, using fl: FrameLimits, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = evalReleaseHeldLocks(machine = machine)
     var guard: I32 = 0
     let limit: I32 = fl.frameLimit
@@ -1448,7 +1439,7 @@ evalUnwindCancel|func(machine: EvalMachine, using fl: FrameLimits,) -> (EvalMach
     out.cancelRequested = false
     out.blocked = false
     out.halted = false
-    out.result = tagged(evalResultErrTag(), [tagged(2, [text("任务已取消")])])
+    out.result = tagged(dk.resultErrTag, [tagged(2, [text("任务已取消")])])
     return out
 
 ; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
@@ -1551,7 +1542,7 @@ evalDoPayloadGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return evalSetSlot(machine = out, address = target, value = picked.value)
 
 ; 构造：按需字段非零时取载荷，装成带标签的值写目标槽；不带载荷即空载荷表。
-evalDoConstruct|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoConstruct|func(machine: EvalMachine, word: I64, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     var payload: Array<EvalValue> = []
     let total: I32 = evalDOf(word = word)
@@ -1564,7 +1555,7 @@ evalDoConstruct|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         k = k + 1
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalBOf(word = word), payload = payload))
-    return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
 
 ; 布尔常量：非零即真；写进目标槽的是布尔值，不是整数。
 evalDoBoolConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1637,27 +1628,19 @@ evalDoReadLine|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = target, value = text(readLine()))
 
-; 结果标签：与降载同源，ok 零、err 一；写反会让 match 两臂互换。
-evalResultOkTag|func() -> (I32,):
-    return 0
-
-; 结果的错误档码：与 ok 档配成一对。
-evalResultErrTag|func() -> (I32,):
-    return 1
-
 ; 可接住读：成功落 ok(内容)，失败落 err(错误字零值)；两种结局都写槽，进程继续。
 ; 错误字零值不带消息：语言面读消息要 `.message`，而降载尚未把 err 载荷还型。
-evalDoTryRead|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoTryRead|func(machine: EvalMachine, word: I64, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let pathAt: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let path: String = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
     match tryReadFile(path):
         case .ok(body,):
-            out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [text(body)]))
-            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+            out = evalSetSlot(machine = out, address = target, value = tagged(dk.resultOkTag, [text(body)]))
+            return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
         case .err(failure,):
-            return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [int64(0)]))
+            return evalSetSlot(machine = out, address = target, value = tagged(dk.resultErrTag, [int64(0)]))
     return out
 
 ; 试写结论：成功真，失败假；写与追加各走自己的内建，算法不在此重写。
@@ -1676,7 +1659,7 @@ evalTryWriteOk|func(path: String, body: String, isAppend: Bool,) -> (Bool,):
     return false
 
 ; 可接住写与追加：成功落 ok(空元组)，失败落 err(错误字零值)；写成功不产字节数。
-evalDoTryWrite|func(machine: EvalMachine, word: I64, isAppend: Bool,) -> (EvalMachine,):
+evalDoTryWrite|func(machine: EvalMachine, word: I64, isAppend: Bool, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let pathAt: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
@@ -1684,9 +1667,9 @@ evalDoTryWrite|func(machine: EvalMachine, word: I64, isAppend: Bool,) -> (EvalMa
     let path: String = evalTextBodyOf(value = evalGetSlot(machine = out, address = pathAt))
     let body: String = evalTextBodyOf(value = evalGetSlot(machine = out, address = bodyAt))
     if evalTryWriteOk(path = path, body = body, isAppend = isAppend):
-        out = evalSetSlot(machine = out, address = target, value = tagged(evalResultOkTag(), [EvalValue.none]))
-        return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
-    return evalSetSlot(machine = out, address = target, value = tagged(evalResultErrTag(), [int64(0)]))
+        out = evalSetSlot(machine = out, address = target, value = tagged(dk.resultOkTag, [EvalValue.none]))
+        return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+    return evalSetSlot(machine = out, address = target, value = tagged(dk.resultErrTag, [int64(0)]))
 
 ; 造记录：按声明的字段数铺空字段，写目标槽并记一条新鲜份额；种类由类型池定。
 evalDoNewRecord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
@@ -1853,19 +1836,19 @@ evalDoTextConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return evalSetSlot(machine = out, address = target, value = EvalValue.text(code.texts[index]))
 
 ; 造容器：按种类与条目数从连续槽收集；集合在构造时去重，顺序即源序。
-evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoCollection|func(machine: EvalMachine, word: I64, using dk: DispatchCodes, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let kind: I32 = evalDOf(word = word)
     let base: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     var total: I32 = evalCOf(word = word)
-    if kind == evalKindDict():
+    if kind == vk.kindDict:
         total = total * 2
     var items: Array<EvalValue> = []
     var i: I32 = 0
     while i < total:
         let one: EvalValue = evalGetSlot(machine = out, address = base + i)
-        if kind == evalKindSet():
+        if kind == vk.kindSet:
             let before: I32 = len(items)
             items = evalInsertUnique(items = items, value = one)
             if len(items) > before:
@@ -1875,7 +1858,7 @@ evalDoCollection|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             out = evalRetainValue(machine = out, value = one)
         i = i + 1
     out = evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = kind, items = items))
-    return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+    return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
 
 ; 文本值：不是文本答空串；类型在降载期已定，这里只防形态走岔。
 evalTextBodyOf|func(value: EvalValue,) -> (String,):
@@ -1888,7 +1871,7 @@ evalTextBodyOf|func(value: EvalValue,) -> (String,):
 
 ; 文本运算：按子码分派；字符串一律交给同名的 Pini 内建，字素切分因此只有运行时段那一份。
 ; 操作数个数不足或形态不对即报无效操作，不拿空串冒充结果。
-evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes,) -> (EvalMachine,):
+evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let sub: I32 = evalDOf(word = word)
     let base: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
@@ -1951,7 +1934,7 @@ evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes,) -> (Eval
         while k < len(parts):
             items = items.append(EvalValue.text(parts[k]))
             k = k + 1
-        return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = items))
+        return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = vk.kindList, items = items))
     if sub == 码.textSubJoin:
         match ops[0]:
             case .collection(seq,):
@@ -1999,7 +1982,7 @@ evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes,) -> (Eval
                 while k < to:
                     kept = kept.append(items[k])
                     k = k + 1
-                return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = evalKindList(), items = kept))
+                return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = vk.kindList, items = kept))
             case _:
                 out.failed = true
                 out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
@@ -2009,7 +1992,7 @@ evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes,) -> (Eval
     return out
 
 ; 取长：字典条目占两格，故长度折半；文本按字素计，交给同名内建。
-evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoLen|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
@@ -2018,7 +2001,7 @@ evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             let kind: I32 = seq.kind
             let items: Array<EvalValue> = seq.items
             var count: I32 = len(items)
-            if kind == evalKindDict():
+            if kind == vk.kindDict:
                 count = count / 2
             return evalSetSlot(machine = out, address = target, value = int64(count))
         case .text(body,):
@@ -2033,7 +2016,7 @@ evalDoLen|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 
 ; 下标读：数组按序、字典按键；越界与缺键同码，与运行时的 panic 口径一致。
 ; 集合没有下标读，类型检查本应拦下；走到这里即报无效操作，不按序兜底。
-evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let container: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
@@ -2042,7 +2025,7 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         case .collection(seq,):
             let kind: I32 = seq.kind
             let items: Array<EvalValue> = seq.items
-            if kind == evalKindList():
+            if kind == vk.kindList:
                 let index: I32 = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
                     out.failed = true
@@ -2051,7 +2034,7 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                     out.error = evalError(code = "E5-005", message = pair)
                     return out
                 return evalSetSlot(machine = out, address = target, value = items[index])
-            if kind == evalKindDict():
+            if kind == vk.kindDict:
                 var i: I32 = 0
                 while i + 1 < len(items):
                     if evalSameValue(left = items[i], right = key):
@@ -2084,7 +2067,7 @@ evalDoItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 
 ; 元组成员读：序号在按需字段，成员按声明序取；成员读是借出，入槽时由接收动作定份额。
 ; 不是元组或序号越界都记缺口：序号来自降载而非常量，越界说明 IR 形态不对，不按源码越界报。
-evalDoTupleItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoTupleItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
@@ -2093,7 +2076,7 @@ evalDoTupleItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var arity: I32 = -1
     match source:
         case .collection(seq,):
-            if seq.kind == evalKindTuple():
+            if seq.kind == vk.kindTuple:
                 items = seq.items
                 arity = len(items)
         case _:
@@ -2106,13 +2089,6 @@ evalDoTupleItem|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     return evalSetSlot(machine = out, address = target, value = items[index])
 
-; 可选标签：零为 some（带一份载荷）、一为 none（空载荷）；与降载的构造标签同源。
-evalOptionalSomeTag|func() -> (I32,):
-    return 0
-
-evalOptionalNoneTag|func() -> (I32,):
-    return 1
-
 ; 负下标折尾：小于零即加长度，其余原样；折后仍在界外即未取到，由调用方判范围。
 evalFoldIndex|func(index: I32, total: I32,) -> (I32,):
     if index < 0:
@@ -2121,7 +2097,7 @@ evalFoldIndex|func(index: I32, total: I32,) -> (I32,):
 
 ; 宽容读：命中把元素接进载荷并留一份份额，与显式构造同口径；未取到落空载荷，不陷阱。
 ; 接收者只认数组与字符串：其余形态由语义层拦下，走到这里即 IR 形态不对，记缺口。
-evalDoOptionalGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoOptionalGet|func(machine: EvalMachine, word: I64, using dk: DispatchCodes, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
@@ -2132,7 +2108,7 @@ evalDoOptionalGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var isText: Bool = false
     match source:
         case .collection(seq,):
-            if seq.kind == evalKindList():
+            if seq.kind == vk.kindList:
                 items = seq.items
                 isList = true
         case .text(one,):
@@ -2149,19 +2125,19 @@ evalDoOptionalGet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         if at >= 0 && at < len(items):
             let one: EvalValue = items[at]
             out = evalRetainValue(machine = out, value = one)
-            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalSomeTag(), payload = [one]))
-            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = dk.optionalSomeTag, payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
     else:
         let at: I32 = evalFoldIndex(index = index, total = len(body))
         if at >= 0 && at < len(body):
             let one: EvalValue = text(body.slice(at, at + 1))
-            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalSomeTag(), payload = [one]))
-            return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
-    out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = evalOptionalNoneTag(), payload = []))
-    return evalMarkFresh(machine = out, address = target, id = evalFreshAggregateId())
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = dk.optionalSomeTag, payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+    out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = dk.optionalNoneTag, payload = []))
+    return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
 
 ; 按位置取项：数组与集合取元素，字典按 d 取键或值；遍历语句每轮调一次或两次。
-evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoPos|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let container: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
@@ -2171,7 +2147,7 @@ evalDoPos|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             let kind: I32 = seq.kind
             let items: Array<EvalValue> = seq.items
             var at: I32 = position
-            if kind == evalKindDict():
+            if kind == vk.kindDict:
                 at = position * 2 + evalDOf(word = word)
             if at < 0 || at >= len(items):
                 out.failed = true
@@ -2222,7 +2198,7 @@ evalDoSeqOwn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 
 ; 下标写：值写回容器所在槽；数组按序、字典按键，缺键即追加到末尾。
 ; 容器值取出来改再写回，共享存储按写时复制分裂，别的槽仍看旧值。
-evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoItemSet|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let at: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let key: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
@@ -2232,7 +2208,7 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         case .collection(seq,):
             let kind: I32 = seq.kind
             let items: Array<EvalValue> = seq.items
-            if kind == evalKindList():
+            if kind == vk.kindList:
                 let index: I32 = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
                     out.failed = true
@@ -2249,7 +2225,7 @@ evalDoItemSet|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                     one.counted = true
                     out = evalRetainValue(machine = out, value = value)
                 return evalSetSlot(machine = out, address = at, value = collection(one))
-            if kind == evalKindDict():
+            if kind == vk.kindDict:
                 var i: I32 = 0
                 while i + 1 < len(items):
                     if evalSameValue(left = items[i], right = key):
@@ -3015,13 +2991,13 @@ evalDoNormalizeByte|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             return out
 
 ; 字节数组归一：逐元素取低八位按有符号解释；写前分裂，别名不被改写。
-evalDoNormalizeBytes|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoNormalizeBytes|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let held: EvalValue = evalGetSlot(machine = out, address = address)
     match held:
         case .collection(seq,):
-            if seq.kind != evalKindList():
+            if seq.kind != vk.kindList:
                 return out
             var one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
             var i: I32 = 0
