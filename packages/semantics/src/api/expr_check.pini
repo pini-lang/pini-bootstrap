@@ -81,18 +81,18 @@ isValueQualifierName|func(name: String,) -> (Bool,):
     return name == "Optional"
 
 ; 已知名字：自身与占位符、文件绑定名、顶层符号、导入别名、类型限定名、内建函数六处。
-knownName|func(world: MemberWorld, unit: module_loader.CompilationUnit, locals: Array<String>, name: String,) -> (Bool,):
+knownName|func(env: MemberEnv, unit: module_loader.CompilationUnit, locals: Array<String>, name: String,) -> (Bool,):
     if len(name) == 0 || name == "_" || name == "self":
         return true
     if hasName(items = locals, value = name):
         return true
-    if lookupTopByName(index = world.symbols, name = name) >= 0:
+    if lookupTopByName(index = env.symbols, name = name) >= 0:
         return true
-    if world.table.importIndex(file = unit.path, key = keyOfText(name)) >= 0:
+    if env.table.importIndex(file = unit.path, key = keyOfText(name)) >= 0:
         return true
     if isValueQualifierName(name = name):
         return true
-    return findBuiltinFunction(functions = world.functions, name = name) >= 0
+    return findBuiltinFunction(functions = env.functions, name = name) >= 0
 
 ; 局部绑定名：参数、变量、遍历与匹配绑定；不含顶层声明名，供排除遮蔽用。
 localOnlyNames|func(unit: module_loader.CompilationUnit,) -> (Array<String>,):
@@ -131,11 +131,11 @@ mergeNames|func(items: Array<String>, add: Array<String>,) -> (Array<String>,):
 ; 未定义名：文件级名字面都不含这个名字时报；位置取标识符起点。
 ; 生成面跳过的名字由调用方单列：这里不报未定义，留给 E4-046 说「翻译没产出」。
 ; 给定块名字是类型而不是实例：裸写它进值位要拒，默认实例只能经 `using` 取用。
-checkIdentifierNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, bytes: Array<U8>, locals: Array<String>, shadow: Array<String>, skips: Array<String>, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkIdentifierNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, bytes: Array<U8>, locals: Array<String>, shadow: Array<String>, skips: Array<String>, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let expr: ExprNode = unit.ast.exprAt(node)
     let name: String = decodeRange(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
-    if knownName(world = world, unit = unit, locals = locals, name = name):
-        if !hasName(items = shadow, value = name) && isGivenTypeName(world = world, name = name):
+    if knownName(env = env, unit = unit, locals = locals, name = name):
+        if !hasName(items = shadow, value = name) && isGivenTypeName(env = env, name = name):
             return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprTypeNameAsValue, name = name, detail = "给定块类型名不是值，默认实例须经取用参数取得", code = "E4-015")
         return out
     if hasName(items = skips, value = name):
@@ -144,18 +144,18 @@ checkIdentifierNode|func(world: MemberWorld, unit: module_loader.CompilationUnit
 
 ; 给定块名字：顶层符号指向 `[名|given]` 声明才算；同名局部由调用方先排除。
 ; 显式构造 `名(...)` 的被调方在遍历里已跳过，走不到这里，故不必再排除调用位。
-isGivenTypeName|func(world: MemberWorld, name: String,) -> (Bool,):
-    let symbol: I32 = lookupTopByName(index = world.symbols, name = name)
+isGivenTypeName|func(env: MemberEnv, name: String,) -> (Bool,):
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = name)
     if symbol < 0:
         return false
-    let ref: DeclRef = symbolDecl(world = world, symbol = symbol)
+    let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
         return false
-    return syntax.isGivenDeclCode(world.units[ref.unit].ast.decls[ref.decl].kind)
+    return syntax.isGivenDeclCode(env.units[ref.unit].ast.decls[ref.decl].kind)
 
 ; 成员缺失：接收者是顶层类型名且不是局部遮蔽时，按名义成员判一次。
 ; 类型名位不暴露字段，这与成员面的语义一致；接收者是变量时留给类型推导。
-checkMemberNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, bytes: Array<U8>, shadow: Array<String>, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkMemberNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, bytes: Array<U8>, shadow: Array<String>, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let member: ExprNode = unit.ast.exprAt(node)
     let receiver: I32 = unit.ast.childOf(id = node, index = 0)
     if receiver < 0 || !unit.ast.isIdentifierExpr(receiver):
@@ -164,12 +164,12 @@ checkMemberNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, by
     let recvName: String = decodeRange(bytes = bytes, start = recv.nameStart, end = recv.nameEnd)
     if hasName(items = shadow, value = recvName):
         return out
-    let typeId: I32 = nominalTypeId(world = world, name = recvName)
+    let typeId: I32 = nominalTypeId(env = env, name = recvName)
     if typeId < 0:
         return out
     let memberName: String = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
     let access: MemberAccess = memberAccess(receiver = typeId, name = memberName, isTypeName = true, owner = recvName, file = unit.path, offset = member.start)
-    let result: MemberResult = checkMember(world = world, access = access)
+    let result: MemberResult = checkMember(env = env, access = access)
     if !result.failed:
         return out
     return appendExprError(out = out, unit = unit, offset = member.start, kind = .exprMemberFailed, name = memberName, detail = recvName + " 上没有该成员", code = memberErrorCode(result.error.kind))
@@ -177,7 +177,7 @@ checkMemberNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, by
 ; 别名限定调用：接收者是导入别名而不是值，类型推不出，成员按裸名到顶层符号表查。
 ; 命中函数声明时走与裸名调用同一条判定，标签、个数与实参类型都按声明校验；
 ; 命中类型或枚举项时不动——构造路径的标签面另一套（`IDENT = 值`），由降载判。
-checkQualifiedCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, types: ExprTypes, node: I32, callee: I32, out: ExprCheck,) -> (ExprCheck,):
+checkQualifiedCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, types: ExprTypes, node: I32, callee: I32, out: ExprCheck,) -> (ExprCheck,):
     let member: ExprNode = unit.ast.exprAt(callee)
     if len(member.kids) < 1:
         return out
@@ -189,13 +189,13 @@ checkQualifiedCall|func(world: MemberWorld, unit: module_loader.CompilationUnit,
     if hasName(items = shadow, value = recvName):
         return out
     let memberName: String = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
-    let symbol: I32 = lookupTopByName(index = world.symbols, name = memberName)
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = memberName)
     if symbol < 0:
         return out
-    let ref: DeclRef = symbolDecl(world = world, symbol = symbol)
+    let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
         return out
-    if !syntax.isFunctionDeclCode(world.units[ref.unit].ast.decls[ref.decl].kind):
+    if !syntax.isFunctionDeclCode(env.units[ref.unit].ast.decls[ref.decl].kind):
         return out
     var site: CallSite = CallSite()
     site.name = memberName
@@ -204,14 +204,14 @@ checkQualifiedCall|func(world: MemberWorld, unit: module_loader.CompilationUnit,
     site.unit = unitIndex
     site.args = callArguments(unit = unit, unitIndex = unitIndex, node = node, types = types)
     site.symbol = symbol
-    let checked: CallResult = checkCall(world = world, site = site)
+    let checked: CallResult = checkCall(env = env, site = site)
     if !checked.failed:
         return out
     return appendExprError(out = out, unit = unit, offset = site.offset, kind = .exprCallFailed, name = memberName, detail = callErrorName(checked.error.kind), code = callErrorCode(checked.error.kind))
 
 ; 成员被调：接收者定型后按成员面判方法、内建与函数值；私有成员在无归属时放过。
 ; 成员不存在与调用形状仍按专用码报；类型错的比对归调用面。
-checkMemberCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let callee: I32 = calleeNode(unit = unit, node = node)
     if callee < 0:
         return out
@@ -225,23 +225,23 @@ checkMemberCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
         let recvExpr: ExprNode = unit.ast.exprAt(recvNode)
         let recvName: String = decodeRange(bytes = bytes, start = recvExpr.nameStart, end = recvExpr.nameEnd)
         if !hasName(items = shadow, value = recvName):
-            let nominal: I32 = nominalTypeId(world = world, name = recvName)
+            let nominal: I32 = nominalTypeId(env = env, name = recvName)
             if nominal >= 0:
                 receiverType = nominal
                 isTypeName = true
     if receiverType < 0:
         receiverType = exprTypeAt(table = types, unit = unitIndex, node = recvNode)
     if receiverType < 0:
-        return checkQualifiedCall(world = world, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, types = types, node = node, callee = callee, out = out)
+        return checkQualifiedCall(env = env, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, types = types, node = node, callee = callee, out = out)
     let memberName: String = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
     ; 惰性引用的 `.value` 是内建读，不在名义成员表里。
-    if memberName == "value" && isLazyRefType(pool = world.types.pool, id = receiverType):
+    if memberName == "value" && isLazyRefType(pool = env.types.pool, id = receiverType):
         return out
     ; 弱引用的 `.value` 也是内建读：结果是 `Optional<T>`，不查名义成员表。
-    if memberName == "value" && isWeakRefType(pool = world.types.pool, id = receiverType):
+    if memberName == "value" && isWeakRefType(pool = env.types.pool, id = receiverType):
         return out
     let access: MemberAccess = memberAccess(receiver = receiverType, name = memberName, isTypeName = isTypeName, owner = "", file = unit.path, offset = member.start)
-    let result: MemberResult = checkMember(world = world, access = access)
+    let result: MemberResult = checkMember(env = env, access = access)
     if result.failed:
         if isMemberError(error = result.error, kind = .memberPrivate) || isMemberError(error = result.error, kind = .memberInaccessible):
             return out
@@ -258,19 +258,19 @@ checkMemberCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
         site.symbol = result.symbol
     else:
         site.calleeType = result.typeId
-    let checked: CallResult = checkCall(world = probeWorld(world = world, pool = result.pool), site = site)
+    let checked: CallResult = checkCall(env = probeEnv(env = env, pool = result.pool), site = site)
     if !checked.failed:
         return out
     return appendExprError(out = out, unit = unit, offset = site.offset, kind = .exprCallFailed, name = memberName, detail = callErrorName(checked.error.kind), code = callErrorCode(checked.error.kind))
 
 ; 调用形状：被调是顶层函数或内建时按签名对实参标签与个数；外部符号只判 unsafe 上下文。
 ; 变参尾与回调判据要实参类型，本层拿不到；未定义函数由本节点报 E3-002。
-checkCallNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, skips: Array<String>, types: ExprTypes, ranges: UnsafeRanges, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkCallNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, skips: Array<String>, types: ExprTypes, ranges: UnsafeRanges, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let callee: I32 = calleeNode(unit = unit, node = node)
     if callee < 0:
         return out
     if unit.ast.isMemberExpr(callee):
-        return checkMemberCall(world = world, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, types = types, node = node, out = out)
+        return checkMemberCall(env = env, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, types = types, node = node, out = out)
     if !unit.ast.isIdentifierExpr(callee):
         return out
     let calleeExpr: ExprNode = unit.ast.exprAt(callee)
@@ -281,7 +281,7 @@ checkCallNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
     if name == "LazyRef":
         return out
     if name == "UnownedRef":
-        return checkUnownedRefCall(world = world, unit = unit, unitIndex = unitIndex, types = types, ranges = ranges, node = node, callee = callee, out = out)
+        return checkUnownedRefCall(env = env, unit = unit, unitIndex = unitIndex, types = types, ranges = ranges, node = node, callee = callee, out = out)
     ; `ok` / `err` 是结果构造内建，名字不进符号表；只判恰好一个实参。
     if name == "ok" || name == "err":
         if len(unit.ast.exprAt(node).kids) != 2:
@@ -295,7 +295,7 @@ checkCallNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
         pointerSite.unit = unitIndex
         pointerSite.args = callArguments(unit = unit, unitIndex = unitIndex, node = node, types = types)
         var base: CallResult = CallResult()
-        base.pool = world.types.pool
+        base.pool = env.types.pool
         let checked: CallResult = checkPointerCall(out = base, site = pointerSite, name = name)
         if !checked.failed:
             return out
@@ -305,12 +305,12 @@ checkCallNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
     site.file = unit.path
     site.offset = unit.ast.exprAt(node).start
     site.unit = unitIndex
-    site.symbol = lookupTopByName(index = world.symbols, name = name)
+    site.symbol = lookupTopByName(index = env.symbols, name = name)
     if site.symbol < 0:
-        site.builtin = findBuiltinFunction(functions = world.functions, name = name)
+        site.builtin = findBuiltinFunction(functions = env.functions, name = name)
     if site.symbol < 0 && site.builtin < 0:
         ; 枚举项构造不是顶层符号，也不是未定义函数；构造不判标签面，位置与具名都放过。
-        let owner: String = uniqueCaseOwner(index = world.symbols, name = name)
+        let owner: String = uniqueCaseOwner(index = env.symbols, name = name)
         if len(owner) > 0:
             return out
         ; 生成面跳过的宏名由 E4-046 报，这里不再报未定义函数。
@@ -318,20 +318,20 @@ checkCallNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
             return out
         return appendExprError(out = out, unit = unit, offset = calleeExpr.start, kind = .exprUndefined, name = name, detail = "文件内没有这个函数", code = "E3-002")
     if site.symbol >= 0:
-        let ref: DeclRef = symbolDecl(world = world, symbol = site.symbol)
-        if ref.unit >= 0 && syntax.isForeignSymbolCode(world.units[ref.unit].ast.decls[ref.decl].kind):
+        let ref: DeclRef = symbolDecl(env = env, symbol = site.symbol)
+        if ref.unit >= 0 && syntax.isForeignSymbolCode(env.units[ref.unit].ast.decls[ref.decl].kind):
             if !inUnsafeRange(ranges = ranges, offset = calleeExpr.start):
                 return appendExprError(out = out, unit = unit, offset = calleeExpr.start, kind = .exprCallFailed, name = name, detail = "外部调用需要 unsafe 上下文", code = "E4-001")
             return out
     site.args = callArguments(unit = unit, unitIndex = unitIndex, node = node, types = types)
-    let result: CallResult = checkCall(world = world, site = site)
+    let result: CallResult = checkCall(env = env, site = site)
     if !result.failed:
         return out
     return appendExprError(out = out, unit = unit, offset = site.offset, kind = .exprCallFailed, name = name, detail = callErrorName(result.error.kind), code = callErrorCode(result.error.kind))
 
 ; 实参缺口：实参是算出来的且没有类型，形参那一侧就没有比对对象。
 ; 只读实参节点的类型，不重解标签：`callArguments` 每次都会重转整单元文本，逐调用点再调一遍是平方级代价。
-noteArgGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, types: ExprTypes, out: ExprCheck,) -> (ExprCheck,):
+noteArgGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, types: ExprTypes, out: ExprCheck, using et: TypeIds,) -> (ExprCheck,):
     var working: ExprCheck = out
     let kids: Array<I32> = unit.ast.exprAt(node).kids
     var i: I32 = 1
@@ -340,21 +340,21 @@ noteArgGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32,
         var value: I32 = kid
         if unit.ast.isLabeledArgument(kid):
             value = unit.ast.childOf(id = kid, index = 0)
-        if exprTypeAt(table = types, unit = unitIndex, node = value) == unsetTypeId():
+        if exprTypeAt(table = types, unit = unitIndex, node = value) == et.unsetTypeId:
             working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = .gapArgument, value = value)
         i = i + 1
     return working
 
 ; 下标缺口：接收者或界是算出来的且没有类型，元素类型就定不出来。
 ; 只报第一处：一处挡住另一处时，第二条是同一句话的复述。
-noteIndexGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, types: ExprTypes, out: ExprCheck,) -> (ExprCheck,):
+noteIndexGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, types: ExprTypes, out: ExprCheck, using et: TypeIds,) -> (ExprCheck,):
     var working: ExprCheck = out
-    if exprTypeAt(table = types, unit = unitIndex, node = node) != unsetTypeId():
+    if exprTypeAt(table = types, unit = unitIndex, node = node) != et.unsetTypeId:
         return working
     let kids: Array<I32> = unit.ast.exprAt(node).kids
     var i: I32 = 0
     while i < len(kids):
-        if exprTypeAt(table = types, unit = unitIndex, node = kids[i]) == unsetTypeId():
+        if exprTypeAt(table = types, unit = unitIndex, node = kids[i]) == et.unsetTypeId:
             working.gaps = noteConsumerGap(items = working.gaps, unit = unit, site = .gapSubscript, value = kids[i])
             return working
         i = i + 1
@@ -362,7 +362,7 @@ noteIndexGaps|func(unit: module_loader.CompilationUnit, unitIndex: I32, node: I3
 
 ; 泛型构造：名字须解析到声明或内建构造名；类型实参个数等于声明的类型形参个数。
 ; 类型实参落到已知的非类型声明时按「名字不是类型」报；解析不到的名字放过。
-checkGenericNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, bytes: Array<U8>, shadow: Array<String>, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkGenericNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, bytes: Array<U8>, shadow: Array<String>, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let generic: ExprNode = unit.ast.exprAt(node)
     if generic.typeId < 0 || generic.typeId >= unit.ast.typeCount():
         return out
@@ -370,22 +370,22 @@ checkGenericNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, b
     let name: String = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
     if hasName(items = shadow, value = name):
         return out
-    let symbol: I32 = lookupTopByName(index = world.symbols, name = name)
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = name)
     if symbol < 0:
         if isBuiltinConstructorName(name):
             return out
         return appendExprError(out = out, unit = unit, offset = target.start, kind = .exprUndefined, name = name, detail = "文件内没有这个函数", code = "E3-002")
-    let ref: DeclRef = symbolDecl(world = world, symbol = symbol)
+    let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
         return out
-    let decl: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
+    let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !syntax.isFunctionDeclCode(decl.kind) && !isTypeDecl(decl):
         return out
     let expected: I32 = len(decl.generic)
     let written: I32 = len(target.kids)
     if expected != written:
         return appendExprError(out = out, unit = unit, offset = target.start, kind = .exprCallFailed, name = name, detail = "类型实参 " + countText(written) + " 个，声明要 " + countText(expected) + " 个", code = "E4-006")
-    return checkGenericTypeArgs(world = world, unit = unit, bytes = bytes, target = target, out = out)
+    return checkGenericTypeArgs(env = env, unit = unit, bytes = bytes, target = target, out = out)
 
 ; 内建构造名：这些名字不在符号表里，`名<...>(...)` 是类型构造，不按未定义函数判。
 ; 名单与注释面的类型解析同集：容器、容器式包装、标量与外部句柄。
@@ -398,32 +398,32 @@ isBuiltinConstructorName|func(_name: String,) -> (Bool,):
 
 ; 类型实参逐个查名：落到已知的非类型声明（函数、外部符号）时报「名字不是类型」。
 ; 符号表里没有的名字不报：未知类型名在全仓都没有判据，这里不单开一面。
-checkGenericTypeArgs|func(world: MemberWorld, unit: module_loader.CompilationUnit, bytes: Array<U8>, target: syntax.TypeNode, out: ExprCheck,) -> (ExprCheck,):
+checkGenericTypeArgs|func(env: MemberEnv, unit: module_loader.CompilationUnit, bytes: Array<U8>, target: syntax.TypeNode, out: ExprCheck,) -> (ExprCheck,):
     var i: I32 = 0
     while i < len(target.kids):
         let kid: TypeNode = unit.ast.typeAt(target.kids[i])
         if kid.kind == syntax.typeKindTag(.typeNamed):
             let argName: String = decodeRange(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
-            let symbol: I32 = lookupTopByName(index = world.symbols, name = argName)
+            let symbol: I32 = lookupTopByName(index = env.symbols, name = argName)
             if symbol >= 0:
-                let ref: DeclRef = symbolDecl(world = world, symbol = symbol)
-                if ref.unit >= 0 && !isTypeDecl(world.units[ref.unit].ast.decls[ref.decl]):
+                let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
+                if ref.unit >= 0 && !isTypeDecl(env.units[ref.unit].ast.decls[ref.decl]):
                     return appendExprError(out = out, unit = unit, offset = kid.start, kind = .exprNotTypeName, name = argName, detail = "类型实参要给类型名", code = "E3-003")
         i = i + 1
     return out
 
 ; 等待：操作数类型已知时必须是任务句柄；类型未写放过，留给降载面判。
-checkJoinNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkJoinNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let operand: I32 = unit.ast.childOf(id = node, index = 0)
     if operand < 0:
         return out
     let operandType: I32 = exprTypeAt(table = types, unit = unitIndex, node = operand)
     if operandType < 0:
         return out
-    if isFutureType(pool = world.types.pool, id = operandType):
+    if isFutureType(pool = env.types.pool, id = operandType):
         return out
     ; 已在结算值上等待（`wait joinAll(...)` 这类）：没有句柄可等，原样透传。
-    if isResultType(pool = world.types.pool, id = operandType):
+    if isResultType(pool = env.types.pool, id = operandType):
         return out
     return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprCallFailed, name = "等待", detail = "等待目标不是任务句柄", code = "E4-001")
 
@@ -508,7 +508,7 @@ containsId|func(items: Array<I32>, value: I32,) -> (Bool,):
     return false
 
 ; 无主引用构造：一个对象实参，且只在 unsafe 区间内 —— 它声称目标必然存活。
-checkUnownedRefCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, ranges: UnsafeRanges, node: I32, callee: I32, out: ExprCheck,) -> (ExprCheck,):
+checkUnownedRefCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, ranges: UnsafeRanges, node: I32, callee: I32, out: ExprCheck,) -> (ExprCheck,):
     let expr: ExprNode = unit.ast.exprAt(node)
     let calleeExpr: ExprNode = unit.ast.exprAt(callee)
     if len(expr.kids) != 2:
@@ -516,54 +516,54 @@ checkUnownedRefCall|func(world: MemberWorld, unit: module_loader.CompilationUnit
     if !inUnsafeRange(ranges = ranges, offset = calleeExpr.start):
         return appendExprError(out = out, unit = unit, offset = calleeExpr.start, kind = .exprCallFailed, name = "UnownedRef", detail = "UnownedRef 构造需要 unsafe 上下文", code = "E4-001")
     let typeId: I32 = exprTypeAt(table = types, unit = unitIndex, node = expr.kids[1])
-    if typeId < 0 || typeId >= len(world.types.pool.entries):
+    if typeId < 0 || typeId >= len(env.types.pool.entries):
         return out
-    let entry: TypeEntry = world.types.pool.entries[typeId]
+    let entry: TypeEntry = env.types.pool.entries[typeId]
     if isTypeClass(kind = entry.kind, expected = .typeClassObject):
         return out
     return appendExprError(out = out, unit = unit, offset = calleeExpr.start, kind = .exprMemberFailed, name = entry.name, detail = "UnownedRef 的操作数必须是对象", code = "E4-043")
 
 ; 无主引用的成员访问：读、写、调用同此一处判；解引用要在 unsafe 区间内。
-checkUnownedAccessNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, ranges: UnsafeRanges, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkUnownedAccessNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, ranges: UnsafeRanges, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let member: ExprNode = unit.ast.exprAt(node)
     if len(member.kids) < 1:
         return out
     let receiverType: I32 = exprTypeAt(table = types, unit = unitIndex, node = member.kids[0])
-    if unownedRefElement(pool = world.types.pool, id = receiverType) < 0:
+    if unownedRefElement(pool = env.types.pool, id = receiverType) < 0:
         return out
     if inUnsafeRange(ranges = ranges, offset = member.start):
         return out
     return appendExprError(out = out, unit = unit, offset = member.start, kind = .exprMemberFailed, name = "无主引用", detail = "无主引用的成员访问需要 unsafe 上下文", code = "E4-001")
 
 ; 弱引用：操作数的类型必须是对象；结构、枚举、标量与函数值没有弱引用旁表。
-checkWeakRefNode|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
+checkWeakRefNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let operand: I32 = unit.ast.childOf(id = node, index = 0)
     let typeId: I32 = exprTypeAt(table = types, unit = unitIndex, node = operand)
-    if typeId < 0 || typeId >= len(world.types.pool.entries):
+    if typeId < 0 || typeId >= len(env.types.pool.entries):
         return out
-    let entry: TypeEntry = world.types.pool.entries[typeId]
+    let entry: TypeEntry = env.types.pool.entries[typeId]
     if isTypeClass(kind = entry.kind, expected = .typeClassObject):
         return out
     return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprMemberFailed, name = entry.name, detail = "weak 的操作数必须是对象", code = "E4-042")
 
 ; 单元检查：逐个表达式节点分派；同一节点只走一条分支。
 ; 被调名字由调用节点报（未定义函数是 E3-002），标识符扫描跳过它，免得同一名字报两条。
-checkUnitExprs|func(world: MemberWorld, unitIndex: I32, types: ExprTypes,) -> (ExprCheck,):
+checkUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (ExprCheck,):
     var emptySkips: Array<String> = []
-    return checkUnitExprsSkipping(world = world, unitIndex = unitIndex, types = types, skips = emptySkips)
+    return checkUnitExprsSkipping(env = env, unitIndex = unitIndex, types = types, skips = emptySkips)
 
 ; 带跳过表的单元检查：跳过名不报未定义，由 E4-046 单独说「翻译没产出」。
 ; 名字引用位（被调方与导出目标）不按值位判，值位只认真正的取值处。
-checkUnitExprsSkipping|func(world: MemberWorld, unitIndex: I32, types: ExprTypes, skips: Array<String>,) -> (ExprCheck,):
-    return checkUnitExprsGated(world = world, unitIndex = unitIndex, types = types, skips = skips, strict = false)
+checkUnitExprsSkipping|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips: Array<String>,) -> (ExprCheck,):
+    return checkUnitExprsGated(env = env, unitIndex = unitIndex, types = types, skips = skips, strict = false)
 
 ; 带严格开关的单元检查：只在严格模式下多采集两处消费位缺口 —— 实参与下标。
-checkUnitExprsGated|func(world: MemberWorld, unitIndex: I32, types: ExprTypes, skips: Array<String>, strict: Bool,) -> (ExprCheck,):
+checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips: Array<String>, strict: Bool,) -> (ExprCheck,):
     var out: ExprCheck = ExprCheck()
     out.strict = strict
-    if unitIndex < 0 || unitIndex >= len(world.units):
+    if unitIndex < 0 || unitIndex >= len(env.units):
         return out
-    let unit: CompilationUnit = world.units[unitIndex]
+    let unit: CompilationUnit = env.units[unitIndex]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     let known: Array<String> = unitBareNames(unit = unit)
     let shadow: Array<String> = localOnlyNames(unit = unit)
@@ -583,23 +583,23 @@ checkUnitExprsGated|func(world: MemberWorld, unitIndex: I32, types: ExprTypes, s
     while i < unit.ast.exprCount():
         if unit.ast.isIdentifierExpr(i):
             if !containsId(items = callees, value = i):
-                out = checkIdentifierNode(world = world, unit = unit, bytes = bytes, locals = known, shadow = shadow, skips = skips, node = i, out = out)
+                out = checkIdentifierNode(env = env, unit = unit, bytes = bytes, locals = known, shadow = shadow, skips = skips, node = i, out = out)
         elif unit.ast.isMemberExpr(i):
-            out = checkMemberNode(world = world, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
-            out = checkUnownedAccessNode(world = world, unit = unit, unitIndex = unitIndex, types = types, ranges = ranges, node = i, out = out)
+            out = checkMemberNode(env = env, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
+            out = checkUnownedAccessNode(env = env, unit = unit, unitIndex = unitIndex, types = types, ranges = ranges, node = i, out = out)
         elif unit.ast.isCallExpr(i):
-            out = checkCallNode(world = world, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, skips = skips, types = types, ranges = ranges, node = i, out = out)
+            out = checkCallNode(env = env, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, skips = skips, types = types, ranges = ranges, node = i, out = out)
             if strict:
                 out = noteArgGaps(unit = unit, unitIndex = unitIndex, node = i, types = types, out = out)
         elif unit.ast.isSubscriptExpr(i) || unit.ast.isSliceExpr(i):
             if strict:
                 out = noteIndexGaps(unit = unit, unitIndex = unitIndex, node = i, types = types, out = out)
         elif unit.ast.isGenericExpr(i):
-            out = checkGenericNode(world = world, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
+            out = checkGenericNode(env = env, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
         elif unit.ast.isJoinExpr(i):
-            out = checkJoinNode(world = world, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
+            out = checkJoinNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         elif unit.ast.isWeakRefExpr(i):
-            out = checkWeakRefNode(world = world, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
+            out = checkWeakRefNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         i = i + 1
     out.failed = len(out.errors) > 0
     return out

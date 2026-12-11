@@ -239,12 +239,12 @@ countAwaitSites|func(module: ir.IrModule, ids: Array<I32>,) -> (I32,):
     return total
 
 ; 单个节点：本节点是让出形态即计一，再逐子节点下钻。
-countAwaitNode|func(module: ir.IrModule, nodeId: I32,) -> (I32,):
+countAwaitNode|func(module: ir.IrModule, nodeId: I32, using el: EmitLiterals,) -> (I32,):
     if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
         return 0
     let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
     var total: I32 = 0
-    if node.kind == irJoinKind() && node.op == 0:
+    if node.kind == el.joinKind && node.op == 0:
         total = 1
     var i: I32 = 0
     while i < len(node.kids):
@@ -252,9 +252,14 @@ countAwaitNode|func(module: ir.IrModule, nodeId: I32,) -> (I32,):
         i = i + 1
     return total
 
+[EmitLiterals|given]
 ; 等待节点的类别码：与表达式内核的派分同源，避免两处各写一个数。
-irJoinKind|func() -> (I32,):
-    return 52
+joinKind: I32 = 52
+; 栈基址：common 连接属性让分片发射的各份在链接时合成一格；零表示尚未落定。
+stackBaseLine: String = "@__pini_stack_base = common global i64 0"
+; 装箱台：函数入口的一块固定缓冲，追加元素时把值存进去再交地址。
+; 它必须留在入口：放在循环体里会按次长栈，追加正是循环里最常见的一步。
+boxName: String = "%ebox"
 
 ; 份额账：本次求值造出、尚无接收方的新份额，语句收尾时统一归还。
 ; 只记类型不记类码：归还入口与释放胶水都按类型查表，多记一份类码就有两处会走偏。
@@ -566,18 +571,14 @@ hasAsyncBody|func(module: ir.IrModule,) -> (Bool,):
         i = i + 1
     return false
 
-stackGuard|func(ctx: BodyCtx,) -> (BodyCtx,):
+stackGuard|func(ctx: BodyCtx, using el: EmitLiterals,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     let at: I32 = out.temp
     out.temp = at + 1
     let cur: String = tempName(index = at)
-    out.head = out.head.append("  " + cur + " = ptrtoint ptr " + boxName() + " to i64")
+    out.head = out.head.append("  " + cur + " = ptrtoint ptr " + el.boxName + " to i64")
     out.head = out.head.append("  call void @__pini_stack_check(i64 " + cur + ")")
     return out
-
-; 栈基址：common 连接属性让分片发射的各份在链接时合成一格；零表示尚未落定。
-stackBaseLine|func() -> (String,):
-    return "@__pini_stack_base = common global i64 0"
 
 ; 栈检查口：基址落定、比较与报错都在这里，函数体只留一次调用；分片各带一份 internal 副本。
 stackCheckHelper|func(strings: StringPool,) -> (Array<String>,):
@@ -608,11 +609,6 @@ stackCheckHelper|func(strings: StringPool,) -> (Array<String>,):
 ; 标签名：前缀加编号，前缀只作可读性，不参与判等。
 labelName|func(prefix: String, index: I32,) -> (String,):
     return prefix + semantics.countText(index)
-
-; 装箱台：函数入口的一块固定缓冲，追加元素时把值存进去再交地址。
-; 它必须留在入口：放在循环体里会按次长栈，追加正是循环里最常见的一步。
-boxName|func() -> (String,):
-    return "%ebox"
 
 ; 记缺口：去重后追加；同一类别码只留一条，行数不随节点数膨胀。
 addGap|func(ctx: BodyCtx, gap: String,) -> (BodyCtx,):
@@ -1553,37 +1549,37 @@ emitConvert|func(ctx: BodyCtx, module: ir.IrModule, text: String, srcType: I32, 
     return out
 
 ; 内建调用：符号与搬参法都来自表，本函数只按形状码补指令。
-emitBuiltinCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, row: BuiltinEntry,) -> (ExprOut,):
+emitBuiltinCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, row: BuiltinEntry, using 码: ShapeCodes,) -> (ExprOut,):
     var done: ExprOut = out
-    if row.shape == shapeHandleCount() && len(node.kids) == 1:
+    if row.shape == 码.handleCount && len(node.kids) == 1:
         return emitHandleCount(ctx = done.ctx, module = module, argId = node.kids[0], symbol = row.symbol)
-    if row.shape == shapeElementAppend() && len(node.kids) == 2:
+    if row.shape == 码.elementAppend && len(node.kids) == 2:
         let receiver: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
         return emitElementAppend(ctx = receiver.ctx, module = module, receiverText = receiver.text, valueId = node.kids[1], symbol = row.symbol)
-    if row.shape == shapeDirectCall() && len(node.kids) == 1:
+    if row.shape == 码.directCall && len(node.kids) == 1:
         return emitDirectCall(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeZeroCall() && len(node.kids) == 0:
+    if row.shape == 码.zeroCall && len(node.kids) == 0:
         return emitZeroCall(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapePredicate() && len(node.kids) == 1:
+    if row.shape == 码.predicate && len(node.kids) == 1:
         return emitPredicateCall(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeTryRead() && len(node.kids) == 1:
+    if row.shape == 码.tryRead && len(node.kids) == 1:
         return emitTryReadCall(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeJoinAll() && len(node.kids) == 1:
+    if row.shape == 码.joinAll && len(node.kids) == 1:
         return emitJoinAllCall(ctx = done.ctx, module = module, node = node)
-    if row.shape == shapeJoinWithin() && len(node.kids) == 2:
+    if row.shape == 码.joinWithin && len(node.kids) == 2:
         return emitJoinWithinCall(ctx = done.ctx, module = module, node = node)
     ; 同步族五形状：kids 数即实参个数，接收者含在 kids 里，故原子读是一、写与加是二、比较交换是三。
-    if row.shape == shapeSyncMake() && len(node.kids) <= 1:
+    if row.shape == 码.syncMake && len(node.kids) <= 1:
         return emitSyncMake(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeAtomicLoad() && len(node.kids) == 1:
+    if row.shape == 码.atomicLoad && len(node.kids) == 1:
         return emitAtomicLoad(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeAtomicStore() && len(node.kids) == 2:
+    if row.shape == 码.atomicStore && len(node.kids) == 2:
         return emitAtomicStore(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeAtomicAdd() && len(node.kids) == 2:
+    if row.shape == 码.atomicAdd && len(node.kids) == 2:
         return emitAtomicAdd(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeAtomicCas() && len(node.kids) == 3:
+    if row.shape == 码.atomicCas && len(node.kids) == 3:
         return emitAtomicCas(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
-    if row.shape == shapeLockCall() && len(node.kids) == 2:
+    if row.shape == 码.lockCall && len(node.kids) == 2:
         return emitWithLockCall(ctx = done.ctx, module = module, node = node)
     done.ctx = addGap(ctx = done.ctx, gap = "内建形状 " + row.name + " " + semantics.countText(row.shape))
     return done
@@ -1678,7 +1674,7 @@ emitHandleCount|func(ctx: BodyCtx, module: ir.IrModule, argId: I32, symbol: Stri
 
 ; 元素追加：值先落装箱台，再连同宽度与标签交给运行时；新句柄是返回值，旧句柄不保证原地变。
 ; 接收者按值串传入，字面量接管新建的句柄时不必再造一个节点。
-emitElementAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32, symbol: String,) -> (ExprOut,):
+emitElementAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32, symbol: String, using el: EmitLiterals,) -> (ExprOut,):
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     let valueType: I32 = ir.irNodeAt(pool = module.nodes, id = valueId).typeId
@@ -1690,14 +1686,14 @@ emitElementAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, 
     let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = valueId)
     out.ctx = value.ctx
     let valueTypeName: String = llvmTypeName(pool = module.types, typeId = valueType)
-    appendLine(sink = out.ctx.lines, text = "  store " + valueTypeName + " " + value.text + ", ptr " + boxName() + ", align " + semantics.countText(width))
+    appendLine(sink = out.ctx.lines, text = "  store " + valueTypeName + " " + value.text + ", ptr " + el.boxName + ", align " + semantics.countText(width))
     ; 追加入口消费元素那一份，故账上那一份随之交出。
     out.ctx = adoptValue(ctx = out.ctx, module = module, name = value.text, typeId = valueType, adopt = 1)
     useExtern(use = out.ctx.externs, name = symbol)
     let id: I32 = out.ctx.temp
     out.ctx.temp = id + 1
     let name: String = tempName(index = id)
-    let args: String = "ptr " + receiverText + ", ptr " + boxName() + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
+    let args: String = "ptr " + receiverText + ", ptr " + el.boxName + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
     appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @" + symbol + "(" + args + ")")
     out.text = name
     return out
@@ -2542,7 +2538,7 @@ emitArrayLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
     return done
 
 ; 元素写格：值先按元素类型整成同一拼写，再落装箱台交给运行时；句柄按返回值续用。
-emitElementSet|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, slot: I32, valueId: I32, elementType: I32,) -> (ExprOut,):
+emitElementSet|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, slot: I32, valueId: I32, elementType: I32, using el: EmitLiterals,) -> (ExprOut,):
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     let valueType: I32 = ir.irNodeAt(pool = module.nodes, id = valueId).typeId
@@ -2556,21 +2552,21 @@ emitElementSet|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, slo
     let shaped: ExprOut = storeValue(ctx = out.ctx, module = module, text = value.text, fromType = valueType, toType = elementType)
     out.ctx = shaped.ctx
     let elemName: String = llvmTypeName(pool = module.types, typeId = elementType)
-    appendLine(sink = out.ctx.lines, text = "  store " + elemName + " " + shaped.text + ", ptr " + boxName() + ", align " + semantics.countText(width))
+    appendLine(sink = out.ctx.lines, text = "  store " + elemName + " " + shaped.text + ", ptr " + el.boxName + ", align " + semantics.countText(width))
     ; 写入口消费元素那一份，故账上那一份随之交出。
     out.ctx = adoptValue(ctx = out.ctx, module = module, name = shaped.text, typeId = elementType, adopt = 1)
     useExtern(use = out.ctx.externs, name = "pini_array_set")
     let id: I32 = out.ctx.temp
     out.ctx.temp = id + 1
     let name: String = tempName(index = id)
-    let args: String = "ptr " + receiverText + ", i32 " + semantics.countText(slot) + ", ptr " + boxName() + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
+    let args: String = "ptr " + receiverText + ", i32 " + semantics.countText(slot) + ", ptr " + el.boxName + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
     appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_array_set(" + args + ")")
     out.text = name
     return out
 
 ; 字典字面量：先建空句柄再逐条写入，条目在 kids 里按键、值交替排。
 ; 键走独立槽、值走共享装箱台，与下标写的装箱口径同源。
-emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, using el: EmitLiterals,) -> (ExprOut,):
     var done: ExprOut = out
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(entry.kids) < 2:
@@ -2602,7 +2598,7 @@ emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Ex
         let keyBox: ExprOut = allocSlot(ctx = done.ctx, typeName = keyName)
         done.ctx = keyBox.ctx
         appendLine(sink = done.ctx.lines, text = "  store " + keyName + " " + key.text + ", ptr " + keyBox.text)
-        appendLine(sink = done.ctx.lines, text = "  store " + valueName + " " + value.text + ", ptr " + boxName())
+        appendLine(sink = done.ctx.lines, text = "  store " + valueName + " " + value.text + ", ptr " + el.boxName)
         ; 写入消费键值各一份，账上那两份随之交出去。
         done.ctx = adoptValue(ctx = done.ctx, module = module, name = key.text, typeId = keyType, adopt = 1)
         done.ctx = adoptValue(ctx = done.ctx, module = module, name = value.text, typeId = valueType, adopt = 1)
@@ -2611,7 +2607,7 @@ emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Ex
         done.ctx.temp = nextId + 1
         let next: String = tempName(index = nextId)
         var args: String = "ptr " + done.text + ", ptr " + keyBox.text + ", i32 " + semantics.countText(keyWidth) + ", i32 " + semantics.countText(keyTag)
-        args = args + ", ptr " + boxName() + ", i32 " + semantics.countText(valueWidth) + ", i32 " + semantics.countText(valueTag)
+        args = args + ", ptr " + el.boxName + ", i32 " + semantics.countText(valueWidth) + ", i32 " + semantics.countText(valueTag)
         appendLine(sink = done.ctx.lines, text = "  " + next + " = call ptr @pini_dict_set(" + args + ")")
         done.text = next
         i = i + 2
@@ -2647,7 +2643,7 @@ emitSetLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Exp
     return done
 
 ; 集合追加：元素按自身类型落装箱台，宽度与标签交给运行时；新句柄即返回值。
-emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32,) -> (ExprOut,):
+emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32, using el: EmitLiterals,) -> (ExprOut,):
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     let valueType: I32 = ir.irNodeAt(pool = module.nodes, id = valueId).typeId
@@ -2659,13 +2655,13 @@ emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valu
     let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = valueId)
     out.ctx = value.ctx
     let valueTypeName: String = llvmTypeName(pool = module.types, typeId = valueType)
-    appendLine(sink = out.ctx.lines, text = "  store " + valueTypeName + " " + value.text + ", ptr " + boxName())
+    appendLine(sink = out.ctx.lines, text = "  store " + valueTypeName + " " + value.text + ", ptr " + el.boxName)
     out.ctx = adoptValue(ctx = out.ctx, module = module, name = value.text, typeId = valueType, adopt = 1)
     useExtern(use = out.ctx.externs, name = "pini_set_add")
     let id: I32 = out.ctx.temp
     out.ctx.temp = id + 1
     let name: String = tempName(index = id)
-    let args: String = "ptr " + receiverText + ", ptr " + boxName() + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
+    let args: String = "ptr " + receiverText + ", ptr " + el.boxName + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
     appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_set_add(" + args + ")")
     out.text = name
     return out

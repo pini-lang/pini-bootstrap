@@ -3,13 +3,13 @@ syntax = "../../../syntax"
 semantics = "../../../semantics"
 module_loader = "../../../module-loader"
 
-; 降载入口：吃工作区世界与各张表，出一份 IR 模块。
+; 降载入口：吃工作区环境与各张表，出一份 IR 模块。
 ; 函数表与语句体一并产出；语句或表达式降不了时整函数留空并逐函数报缺口。
 ; 空体在发射期会变成能跑却错的码，故缺口必须可见。
 
-; 降载入参：世界、表达式类型表、泛型实例表、解析表、形态表、槽布局与宏表；后三者本切片只带不改。
-(LowerWorld)
-world: semantics.MemberWorld = MemberWorld()
+; 降载入参：环境、表达式类型表、泛型实例表、解析表、形态表、槽布局与宏表；后三者本切片只带不改。
+(LowerEnv)
+env: semantics.MemberEnv = MemberEnv()
 types: semantics.ExprTypes = ExprTypes()
 generics: semantics.GenericFill = GenericFill()
 resolve: semantics.ResolveTable = ResolveTable()
@@ -99,18 +99,18 @@ nodes: IrNodePool = IrNodePool()
 texts: IrTextPool = IrTextPool()
 functions: Array<IrFunction> = []
 errors: Array<LowerError> = []
-world: semantics.MemberWorld = MemberWorld()
+env: semantics.MemberEnv = MemberEnv()
 types: semantics.ExprTypes = ExprTypes()
 decls: IrDeclTable = IrDeclTable()
 slots: IrSlotTable = IrSlotTable()
 externData: Array<IrExternData> = []
 externs: Array<IrExternFunction> = []
 macros: Array<IrMacro> = []
-; 单元包名表：与 world.units 同序，降载期按 unitIndex 取本包，供宏查找用。
+; 单元包名表：与 env.units 同序，降载期按 unitIndex 取本包，供宏查找用。
 unitPackages: Array<String> = []
 unitIndex: I32 = 0
 bytes: Array<U8> = []
-; 泛型实例表：逐实例换世界与类型表后降载模板体，调用点按它查实例名。
+; 泛型实例表：逐实例换环境与类型表后降载模板体，调用点按它查实例名。
 generics: semantics.GenericFill = GenericFill()
 ; 闭包编号水位：跨单元、跨实例共用一格，逐闭包递增。
 closureSerial: I32 = 0
@@ -166,7 +166,7 @@ lowerParams|func(state: LowerState, unit: module_loader.CompilationUnit, decl: s
         if syntax.isParamDeclCode(kid.kind):
             var param: IrParam = IrParam()
             param.name = declName(unit = unit, bytes = state.bytes, decl = kid)
-            let semanticId: I32 = state.world.types.typeOf(unit = state.unitIndex, decl = decl.kids[i])
+            let semanticId: I32 = state.env.types.typeOf(unit = state.unitIndex, decl = decl.kids[i])
             param.typeId = irIdOf(map = state.map, semanticId = semanticId)
             param.slot = paramSlotOf(scope = scope, name = param.name)
             param.isUsing = kid.isUsing
@@ -180,7 +180,7 @@ lowerParams|func(state: LowerState, unit: module_loader.CompilationUnit, decl: s
 lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32, owner: String, overrideName: String,) -> (LowerState,):
     var out: LowerState = state
     let decl: DeclNode = unit.ast.decls[declId]
-    let seed: BodySeed = semantics.seedFunctionScope(world = out.world, unitIndex = out.unitIndex, declId = declId, bytes = out.bytes, selfType = out.selfType)
+    let seed: BodySeed = semantics.seedFunctionScope(env = out.env, unitIndex = out.unitIndex, declId = declId, bytes = out.bytes, selfType = out.selfType)
     if !seed.valid:
         let name: String = irFunctionName(unit = unit, bytes = out.bytes, decl = decl, owner = owner)
         out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = decl.start, detail = name + "：函数帧播种失败"))
@@ -197,7 +197,7 @@ lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declI
     fn.isUnsafe = decl.isUnsafe
     fn.isAsync = decl.isAsync
     fn.sourceFile = unit.path
-    if !semantics.isVoidReturn(pool = out.world.types.pool, id = seed.returnType):
+    if !semantics.isVoidReturn(pool = out.env.types.pool, id = seed.returnType):
         fn.returnType = irIdOf(map = out.map, semanticId = seed.returnType)
     elif decl.isAsync:
         ; 空载荷异步体的声明面只给空元组，任务体签名要的是 Result<()>：就地驻留一层结果。
@@ -216,7 +216,7 @@ lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declI
         var start: LowerStmt = LowerStmt()
         start.pool = out.nodes
         start.texts = out.texts
-        start.frame = seedLowerFrame(scope = seed.scope, map = out.map, world = out.world, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
+        start.frame = seedLowerFrame(scope = seed.scope, map = out.map, env = out.env, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
         start.frame.isAsync = decl.isAsync
         start.frame.closureSerial = out.closureSerial
         let body: LowerStmt = lowerBlockOf(out = start, unit = unit, bytes = out.bytes, map = out.map, types = out.types, unitIndex = out.unitIndex, blockId = decl.body)
@@ -266,7 +266,7 @@ lowerGivenMaker|func(state: LowerState, unit: module_loader.CompilationUnit, dec
     var one: LowerExpr = LowerExpr()
     one.pool = out.nodes
     one.texts = out.texts
-    one.frame = seedLowerFrame(scope = semantics.ScopeStack(), map = out.map, world = out.world, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
+    one.frame = seedLowerFrame(scope = semantics.ScopeStack(), map = out.map, env = out.env, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
     one.frame.closureSerial = out.closureSerial
     let built: LowerExpr = lowerConstructDefaults(out = one, map = out.map, types = out.types, ref = ref, typeId = typeId)
     var fn: IrFunction = IrFunction()
@@ -299,7 +299,7 @@ lowerDeclBody|func(state: LowerState, unit: module_loader.CompilationUnit, declI
         if len(decl.generic) > 0:
             return out
         let owner: String = declName(unit = unit, bytes = out.bytes, decl = decl)
-        if syntax.isExtensionDeclCode(decl.kind) && isGenericTemplateOwner(world = out.world, name = owner):
+        if syntax.isExtensionDeclCode(decl.kind) && isGenericTemplateOwner(env = out.env, name = owner):
             return out
         var i: I32 = 0
         while i < len(decl.kids):
@@ -321,36 +321,36 @@ lowerUnit|func(state: LowerState, unit: module_loader.CompilationUnit,) -> (Lowe
 ; 入口：先建类型映射与声明面、槽位面，再逐单元降函数表。
 ; 映射错误与函数级失败分表存放：前者没有对应函数，不能参与「每个空体一条」的对照。
 ; 声明面与槽位面在建类型池之后折，故它们的类型下标与节点同域。
-lowerWorkspace|func(input: LowerWorld,) -> (IrModule,):
+lowerWorkspace|func(input: LowerEnv,) -> (IrModule,):
     var state: LowerState = LowerState()
-    state.world = input.world
+    state.env = input.env
     state.types = input.types
     state.generics = input.generics
     state.macros = input.macros
     state.unitPackages = input.unitPackages
-    state.map = buildTypeMap(world = input.world)
-    state.decls = makeDeclTable(shapes = input.shapes, map = state.map, world = input.world)
+    state.map = buildTypeMap(env = input.env)
+    state.decls = makeDeclTable(shapes = input.shapes, map = state.map, env = input.env)
     state.slots = makeSlotTable(layouts = input.layouts, map = state.map)
     var u: I32 = 0
-    while u < len(input.world.units):
+    while u < len(input.env.units):
         state.unitIndex = u
-        state.bytes = module_loader.unitBytes(input.world.units[u])
-        state = lowerUnit(state = state, unit = input.world.units[u])
+        state.bytes = module_loader.unitBytes(input.env.units[u])
+        state = lowerUnit(state = state, unit = input.env.units[u])
         u = u + 1
-    ; 实例体在模板单元上降；世界与类型表逐实例换，函数名取实例符号。
+    ; 实例体在模板单元上降；环境与类型表逐实例换，函数名取实例符号。
     var g: I32 = 0
     while g < len(input.generics.instances):
         let inst: GenericInstance = input.generics.instances[g]
-        let savedWorld: MemberWorld = state.world
+        let savedEnv: MemberEnv = state.env
         let savedTypes: ExprTypes = state.types
         let savedSelf: I32 = state.selfType
-        state.world = inst.world
+        state.env = inst.env
         state.types = inst.types
         state.unitIndex = inst.unit
         state.selfType = inst.selfType
-        state.bytes = module_loader.unitBytes(inst.world.units[inst.unit])
-        state = lowerFunction(state = state, unit = inst.world.units[inst.unit], declId = inst.decl, owner = "", overrideName = inst.name)
-        state.world = savedWorld
+        state.bytes = module_loader.unitBytes(inst.env.units[inst.unit])
+        state = lowerFunction(state = state, unit = inst.env.units[inst.unit], declId = inst.decl, owner = "", overrideName = inst.name)
+        state.env = savedEnv
         state.types = savedTypes
         state.selfType = savedSelf
         g = g + 1
@@ -363,7 +363,7 @@ lowerWorkspace|func(input: LowerWorld,) -> (IrModule,):
     out.slots = state.slots
     out.externData = state.externData
     out.externs = state.externs
-    out.cSurface = makeExportBlock(world = input.world, functions = state.functions, decls = state.decls)
+    out.cSurface = makeExportBlock(env = input.env, functions = state.functions, decls = state.decls)
     out.errors = state.errors
     out.typeErrors = state.map.errors
     return out
@@ -501,9 +501,9 @@ irTagNames|func() -> (Array<String>,):
     return out
 
 ; 扩展块宿主是泛型模板：成员只为实例降载，模板本身不发函数。
-isGenericTemplateOwner|func(world: semantics.MemberWorld, name: String,) -> (Bool,):
-    let ref: DeclRef = semantics.findNominalDecl(world = world, name = name)
+isGenericTemplateOwner|func(env: semantics.MemberEnv, name: String,) -> (Bool,):
+    let ref: DeclRef = semantics.findNominalDecl(env = env, name = name)
     if ref.unit < 0:
         return false
-    let decl: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
+    let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     return len(decl.generic) > 0

@@ -6,20 +6,13 @@ module_loader = "../../../module-loader"
 ; 错误码表：`|c` 导出面可达的错误类型各占一个码，三条来源同处一表，分配与查重在一处做。
 ; 派生按类型序左移八位或上用例 tag；手写码来自 `码()`；自动码从 0x4000 起让开已占位。
 ; 表只收导出面可达的类型：不被 `|c` 返回位用到的类型不占码，也不刷警告。
-
+[ErrorCodeBounds|given]
 ; 码值边界：与宿主同表。固定码 0/1/2 不可占用，派生区容量 63 类型 × 256 用例。
-errorCodeReservedBelow|func() -> (I32,):
-    return 3
-
-errorCodeDerivedCapacity|func() -> (I32,):
-    return 63
-
-errorCodeCasesPerType|func() -> (I32,):
-    return 256
-
+reservedBelow: I32 = 3
+derivedCapacity: I32 = 63
+casesPerType: I32 = 256
 ; 自动码基址：未显式登记的码从这一档起编，避开手写区。
-errorCodeAutomaticBase|func() -> (I32,):
-    return 16384
+automaticBase: I32 = 16384
 
 ; 码表问题：载体写错、自动分配与撞码各一类，对应 E4-027、E7-004、E7-005。
 [ErrorCodeKind]
@@ -205,11 +198,11 @@ exportTargetNames|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, de
     return out
 
 ; 可达错误类型：导出函数返回位写明的 E，按名去重；没有 C 面就没有码表。
-reachableErrorTypes|func(world: MemberWorld,) -> (Array<String>,):
+reachableErrorTypes|func(env: MemberEnv,) -> (Array<String>,):
     var out: Array<String> = []
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
@@ -218,11 +211,11 @@ reachableErrorTypes|func(world: MemberWorld,) -> (Array<String>,):
                 let names: Array<String> = exportTargetNames(unit = unit, bytes = bytes, decl = decl)
                 var k: I32 = 0
                 while k < len(names):
-                    let symbolAt: I32 = lookupTopByName(index = world.symbols, name = names[k])
+                    let symbolAt: I32 = lookupTopByName(index = env.symbols, name = names[k])
                     if symbolAt >= 0:
-                        let ref: DeclRef = symbolDecl(world = world, symbol = symbolAt)
-                        if ref.unit >= 0 && syntax.isFunctionDeclCode(world.units[ref.unit].ast.decls[ref.decl].kind):
-                            let errorName: String = declaredErrorTypeOf(unit = world.units[ref.unit], decl = world.units[ref.unit].ast.decls[ref.decl])
+                        let ref: DeclRef = symbolDecl(env = env, symbol = symbolAt)
+                        if ref.unit >= 0 && syntax.isFunctionDeclCode(env.units[ref.unit].ast.decls[ref.decl].kind):
+                            let errorName: String = declaredErrorTypeOf(unit = env.units[ref.unit], decl = env.units[ref.unit].ast.decls[ref.decl])
                             if len(errorName) > 0 && !hasTextIn(items = out, value = errorName):
                                 out = out.append(errorName)
                     k = k + 1
@@ -231,7 +224,7 @@ reachableErrorTypes|func(world: MemberWorld,) -> (Array<String>,):
     return out
 
 ; `码()` 的体：必须恰好一条 `return <整数字面量>`；写错不当作未申报，否则作者以为码已固定。
-readCodeBody|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, method: syntax.DeclNode,) -> (DeclaredCode,):
+readCodeBody|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, method: syntax.DeclNode, using ec: ErrorCodeBounds,) -> (DeclaredCode,):
     var out: DeclaredCode = DeclaredCode()
     out.state = 1
     if method.body < 0:
@@ -251,7 +244,7 @@ readCodeBody|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, method:
     let expr: ExprNode = unit.ast.exprAt(exprId)
     let spelling: String = decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
     let value: I64 = support.intSpellingValue(text = spelling)
-    if value < errorCodeReservedBelow():
+    if value < ec.reservedBelow:
         out.reason = "手写码 " + countText(value as I32) + " 与固定码相撞：0 是成功、1 未归类、2 取消，三者不可占用"
         return out
     if value > 2147483647:
@@ -262,11 +255,11 @@ readCodeBody|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, method:
     return out
 
 ; 手写码查找：扩展块里名为 `码` 且无参数的方法；同名扩展块的先声明者即答案。
-declaredCodeOf|func(world: MemberWorld, typeName: String,) -> (DeclaredCode,):
+declaredCodeOf|func(env: MemberEnv, typeName: String,) -> (DeclaredCode,):
     var out: DeclaredCode = DeclaredCode()
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
@@ -298,16 +291,16 @@ makeCodeIssue|func(kind: ErrorCodeKind, file: String, offset: I32, typeName: Str
     return out
 
 ; 派生区排码：类型序左移八位或上用例 tag；容量越界逐条报，不中断排码。
-planDerived|func(plan: CodePlan, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+planDerived|func(plan: CodePlan, types: Array<ErrorTypeDecl>, using ec: ErrorCodeBounds,) -> (CodePlan,):
     var out: CodePlan = plan
     let ordered: Array<ErrorTypeDecl> = sortErrorTypes(items = types)
     var index: I32 = 0
     while index < len(ordered):
         let entry: ErrorTypeDecl = ordered[index]
-        if index == errorCodeDerivedCapacity():
-            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "派生区只容 " + countText(errorCodeDerivedCapacity()) + " 个错误类型，它起与自动区重叠：改用 `稳定码` 或手写码"))
-        if len(entry.cases) > errorCodeCasesPerType():
-            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "'" + entry.name + "' 有 " + countText(len(entry.cases)) + " 个用例，超出一个字节的 tag 空间（" + countText(errorCodeCasesPerType()) + "）：多出的用例码会溢到下一个类型的基址"))
+        if index == ec.derivedCapacity:
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "派生区只容 " + countText(ec.derivedCapacity) + " 个错误类型，它起与自动区重叠：改用 `稳定码` 或手写码"))
+        if len(entry.cases) > ec.casesPerType:
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "'" + entry.name + "' 有 " + countText(len(entry.cases)) + " 个用例，超出一个字节的 tag 空间（" + countText(ec.casesPerType) + "）：多出的用例码会溢到下一个类型的基址"))
         let base: I32 = index + 1 << 8
         var tag: I32 = 0
         while tag < len(entry.cases):
@@ -324,14 +317,14 @@ planDerived|func(plan: CodePlan, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
     return out
 
 ; 非 enum 排码：手写码先占位，写错即报；没申报的从自动区顺序兜底并提醒。
-planNonEnums|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+planNonEnums|func(plan: CodePlan, env: MemberEnv, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
     var out: CodePlan = plan
     let ordered: Array<ErrorTypeDecl> = sortErrorTypes(items = types)
     var claimed: Array<String> = []
     var index: I32 = 0
     while index < len(ordered):
         let entry: ErrorTypeDecl = ordered[index]
-        let declared: DeclaredCode = declaredCodeOf(world = world, typeName = entry.name)
+        let declared: DeclaredCode = declaredCodeOf(env = env, typeName = entry.name)
         if declared.state == 1:
             claimed = claimed.append(entry.name)
             out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = declared.reason))
@@ -365,12 +358,12 @@ planNonEnums|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl
     return out
 
 ; enum 上写 `码()` 不生效：用例码由类型序与 tag 派生，作者以为码已固定，必须点出来。
-checkEnumCodeCarriers|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+checkEnumCodeCarriers|func(plan: CodePlan, env: MemberEnv, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
     var out: CodePlan = plan
     var i: I32 = 0
     while i < len(types):
         let entry: ErrorTypeDecl = types[i]
-        if declaredCodeOf(world = world, typeName = entry.name).state != 0:
+        if declaredCodeOf(env = env, typeName = entry.name).state != 0:
             out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "`码()` 在 enum 上不生效：用例码由类型序与用例 tag 派生，要跨版本稳定请改写 `实现: 稳定码`"))
         i = i + 1
     return out
@@ -430,16 +423,16 @@ planDuplicates|func(plan: CodePlan,) -> (CodePlan,):
     return out
 
 ; 入口：没有 C 面就没有码表，三条判据都不成立。
-checkErrorCodes|func(world: MemberWorld,) -> (ErrorCodeCheck,):
+checkErrorCodes|func(env: MemberEnv, using ec: ErrorCodeBounds,) -> (ErrorCodeCheck,):
     var out: ErrorCodeCheck = ErrorCodeCheck()
-    let reachable: Array<String> = reachableErrorTypes(world = world)
+    let reachable: Array<String> = reachableErrorTypes(env = env)
     if len(reachable) == 0:
         return out
     var derived: Array<ErrorTypeDecl> = []
     var nonEnums: Array<ErrorTypeDecl> = []
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
@@ -469,10 +462,10 @@ checkErrorCodes|func(world: MemberWorld,) -> (ErrorCodeCheck,):
             i = i + 1
         u = u + 1
     var plan: CodePlan = CodePlan()
-    plan.nextAutomatic = errorCodeAutomaticBase()
-    plan = checkEnumCodeCarriers(plan = plan, world = world, types = derived)
+    plan.nextAutomatic = ec.automaticBase
+    plan = checkEnumCodeCarriers(plan = plan, env = env, types = derived)
     plan = planDerived(plan = plan, types = derived)
-    plan = planNonEnums(plan = plan, world = world, types = nonEnums)
+    plan = planNonEnums(plan = plan, env = env, types = nonEnums)
     plan = planDuplicates(plan = plan)
     out.issues = plan.issues
     return out

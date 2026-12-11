@@ -316,10 +316,10 @@ hasCName|func(seen: Array<String>, name: String,) -> (Bool,):
     return false
 
 ; 外部符号占用：同名即撞，发布它会定义同一个符号。
-foreignNameTaken|func(world: MemberWorld, name: String,) -> (Bool,):
+foreignNameTaken|func(env: MemberEnv, name: String,) -> (Bool,):
     var i: I32 = 0
-    while i < world.table.symbolCount():
-        let symbol: Symbol = world.table.symbolAt(i)
+    while i < env.table.symbolCount():
+        let symbol: Symbol = env.table.symbolAt(i)
         if symbol.isForeign && symbol.spelling == name:
             return true
         i = i + 1
@@ -362,7 +362,7 @@ checkExportFunction|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, 
 
 ; 错误位准入：`Result<T, E>` 的 E 必须声明为实现 `错误` 特征的类型。
 ; 类型层不知道 C 面，放行了任意实参；这一层才判得出谁是错误类型。
-checkErrorAdmissionOf|func(world: MemberWorld, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
+checkErrorAdmissionOf|func(env: MemberEnv, unit: module_loader.CompilationUnit, decl: syntax.DeclNode, name: String, out: ExportCheck,) -> (ExportCheck,):
     var done: ExportCheck = out
     let ret: I32 = decl.typeId
     if ret < 0 || ret >= len(unit.ast.types):
@@ -378,22 +378,22 @@ checkErrorAdmissionOf|func(world: MemberWorld, unit: module_loader.CompilationUn
     if !syntax.isNamedTypeCode(second.kind):
         return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detail = "返回位：`Result` 的错误位须是实现 `错误` 特征的类型")
     let errorName: String = decodeRange(bytes = bytes, start = second.nameStart, end = second.nameEnd)
-    if errorName == "Error" || isErrorTraitType(world = world, name = errorName):
+    if errorName == "Error" || isErrorTraitType(env = env, name = errorName):
         return done
     return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detail = "返回位：`Result` 的错误位须是实现 `错误` 特征的类型，`" + errorName + "` 不是")
 
 ; 类型是否实现了错误特征：找不到声明、或实现行里没有 `错误`，都算没实现。
-isErrorTraitType|func(world: MemberWorld, name: String,) -> (Bool,):
-    let symbol: I32 = lookupTopByName(index = world.symbols, name = name)
+isErrorTraitType|func(env: MemberEnv, name: String,) -> (Bool,):
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = name)
     if symbol < 0:
         return false
-    let ref: DeclRef = symbolDecl(world = world, symbol = symbol)
+    let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
         return false
-    let decl: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
+    let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !isTypeDecl(decl):
         return false
-    let traits: Array<String> = implementsOf(unit = world.units[ref.unit], decl = decl, bytes = module_loader.unitBytes(world.units[ref.unit]))
+    let traits: Array<String> = implementsOf(unit = env.units[ref.unit], decl = decl, bytes = module_loader.unitBytes(env.units[ref.unit]))
     return hasTextIn(items = traits, value = "错误")
 
 ; 给定块项判据：字段非空、非泛型，字段名与类型全部合格；有一个不合格即整块拒。
@@ -422,27 +422,27 @@ checkExportGiven|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, dec
     return done
 
 ; 目标项分派：先按符号找声明，自由函数与给定块各走一条判据，其余给出能落地的下一步。
-checkExportTarget|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, world: MemberWorld, offset: I32, symbolName: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportTarget|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, env: MemberEnv, offset: I32, symbolName: String, out: ExportCheck,) -> (ExportCheck,):
     var done: ExportCheck = out
-    let symbolAt: I32 = lookupTop(index = world.symbols, key = keyOfText(symbolName))
+    let symbolAt: I32 = lookupTop(index = env.symbols, key = keyOfText(symbolName))
     if symbolAt < 0:
         return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = "未声明为函数或给定块")
-    let symbol: Symbol = world.table.symbolAt(symbolAt)
-    let ref: DeclRef = lookupDecl(index = world.decls, file = symbol.file, offset = symbol.offset)
+    let symbol: Symbol = env.table.symbolAt(symbolAt)
+    let ref: DeclRef = lookupDecl(index = env.decls, file = symbol.file, offset = symbol.offset)
     if ref.unit < 0 || ref.decl < 0:
         return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = "声明定位失败")
-    let target: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
-    let targetBytes: Array<U8> = module_loader.unitBytes(world.units[ref.unit])
+    let target: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
+    let targetBytes: Array<U8> = module_loader.unitBytes(env.units[ref.unit])
     if syntax.isFunctionDeclCode(target.kind):
-        let done: ExportCheck = checkExportFunction(unit = world.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = out)
-        return checkErrorAdmissionOf(world = world, unit = world.units[ref.unit], decl = target, name = symbolName, out = done)
+        let done: ExportCheck = checkExportFunction(unit = env.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = out)
+        return checkErrorAdmissionOf(env = env, unit = env.units[ref.unit], decl = target, name = symbolName, out = done)
     if syntax.isGivenDeclCode(target.kind):
-        return checkExportGiven(unit = world.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = done)
+        return checkExportGiven(unit = env.units[ref.unit], bytes = targetBytes, decl = target, name = symbolName, out = done)
     let detail: String = "它是" + symbolKindName(symbol.kind) + "；C 面只收自由函数与给定块"
     return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = detail)
 
 ; 条目：右端名字取标识符节点，`|c` 目标只认字面 `c`。
-checkExportEntry|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, world: MemberWorld, entry: syntax.DeclNode, blockCName: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportEntry|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, env: MemberEnv, entry: syntax.DeclNode, blockCName: String, out: ExportCheck,) -> (ExportCheck,):
     var done: ExportCheck = out
     let cName: String = decodeRange(bytes = bytes, start = entry.nameStart, end = entry.nameEnd)
     let offset: I32 = entry.start
@@ -453,14 +453,14 @@ checkExportEntry|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, wor
     if len(entry.kids) > 0:
         let target: ExprNode = unit.ast.exprAt(entry.kids[0])
         symbolName = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
-    if foreignNameTaken(world = world, name = symbolName):
+    if foreignNameTaken(env = env, name = symbolName):
         done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportForeignCollision, name = symbolName, detail = "已被导入的外部符号占用，发布它会定义同一个符号")
     if len(symbolName) == 0:
         return done
-    return checkExportTarget(unit = unit, bytes = bytes, world = world, offset = offset, symbolName = symbolName, out = done)
+    return checkExportTarget(unit = unit, bytes = bytes, env = env, offset = offset, symbolName = symbolName, out = done)
 
 ; 导出块：先挑出 `|c` 条目，再逐条判；块名转写后同时是生命周期符号的前缀。
-checkExportBlock|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, world: MemberWorld, decl: syntax.DeclNode, firstSurface: String, out: ExportCheck,) -> (ExportCheck,):
+checkExportBlock|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, env: MemberEnv, decl: syntax.DeclNode, firstSurface: String, out: ExportCheck,) -> (ExportCheck,):
     var done: ExportCheck = out
     var entries: Array<I32> = []
     var i: I32 = 0
@@ -489,23 +489,23 @@ checkExportBlock|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, wor
         if hasCName(seen = seen, name = escaped):
             done = appendExportError(out = done, unit = unit, offset = entry.start, kind = .exportNameCollision, name = cName, detail = "转写后同为 C 名 `" + escaped + "`")
         seen = seen.append(escaped)
-        done = checkExportEntry(unit = unit, bytes = bytes, world = world, entry = entry, blockCName = blockCName, out = done)
+        done = checkExportEntry(unit = unit, bytes = bytes, env = env, entry = entry, blockCName = blockCName, out = done)
         k = k + 1
     return done
 
 ; 对账入口：逐单元扫导出块；C 面文件至多一个，第二个起报重复。
-checkExportSurface|func(world: MemberWorld,) -> (ExportCheck,):
+checkExportSurface|func(env: MemberEnv,) -> (ExportCheck,):
     var out: ExportCheck = ExportCheck()
     var firstSurface: String = ""
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
             let decl: DeclNode = unit.ast.decls[unit.ast.items[i]]
             if syntax.isExportBlockCode(decl.kind) && hasCSurface(unit = unit, bytes = bytes, decl = decl):
-                out = checkExportBlock(unit = unit, bytes = bytes, world = world, decl = decl, firstSurface = firstSurface, out = out)
+                out = checkExportBlock(unit = unit, bytes = bytes, env = env, decl = decl, firstSurface = firstSurface, out = out)
                 if len(firstSurface) == 0:
                     firstSurface = unit.path
             i = i + 1

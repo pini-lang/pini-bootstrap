@@ -3,7 +3,7 @@ syntax = "../../../syntax"
 module_loader = "../../../module-loader"
 
 ; 成员判定：先算接收者类型，再按类型类别分流到字段、方法、枚举项、元组与内建成员。
-; 世界把单元、符号表、类型表与两张索引装在一起，建一次可查多次；池在建世界时补齐名义类型。
+; 环境把单元、符号表、类型表与两张索引装在一起，建一次可查多次；池在建环境时补齐名义类型。
 
 ; 成员类别：字段、自身方法、本型方法、枚举项、元组序号、元组标签与内建成员各一类。
 [MemberKind]
@@ -54,8 +54,8 @@ deferred: Bool = false
 name: String = ""
 parents: Array<String> = []
 
-; 成员世界：单元、符号表、类型表、两张索引、内建与函数表、组合表；池内含全部名义类型。
-(MemberWorld)
+; 成员环境：单元、符号表、类型表、两张索引、内建与函数表、组合表；池内含全部名义类型。
+(MemberEnv)
 units: Array<module_loader.CompilationUnit> = []
 table: SymbolTable = SymbolTable()
 types: TypeTable = TypeTable()
@@ -173,9 +173,9 @@ internNominalTypes|func(units: Array<module_loader.CompilationUnit>, pool: TypeP
         u = u + 1
     return working
 
-; 建世界：索引与内建表建一次，池补齐全部名义类型；调用方先 sortedUnits，与其他表共用同一序。
-makeMemberWorld|func(units: Array<module_loader.CompilationUnit>, table: SymbolTable, types: TypeTable,) -> (MemberWorld,):
-    var out: MemberWorld = MemberWorld()
+; 建环境：索引与内建表建一次，池补齐全部名义类型；调用方先 sortedUnits，与其他表共用同一序。
+makeMemberEnv|func(units: Array<module_loader.CompilationUnit>, table: SymbolTable, types: TypeTable,) -> (MemberEnv,):
+    var out: MemberEnv = MemberEnv()
     out.units = units
     out.table = table
     out.types = types
@@ -185,38 +185,38 @@ makeMemberWorld|func(units: Array<module_loader.CompilationUnit>, table: SymbolT
     out.functions = builtinFunctionTable()
     out.types.pool = internNominalTypes(units = units, pool = types.pool)
     out.compositions = collectCompositions(units = units)
-    out = attachTypeParams(world = out)
-    out = preinternTypeInstances(world = out)
-    out = attachTypeInstances(world = out)
+    out = attachTypeParams(env = out)
+    out = preinternTypeInstances(env = out)
+    out = attachTypeInstances(env = out)
     return out
 
 ; 类型形参绑定：泛型声明的每个形参名驻留成不透明类型，模板体因此有型可解。
 ; 与签名解析共用同一张收集表：同名形参解析到同一条条目，签名与体不会各认一型。
-attachTypeParams|func(world: MemberWorld,) -> (MemberWorld,):
-    var out: MemberWorld = world
+attachTypeParams|func(env: MemberEnv,) -> (MemberEnv,):
+    var out: MemberEnv = env
     let params: TypeParams = collectTypeParams(units = out.units, pool = out.types.pool)
     out.types.pool = params.pool
     out.genericBindings = params.bindings
     return out
 
 ; 名义类型查找：按名字在池里找结构、对象或枚举；未驻留答 -1。
-nominalTypeId|func(world: MemberWorld, name: String,) -> (I32,):
+nominalTypeId|func(env: MemberEnv, name: String,) -> (I32,):
     var i: I32 = 0
-    while i < len(world.types.pool.entries):
-        let entry: TypeEntry = world.types.pool.entries[i]
+    while i < len(env.types.pool.entries):
+        let entry: TypeEntry = env.types.pool.entries[i]
         if isNominalClass(entry.kind) && entry.name == name:
             return i
         i = i + 1
     return -1
 
 ; 属主类型：名义类型先查；内建标量与容器按名字兜底，扩展块挂在内建类型上时 `self` 也要有型。
-ownerTypeId|func(world: MemberWorld, name: String,) -> (I32,):
-    let nominal: I32 = nominalTypeId(world = world, name = name)
+ownerTypeId|func(env: MemberEnv, name: String,) -> (I32,):
+    let nominal: I32 = nominalTypeId(env = env, name = name)
     if nominal >= 0:
         return nominal
     var i: I32 = 0
-    while i < len(world.types.pool.entries):
-        if world.types.pool.entries[i].name == name:
+    while i < len(env.types.pool.entries):
+        if env.types.pool.entries[i].name == name:
             return i
         i = i + 1
     return -1
@@ -248,59 +248,59 @@ digitIndex|func(_text: String,) -> (I32,):
     return value
 
 ; 失败收尾：写错误标记与错误记录，符号下标保持未命中。
-failMember|func(out: MemberResult, access: MemberAccess, kind: MemberErrorKind, typeName: String,) -> (MemberResult,):
+failMember|func(out: MemberResult, access: MemberAccess, kind: MemberErrorKind, typeName: String, using et: TypeIds,) -> (MemberResult,):
     var done: MemberResult = out
     done.failed = true
-    done.typeId = errorTypeId()
+    done.typeId = et.errorTypeId
     done.error = makeMemberError(kind = kind, file = access.file, offset = access.offset, typeName = typeName, memberName = access.spelling)
     return done
 
 ; 待定收尾：接收者未定型或成员类型缺项，不报错也不写错误标记。
-deferMember|func(out: MemberResult, receiver: I32,) -> (MemberResult,):
+deferMember|func(out: MemberResult, receiver: I32, using et: TypeIds,) -> (MemberResult,):
     var done: MemberResult = out
     done.deferred = true
-    if receiver == errorTypeId():
-        done.typeId = errorTypeId()
+    if receiver == et.errorTypeId:
+        done.typeId = et.errorTypeId
     else:
-        done.typeId = unsetTypeId()
+        done.typeId = et.unsetTypeId
     return done
 
 ; 成员类型：形参逐个回表，返回类型单列；任一缺项答 -1 交给待定收尾。
-methodType|func(world: MemberWorld, ref: DeclRef,) -> (TypeInsert,):
-    let unit: CompilationUnit = world.units[ref.unit]
+methodType|func(env: MemberEnv, ref: DeclRef,) -> (TypeInsert,):
+    let unit: CompilationUnit = env.units[ref.unit]
     let decl: DeclNode = unit.ast.decls[ref.decl]
     var params: Array<I32> = []
     var i: I32 = 0
     while i < len(decl.kids):
         let kid: I32 = decl.kids[i]
         if syntax.isParamDeclCode(unit.ast.decls[kid].kind):
-            let paramType: I32 = world.types.typeOf(unit = ref.unit, decl = kid)
+            let paramType: I32 = env.types.typeOf(unit = ref.unit, decl = kid)
             if paramType < 0:
-                return hitType(pool = world.types.pool, id = -1)
+                return hitType(pool = env.types.pool, id = -1)
             params = params.append(paramType)
         i = i + 1
-    let ret: I32 = world.types.typeOf(unit = ref.unit, decl = ref.decl)
+    let ret: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
     if ret < 0:
-        return hitType(pool = world.types.pool, id = -1)
-    return intern(pool = world.types.pool, kind = .typeClassFunction, name = "", kids = params, ret = ret)
+        return hitType(pool = env.types.pool, id = -1)
+    return intern(pool = env.types.pool, kind = .typeClassFunction, name = "", kids = params, ret = ret)
 
 ; 枚举项类型：无载荷给枚举自身，带载荷给构造签名，返回固定是枚举。
-variantType|func(world: MemberWorld, ref: DeclRef, enumId: I32,) -> (TypeInsert,):
-    let unit: CompilationUnit = world.units[ref.unit]
+variantType|func(env: MemberEnv, ref: DeclRef, enumId: I32,) -> (TypeInsert,):
+    let unit: CompilationUnit = env.units[ref.unit]
     let decl: DeclNode = unit.ast.decls[ref.decl]
     var params: Array<I32> = []
     var i: I32 = 0
     while i < len(decl.kids):
         let kid: I32 = decl.kids[i]
         if syntax.isParamDeclCode(unit.ast.decls[kid].kind):
-            let paramType: I32 = world.types.typeOf(unit = ref.unit, decl = kid)
+            let paramType: I32 = env.types.typeOf(unit = ref.unit, decl = kid)
             if paramType < 0:
-                return hitType(pool = world.types.pool, id = -1)
+                return hitType(pool = env.types.pool, id = -1)
             params = params.append(paramType)
         i = i + 1
     if len(params) == 0:
-        return hitType(pool = world.types.pool, id = enumId)
-    return intern(pool = world.types.pool, kind = .typeClassFunction, name = "", kids = params, ret = enumId)
+        return hitType(pool = env.types.pool, id = enumId)
+    return intern(pool = env.types.pool, kind = .typeClassFunction, name = "", kids = params, ret = enumId)
 
 ; 元组成员：数字名字按位置取分量，其余名字走标签串。
 checkTupleMember|func(out: MemberResult, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
@@ -322,11 +322,11 @@ checkTupleMember|func(out: MemberResult, entry: TypeEntry, access: MemberAccess,
     return done
 
 ; 内建成员：按所有者与名字查表，成员值按接收者实参定成函数类型；无形参就是零参函数。
-checkBuiltinMember|func(world: MemberWorld, out: MemberResult, owner: String, kids: Array<I32>, access: MemberAccess,) -> (MemberResult,):
-    let at: I32 = findBuiltin(members = world.builtins, owner = owner, name = access.spelling)
+checkBuiltinMember|func(env: MemberEnv, out: MemberResult, owner: String, kids: Array<I32>, access: MemberAccess,) -> (MemberResult,):
+    let at: I32 = findBuiltin(members = env.builtins, owner = owner, name = access.spelling)
     if at < 0:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = typeText(pool = out.pool, id = access.receiver))
-    let typed: TypeInsert = builtinMemberSignature(pool = out.pool, member = world.builtins[at], kids = kids)
+    let typed: TypeInsert = builtinMemberSignature(pool = out.pool, member = env.builtins[at], kids = kids)
     if typed.id < 0:
         return deferMember(out = out, receiver = access.receiver)
     var done: MemberResult = out
@@ -363,52 +363,52 @@ collectCompositions|func(units: Array<module_loader.CompilationUnit>,) -> (Array
     return out
 
 ; 嵌入父类型名：按 NFC 键查组合表；未嵌入答空表，成员判定据此直接落空。
-composedParentNames|func(world: MemberWorld, owner: String,) -> (Array<String>,):
+composedParentNames|func(env: MemberEnv, owner: String,) -> (Array<String>,):
     let ownerKey: Array<U8> = keyOfText(owner)
     var i: I32 = 0
-    while i < len(world.compositions):
-        if sameKey(first = keyOfText(world.compositions[i].name), second = ownerKey):
-            return world.compositions[i].parents
+    while i < len(env.compositions):
+        if sameKey(first = keyOfText(env.compositions[i].name), second = ownerKey):
+            return env.compositions[i].parents
         i = i + 1
     var empty: Array<String> = []
     return empty
 
 ; 组合提升：本类型缺该成员时按嵌入父类型逐层再查，深度上限挡住自嵌环。
 ; 全部落空仍按原接收者名报未知成员，诊断不指向父类型。
-checkPromotedMember|func(world: MemberWorld, out: MemberResult, entry: TypeEntry, access: MemberAccess, origin: String, depth: I32,) -> (MemberResult,):
+checkPromotedMember|func(env: MemberEnv, out: MemberResult, entry: TypeEntry, access: MemberAccess, origin: String, depth: I32,) -> (MemberResult,):
     if depth >= 4:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = origin)
-    let parents: Array<String> = composedParentNames(world = world, owner = entry.name)
+    let parents: Array<String> = composedParentNames(env = env, owner = entry.name)
     var i: I32 = 0
     while i < len(parents):
-        let parentId: I32 = nominalTypeId(world = world, name = parents[i])
+        let parentId: I32 = nominalTypeId(env = env, name = parents[i])
         if parentId >= 0 && parentId < len(out.pool.entries):
             let parentEntry: TypeEntry = out.pool.entries[parentId]
-            if lookupMember(index = world.symbols, owner = parentEntry.name, key = access.key) >= 0:
-                return checkNominalMember(world = world, out = out, entry = parentEntry, access = access)
-            let deeper: MemberResult = checkPromotedMember(world = world, out = out, entry = parentEntry, access = access, origin = origin, depth = depth + 1)
+            if lookupMember(index = env.symbols, owner = parentEntry.name, key = access.key) >= 0:
+                return checkNominalMember(env = env, out = out, entry = parentEntry, access = access)
+            let deeper: MemberResult = checkPromotedMember(env = env, out = out, entry = parentEntry, access = access, origin = origin, depth = depth + 1)
             if !deeper.failed:
                 return deeper
         i = i + 1
     return failMember(out = out, access = access, kind = .memberUnknown, typeName = origin)
 
 ; 名义成员：先查符号，再判可见性，最后按声明类别给类型与成员类别。
-; 带实参的实例先换替换表世界，字段与方法签名因此按实参定型，模板形参不外泄。
-checkNominalMember|func(world: MemberWorld, out: MemberResult, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
+; 带实参的实例先换替换表环境，字段与方法签名因此按实参定型，模板形参不外泄。
+checkNominalMember|func(env: MemberEnv, out: MemberResult, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
     let owner: String = entry.name
-    let at: I32 = lookupMember(index = world.symbols, owner = owner, key = access.key)
+    let at: I32 = lookupMember(index = env.symbols, owner = owner, key = access.key)
     if at < 0:
-        return checkPromotedMember(world = world, out = out, entry = entry, access = access, origin = owner, depth = 0)
-    var ownerWorld: MemberWorld = world
+        return checkPromotedMember(env = env, out = out, entry = entry, access = access, origin = owner, depth = 0)
+    var ownerEnv: MemberEnv = env
     if len(entry.kids) > 0:
-        let instAt: I32 = world.types.findTypeInstance(access.receiver)
+        let instAt: I32 = env.types.findTypeInstance(access.receiver)
         if instAt >= 0:
-            ownerWorld = worldWithOverrides(world = world, overrides = world.types.instances[instAt].overrides)
-    let symbol: Symbol = world.table.symbolAt(at)
-    let ref: DeclRef = lookupDecl(index = world.decls, file = symbol.file, offset = symbol.offset)
+            ownerEnv = envWithOverrides(env = env, overrides = env.types.instances[instAt].overrides)
+    let symbol: Symbol = env.table.symbolAt(at)
+    let ref: DeclRef = lookupDecl(index = env.decls, file = symbol.file, offset = symbol.offset)
     if ref.unit < 0:
         return deferMember(out = out, receiver = access.receiver)
-    let decl: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
+    let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if isVisibility(level = symbol.visibility, expected = .visibilityPrivate) && access.owner != symbol.owner:
         if syntax.isFieldDeclCode(decl.kind):
             return failMember(out = out, access = access, kind = .memberPrivate, typeName = owner)
@@ -416,18 +416,18 @@ checkNominalMember|func(world: MemberWorld, out: MemberResult, entry: TypeEntry,
     if isVisibility(level = symbol.visibility, expected = .visibilityInternal) && access.file != symbol.file:
         return failMember(out = out, access = access, kind = .memberInaccessible, typeName = owner)
     if syntax.isFieldDeclCode(decl.kind):
-        return checkFieldMember(world = ownerWorld, out = out, owner = owner, ref = ref, symbol = at, access = access)
+        return checkFieldMember(env = ownerEnv, out = out, owner = owner, ref = ref, symbol = at, access = access)
     if syntax.isFunctionDeclCode(decl.kind):
-        return checkMethodMember(world = ownerWorld, out = out, owner = owner, ref = ref, symbol = at, decl = decl, access = access)
+        return checkMethodMember(env = ownerEnv, out = out, owner = owner, ref = ref, symbol = at, decl = decl, access = access)
     if syntax.isVariantDeclCode(decl.kind):
-        return checkVariantMember(world = ownerWorld, out = out, owner = owner, ref = ref, symbol = at, access = access)
+        return checkVariantMember(env = ownerEnv, out = out, owner = owner, ref = ref, symbol = at, access = access)
     return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
 
 ; 字段成员：类型名位不暴露字段，值位按声明标注回表。
-checkFieldMember|func(world: MemberWorld, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, access: MemberAccess,) -> (MemberResult,):
+checkFieldMember|func(env: MemberEnv, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, access: MemberAccess,) -> (MemberResult,):
     if access.isTypeName:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
-    let typeId: I32 = world.types.typeOf(unit = ref.unit, decl = ref.decl)
+    let typeId: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
     if typeId < 0:
         return deferMember(out = out, receiver = access.receiver)
     var done: MemberResult = out
@@ -437,10 +437,10 @@ checkFieldMember|func(world: MemberWorld, out: MemberResult, owner: String, ref:
     return done
 
 ; 方法成员：类型名位只认本型方法，值位两种都认。
-checkMethodMember|func(world: MemberWorld, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, decl: syntax.DeclNode, access: MemberAccess,) -> (MemberResult,):
+checkMethodMember|func(env: MemberEnv, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, decl: syntax.DeclNode, access: MemberAccess,) -> (MemberResult,):
     if access.isTypeName && !decl.isOwn:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
-    let typed: TypeInsert = methodType(world = world, ref = ref)
+    let typed: TypeInsert = methodType(env = env, ref = ref)
     if typed.id < 0:
         return deferMember(out = out, receiver = access.receiver)
     var done: MemberResult = out
@@ -454,10 +454,10 @@ checkMethodMember|func(world: MemberWorld, out: MemberResult, owner: String, ref
     return done
 
 ; 枚举项成员：只在类型名位可见，返回构造签名或枚举自身。
-checkVariantMember|func(world: MemberWorld, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, access: MemberAccess,) -> (MemberResult,):
+checkVariantMember|func(env: MemberEnv, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, access: MemberAccess,) -> (MemberResult,):
     if !access.isTypeName:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
-    let typed: TypeInsert = variantType(world = world, ref = ref, enumId = access.receiver)
+    let typed: TypeInsert = variantType(env = env, ref = ref, enumId = access.receiver)
     if typed.id < 0:
         return deferMember(out = out, receiver = access.receiver)
     var done: MemberResult = out
@@ -475,34 +475,34 @@ isUnknownMember|func(result: MemberResult,) -> (Bool,):
 
 ; 声明探测：在独立的结果盒里查一次，未命中不污染调用方的那份。
 ; 参数按引用传入，探测失败会写进同一个盒；内建回落因此必须先拿到干净结果。
-probeDeclared|func(world: MemberWorld, pool: TypePool, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
+probeDeclared|func(env: MemberEnv, pool: TypePool, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
     var box: MemberResult = MemberResult()
     box.pool = pool
-    return checkNominalMember(world = world, out = box, entry = entry, access = access)
+    return checkNominalMember(env = env, out = box, entry = entry, access = access)
 
 ; 判定入口：接收者非法即待定；元组、字符串、容器与名义类型各走一条。
 ; 字符串与容器先查声明：扩展块挂在内建类型上时声明压过原生，与宿主 body-first 同序。
-checkMember|func(world: MemberWorld, access: MemberAccess,) -> (MemberResult,):
+checkMember|func(env: MemberEnv, access: MemberAccess,) -> (MemberResult,):
     var out: MemberResult = MemberResult()
-    out.pool = world.types.pool
+    out.pool = env.types.pool
     if access.receiver < 0 || access.receiver >= len(out.pool.entries):
         return deferMember(out = out, receiver = access.receiver)
     let entry: TypeEntry = out.pool.entries[access.receiver]
     if isTypeClass(kind = entry.kind, expected = .typeClassTuple):
         return checkTupleMember(out = out, entry = entry, access = access)
     if isTypeClass(kind = entry.kind, expected = .typeClassScalar) && hasBuiltinMembers(name = entry.name):
-        let declared: MemberResult = probeDeclared(world = world, pool = out.pool, entry = entry, access = access)
+        let declared: MemberResult = probeDeclared(env = env, pool = out.pool, entry = entry, access = access)
         if !isUnknownMember(result = declared):
             return declared
-        return checkBuiltinMember(world = world, out = out, owner = entry.name, kids = [], access = access)
+        return checkBuiltinMember(env = env, out = out, owner = entry.name, kids = [], access = access)
     if isTypeClass(kind = entry.kind, expected = .typeClassCollection):
-        let declared: MemberResult = probeDeclared(world = world, pool = out.pool, entry = entry, access = access)
+        let declared: MemberResult = probeDeclared(env = env, pool = out.pool, entry = entry, access = access)
         if !isUnknownMember(result = declared):
             return declared
-        return checkBuiltinMember(world = world, out = out, owner = entry.name, kids = entry.kids, access = access)
+        return checkBuiltinMember(env = env, out = out, owner = entry.name, kids = entry.kids, access = access)
     ; 任务句柄：泛型实例没有名义成员表，成员只取内建那一份。
     if isFutureType(pool = out.pool, id = access.receiver):
-        return checkBuiltinMember(world = world, out = out, owner = entry.name, kids = entry.kids, access = access)
+        return checkBuiltinMember(env = env, out = out, owner = entry.name, kids = entry.kids, access = access)
     if isNominalClass(entry.kind):
-        return checkNominalMember(world = world, out = out, entry = entry, access = access)
+        return checkNominalMember(env = env, out = out, entry = entry, access = access)
     return failMember(out = out, access = access, kind = .memberUnknown, typeName = typeText(pool = out.pool, id = access.receiver))

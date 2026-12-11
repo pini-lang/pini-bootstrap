@@ -3,267 +3,267 @@
 ; 机器是引用类型，返回值丢了仍生效；体内按族取放锁，故调用点不持锁，且不得再调本件入口。
 
 ; 名义记录：分配即追加，元素落地后仍会被写（计数、回收位）。
-evalRecordsLen|func(machine: EvalMachine,) -> (I32,):
+evalRecordsLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: I32 = len(out.shared.records)
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalRecordsAt|func(machine: EvalMachine, id: I32,) -> (EvalRecord,):
+evalRecordsAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalRecord,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: EvalRecord = out.shared.records[id]
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalRecordsSet|func(machine: EvalMachine, id: I32, value: EvalRecord,) -> ():
+evalRecordsSet|func(machine: EvalMachine, id: I32, value: EvalRecord, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.records[id] = value
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalRecordsAdd|func(machine: EvalMachine, value: EvalRecord,) -> (I32,):
+evalRecordsAdd|func(machine: EvalMachine, value: EvalRecord, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.records = out.shared.records.append(value)
     let at: I32 = len(out.shared.records) - 1
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return at
 
 ; 保留一份：锁内判定并加一。判定与写入必须同段，分开会让两条线程各读到旧计数而各加一次。
-evalRecordsGain|func(machine: EvalMachine, id: I32,) -> ():
+evalRecordsGain|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     if id >= 0 && id < len(out.shared.records):
         var rec: EvalRecord = out.shared.records[id]
         if !rec.dead && rec.refs > 0:
             rec.refs = rec.refs + 1
             out.shared.records[id] = rec
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
 ; 归还一份：锁内减一，归零且为对象时置回收位。入析构放在锁外，免得登记锁里再取析构锁。
 ; 答改后的记录，调用方据它决定扫字段还是收场；归零之后这条不会再被别的线程改。
-evalRecordsDrop|func(machine: EvalMachine, id: I32,) -> (EvalRecord,):
+evalRecordsDrop|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalRecord,):
     var out: EvalMachine = machine
     var queue: Bool = false
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     var rec: EvalRecord = EvalRecord()
     if id >= 0 && id < len(out.shared.records):
         rec = out.shared.records[id]
         if !rec.dead && rec.refs > 0:
             rec.refs = rec.refs - 1
-            if rec.refs == 0 && rec.kind == evalRecordObject():
+            if rec.refs == 0 && rec.kind == dk.recordObject:
                 rec.refs = -1
                 queue = true
             out.shared.records[id] = rec
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     if queue:
         let _ = evalDtorsAdd(machine = out, value = id)
     return rec
 
 ; 清空置回收位：锁内摘下字段并置位。字段的归还由调用方在锁外逐条做，故这一段不含递归。
-evalRecordsClear|func(machine: EvalMachine, id: I32,) -> ():
+evalRecordsClear|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     if id >= 0 && id < len(out.shared.records):
         var rec: EvalRecord = out.shared.records[id]
         let lifted: Array<EvalValue> = []
         rec.fields = lifted
         rec.dead = true
         out.shared.records[id] = rec
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
 ; 给定缓存：取用点各复制一份，默认字段只求值一次。
-evalGivensLen|func(machine: EvalMachine,) -> (I32,):
+evalGivensLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: I32 = len(out.shared.givens)
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalGivensAt|func(machine: EvalMachine, id: I32,) -> (EvalGiven,):
+evalGivensAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalGiven,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: EvalGiven = out.shared.givens[id]
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalGivensSet|func(machine: EvalMachine, id: I32, value: EvalGiven,) -> ():
+evalGivensSet|func(machine: EvalMachine, id: I32, value: EvalGiven, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.givens[id] = value
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalGivensAdd|func(machine: EvalMachine, value: EvalGiven,) -> (I32,):
+evalGivensAdd|func(machine: EvalMachine, value: EvalGiven, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.givens = out.shared.givens.append(value)
     let at: I32 = len(out.shared.givens) - 1
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return at
 
 ; 弱引用：只记目标记录下标，不占份额。
-evalWeaksLen|func(machine: EvalMachine,) -> (I32,):
+evalWeaksLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: I32 = len(out.shared.weaks)
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalWeaksAt|func(machine: EvalMachine, id: I32,) -> (EvalWeak,):
+evalWeaksAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalWeak,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: EvalWeak = out.shared.weaks[id]
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalWeaksSet|func(machine: EvalMachine, id: I32, value: EvalWeak,) -> ():
+evalWeaksSet|func(machine: EvalMachine, id: I32, value: EvalWeak, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.weaks[id] = value
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalWeaksAdd|func(machine: EvalMachine, value: EvalWeak,) -> (I32,):
+evalWeaksAdd|func(machine: EvalMachine, value: EvalWeak, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.weaks = out.shared.weaks.append(value)
     let at: I32 = len(out.shared.weaks) - 1
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return at
 
 ; 闭包：目标函数下标与两张捕获对照表，同长按下标对齐。
-evalClosuresLen|func(machine: EvalMachine,) -> (I32,):
+evalClosuresLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: I32 = len(out.shared.closures)
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalClosuresAt|func(machine: EvalMachine, id: I32,) -> (EvalClosure,):
+evalClosuresAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalClosure,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: EvalClosure = out.shared.closures[id]
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalClosuresSet|func(machine: EvalMachine, id: I32, value: EvalClosure,) -> ():
+evalClosuresSet|func(machine: EvalMachine, id: I32, value: EvalClosure, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.closures[id] = value
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalClosuresAdd|func(machine: EvalMachine, value: EvalClosure,) -> (I32,):
+evalClosuresAdd|func(machine: EvalMachine, value: EvalClosure, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.closures = out.shared.closures.append(value)
     let at: I32 = len(out.shared.closures) - 1
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return at
 
 ; 捕获盒：一格值；外层槽存引用时两侧读写都落在这里。
-evalCellsLen|func(machine: EvalMachine,) -> (I32,):
+evalCellsLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: I32 = len(out.shared.cells)
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalCellsAt|func(machine: EvalMachine, id: I32,) -> (EvalCell,):
+evalCellsAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalCell,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: EvalCell = out.shared.cells[id]
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalCellsSet|func(machine: EvalMachine, id: I32, value: EvalCell,) -> ():
+evalCellsSet|func(machine: EvalMachine, id: I32, value: EvalCell, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.cells[id] = value
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalCellsAdd|func(machine: EvalMachine, value: EvalCell,) -> (I32,):
+evalCellsAdd|func(machine: EvalMachine, value: EvalCell, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.cells = out.shared.cells.append(value)
     let at: I32 = len(out.shared.cells) - 1
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return at
 
 ; 惰性引用：复制共享同一条目，故只求值一次。
-evalLazyRefsLen|func(machine: EvalMachine,) -> (I32,):
+evalLazyRefsLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: I32 = len(out.shared.lazyRefs)
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalLazyRefsAt|func(machine: EvalMachine, id: I32,) -> (EvalLazyRef,):
+evalLazyRefsAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalLazyRef,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     let value: EvalLazyRef = out.shared.lazyRefs[id]
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return value
 
-evalLazyRefsSet|func(machine: EvalMachine, id: I32, value: EvalLazyRef,) -> ():
+evalLazyRefsSet|func(machine: EvalMachine, id: I32, value: EvalLazyRef, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.lazyRefs[id] = value
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalLazyRefsAdd|func(machine: EvalMachine, value: EvalLazyRef,) -> (I32,):
+evalLazyRefsAdd|func(machine: EvalMachine, value: EvalLazyRef, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.lazyRefs = out.shared.lazyRefs.append(value)
     let at: I32 = len(out.shared.lazyRefs) - 1
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return at
 
 ; 任务句柄：一行一次派发的结算记录；取消位只由取消内建置。
-evalFuturesLen|func(machine: EvalMachine,) -> (I32,):
+evalFuturesLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     let value: I32 = len(out.shared.futures)
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return value
 
-evalFuturesAt|func(machine: EvalMachine, id: I32,) -> (EvalFuture,):
+evalFuturesAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalFuture,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     let value: EvalFuture = out.shared.futures[id]
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return value
 
-evalFuturesSet|func(machine: EvalMachine, id: I32, value: EvalFuture,) -> ():
+evalFuturesSet|func(machine: EvalMachine, id: I32, value: EvalFuture, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     out.shared.futures[id] = value
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return
 
-evalFuturesAdd|func(machine: EvalMachine, value: EvalFuture,) -> (I32,):
+evalFuturesAdd|func(machine: EvalMachine, value: EvalFuture, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     out.shared.futures = out.shared.futures.append(value)
     let at: I32 = len(out.shared.futures) - 1
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return at
 
 ; 清结算行：逐条用例开跑前清空 —— 上一轮留下的失败行会被边界上浮当成这一轮的。
-evalFuturesReset|func(machine: EvalMachine,) -> ():
+evalFuturesReset|func(machine: EvalMachine, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     let empty: Array<EvalFuture> = []
     out.shared.futures = empty
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return
 
 ; 已持锁读行：调用方必须已持句柄组锁。条件变量等待要在同一把锁上查行再等，
@@ -274,10 +274,10 @@ evalFuturesAtHeld|func(machine: EvalMachine, id: I32,) -> (EvalFuture,):
 
 ; 结算一行：锁内「未结算才写」，答是否本线程抢到。判定与写入必须同段，
 ; 分开会让两条线程都判未结算而各写一次，先写的那份被后写的盖掉。
-evalFuturesClaim|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (Bool,):
+evalFuturesClaim|func(machine: EvalMachine, id: I32, value: EvalValue, using dk: DispatchCodes,) -> (Bool,):
     var out: EvalMachine = machine
     var claimed: Bool = false
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     if id >= 0 && id < len(out.shared.futures):
         var row: EvalFuture = out.shared.futures[id]
         if !row.settled:
@@ -285,15 +285,15 @@ evalFuturesClaim|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (Bool
             row.settled = true
             out.shared.futures[id] = row
             claimed = true
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return claimed
 
 ; 结算一行并记取消：锁内「未结算才写」，与认领同一不变量。
 ; 另立入口而不复用认领：取消要连取消位一起置，两者同段才不会留下「已结算但未取消」的行。
-evalFuturesCancel|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (Bool,):
+evalFuturesCancel|func(machine: EvalMachine, id: I32, value: EvalValue, using dk: DispatchCodes,) -> (Bool,):
     var out: EvalMachine = machine
     var claimed: Bool = false
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     if id >= 0 && id < len(out.shared.futures):
         var row: EvalFuture = out.shared.futures[id]
         if !row.settled:
@@ -302,144 +302,144 @@ evalFuturesCancel|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (Boo
             row.cancelled = true
             out.shared.futures[id] = row
             claimed = true
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return claimed
 
 ; 在跑计数：入表加一，收场减一。减一与广播必须同段 ——
 ; 等待方持同一把锁查计数再等，广播落在锁外就会被它错过，此后无人再叫它。
-evalBusyTake|func(machine: EvalMachine,) -> ():
+evalBusyTake|func(machine: EvalMachine, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     out.shared.busy = out.shared.busy + 1
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return
 
-evalBusyDrop|func(machine: EvalMachine,) -> ():
+evalBusyDrop|func(machine: EvalMachine, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     out.shared.busy = out.shared.busy - 1
     evalSignal(panel = out.shared)
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return
 
-evalBusyReset|func(machine: EvalMachine,) -> ():
+evalBusyReset|func(machine: EvalMachine, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    evalLockGroup(machine = out, group = dk.lockHandleGroup)
     out.shared.busy = 0
-    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    evalUnlockGroup(machine = out, group = dk.lockHandleGroup)
     return
 
 ; 任务表：线程入口按入表下标取执行机，收场按同一行写下标写状态。
 ; 表在派发组锁内，入表与取行因此分先后，取不到半截的追加。
-evalTasksLen|func(machine: EvalMachine,) -> (I32,):
+evalTasksLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    evalLockGroup(machine = out, group = dk.lockDispatchGroup)
     let value: I32 = len(out.shared.tasks.tasks)
-    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDispatchGroup)
     return value
 
-evalTasksAt|func(machine: EvalMachine, id: I32,) -> (EvalTask,):
+evalTasksAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalTask,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    evalLockGroup(machine = out, group = dk.lockDispatchGroup)
     let value: EvalTask = out.shared.tasks.tasks[id]
-    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDispatchGroup)
     return value
 
-evalTasksSet|func(machine: EvalMachine, id: I32, value: EvalTask,) -> ():
+evalTasksSet|func(machine: EvalMachine, id: I32, value: EvalTask, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    evalLockGroup(machine = out, group = dk.lockDispatchGroup)
     out.shared.tasks.tasks[id] = value
-    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDispatchGroup)
     return
 
-evalTasksAdd|func(machine: EvalMachine, value: EvalTask,) -> (I32,):
+evalTasksAdd|func(machine: EvalMachine, value: EvalTask, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    evalLockGroup(machine = out, group = dk.lockDispatchGroup)
     out.shared.tasks.tasks = out.shared.tasks.tasks.append(value)
     let at: I32 = len(out.shared.tasks.tasks) - 1
-    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDispatchGroup)
     return at
 
-evalTasksReset|func(machine: EvalMachine,) -> ():
+evalTasksReset|func(machine: EvalMachine, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDispatchGroup())
+    evalLockGroup(machine = out, group = dk.lockDispatchGroup)
     let empty: Array<EvalTask> = []
     out.shared.tasks.tasks = empty
-    evalUnlockGroup(machine = out, group = evalLockDispatchGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDispatchGroup)
     return
 
 ; 捕获盒换值：锁内摘下旧值、装上定稿的新值，答旧值。
 ; 判读与写同段 ⇒ 两条线程各拿各的旧值，不会对同一份份额还两次；旧值的归还归调用方，在锁外做。
-evalCellsSwap|func(machine: EvalMachine, id: I32, next: EvalValue,) -> (EvalValue,):
+evalCellsSwap|func(machine: EvalMachine, id: I32, next: EvalValue, using dk: DispatchCodes,) -> (EvalValue,):
     var out: EvalMachine = machine
     var old: EvalValue = EvalValue.none
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     if id >= 0 && id < len(out.shared.cells):
         var box: EvalCell = out.shared.cells[id]
         old = box.value
         box.value = next
         out.shared.cells[id] = box
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return old
 
 ; 字段换值：与捕获盒同口径 —— 锁内换出旧值，归还留给调用方在锁外做。
-evalRecordFieldSwap|func(machine: EvalMachine, id: I32, field: I32, next: EvalValue,) -> (EvalValue,):
+evalRecordFieldSwap|func(machine: EvalMachine, id: I32, field: I32, next: EvalValue, using dk: DispatchCodes,) -> (EvalValue,):
     var out: EvalMachine = machine
     var old: EvalValue = EvalValue.none
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     if id >= 0 && id < len(out.shared.records):
         var rec: EvalRecord = out.shared.records[id]
         if field >= 0 && field < len(rec.fields):
             old = rec.fields[field]
             rec.fields[field] = next
             out.shared.records[id] = rec
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return old
 
 ; 析构队列：存待跑析构的记录下标，语句边界出入。
-evalDtorsLen|func(machine: EvalMachine,) -> (I32,):
+evalDtorsLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDtorGroup())
+    evalLockGroup(machine = out, group = dk.lockDtorGroup)
     let value: I32 = len(out.shared.dtors)
-    evalUnlockGroup(machine = out, group = evalLockDtorGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDtorGroup)
     return value
 
-evalDtorsAt|func(machine: EvalMachine, id: I32,) -> (I32,):
+evalDtorsAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDtorGroup())
+    evalLockGroup(machine = out, group = dk.lockDtorGroup)
     let value: I32 = out.shared.dtors[id]
-    evalUnlockGroup(machine = out, group = evalLockDtorGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDtorGroup)
     return value
 
-evalDtorsSet|func(machine: EvalMachine, id: I32, value: I32,) -> ():
+evalDtorsSet|func(machine: EvalMachine, id: I32, value: I32, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDtorGroup())
+    evalLockGroup(machine = out, group = dk.lockDtorGroup)
     out.shared.dtors[id] = value
-    evalUnlockGroup(machine = out, group = evalLockDtorGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDtorGroup)
     return
 
-evalDtorsAdd|func(machine: EvalMachine, value: I32,) -> (I32,):
+evalDtorsAdd|func(machine: EvalMachine, value: I32, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDtorGroup())
+    evalLockGroup(machine = out, group = dk.lockDtorGroup)
     out.shared.dtors = out.shared.dtors.append(value)
     let at: I32 = len(out.shared.dtors) - 1
-    evalUnlockGroup(machine = out, group = evalLockDtorGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDtorGroup)
     return at
 
 ; 整表替换：排空时保留部分一次换上去；逐元素删会退化成平方级。
-evalDtorsReset|func(machine: EvalMachine, values: Array<I32>,) -> ():
+evalDtorsReset|func(machine: EvalMachine, values: Array<I32>, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDtorGroup())
+    evalLockGroup(machine = out, group = dk.lockDtorGroup)
     out.shared.dtors = values
-    evalUnlockGroup(machine = out, group = evalLockDtorGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDtorGroup)
     return
 
 ; 取尾条：锁内读尾、写回其余并交出那一条下标。读与写分开会让另一线程刚追加的条目被整表覆盖，
 ; 那条析构此后无人再跑；两条线程也可靠同一个尾下标各取走同一条。
-evalDtorsPop|func(machine: EvalMachine,) -> (I32,):
+evalDtorsPop|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
     var taken: I32 = -1
-    evalLockGroup(machine = out, group = evalLockDtorGroup())
+    evalLockGroup(machine = out, group = dk.lockDtorGroup)
     let total: I32 = len(out.shared.dtors)
     if total > 0:
         taken = out.shared.dtors[total - 1]
@@ -449,177 +449,177 @@ evalDtorsPop|func(machine: EvalMachine,) -> (I32,):
             kept = kept.append(out.shared.dtors[i])
             i = i + 1
         out.shared.dtors = kept
-    evalUnlockGroup(machine = out, group = evalLockDtorGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDtorGroup)
     return taken
 
 ; 原子格：句柄是下标；位宽一二三十二六十四，窄类型按它收放。
-evalAtomicsLen|func(machine: EvalMachine,) -> (I32,):
+evalAtomicsLen|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalLockGroup(machine = out, group = dk.lockAtomicsGroup)
     let value: I32 = len(out.shared.atomics)
-    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalUnlockGroup(machine = out, group = dk.lockAtomicsGroup)
     return value
 
-evalAtomicsAt|func(machine: EvalMachine, id: I32,) -> (EvalAtomicCell,):
+evalAtomicsAt|func(machine: EvalMachine, id: I32, using dk: DispatchCodes,) -> (EvalAtomicCell,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalLockGroup(machine = out, group = dk.lockAtomicsGroup)
     let value: EvalAtomicCell = out.shared.atomics[id]
-    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalUnlockGroup(machine = out, group = dk.lockAtomicsGroup)
     return value
 
-evalAtomicsSet|func(machine: EvalMachine, id: I32, value: EvalAtomicCell,) -> ():
+evalAtomicsSet|func(machine: EvalMachine, id: I32, value: EvalAtomicCell, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalLockGroup(machine = out, group = dk.lockAtomicsGroup)
     out.shared.atomics[id] = value
-    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalUnlockGroup(machine = out, group = dk.lockAtomicsGroup)
     return
 
-evalAtomicsAdd|func(machine: EvalMachine, value: EvalAtomicCell,) -> (I32,):
+evalAtomicsAdd|func(machine: EvalMachine, value: EvalAtomicCell, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalLockGroup(machine = out, group = dk.lockAtomicsGroup)
     out.shared.atomics = out.shared.atomics.append(value)
     let at: I32 = len(out.shared.atomics) - 1
-    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalUnlockGroup(machine = out, group = dk.lockAtomicsGroup)
     return at
 
 ; 原子写：锁内截断后写入；位宽在构造时定，故调用方在锁外读出它是对的口径。
-evalAtomicsStore|func(machine: EvalMachine, id: I32, bits: I32, raw: I64,) -> ():
+evalAtomicsStore|func(machine: EvalMachine, id: I32, bits: I32, raw: I64, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalLockGroup(machine = out, group = dk.lockAtomicsGroup)
     if id >= 0 && id < len(out.shared.atomics):
         var cell: EvalAtomicCell = out.shared.atomics[id]
         cell.value = evalAtomicTruncate(bits = bits, raw = raw)
         out.shared.atomics[id] = cell
-    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalUnlockGroup(machine = out, group = dk.lockAtomicsGroup)
     return
 
 ; 原子加：锁内读加写一段，答加后的值。分两段会让两次加读到同一旧值，合起来少一次。
-evalAtomicsFetchAdd|func(machine: EvalMachine, id: I32, bits: I32, delta: I64,) -> (I64,):
+evalAtomicsFetchAdd|func(machine: EvalMachine, id: I32, bits: I32, delta: I64, using dk: DispatchCodes,) -> (I64,):
     var out: EvalMachine = machine
     var result: I64 = 0
-    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalLockGroup(machine = out, group = dk.lockAtomicsGroup)
     if id >= 0 && id < len(out.shared.atomics):
         var cell: EvalAtomicCell = out.shared.atomics[id]
         cell.value = evalAtomicTruncate(bits = bits, raw = cell.value + delta)
         out.shared.atomics[id] = cell
         result = cell.value
-    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalUnlockGroup(machine = out, group = dk.lockAtomicsGroup)
     return result
 
 ; 原子比较交换：锁内比完即写，答是否换成功。比较与写入同段，否则两线程会都判等。
-evalAtomicsCompareSwap|func(machine: EvalMachine, id: I32, bits: I32, expected: I64, next: I64,) -> (Bool,):
+evalAtomicsCompareSwap|func(machine: EvalMachine, id: I32, bits: I32, expected: I64, next: I64, using dk: DispatchCodes,) -> (Bool,):
     var out: EvalMachine = machine
     var swapped: Bool = false
-    evalLockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalLockGroup(machine = out, group = dk.lockAtomicsGroup)
     if id >= 0 && id < len(out.shared.atomics):
         var cell: EvalAtomicCell = out.shared.atomics[id]
         if cell.value == expected:
             cell.value = evalAtomicTruncate(bits = bits, raw = next)
             out.shared.atomics[id] = cell
             swapped = true
-    evalUnlockGroup(machine = out, group = evalLockAtomicsGroup())
+    evalUnlockGroup(machine = out, group = dk.lockAtomicsGroup)
     return swapped
 
 ; 程序面：每个函数一份译好的代码，与模块函数表同序；首次调用时按函数建。
-evalProgramReady|func(machine: EvalMachine,) -> (Bool,):
+evalProgramReady|func(machine: EvalMachine, using dk: DispatchCodes,) -> (Bool,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockProgramGroup())
+    evalLockGroup(machine = out, group = dk.lockProgramGroup)
     let value: Bool = out.shared.program.ready
-    evalUnlockGroup(machine = out, group = evalLockProgramGroup())
+    evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
     return value
 
-evalProgramSet|func(machine: EvalMachine, program: EvalProgram,) -> ():
+evalProgramSet|func(machine: EvalMachine, program: EvalProgram, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockProgramGroup())
+    evalLockGroup(machine = out, group = dk.lockProgramGroup)
     out.shared.program = program
-    evalUnlockGroup(machine = out, group = evalLockProgramGroup())
+    evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
     return
 
-evalProgramCodeCount|func(machine: EvalMachine,) -> (I32,):
+evalProgramCodeCount|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockProgramGroup())
+    evalLockGroup(machine = out, group = dk.lockProgramGroup)
     let value: I32 = len(out.shared.program.codes)
-    evalUnlockGroup(machine = out, group = evalLockProgramGroup())
+    evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
     return value
 
-evalProgramCodeAt|func(machine: EvalMachine, functionIndex: I32,) -> (EvalFunctionCode,):
+evalProgramCodeAt|func(machine: EvalMachine, functionIndex: I32, using dk: DispatchCodes,) -> (EvalFunctionCode,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockProgramGroup())
+    evalLockGroup(machine = out, group = dk.lockProgramGroup)
     let value: EvalFunctionCode = out.shared.program.codes[functionIndex]
-    evalUnlockGroup(machine = out, group = evalLockProgramGroup())
+    evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
     return value
 
 ; 存码：翻译产物落两份 —— 整份进 codes，指令字单列进平行表，取指只读后者。
-evalProgramCodeSet|func(machine: EvalMachine, functionIndex: I32, code: EvalFunctionCode,) -> ():
+evalProgramCodeSet|func(machine: EvalMachine, functionIndex: I32, code: EvalFunctionCode, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockProgramGroup())
+    evalLockGroup(machine = out, group = dk.lockProgramGroup)
     out.shared.program.codes[functionIndex] = code
     out.shared.program.words[functionIndex] = code.words
-    evalUnlockGroup(machine = out, group = evalLockProgramGroup())
+    evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
     return
 
 ; 取指：锁内判越界并交出指令字，答（在范围内, 指令字）。调用方不必持有整份代码结构。
-evalProgramWordAt|func(machine: EvalMachine, functionIndex: I32, pc: I32,) -> (Bool, I64,):
+evalProgramWordAt|func(machine: EvalMachine, functionIndex: I32, pc: I32, using dk: DispatchCodes,) -> (Bool, I64,):
     var out: EvalMachine = machine
     var inside: Bool = false
     var word: I64 = 0
-    evalLockGroup(machine = out, group = evalLockProgramGroup())
+    evalLockGroup(machine = out, group = dk.lockProgramGroup)
     if functionIndex >= 0 && functionIndex < len(out.shared.program.words):
         let words: Array<I64> = out.shared.program.words[functionIndex]
         if pc >= 0 && pc < len(words):
             word = words[pc]
             inside = true
-    evalUnlockGroup(machine = out, group = evalLockProgramGroup())
+    evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
     return (inside, word,)
 
 ; 序号发号：取号与自增是一段，分开就两次取同一号。
-evalSeqSerialTake|func(machine: EvalMachine,) -> (I32,):
+evalSeqSerialTake|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockDtorGroup())
+    evalLockGroup(machine = out, group = dk.lockDtorGroup)
     let serial: I32 = out.shared.seqSerial
     out.shared.seqSerial = serial + 1
-    evalUnlockGroup(machine = out, group = evalLockDtorGroup())
+    evalUnlockGroup(machine = out, group = dk.lockDtorGroup)
     return serial
 
 ; 整表清零：测试入口每条用例前把六张表换空；换整表而非逐元素删，故与追加同一落点。
-evalRecordsReset|func(machine: EvalMachine, values: Array<EvalRecord>,) -> ():
+evalRecordsReset|func(machine: EvalMachine, values: Array<EvalRecord>, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.records = values
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalGivensReset|func(machine: EvalMachine, values: Array<EvalGiven>,) -> ():
+evalGivensReset|func(machine: EvalMachine, values: Array<EvalGiven>, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.givens = values
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalWeaksReset|func(machine: EvalMachine, values: Array<EvalWeak>,) -> ():
+evalWeaksReset|func(machine: EvalMachine, values: Array<EvalWeak>, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.weaks = values
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalClosuresReset|func(machine: EvalMachine, values: Array<EvalClosure>,) -> ():
+evalClosuresReset|func(machine: EvalMachine, values: Array<EvalClosure>, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.closures = values
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalCellsReset|func(machine: EvalMachine, values: Array<EvalCell>,) -> ():
+evalCellsReset|func(machine: EvalMachine, values: Array<EvalCell>, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.cells = values
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
 
-evalLazyRefsReset|func(machine: EvalMachine, values: Array<EvalLazyRef>,) -> ():
+evalLazyRefsReset|func(machine: EvalMachine, values: Array<EvalLazyRef>, using dk: DispatchCodes,) -> ():
     var out: EvalMachine = machine
-    evalLockGroup(machine = out, group = evalLockRegGroup())
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
     out.shared.lazyRefs = values
-    evalUnlockGroup(machine = out, group = evalLockRegGroup())
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
     return
