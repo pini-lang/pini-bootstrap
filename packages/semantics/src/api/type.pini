@@ -26,6 +26,9 @@ ret: I32 = -1
 (TypePool)
 entries: Array<TypeEntry> = []
 errors: Array<TypeError> = []
+; 形状索引：桶号 → 条目下标。空数组表示未建，查找退回线性扫描。
+; 只按类别、键、分量数、返回位混合分桶，命中后仍整体复核，故脱节只会变慢、不会答错。
+buckets: Array<Array<I32> > = []
 
 ; 驻留结果：池与命中或新条目下标；调用方一律拿新池覆盖旧池。
 (TypeInsert)
@@ -276,16 +279,64 @@ sameTypeIds|func(first: Array<I32>, second: Array<I32>,) -> (Bool,):
         i = i + 1
     return true
 
+; 桶号：类别、键长、首字节、分量数与返回位五项混合，落 256 个桶之一。
+; 负数参与混合，故取模后再折回正区间：下标算负会直接越界。
+typeBucketOf|func(kind: TypeClass, key: Array<U8>, kids: Array<I32>, ret: I32,) -> (I32,):
+    var first: I32 = 0
+    if len(key) > 0:
+        first = tempByteToInt(key[0])
+    let mixed: I32 = typeClassTag(kind) * 61 + len(key) * 131 + first + len(kids) * 17 + ret * 7
+    return (mixed % 256 + 256) % 256
+
+; 重建形状索引：按当前条目一次铺满 256 桶。
+rebuildTypeIndex|func(pool: TypePool,) -> (TypePool,):
+    var out: TypePool = pool
+    var buckets: Array<Array<I32> > = []
+    var b: I32 = 0
+    while b < 256:
+        let empty: Array<I32> = []
+        buckets = buckets.append(empty)
+        b = b + 1
+    var i: I32 = 0
+    while i < len(out.entries):
+        let slot: I32 = typeBucketOf(kind = out.entries[i].kind, key = out.entries[i].key, kids = out.entries[i].kids, ret = out.entries[i].ret)
+        buckets[slot] = buckets[slot].append(i)
+        i = i + 1
+    out.buckets = buckets
+    return out
+
+; 追加一条：索引未建即整建（含刚追加的那条），已建则只挂进对应桶。
+insertTypeIndex|func(pool: TypePool, at: I32,) -> (TypePool,):
+    if len(pool.buckets) == 0:
+        return rebuildTypeIndex(pool = pool)
+    var out: TypePool = pool
+    if at >= 0 && at < len(out.entries):
+        let slot: I32 = typeBucketOf(kind = out.entries[at].kind, key = out.entries[at].key, kids = out.entries[at].kids, ret = out.entries[at].ret)
+        out.buckets[slot] = out.buckets[slot].append(at)
+    return out
+
 ; 查同形条目：类别、名字键、分量与返回全同才算命中；找不到答 -1。
-; 类别码在循环外算一次：池里每条都要比，逐条重算就多一倍。
+; 索引未建时退回整池扫描，故构造池之后不加索引也仍然答得对。
 findTypeEntry|func(pool: TypePool, kind: TypeClass, key: Array<U8>, kids: Array<I32>, ret: I32,) -> (I32,):
     let wanted: I32 = typeClassTag(kind)
+    if len(pool.buckets) == 0:
+        var i: I32 = 0
+        while i < len(pool.entries):
+            let entry: TypeEntry = pool.entries[i]
+            if typeClassTag(entry.kind) == wanted:
+                if sameKey(first = entry.key, second = key) && sameTypeIds(first = entry.kids, second = kids) && entry.ret == ret:
+                    return i
+            i = i + 1
+        return -1
+    let bucket: Array<I32> = pool.buckets[typeBucketOf(kind = kind, key = key, kids = kids, ret = ret)]
     var i: I32 = 0
-    while i < len(pool.entries):
-        let entry: TypeEntry = pool.entries[i]
-        if typeClassTag(entry.kind) == wanted:
-            if sameKey(first = entry.key, second = key) && sameTypeIds(first = entry.kids, second = kids) && entry.ret == ret:
-                return i
+    while i < len(bucket):
+        let at: I32 = bucket[i]
+        if at >= 0 && at < len(pool.entries):
+            let entry: TypeEntry = pool.entries[at]
+            if typeClassTag(entry.kind) == wanted:
+                if sameKey(first = entry.key, second = key) && sameTypeIds(first = entry.kids, second = kids) && entry.ret == ret:
+                    return at
         i = i + 1
     return -1
 
@@ -306,6 +357,7 @@ intern|func(pool: TypePool, kind: TypeClass, name: String, kids: Array<I32>, ret
     entry.ret = ret
     var grown: TypePool = pool
     grown.entries = grown.entries.append(entry)
+    grown = insertTypeIndex(pool = grown, at = len(grown.entries) - 1)
     out.pool = grown
     out.id = len(grown.entries) - 1
     return out

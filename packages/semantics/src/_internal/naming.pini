@@ -17,6 +17,42 @@ decodeRange|func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
 keyOf|func(bytes: Array<U8>, start: I32, end: I32,) -> (Array<U8>,):
     return unicode.identifierKeyBytes(bytes = bytes, start = start, end = end)
 
+; 键缓存：文本 → 规范化键。同一标识符在整轮编译里反复出现，规范化只该做一次。
+; 条目是引用类型，故命中与登记都就地改，不必回写给定实例。
+{键表}
+文本: Array<String> = []
+键: Array<Array<U8> > = []
+桶: Array<Array<I32> > = []
+
+; 键缓存的落点：进程一份、跨包共用。写入的是纯函数结果，跨轮复用不会答错。
+[键缓存|given]
+条目: 键表 = 键表()
+
+; 取键：按文本长度落 256 桶，桶内逐条比文本；未命中才算一次规范化并登记。
+cachedKey|func(text: String, using 缓存: 键缓存,) -> (Array<U8>,):
+    let 表: 键表 = 缓存.条目
+    if len(表.桶) == 0:
+        var b: I32 = 0
+        while b < 256:
+            let empty: Array<I32> = []
+            表.桶 = 表.桶.append(empty)
+            b = b + 1
+    let slot: I32 = len(text) % 256
+    let bucket: Array<I32> = 表.桶[slot]
+    var i: I32 = 0
+    while i < len(bucket):
+        let at: I32 = bucket[i]
+        if 表.文本[at] == text:
+            return 表.键[at]
+        i = i + 1
+    let bytes: Array<U8> = tempUtf8Bytes(text)
+    let key: Array<U8> = keyOf(bytes = bytes, start = 0, end = len(bytes))
+    let at: I32 = len(表.文本)
+    表.文本 = 表.文本.append(text)
+    表.键 = 表.键.append(key)
+    表.桶[slot] = 表.桶[slot].append(at)
+    return key
+
 ; 下划线前缀：只看首字符，空串答否。
 startsWithUnderscore|func(_text: String,) -> (Bool,):
     if len(_text) == 0:
@@ -52,5 +88,4 @@ visibilityOf|func(spelling: String, path: String,) -> (Visibility,):
 
 ; 整串取键：短名字与测试的便利入口，等价于对全长调 keyOf。
 keyOfText|func(_text: String,) -> (Array<U8>,):
-    let bytes: Array<U8> = tempUtf8Bytes(_text)
-    return keyOf(bytes = bytes, start = 0, end = len(bytes))
+    return cachedKey(text = _text)
