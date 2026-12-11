@@ -157,16 +157,16 @@ storeTypeText|func(pool: TypePool, id: I32,) -> (String,):
     return typeText(pool = pool, id = id)
 
 ; 标注解析：语句上的类型标注不在类型池的绑定表里，就地解析并按新池带回。
-resolveAnnotation|func(world: MemberWorld, unit: module_loader.CompilationUnit, node: I32, out: StoreCheck,) -> (TypeInsert,):
+resolveAnnotation|func(env: MemberEnv, unit: module_loader.CompilationUnit, node: I32, out: StoreCheck,) -> (TypeInsert,):
     var result: TypeInsert = hitType(pool = out.pool, id = -1)
     if node < 0:
         return result
     var cursor: TypeCursor = TypeCursor()
-    var types: TypeWorld = TypeWorld()
-    types.units = world.units
-    types.table = world.table
-    types.genericBindings = world.genericBindings
-    cursor.world = types
+    var types: TypeEnv = TypeEnv()
+    types.units = env.units
+    types.table = env.table
+    types.genericBindings = env.genericBindings
+    cursor.env = types
     cursor.file = unit.path
     cursor.ast = unit.ast
     cursor.bytes = storeBytes(unit = unit, out = out)
@@ -263,7 +263,7 @@ declareStoreAs|func(out: StoreCheck, unit: module_loader.CompilationUnit, kind: 
     return done
 
 ; 元组解构：按初值元组的分量逐位声明；个数不符报一条，非名字位各报一条。
-checkDestructure|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, pattern: I32, init: I32, mutable: Bool, offset: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
+checkDestructure|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, pattern: I32, init: I32, mutable: Bool, offset: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
     let kids: Array<I32> = unit.ast.exprAt(pattern).kids
     let bytes: Array<U8> = storeBytes(unit = unit, out = out)
     var working: StoreCheck = out
@@ -308,7 +308,7 @@ checkDestructure|func(world: MemberWorld, unit: module_loader.CompilationUnit, u
     return working
 
 ; 变量声明：单名或元组解构，标注与初值先判一致再入作用域。
-checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
+checkVariableDecl|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck, using et: TypeIds,) -> (StoreCheck,):
     let stmt: StmtNode = unit.ast.stmtAt(stmtId)
     let mutable: Bool = unit.ast.isMutableVariableStmt(stmtId)
     let pattern: I32 = unit.ast.stmtChild(id = stmtId, index = 0)
@@ -316,13 +316,13 @@ checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
     var working: StoreCheck = out
     var annotation: I32 = -1
     if stmt.typeId >= 0:
-        let resolved: TypeInsert = resolveAnnotation(world = world, unit = unit, node = stmt.typeId, out = working)
+        let resolved: TypeInsert = resolveAnnotation(env = env, unit = unit, node = stmt.typeId, out = working)
         working.pool = resolved.pool
         annotation = resolved.id
     if pattern < 0:
         return working
     if unit.ast.isTupleExpr(pattern):
-        return checkDestructure(world = world, unit = unit, unitIndex = unitIndex, pattern = pattern, init = init, mutable = mutable, offset = stmt.start, out = working)
+        return checkDestructure(env = env, unit = unit, unitIndex = unitIndex, pattern = pattern, init = init, mutable = mutable, offset = stmt.start, out = working)
     if !unit.ast.isIdentifierExpr(pattern):
         return appendStoreError(out = working, unit = unit, offset = stmt.start, kind = .storeBadPattern, name = "", op = "", expected = "名字或元组", got = "其他形态")
     let expr: ExprNode = unit.ast.exprAt(pattern)
@@ -356,7 +356,7 @@ checkVariableDecl|func(world: MemberWorld, unit: module_loader.CompilationUnit, 
     return declareStore(out = working, unit = unit, name = name, typeId = declaredType, mutable = mutable, offset = stmt.start)
 
 ; 赋值目标：名字查作用域并判可变性，成员与下标只认类型表；其余形态不是左值。
-checkAssignStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+checkAssignStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let stmt: StmtNode = unit.ast.stmtAt(stmtId)
     let target: I32 = unit.ast.stmtChild(id = stmtId, index = 0)
     let value: I32 = unit.ast.stmtChild(id = stmtId, index = 1)
@@ -376,7 +376,7 @@ checkAssignStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
             if !local.mutable:
                 return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeLetImmutable, name = name, op = "=", expected = "", got = "")
         else:
-            let reason: String = readonlyWriteReason(world = world, name = name)
+            let reason: String = readonlyWriteReason(env = env, name = name)
             if len(reason) > 0:
                 return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeForeignReadonly, name = name, op = "=", expected = "", got = reason)
     elif unit.ast.isMemberExpr(target) || unit.ast.isSubscriptExpr(target):
@@ -445,7 +445,7 @@ noteValueSideGap|func(unit: module_loader.CompilationUnit, unitIndex: I32, targe
     return working
 
 ; 走一块：进块帧后按源序逐条，退出时截断局部，槽位留给同一函数的后续块。
-walkStoreBlock|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkStoreBlock|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, out: StoreCheck,) -> (StoreCheck,):
     if blockId < 0 || blockId >= unit.ast.stmtCount():
         return out
     var inner: StoreCheck = out
@@ -453,41 +453,41 @@ walkStoreBlock|func(world: MemberWorld, unit: module_loader.CompilationUnit, uni
     let kids: Array<I32> = unit.ast.stmtAt(blockId).kids
     var i: I32 = 0
     while i < len(kids):
-        inner = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], out = inner)
+        inner = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], out = inner)
         i = i + 1
     inner.scope = leaveScope(inner.scope)
     return inner
 
 ; 走一条语句：声明与赋值就地判，控制流逐个下钻到块，其余语句不归本层。
-walkStoreStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkStoreStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     if stmtId < 0 || stmtId >= unit.ast.stmtCount():
         return out
     let ast: Ast = unit.ast
     if ast.isVariableStmt(stmtId):
-        return checkVariableDecl(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
+        return checkVariableDecl(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isAssignStmt(stmtId):
-        return checkAssignStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
+        return checkAssignStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isBlockStmt(stmtId):
-        return walkStoreBlock(world = world, unit = unit, unitIndex = unitIndex, blockId = stmtId, out = out)
+        return walkStoreBlock(env = env, unit = unit, unitIndex = unitIndex, blockId = stmtId, out = out)
     if ast.isIfStmt(stmtId):
-        return walkIfStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
+        return walkIfStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isWhileStmt(stmtId):
-        return walkWhileStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
+        return walkWhileStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isForStmt(stmtId):
-        return walkForStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
+        return walkForStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isBreakStmt(stmtId):
         return checkLoopControl(unit = unit, stmtId = stmtId, keyword = "break", out = out)
     if ast.isContinueStmt(stmtId):
         return checkLoopControl(unit = unit, stmtId = stmtId, keyword = "continue", out = out)
     if ast.isMatchStmt(stmtId):
-        return walkMatchStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
+        return walkMatchStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isDeferStmt(stmtId):
-        return walkDeferStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
+        return walkDeferStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     return out
 
 ; 检查入口：播种函数帧后走一遍体；块帧退出，作用域回到参数层，声明清单留全量记录。
 ; `strict` 只影响缺口采集与毒化，默认模式传假，输出与不传时逐字节相同。
-checkFunctionStoresWith|func(world: MemberWorld, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>, seed: BodySeed, strict: Bool,) -> (StoreCheck,):
+checkFunctionStoresWith|func(env: MemberEnv, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>, seed: BodySeed, strict: Bool,) -> (StoreCheck,):
     var out: StoreCheck = StoreCheck()
     out.pool = seed.pool
     out.types = types
@@ -496,14 +496,14 @@ checkFunctionStoresWith|func(world: MemberWorld, unitIndex: I32, declId: I32, ty
     if !seed.valid:
         return out
     out.scope = seed.scope
-    let unit: CompilationUnit = world.units[unitIndex]
+    let unit: CompilationUnit = env.units[unitIndex]
     let decl: DeclNode = unit.ast.decls[declId]
     if decl.body < 0:
         return out
-    out = walkStoreBlock(world = world, unit = unit, unitIndex = unitIndex, blockId = decl.body, out = out)
+    out = walkStoreBlock(env = env, unit = unit, unitIndex = unitIndex, blockId = decl.body, out = out)
     out.failed = len(out.errors) + len(out.matchCheck.errors) > 0
     return out
 
 ; 检查入口：自行播种后转调；调用方已有函数帧时走带 seed 的版本，同一函数不重复播种。
-checkFunctionStores|func(world: MemberWorld, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>,) -> (StoreCheck,):
-    return checkFunctionStoresWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seedFunctionScope(world = world, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1), strict = false)
+checkFunctionStores|func(env: MemberEnv, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>,) -> (StoreCheck,):
+    return checkFunctionStoresWith(env = env, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seedFunctionScope(env = env, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1), strict = false)

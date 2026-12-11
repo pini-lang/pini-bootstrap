@@ -53,9 +53,9 @@ collectTypeParams|func(units: Array<module_loader.CompilationUnit>, pool: TypePo
         u = u + 1
     return out
 
-; 类型世界：全部编译单元与符号表；具名类型查声明、字段环查成员体都从这里取。
+; 类型环境：全部编译单元与符号表；具名类型查声明、字段环查成员体都从这里取。
 ; `genericBindings` 非空时解析器先认类型形参名。
-(TypeWorld)
+(TypeEnv)
 units: Array<module_loader.CompilationUnit> = []
 table: SymbolTable = SymbolTable()
 genericBindings: Array<GenericBinding> = []
@@ -77,7 +77,7 @@ types: Array<I32> = []
 
 ; 解析上下文：源文本、语法树与文件路径在一次单元解析内固定；外部面额外放开句柄类型。
 (TypeCursor)
-world: TypeWorld = TypeWorld()
+env: TypeEnv = TypeEnv()
 file: String = ""
 ast: syntax.Ast = Ast()
 bytes: Array<U8> = []
@@ -235,11 +235,11 @@ containerClass|func(_name: String,) -> (TypeClass,):
     return .typeClassResult
 
 ; 声明查类别码：按文件与源内偏移在单元里找顶层声明；找不到答 -1。
-declKindOf|func(world: TypeWorld, file: String, offset: I32,) -> (I32,):
+declKindOf|func(env: TypeEnv, file: String, offset: I32,) -> (I32,):
     var i: I32 = 0
-    while i < len(world.units):
-        if world.units[i].path == file:
-            let ast: Ast = world.units[i].ast
+    while i < len(env.units):
+        if env.units[i].path == file:
+            let ast: Ast = env.units[i].ast
             var j: I32 = 0
             while j < len(ast.items):
                 let decl: DeclNode = ast.decls[ast.items[j]]
@@ -392,9 +392,9 @@ resolveNamed|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, nam
     ; 限定名按末段查表：前缀只标来源，符号身份与内建名判定都只看末段。
     let base: String = bareTypeName(name = name)
     var g: I32 = 0
-    while g < len(cursor.world.genericBindings):
-        if cursor.world.genericBindings[g].name == base:
-            out.root = cursor.world.genericBindings[g].typeId
+    while g < len(cursor.env.genericBindings):
+        if cursor.env.genericBindings[g].name == base:
+            out.root = cursor.env.genericBindings[g].typeId
             return out
         g = g + 1
     if base == "StringHandle":
@@ -410,12 +410,12 @@ resolveNamed|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, nam
     if containerMinArity(base) >= 0:
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorArityMismatch, file = cursor.file, offset = node.start, name = name))
         return out
-    let at: I32 = cursor.world.table.topIndex(keyOfText(base))
+    let at: I32 = cursor.env.table.topIndex(keyOfText(base))
     if at < 0:
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorUnknownName, file = cursor.file, offset = node.start, name = name))
         return out
-    let symbol: Symbol = cursor.world.table.symbolAt(at)
-    let code: I32 = declKindOf(world = cursor.world, file = symbol.file, offset = symbol.offset)
+    let symbol: Symbol = cursor.env.table.symbolAt(at)
+    let code: I32 = declKindOf(env = cursor.env, file = symbol.file, offset = symbol.offset)
     if syntax.isStructDeclCode(code) || syntax.isGivenDeclCode(code):
         return internNamed(pool = pool, kind = .typeClassStruct, name = base)
     if syntax.isObjectDeclCode(code):
@@ -467,7 +467,7 @@ resolveGeneric|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, n
     return out
 
 ; 解析一个单元：按顶层序走，声明上的全部标注各留一条绑定。
-; 标注解析（带游标）：调用方复用同一游标时不必为每条声明重建类型世界。
+; 标注解析（带游标）：调用方复用同一游标时不必为每条声明重建类型环境。
 ; 游标里的源与单元由调用方按单元切换；池只读，增长由返回值带回。
 resolveAnnotationIn|func(cursor: TypeCursor, pool: TypePool, node: I32,) -> (TypeInsert,):
     if node < 0:
@@ -476,10 +476,10 @@ resolveAnnotationIn|func(cursor: TypeCursor, pool: TypePool, node: I32,) -> (Typ
     return hitType(pool = resolved.pool, id = resolved.root)
 
 ; 单元解标：按单元建游标，逐条声明过一遍。
-resolveUnit|func(stage: TypePass, world: TypeWorld, unitIndex: I32,) -> (TypePass,):
-    let unit: CompilationUnit = world.units[unitIndex]
+resolveUnit|func(stage: TypePass, env: TypeEnv, unitIndex: I32,) -> (TypePass,):
+    let unit: CompilationUnit = env.units[unitIndex]
     var cursor: TypeCursor = TypeCursor()
-    cursor.world = world
+    cursor.env = env
     cursor.file = unit.path
     cursor.ast = unit.ast
     cursor.bytes = module_loader.unitBytes(unit)
@@ -615,23 +615,23 @@ resolveOne|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, declId: I32
 
 ; 解析一个包：单元按路径排序后逐条解析，最后判字段环。
 resolvePackage|func(units: Array<module_loader.CompilationUnit>, table: SymbolTable,) -> (TypeTable,):
-    var world: TypeWorld = TypeWorld()
-    world.units = sortedUnits(units)
-    world.table = table
+    var env: TypeEnv = TypeEnv()
+    env.units = sortedUnits(units)
+    env.table = table
     var stage: TypePass = TypePass()
-    let params: TypeParams = collectTypeParams(units = world.units, pool = stage.pool)
+    let params: TypeParams = collectTypeParams(units = env.units, pool = stage.pool)
     stage.pool = params.pool
-    world.genericBindings = params.bindings
+    env.genericBindings = params.bindings
     var i: I32 = 0
-    while i < len(world.units):
-        stage = resolveUnit(stage = stage, world = world, unitIndex = i)
+    while i < len(env.units):
+        stage = resolveUnit(stage = stage, env = env, unitIndex = i)
         i = i + 1
     stage = checkTypeCycles(stage)
     var out: TypeTable = TypeTable()
     out.pool = stage.pool
     out.bindings = stage.bindings
     out.members = stage.members
-    out.unitStart = unitStarts(bindings = stage.bindings, unitCount = len(world.units))
+    out.unitStart = unitStarts(bindings = stage.bindings, unitCount = len(env.units))
     return out
 
 ; 字段环：先判直接自引用，再沿值语义链走一遍间接环；对象与堆容器到此为止。
@@ -747,11 +747,11 @@ memberIndexOf|func(members: Array<TypeMember>, key: Array<U8>,) -> (I32,):
     return -1
 
 ; 名义声明查找：按名字扫全部单元的顶层项；未命中答空引用。
-findDeclIn|func(world: TypeWorld, name: String,) -> (DeclRef,):
+findDeclIn|func(env: TypeEnv, name: String,) -> (DeclRef,):
     var out: DeclRef = DeclRef()
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
@@ -779,11 +779,11 @@ resolveUserGeneric|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNod
     var out: TypeResolution = TypeResolution()
     out.pool = pool
     let base: String = bareTypeName(name = name)
-    let ref: DeclRef = findDeclIn(world = cursor.world, name = base)
+    let ref: DeclRef = findDeclIn(env = cursor.env, name = base)
     if ref.unit < 0:
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorUnknownName, file = cursor.file, offset = node.start, name = name))
         return out
-    let decl: DeclNode = cursor.world.units[ref.unit].ast.decls[ref.decl]
+    let decl: DeclNode = cursor.env.units[ref.unit].ast.decls[ref.decl]
     if len(decl.generic) != len(ids):
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorArityMismatch, file = cursor.file, offset = node.start, name = name))
         return out

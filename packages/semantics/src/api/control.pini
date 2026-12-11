@@ -56,41 +56,41 @@ declareLoopField|func(out: StoreCheck, unit: module_loader.CompilationUnit, kid:
     return declareStoreAs(out = out, unit = unit, kind = .localLoopVar, name = name, typeId = typeId, mutable = true, offset = expr.start)
 
 ; 条件语句：逐个分支查条件再走块；末位落单的是 else 块，没有条件可查。
-walkIfStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkIfStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
     let count: I32 = len(kids)
     var done: StoreCheck = out
     if count > 0:
         done = checkCondition(unit = unit, unitIndex = unitIndex, node = kids[0], out = done)
     if count > 1:
-        done = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[1], out = done)
+        done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[1], out = done)
     var i: I32 = 2
     while i < count:
         if i + 1 < count:
             done = checkCondition(unit = unit, unitIndex = unitIndex, node = kids[i], out = done)
-            done = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], out = done)
+            done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], out = done)
             i = i + 2
         else:
-            done = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], out = done)
+            done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], out = done)
             i = i + 1
     return done
 
 ; 循环语句：条件在循环外判，体与 step 块都在循环帧内走。
-walkWhileStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkWhileStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
     var done: StoreCheck = checkCondition(unit = unit, unitIndex = unitIndex, node = kids[0], out = out)
     done.scope = enterScope(stack = done.scope, kind = .scopeLoop, file = unit.path, offset = unit.ast.stmtAt(stmtId).start)
     done.loopDepth = out.loopDepth + 1
     if len(kids) > 1:
-        done = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[1], out = done)
+        done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[1], out = done)
     if len(kids) > 2:
-        done = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[2], out = done)
+        done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[2], out = done)
     done.scope = leaveScope(done.scope)
     done.loopDepth = out.loopDepth
     return done
 
 ; 遍历语句：集合定型后按字段个数绑定循环变量，体与 step 块共用同一个循环帧。
-walkForStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkForStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
     if len(kids) < 2:
         return out
@@ -122,9 +122,9 @@ walkForStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIn
         done = declareLoopField(out = done, unit = unit, kid = fields[i], typeId = typeId)
         i = i + 1
     if len(kids) > 2:
-        done = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[2], out = done)
+        done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[2], out = done)
     if len(kids) > 3:
-        done = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[3], out = done)
+        done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[3], out = done)
     done.scope = leaveScope(done.scope)
     done.loopDepth = out.loopDepth
     return done
@@ -156,7 +156,7 @@ recordArmLocals|func(declared: Array<LocalSymbol>, scope: ScopeStack, from: I32,
 ; 匹配语句：主体类型先补进类型表，再复用匹配面判臂与穷尽性，最后逐臂进帧绑定、走臂体。
 ; 主体判不出时匹配面按待定放过，绑定名仍入臂帧供体内解析，类型留未定。
 ; 同一错误只报一次：臂绑定只在匹配面待定时补报，其余情况以匹配面的记录为准。
-walkMatchStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkMatchStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let ast: Ast = unit.ast
     let kids: Array<I32> = ast.stmtAt(stmtId).kids
     var working: StoreCheck = out
@@ -165,7 +165,7 @@ walkMatchStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
     let subjectType: I32 = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = kids[0], scope = working.scope, types = working.types, pool = working.pool)
     if subjectType >= 0:
         working.types = writeExprType(table = working.types, unit = unitIndex, node = kids[0], typeId = subjectType)
-    let checked: MatchResult = checkMatch(world = world, unit = unit, unitIndex = unitIndex, stmt = stmtId, types = working.types)
+    let checked: MatchResult = checkMatch(env = env, unit = unit, unitIndex = unitIndex, stmt = stmtId, types = working.types)
     ; 同一函数多处 match：错误按源序累积，其余字段取当前语句，穷尽与待定只看本条。
     var accumulated: MatchResult = checked
     accumulated.errors = appendArmErrors(left = working.matchCheck.errors, right = checked.errors)
@@ -173,24 +173,24 @@ walkMatchStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unit
     var i: I32 = 1
     while i + 1 < len(kids):
         let before: I32 = len(working.scope.locals)
-        let bound: ArmBinding = bindArm(world = world, unit = unit, subjectType = subjectType, patternNode = kids[i], scope = working.scope)
+        let bound: ArmBinding = bindArm(env = env, unit = unit, subjectType = subjectType, patternNode = kids[i], scope = working.scope)
         working.scope = bound.scope
         working.declared = recordArmLocals(declared = working.declared, scope = working.scope, from = before)
         if checked.deferred:
             var merged: MatchResult = working.matchCheck
             merged.errors = appendArmErrors(left = merged.errors, right = bound.errors)
             working.matchCheck = merged
-        working = walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], out = working)
+        working = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], out = working)
         working.scope = leaveScope(working.scope)
         i = i + 2
     return working
 
 ; 延迟语句：语句本身记入清单供 IR 排清理栈，体按独立块帧走，体内绑定不外泄。
 ; 与 return 的交互不在本层门禁：IR 契约把这条列为覆盖缺口，检查面只保证体被走一遍。
-walkDeferStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
+walkDeferStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     var working: StoreCheck = out
     working.defers = working.defers.append(stmtId)
     let body: I32 = unit.ast.stmtChild(id = stmtId, index = 0)
     if body < 0:
         return working
-    return walkStoreStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = body, out = working)
+    return walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = body, out = working)

@@ -198,11 +198,11 @@ exportTargetNames|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, de
     return out
 
 ; 可达错误类型：导出函数返回位写明的 E，按名去重；没有 C 面就没有码表。
-reachableErrorTypes|func(world: MemberWorld,) -> (Array<String>,):
+reachableErrorTypes|func(env: MemberEnv,) -> (Array<String>,):
     var out: Array<String> = []
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
@@ -211,11 +211,11 @@ reachableErrorTypes|func(world: MemberWorld,) -> (Array<String>,):
                 let names: Array<String> = exportTargetNames(unit = unit, bytes = bytes, decl = decl)
                 var k: I32 = 0
                 while k < len(names):
-                    let symbolAt: I32 = lookupTopByName(index = world.symbols, name = names[k])
+                    let symbolAt: I32 = lookupTopByName(index = env.symbols, name = names[k])
                     if symbolAt >= 0:
-                        let ref: DeclRef = symbolDecl(world = world, symbol = symbolAt)
-                        if ref.unit >= 0 && syntax.isFunctionDeclCode(world.units[ref.unit].ast.decls[ref.decl].kind):
-                            let errorName: String = declaredErrorTypeOf(unit = world.units[ref.unit], decl = world.units[ref.unit].ast.decls[ref.decl])
+                        let ref: DeclRef = symbolDecl(env = env, symbol = symbolAt)
+                        if ref.unit >= 0 && syntax.isFunctionDeclCode(env.units[ref.unit].ast.decls[ref.decl].kind):
+                            let errorName: String = declaredErrorTypeOf(unit = env.units[ref.unit], decl = env.units[ref.unit].ast.decls[ref.decl])
                             if len(errorName) > 0 && !hasTextIn(items = out, value = errorName):
                                 out = out.append(errorName)
                     k = k + 1
@@ -255,11 +255,11 @@ readCodeBody|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, method:
     return out
 
 ; 手写码查找：扩展块里名为 `码` 且无参数的方法；同名扩展块的先声明者即答案。
-declaredCodeOf|func(world: MemberWorld, typeName: String,) -> (DeclaredCode,):
+declaredCodeOf|func(env: MemberEnv, typeName: String,) -> (DeclaredCode,):
     var out: DeclaredCode = DeclaredCode()
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
@@ -317,14 +317,14 @@ planDerived|func(plan: CodePlan, types: Array<ErrorTypeDecl>, using ec: ErrorCod
     return out
 
 ; 非 enum 排码：手写码先占位，写错即报；没申报的从自动区顺序兜底并提醒。
-planNonEnums|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+planNonEnums|func(plan: CodePlan, env: MemberEnv, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
     var out: CodePlan = plan
     let ordered: Array<ErrorTypeDecl> = sortErrorTypes(items = types)
     var claimed: Array<String> = []
     var index: I32 = 0
     while index < len(ordered):
         let entry: ErrorTypeDecl = ordered[index]
-        let declared: DeclaredCode = declaredCodeOf(world = world, typeName = entry.name)
+        let declared: DeclaredCode = declaredCodeOf(env = env, typeName = entry.name)
         if declared.state == 1:
             claimed = claimed.append(entry.name)
             out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = declared.reason))
@@ -358,12 +358,12 @@ planNonEnums|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl
     return out
 
 ; enum 上写 `码()` 不生效：用例码由类型序与 tag 派生，作者以为码已固定，必须点出来。
-checkEnumCodeCarriers|func(plan: CodePlan, world: MemberWorld, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
+checkEnumCodeCarriers|func(plan: CodePlan, env: MemberEnv, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
     var out: CodePlan = plan
     var i: I32 = 0
     while i < len(types):
         let entry: ErrorTypeDecl = types[i]
-        if declaredCodeOf(world = world, typeName = entry.name).state != 0:
+        if declaredCodeOf(env = env, typeName = entry.name).state != 0:
             out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "`码()` 在 enum 上不生效：用例码由类型序与用例 tag 派生，要跨版本稳定请改写 `实现: 稳定码`"))
         i = i + 1
     return out
@@ -423,16 +423,16 @@ planDuplicates|func(plan: CodePlan,) -> (CodePlan,):
     return out
 
 ; 入口：没有 C 面就没有码表，三条判据都不成立。
-checkErrorCodes|func(world: MemberWorld, using ec: ErrorCodeBounds,) -> (ErrorCodeCheck,):
+checkErrorCodes|func(env: MemberEnv, using ec: ErrorCodeBounds,) -> (ErrorCodeCheck,):
     var out: ErrorCodeCheck = ErrorCodeCheck()
-    let reachable: Array<String> = reachableErrorTypes(world = world)
+    let reachable: Array<String> = reachableErrorTypes(env = env)
     if len(reachable) == 0:
         return out
     var derived: Array<ErrorTypeDecl> = []
     var nonEnums: Array<ErrorTypeDecl> = []
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var i: I32 = 0
         while i < len(unit.ast.items):
@@ -463,9 +463,9 @@ checkErrorCodes|func(world: MemberWorld, using ec: ErrorCodeBounds,) -> (ErrorCo
         u = u + 1
     var plan: CodePlan = CodePlan()
     plan.nextAutomatic = ec.automaticBase
-    plan = checkEnumCodeCarriers(plan = plan, world = world, types = derived)
+    plan = checkEnumCodeCarriers(plan = plan, env = env, types = derived)
     plan = planDerived(plan = plan, types = derived)
-    plan = planNonEnums(plan = plan, world = world, types = nonEnums)
+    plan = planNonEnums(plan = plan, env = env, types = nonEnums)
     plan = planDuplicates(plan = plan)
     out.issues = plan.issues
     return out

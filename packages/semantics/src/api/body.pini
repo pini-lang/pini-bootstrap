@@ -116,8 +116,8 @@ isOwnerDeclCode|func(_code: I32,) -> (Bool,):
 
 ; 所属类型：按父声明的 kids 找方法所在块，再按名字查名义类型；找不到答 -1。
 ; 字节视图由调用方传：逐方法调用时复用已转好的视图，免得整单元文本重复复制。
-ownerTypeOf|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: Array<U8>,) -> (I32,):
-    let unit: CompilationUnit = world.units[unitIndex]
+ownerTypeOf|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array<U8>,) -> (I32,):
+    let unit: CompilationUnit = env.units[unitIndex]
     var view: Array<U8> = bytes
     if len(view) == 0:
         view = module_loader.unitBytes(unit)
@@ -125,11 +125,11 @@ ownerTypeOf|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: Array<U
     while i < unit.ast.declCount():
         let decl: DeclNode = unit.ast.decls[i]
         if isOwnerDeclCode(decl.kind) && containsDeclKid(kids = decl.kids, id = declId):
-            let over: I32 = world.types.overrideOf(unit = unitIndex, decl = i)
+            let over: I32 = env.types.overrideOf(unit = unitIndex, decl = i)
             if over >= 0:
                 return over
             let owner: String = decodeRange(bytes = view, start = decl.nameStart, end = decl.nameEnd)
-            return ownerTypeId(world = world, name = owner)
+            return ownerTypeId(env = env, name = owner)
         i = i + 1
     return -1
 
@@ -167,7 +167,7 @@ checkReturnValue|func(unit: module_loader.CompilationUnit, unitIndex: I32, stmtI
     return appendBodyError(out = out, unit = unit, offset = offset, kind = .bodyReturnValueMismatch, name = "", expected = typeText(pool = out.pool, id = out.returnType), got = typeText(pool = out.pool, id = valueType))
 
 ; 走一条语句：只查 return 的值，不声明局部；控制流节点逐个下钻到块。
-walkBodyStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, known: Bool, types: ExprTypes, out: BodyCheck,) -> (BodyCheck,):
+walkBodyStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, known: Bool, types: ExprTypes, out: BodyCheck,) -> (BodyCheck,):
     if stmtId < 0 || stmtId >= unit.ast.stmtCount():
         return out
     let ast: Ast = unit.ast
@@ -178,20 +178,20 @@ walkBodyStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitI
             done = checkReturnValue(unit = unit, unitIndex = unitIndex, stmtId = stmtId, types = types, out = done)
         return done
     if ast.isBlockStmt(stmtId):
-        return walkBodyBlock(world = world, unit = unit, unitIndex = unitIndex, blockId = stmtId, scope = scope, known = known, types = types, out = out)
+        return walkBodyBlock(env = env, unit = unit, unitIndex = unitIndex, blockId = stmtId, scope = scope, known = known, types = types, out = out)
     if ast.isIfStmt(stmtId):
         var done: BodyCheck = out
         let kids: Array<I32> = ast.stmtAt(stmtId).kids
         let count: I32 = len(kids)
         if count > 1:
-            done = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[1], scope = scope, known = known, types = types, out = done)
+            done = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[1], scope = scope, known = known, types = types, out = done)
         var i: I32 = 2
         while i < count:
             if i + 1 < count:
-                done = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], scope = scope, known = known, types = types, out = done)
+                done = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], scope = scope, known = known, types = types, out = done)
                 i = i + 2
             else:
-                done = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
+                done = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
                 i = i + 1
         return done
     if ast.isWhileStmt(stmtId):
@@ -199,7 +199,7 @@ walkBodyStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitI
         let kids: Array<I32> = ast.stmtAt(stmtId).kids
         var i: I32 = 1
         while i < len(kids):
-            done = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
+            done = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
             i = i + 1
         return done
     if ast.isForStmt(stmtId):
@@ -207,7 +207,7 @@ walkBodyStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitI
         let kids: Array<I32> = ast.stmtAt(stmtId).kids
         var i: I32 = 2
         while i < len(kids):
-            done = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
+            done = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
             i = i + 1
         return done
     if ast.isMatchStmt(stmtId):
@@ -215,20 +215,20 @@ walkBodyStmt|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitI
         let kids: Array<I32> = ast.stmtAt(stmtId).kids
         var i: I32 = 2
         while i < len(kids):
-            done = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
+            done = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
             i = i + 2
         return done
     if ast.isDeferStmt(stmtId):
-        return walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = ast.stmtChild(id = stmtId, index = 0), scope = scope, known = known, types = types, out = out)
+        return walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = ast.stmtChild(id = stmtId, index = 0), scope = scope, known = known, types = types, out = out)
     return out
 
 ; 走一块：按源序逐条，错误累积不中断。
-walkBodyBlock|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, scope: ScopeStack, known: Bool, types: ExprTypes, out: BodyCheck,) -> (BodyCheck,):
+walkBodyBlock|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, scope: ScopeStack, known: Bool, types: ExprTypes, out: BodyCheck,) -> (BodyCheck,):
     var done: BodyCheck = out
     let kids: Array<I32> = unit.ast.stmtAt(blockId).kids
     var i: I32 = 0
     while i < len(kids):
-        done = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
+        done = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, known = known, types = types, out = done)
         i = i + 1
     return done
 
@@ -241,11 +241,11 @@ bodyAddName|func(names: Array<String>, name: String,) -> (Array<String>,):
     return out
 
 ; 匹配全覆盖：通配即全覆盖；枚举看缺项，可选看 some 与 none；主体判不出按全覆盖处理。
-matchCoversAll|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
+matchCoversAll|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
     let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
     if len(kids) < 1:
         return true
-    let subjectType: I32 = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = kids[0], scope = scope, types = types, pool = world.types.pool)
+    let subjectType: I32 = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = kids[0], scope = scope, types = types, pool = env.types.pool)
     if subjectType < 0:
         return true
     var covered: Array<String> = []
@@ -262,71 +262,71 @@ matchCoversAll|func(world: MemberWorld, unit: module_loader.CompilationUnit, uni
         i = i + 2
     if hasWildcard:
         return true
-    let enumName: String = enumNameOf(pool = world.types.pool, id = subjectType)
+    let enumName: String = enumNameOf(pool = env.types.pool, id = subjectType)
     if len(enumName) > 0:
-        let all: Array<String> = enumVariantNames(world = world, enumName = enumName)
+        let all: Array<String> = enumVariantNames(env = env, enumName = enumName)
         return len(missingCases(all = all, covered = covered)) == 0
-    if isOptionalType(pool = world.types.pool, id = subjectType):
+    if isOptionalType(pool = env.types.pool, id = subjectType):
         return containsName(names = covered, name = "some") && containsName(names = covered, name = "none")
     return false
 
 ; 匹配保证返回：每个臂块都要保证返回，且匹配本身覆盖全部取值。
-matchAlwaysReturns|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
+matchAlwaysReturns|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
     let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
     if len(kids) < 3:
         return false
     var i: I32 = 2
     while i < len(kids):
-        if !stmtAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, types = types):
+        if !stmtAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, types = types):
             return false
         i = i + 2
-    return matchCoversAll(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, scope = scope, types = types)
+    return matchCoversAll(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, scope = scope, types = types)
 
 ; 如果保证返回：then 与每个 elif 分支都返回，且有 else。
-ifAlwaysReturns|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
+ifAlwaysReturns|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
     let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
     let count: I32 = len(kids)
     if count < 2:
         return false
-    if !stmtAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[1], scope = scope, types = types):
+    if !stmtAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[1], scope = scope, types = types):
         return false
     var hasElse: Bool = false
     var i: I32 = 2
     while i < count:
         if i + 1 < count:
-            if !stmtAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], scope = scope, types = types):
+            if !stmtAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i + 1], scope = scope, types = types):
                 return false
             i = i + 2
         else:
-            if !stmtAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, types = types):
+            if !stmtAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, types = types):
                 return false
             hasElse = true
             i = i + 1
     return hasElse
 
 ; 块保证返回：只要有一条语句保证返回，块就不再落空。
-blockAlwaysReturns|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
+blockAlwaysReturns|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, blockId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
     let kids: Array<I32> = unit.ast.stmtAt(blockId).kids
     var i: I32 = 0
     while i < len(kids):
-        if stmtAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, types = types):
+        if stmtAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[i], scope = scope, types = types):
             return true
         i = i + 1
     return false
 
 ; 语句保证返回：return 与全覆盖的分支；循环、延迟与非控制流语句都不保证。
-stmtAlwaysReturns|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
+stmtAlwaysReturns|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, scope: ScopeStack, types: ExprTypes,) -> (Bool,):
     if stmtId < 0 || stmtId >= unit.ast.stmtCount():
         return false
     let ast: Ast = unit.ast
     if ast.isReturnStmt(stmtId):
         return true
     if ast.isBlockStmt(stmtId):
-        return blockAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, blockId = stmtId, scope = scope, types = types)
+        return blockAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, blockId = stmtId, scope = scope, types = types)
     if ast.isIfStmt(stmtId):
-        return ifAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, scope = scope, types = types)
+        return ifAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, scope = scope, types = types)
     if ast.isMatchStmt(stmtId):
-        return matchAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = stmtId, scope = scope, types = types)
+        return matchAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, scope = scope, types = types)
     return false
 
 ; 播种结果：函数帧、返回类型与播种期错误；valid 为假表示不是可检查的函数声明。
@@ -340,12 +340,12 @@ valid: Bool = false
 
 ; 播种函数帧：`|self` 方法先放自身，再逐个放参数；返回类型一并定好，无标注按空元组。
 ; 播种函数帧：字节视图由调用方传入，整单元只转一次；传空时按单元文本现转。
-seedFunctionScope|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: Array<U8>, selfType: I32,) -> (BodySeed,):
+seedFunctionScope|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array<U8>, selfType: I32,) -> (BodySeed,):
     var out: BodySeed = BodySeed()
-    out.pool = world.types.pool
-    if unitIndex < 0 || unitIndex >= len(world.units):
+    out.pool = env.types.pool
+    if unitIndex < 0 || unitIndex >= len(env.units):
         return out
-    let unit: CompilationUnit = world.units[unitIndex]
+    let unit: CompilationUnit = env.units[unitIndex]
     if declId < 0 || declId >= unit.ast.declCount():
         return out
     let decl: DeclNode = unit.ast.decls[declId]
@@ -359,7 +359,7 @@ seedFunctionScope|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: A
     if decl.isSelf:
         var ownerId: I32 = selfType
         if ownerId < 0:
-            ownerId = ownerTypeOf(world = world, unitIndex = unitIndex, declId = declId, bytes = view)
+            ownerId = ownerTypeOf(env = env, unitIndex = unitIndex, declId = declId, bytes = view)
         if ownerId >= 0:
             let selfDecl: ScopeDeclare = declareSelf(stack = stack, spelling = "self", typeId = ownerId, file = unit.path, offset = decl.start)
             if selfDecl.failed:
@@ -370,7 +370,7 @@ seedFunctionScope|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: A
     while i < len(decl.kids):
         let kid: I32 = decl.kids[i]
         if syntax.isParamDeclCode(unit.ast.decls[kid].kind):
-            let typeId: I32 = world.types.typeOf(unit = unitIndex, decl = kid)
+            let typeId: I32 = env.types.typeOf(unit = unitIndex, decl = kid)
             let declared: ScopeDeclare = declareParam(stack = stack, decl = unit.ast.decls[kid], declId = kid, typeId = typeId, file = unit.path, bytes = view)
             if declared.failed:
                 out.errors = out.errors.append(makeBodyError(kind = .bodyParamDuplicated, file = unit.path, offset = declared.error.offset, name = declared.error.spelling, expected = "", got = ""))
@@ -379,7 +379,7 @@ seedFunctionScope|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: A
         i = i + 1
     out.scope = stack
     if decl.typeId >= 0:
-        out.returnType = world.types.typeOf(unit = unitIndex, decl = declId)
+        out.returnType = env.types.typeOf(unit = unitIndex, decl = declId)
         if out.returnType < 0:
             out.known = false
     else:
@@ -398,7 +398,7 @@ seedFunctionScope|func(world: MemberWorld, unitIndex: I32, declId: I32, bytes: A
 
 ; 检查入口（带帧）：按传入的函数帧走一遍体，最后按返回路径补缺失返回。
 ; `strict` 只影响缺口采集，默认模式传假，输出与不传时逐字节相同。
-checkFunctionBodyWith|func(world: MemberWorld, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>, seed: BodySeed, strict: Bool,) -> (BodyCheck,):
+checkFunctionBodyWith|func(env: MemberEnv, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>, seed: BodySeed, strict: Bool,) -> (BodyCheck,):
     var out: BodyCheck = BodyCheck()
     out.pool = seed.pool
     out.strict = strict
@@ -410,13 +410,13 @@ checkFunctionBodyWith|func(world: MemberWorld, unitIndex: I32, declId: I32, type
     let known: Bool = seed.known
     if !known:
         out.deferred = true
-    let unit: CompilationUnit = world.units[unitIndex]
+    let unit: CompilationUnit = env.units[unitIndex]
     let decl: DeclNode = unit.ast.decls[declId]
     if decl.body < 0:
         out.failed = len(out.errors) > 0
         return out
-    out = walkBodyStmt(world = world, unit = unit, unitIndex = unitIndex, stmtId = decl.body, scope = seed.scope, known = known, types = types, out = out)
-    out.guarantees = stmtAlwaysReturns(world = world, unit = unit, unitIndex = unitIndex, stmtId = decl.body, scope = seed.scope, types = ExprTypes())
+    out = walkBodyStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = decl.body, scope = seed.scope, known = known, types = types, out = out)
+    out.guarantees = stmtAlwaysReturns(env = env, unit = unit, unitIndex = unitIndex, stmtId = decl.body, scope = seed.scope, types = ExprTypes())
     if known && !isVoidReturn(pool = out.pool, id = out.returnType) && !out.guarantees:
         var view: Array<U8> = bytes
         if len(view) == 0:
@@ -427,5 +427,5 @@ checkFunctionBodyWith|func(world: MemberWorld, unitIndex: I32, declId: I32, type
     return out
 
 ; 检查入口：自行播种后转调；调用方已有函数帧时走带 seed 的版本，同一函数不重复播种。
-checkFunctionBody|func(world: MemberWorld, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>,) -> (BodyCheck,):
-    return checkFunctionBodyWith(world = world, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seedFunctionScope(world = world, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1), strict = false)
+checkFunctionBody|func(env: MemberEnv, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>,) -> (BodyCheck,):
+    return checkFunctionBodyWith(env = env, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seedFunctionScope(env = env, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1), strict = false)

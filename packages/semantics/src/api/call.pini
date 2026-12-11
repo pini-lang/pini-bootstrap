@@ -291,9 +291,9 @@ declaredTypeName|func(unit: module_loader.CompilationUnit, typeId: I32,) -> (Str
     return decodeRange(bytes = module_loader.unitBytes(unit), start = node.nameStart, end = node.nameEnd)
 
 ; 声明形参：从函数声明的子节点读出名字、类型与默认值/取用位。
-declParams|func(world: MemberWorld, ref: DeclRef,) -> (Array<CallParam>,):
+declParams|func(env: MemberEnv, ref: DeclRef,) -> (Array<CallParam>,):
     var out: Array<CallParam> = []
-    let unit: CompilationUnit = world.units[ref.unit]
+    let unit: CompilationUnit = env.units[ref.unit]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     let decl: DeclNode = unit.ast.decls[ref.decl]
     var i: I32 = 0
@@ -306,28 +306,28 @@ declParams|func(world: MemberWorld, ref: DeclRef,) -> (Array<CallParam>,):
             param.name = name
             param.hasDefault = len(node.kids) > 0
             param.isUsing = node.isUsing
-            param.given = isGivenTypeName(world = world, name = declaredTypeName(unit = unit, typeId = node.typeId))
+            param.given = isGivenTypeName(env = env, name = declaredTypeName(unit = unit, typeId = node.typeId))
             param.takesLabel = true
             if len(name) > 0 && name.indexOf("_") == 0:
                 param.takesLabel = false
-            param.typeId = world.types.typeOf(unit = ref.unit, decl = kid)
+            param.typeId = env.types.typeOf(unit = ref.unit, decl = kid)
             out = out.append(param)
         i = i + 1
     return out
 
 ; 符号取声明：按符号的文件与偏移在声明索引里定位；未命中两项为 -1。
-symbolDecl|func(world: MemberWorld, symbol: I32,) -> (DeclRef,):
-    if symbol < 0 || symbol >= world.table.symbolCount():
+symbolDecl|func(env: MemberEnv, symbol: I32,) -> (DeclRef,):
+    if symbol < 0 || symbol >= env.table.symbolCount():
         return DeclRef()
-    let entry: Symbol = world.table.symbolAt(symbol)
-    return lookupDecl(index = world.decls, file = entry.file, offset = entry.offset)
+    let entry: Symbol = env.table.symbolAt(symbol)
+    return lookupDecl(index = env.decls, file = entry.file, offset = entry.offset)
 
 ; 命名调用：形参来自声明，返回类型取绑定；标签与默认值都参与判定。
-checkNamedCall|func(world: MemberWorld, out: CallResult, site: CallSite, ref: DeclRef,) -> (CallResult,):
-    let retId: I32 = world.types.typeOf(unit = ref.unit, decl = ref.decl)
+checkNamedCall|func(env: MemberEnv, out: CallResult, site: CallSite, ref: DeclRef,) -> (CallResult,):
+    let retId: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
     if retId < 0:
         return deferCall(out)
-    return matchCall(out = out, site = site, params = declParams(world = world, ref = ref), variadic = false, tailStart = -1, retId = retId)
+    return matchCall(out = out, site = site, params = declParams(env = env, ref = ref), variadic = false, tailStart = -1, retId = retId)
 
 ; 内建形参：形状逐个定型，Any 答 -1 由比对处跳过。
 builtinParams|func(pool: TypePool, params: Array<BuiltinParam>,) -> (BuiltinArgs,):
@@ -348,10 +348,10 @@ builtinParams|func(pool: TypePool, params: Array<BuiltinParam>,) -> (BuiltinArgs
 
 ; 内建调用：形参与返回都取自签名表，变参放过个数。
 ; 返回形状未定时仍先对个数与标签——签名表的约束不因返回待定而失效。
-checkBuiltinCall|func(world: MemberWorld, out: CallResult, site: CallSite,) -> (CallResult,):
-    if site.builtin < 0 || site.builtin >= len(world.functions):
+checkBuiltinCall|func(env: MemberEnv, out: CallResult, site: CallSite,) -> (CallResult,):
+    if site.builtin < 0 || site.builtin >= len(env.functions):
         return deferCall(out)
-    let function: BuiltinFunction = world.functions[site.builtin]
+    let function: BuiltinFunction = env.functions[site.builtin]
     if function.name == "joinAll":
         return checkJoinAll(out = out, site = site)
     if function.name == "joinWithin":
@@ -460,17 +460,17 @@ checkValueCall|func(out: CallResult, site: CallSite,) -> (CallResult,):
     return matchCall(out = out, site = site, params = params, variadic = false, tailStart = -1, retId = entry.ret)
 
 ; 判定入口：外部符号先走外部面，其余符号指向函数声明才走命名路径，最后按内建或函数值分流。
-checkCall|func(world: MemberWorld, site: CallSite,) -> (CallResult,):
+checkCall|func(env: MemberEnv, site: CallSite,) -> (CallResult,):
     var out: CallResult = CallResult()
-    out.pool = world.types.pool
+    out.pool = env.types.pool
     if site.symbol >= 0:
-        let ref: DeclRef = symbolDecl(world = world, symbol = site.symbol)
+        let ref: DeclRef = symbolDecl(env = env, symbol = site.symbol)
         if ref.unit >= 0:
-            let decl: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
+            let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
             if syntax.isForeignSymbolCode(decl.kind):
-                return checkForeignCall(world = world, out = out, site = site, ref = ref)
+                return checkForeignCall(env = env, out = out, site = site, ref = ref)
             if syntax.isFunctionDeclCode(decl.kind):
-                return checkNamedCall(world = world, out = out, site = site, ref = ref)
+                return checkNamedCall(env = env, out = out, site = site, ref = ref)
     if site.builtin >= 0:
-        return checkBuiltinCall(world = world, out = out, site = site)
+        return checkBuiltinCall(env = env, out = out, site = site)
     return checkValueCall(out = out, site = site)

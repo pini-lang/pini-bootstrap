@@ -28,11 +28,11 @@ symbol: I32 = -1
 
 ; 回调来历：实参必须是本单元能解析到的顶层自由函数。
 ; 单元下标缺失时无从回看实参节点，按待定放行，不拿位置猜。
-callbackTarget|func(world: MemberWorld, site: CallSite, node: I32,) -> (CallbackTarget,):
+callbackTarget|func(env: MemberEnv, site: CallSite, node: I32,) -> (CallbackTarget,):
     var out: CallbackTarget = CallbackTarget()
-    if site.unit < 0 || site.unit >= len(world.units):
+    if site.unit < 0 || site.unit >= len(env.units):
         return out
-    let unit: CompilationUnit = world.units[site.unit]
+    let unit: CompilationUnit = env.units[site.unit]
     if node < 0 || node >= unit.ast.exprCount():
         out.reason = "实参不是名字"
         return out
@@ -44,22 +44,22 @@ callbackTarget|func(world: MemberWorld, site: CallSite, node: I32,) -> (Callback
     if name == "main":
         out.reason = "main 不作回调"
         return out
-    let symbol: I32 = lookupTopByName(index = world.symbols, name = name)
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = name)
     if symbol < 0:
         out.reason = "名字未解析到顶层函数"
         return out
-    let entry: Symbol = world.table.symbolAt(symbol)
+    let entry: Symbol = env.table.symbolAt(symbol)
     if !isSymbolKind(kind = entry.kind, expected = .symbolFunction):
         out.reason = "名字不是函数"
         return out
     if len(entry.owner) > 0:
         out.reason = "方法是成员，不作回调"
         return out
-    let ref: DeclRef = symbolDecl(world = world, symbol = symbol)
+    let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
         out.reason = "函数声明未找到"
         return out
-    let decl: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
+    let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if decl.isTest:
         out.reason = "|test 函数不作回调"
         return out
@@ -73,39 +73,39 @@ callbackTarget|func(world: MemberWorld, site: CallSite, node: I32,) -> (Callback
     return out
 
 ; 回调签名：形参逐位与返回都要与形参声明相同；空串表示相同。
-callbackSignatureReason|func(world: MemberWorld, ref: DeclRef, sig: TypeEntry,) -> (String,):
-    let unit: CompilationUnit = world.units[ref.unit]
+callbackSignatureReason|func(env: MemberEnv, ref: DeclRef, sig: TypeEntry,) -> (String,):
+    let unit: CompilationUnit = env.units[ref.unit]
     let decl: DeclNode = unit.ast.decls[ref.decl]
     var params: Array<I32> = []
     var i: I32 = 0
     while i < len(decl.kids):
         let kid: I32 = decl.kids[i]
         if syntax.isParamDeclCode(unit.ast.decls[kid].kind):
-            params = params.append(world.types.typeOf(unit = ref.unit, decl = kid))
+            params = params.append(env.types.typeOf(unit = ref.unit, decl = kid))
         i = i + 1
     if len(params) != len(sig.kids):
         return "形参个数不同"
     if !sameTypeIds(first = params, second = sig.kids):
         return "形参类型不同"
-    if world.types.typeOf(unit = ref.unit, decl = ref.decl) != sig.ret:
+    if env.types.typeOf(unit = ref.unit, decl = ref.decl) != sig.ret:
         return "返回类型不同"
     return ""
 
 ; 回调位：逐位判形参是函数类型的那几格，来历与签名都过才继续。
-checkCallbackArgs|func(world: MemberWorld, out: CallResult, site: CallSite, sig: TypeEntry,) -> (CallResult,):
+checkCallbackArgs|func(env: MemberEnv, out: CallResult, site: CallSite, sig: TypeEntry,) -> (CallResult,):
     var working: CallResult = out
     var i: I32 = 0
     while i < len(sig.kids) && i < len(site.args):
         let slot: I32 = sig.kids[i]
         if slot >= 0 && slot < len(working.pool.entries) && isTypeClass(kind = working.pool.entries[slot].kind, expected = .typeClassFunction):
             let arg: CallArg = site.args[i]
-            let target: CallbackTarget = callbackTarget(world = world, site = site, node = arg.node)
+            let target: CallbackTarget = callbackTarget(env = env, site = site, node = arg.node)
             if len(target.reason) > 0:
                 return failCall(out = working, site = site, offset = arg.offset, kind = .callCallback, expected = "顶层自由函数名", got = target.reason)
             if target.symbol >= 0:
-                let ref: DeclRef = symbolDecl(world = world, symbol = target.symbol)
+                let ref: DeclRef = symbolDecl(env = env, symbol = target.symbol)
                 if ref.unit >= 0:
-                    let mismatch: String = callbackSignatureReason(world = world, ref = ref, sig = working.pool.entries[slot])
+                    let mismatch: String = callbackSignatureReason(env = env, ref = ref, sig = working.pool.entries[slot])
                     if len(mismatch) > 0:
                         return failCall(out = working, site = site, offset = arg.offset, kind = .callCallback, expected = "签名逐位相同", got = mismatch)
         i = i + 1
@@ -113,11 +113,11 @@ checkCallbackArgs|func(world: MemberWorld, out: CallResult, site: CallSite, sig:
 
 ; 只读写入：名字命中外部数据符号且带 readonly（macro 已规范化并入）时答一句原因。
 ; 其余情况答空串，让赋值面继续按可变性与类型判。
-readonlyWriteReason|func(world: MemberWorld, name: String,) -> (String,):
-    let symbol: I32 = lookupTopByName(index = world.symbols, name = name)
+readonlyWriteReason|func(env: MemberEnv, name: String,) -> (String,):
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = name)
     if symbol < 0:
         return ""
-    let entry: Symbol = world.table.symbolAt(symbol)
+    let entry: Symbol = env.table.symbolAt(symbol)
     if !entry.isForeign:
         return ""
     if !isSymbolKind(kind = entry.kind, expected = .symbolVariable):
@@ -141,15 +141,15 @@ checkTailArgs|func(out: CallResult, site: CallSite, fixed: I32,) -> (CallResult,
     return working
 
 ; 外部调用：签名取自符号绑定；形参不接标签，变参标志决定尾部放不放。
-checkForeignCall|func(world: MemberWorld, out: CallResult, site: CallSite, ref: DeclRef,) -> (CallResult,):
+checkForeignCall|func(env: MemberEnv, out: CallResult, site: CallSite, ref: DeclRef,) -> (CallResult,):
     var working: CallResult = out
-    let sigId: I32 = world.types.typeOf(unit = ref.unit, decl = ref.decl)
+    let sigId: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
     if sigId < 0 || sigId >= len(working.pool.entries):
         return deferCall(working)
     let sig: TypeEntry = working.pool.entries[sigId]
     if !isTypeClass(kind = sig.kind, expected = .typeClassFunction):
         return failCall(out = working, site = site, offset = site.offset, kind = .callNotCallable, expected = "外部函数", got = "数据符号")
-    let symbol: Symbol = world.table.symbolAt(site.symbol)
+    let symbol: Symbol = env.table.symbolAt(site.symbol)
     let varargs: Bool = containsFlagText(items = symbol.foreignFlags, name = "varargs")
     var params: Array<CallParam> = []
     var i: I32 = 0
@@ -160,7 +160,7 @@ checkForeignCall|func(world: MemberWorld, out: CallResult, site: CallSite, ref: 
         param.takesLabel = false
         params = params.append(param)
         i = i + 1
-    working = checkCallbackArgs(world = world, out = working, site = site, sig = sig)
+    working = checkCallbackArgs(env = env, out = working, site = site, sig = sig)
     if working.failed:
         return working
     var limit: I32 = len(site.args)

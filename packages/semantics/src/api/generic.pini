@@ -2,8 +2,8 @@
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
 
-; 泛型实例：模板声明加一组具体类型实参，带实例符号、实例世界与实例体类型表。
-; 实例世界由模板世界换掉类型表与形参绑定得到；IR 降载实例体时读同一份。
+; 泛型实例：模板声明加一组具体类型实参，带实例符号、实例环境与实例体类型表。
+; 实例环境由模板环境换掉类型表与形参绑定得到；IR 降载实例体时读同一份。
 (GenericInstance)
 name: String = ""
 key: String = ""
@@ -15,7 +15,7 @@ paramTypes: Array<I32> = []
 overrides: Array<TypeBinding> = []
 ; 方法实例的 self 类型：模板方法的所属类型是模板，实例方法要显式带上实例类型。
 selfType: I32 = -1
-world: MemberWorld = MemberWorld()
+env: MemberEnv = MemberEnv()
 types: ExprTypes = ExprTypes()
 
 ; 调用点：源单元与调用表达式节点对上实例下标；IR 按这条表发射实例调用。
@@ -99,11 +99,11 @@ instanceSymbol|func(instances: Array<GenericInstance>, functionName: String, arg
         name = name + "_"
     return name
 
-; 类型世界：实例化只换形参绑定，单元与符号表沿用工作区。
-typeWorldOf|func(world: MemberWorld,) -> (TypeWorld,):
-    var out: TypeWorld = TypeWorld()
-    out.units = world.units
-    out.table = world.table
+; 类型环境：实例化只换形参绑定，单元与符号表沿用工作区。
+typeEnvOf|func(env: MemberEnv,) -> (TypeEnv,):
+    var out: TypeEnv = TypeEnv()
+    out.units = env.units
+    out.table = env.table
     return out
 
 ; 实例类型表：只给目标单元铺槽，其余单元留空；读别的单元一律未写。
@@ -123,24 +123,24 @@ makeInstanceExprTypes|func(units: Array<module_loader.CompilationUnit>, only: I3
         u = u + 1
     return out
 
-; 实例世界：逐字段另立一份，类型表也换新对象；不依赖结构体复制的层层隔离。
-instanceWorld|func(world: MemberWorld, table: TypeTable, binds: Array<GenericBinding>,) -> (MemberWorld,):
-    var out: MemberWorld = MemberWorld()
-    out.units = world.units
-    out.table = world.table
+; 实例环境：逐字段另立一份，类型表也换新对象；不依赖结构体复制的层层隔离。
+instanceEnv|func(env: MemberEnv, table: TypeTable, binds: Array<GenericBinding>,) -> (MemberEnv,):
+    var out: MemberEnv = MemberEnv()
+    out.units = env.units
+    out.table = env.table
     out.types = table
-    out.symbols = world.symbols
-    out.decls = world.decls
-    out.builtins = world.builtins
-    out.functions = world.functions
+    out.symbols = env.symbols
+    out.decls = env.decls
+    out.builtins = env.builtins
+    out.functions = env.functions
     out.genericBindings = binds
     return out
 
-; 建实例：解析模板签名得实例绑定，世界换成实例表，再推模板体类型。
+; 建实例：解析模板签名得实例绑定，环境换成实例表，再推模板体类型。
 ; 签名解析绕过解析期的模板跳过；返回类型与参数类型都进 overrides 供播种与降载读。
-buildInstance|func(world: MemberWorld, name: String, ref: DeclRef, decl: syntax.DeclNode, argIds: Array<I32>, argTexts: Array<String>, key: String, work: GenericFill,) -> (GenericFill,):
+buildInstance|func(env: MemberEnv, name: String, ref: DeclRef, decl: syntax.DeclNode, argIds: Array<I32>, argTexts: Array<String>, key: String, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
-    let template: CompilationUnit = world.units[ref.unit]
+    let template: CompilationUnit = env.units[ref.unit]
     let templateBytes: Array<U8> = module_loader.unitBytes(template)
     var binds: Array<GenericBinding> = []
     var g: I32 = 0
@@ -152,9 +152,9 @@ buildInstance|func(world: MemberWorld, name: String, ref: DeclRef, decl: syntax.
         binds = binds.append(bind)
         g = g + 1
     var cursor: TypeCursor = TypeCursor()
-    var typeWorld: TypeWorld = typeWorldOf(world = world)
-    typeWorld.genericBindings = binds
-    cursor.world = typeWorld
+    var typeEnv: TypeEnv = typeEnvOf(env = env)
+    typeEnv.genericBindings = binds
+    cursor.env = typeEnv
     cursor.file = template.path
     cursor.ast = template.ast
     cursor.bytes = templateBytes
@@ -166,21 +166,21 @@ buildInstance|func(world: MemberWorld, name: String, ref: DeclRef, decl: syntax.
     out.pool = stage.pool
     var table: TypeTable = TypeTable()
     table.pool = stage.pool
-    table.bindings = world.types.bindings
-    table.members = world.types.members
-    table.unitStart = world.types.unitStart
+    table.bindings = env.types.bindings
+    table.members = env.types.members
+    table.unitStart = env.types.unitStart
     table.overrides = stage.bindings
-    var iw: MemberWorld = instanceWorld(world = world, table = table, binds = binds)
-    let instTypes: ExprTypes = makeInstanceExprTypes(units = world.units, only = ref.unit)
-    let inferred: InferUnit = inferUnitExprs(world = iw, unitIndex = ref.unit, types = instTypes)
+    var iw: MemberEnv = instanceEnv(env = env, table = table, binds = binds)
+    let instTypes: ExprTypes = makeInstanceExprTypes(units = env.units, only = ref.unit)
+    let inferred: InferUnit = inferUnitExprs(env = iw, unitIndex = ref.unit, types = instTypes)
     out.pool = inferred.pool
     var settled: TypeTable = TypeTable()
     settled.pool = inferred.pool
-    settled.bindings = world.types.bindings
-    settled.members = world.types.members
-    settled.unitStart = world.types.unitStart
+    settled.bindings = env.types.bindings
+    settled.members = env.types.members
+    settled.unitStart = env.types.unitStart
     settled.overrides = stage.bindings
-    iw = instanceWorld(world = world, table = settled, binds = binds)
+    iw = instanceEnv(env = env, table = settled, binds = binds)
     var inst: GenericInstance = GenericInstance()
     inst.name = instanceSymbol(instances = out.instances, functionName = name, argTexts = argTexts)
     inst.key = key
@@ -188,7 +188,7 @@ buildInstance|func(world: MemberWorld, name: String, ref: DeclRef, decl: syntax.
     inst.decl = ref.decl
     inst.argTexts = argTexts
     inst.overrides = stage.bindings
-    inst.world = iw
+    inst.env = iw
     inst.types = inferred.types
     inst.returnType = iw.types.typeOf(unit = ref.unit, decl = ref.decl)
     var k: I32 = 0
@@ -202,7 +202,7 @@ buildInstance|func(world: MemberWorld, name: String, ref: DeclRef, decl: syntax.
 
 ; 调用点绑定：泛型应用节点按名找到泛型函数，解析显式类型实参、建或复用实例，写回结果类型。
 ; 名字解析不到泛型函数时原样返回，`LazyRef<T>` 构造等形状仍走原路。
-bindGenericCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, callId: I32, work: GenericFill,) -> (GenericFill,):
+bindGenericCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, callId: I32, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
     let generic: ExprNode = unit.ast.exprAt(callId)
     if generic.typeId < 0 || generic.typeId >= unit.ast.typeCount():
@@ -212,19 +212,19 @@ bindGenericCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
         return out
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     let name: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
-    let symbol: I32 = lookupTopByName(index = world.symbols, name = name)
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = name)
     if symbol < 0:
         return out
-    let ref: DeclRef = symbolDecl(world = world, symbol = symbol)
+    let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
         return out
-    let decl: DeclNode = world.units[ref.unit].ast.decls[ref.decl]
+    let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !syntax.isFunctionDeclCode(decl.kind) || len(decl.generic) == 0:
         return out
     if len(node.kids) != len(decl.generic):
         return out
     var cursor: TypeCursor = TypeCursor()
-    cursor.world = typeWorldOf(world = world)
+    cursor.env = typeEnvOf(env = env)
     cursor.file = unit.path
     cursor.ast = unit.ast
     cursor.bytes = bytes
@@ -242,7 +242,7 @@ bindGenericCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
     let key: String = unit.path + "#" + name + "#" + joinArgTexts(parts = argTexts)
     var at: I32 = findInstanceIndex(instances = out.instances, key = key)
     if at < 0:
-        out = buildInstance(world = world, name = name, ref = ref, decl = decl, argIds = argIds, argTexts = argTexts, key = key, work = out)
+        out = buildInstance(env = env, name = name, ref = ref, decl = decl, argIds = argIds, argTexts = argTexts, key = key, work = out)
         at = len(out.instances) - 1
     let inst: GenericInstance = out.instances[at]
     var row: GenericCall = GenericCall()
@@ -254,22 +254,22 @@ bindGenericCall|func(world: MemberWorld, unit: module_loader.CompilationUnit, un
     return out
 
 ; 单单元扫描：泛型应用节点逐个尝试绑实例；非泛型段与类型构造由名字判定挡回。
-scanGenericCalls|func(world: MemberWorld, unit: module_loader.CompilationUnit, unitIndex: I32, work: GenericFill,) -> (GenericFill,):
+scanGenericCalls|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
     var i: I32 = 0
     while i < unit.ast.exprCount():
         if unit.ast.isGenericExpr(i):
-            out = bindGenericCall(world = world, unit = unit, unitIndex = unitIndex, callId = i, work = out)
+            out = bindGenericCall(env = env, unit = unit, unitIndex = unitIndex, callId = i, work = out)
         i = i + 1
     return out
 
 ; 实例化后重推：调用点由实例补型，同单元下游（如对结果的取下标）此时才拿得到类型。
 ; 只补未定的节点，已定的不覆盖，故可整单元跑一遍。
-repinGenerics|func(world: MemberWorld, work: GenericFill,) -> (GenericFill,):
+repinGenerics|func(env: MemberEnv, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
     var u: I32 = 0
-    while u < len(world.units):
-        let one: InferUnit = inferUnitExprs(world = probeWorld(world = world, pool = out.pool), unitIndex = u, types = out.types)
+    while u < len(env.units):
+        let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = out.pool), unitIndex = u, types = out.types)
         out.pool = one.pool
         out.types = one.types
         u = u + 1
@@ -277,23 +277,23 @@ repinGenerics|func(world: MemberWorld, work: GenericFill,) -> (GenericFill,):
 
 ; 实例化入口：扫全工作区调用点，建实例并推实例体类型。
 ; 实例体内再调用泛型函数不在本批范围内，故不排二次扫描。
-instantiateGenerics|func(world: MemberWorld, units: Array<module_loader.CompilationUnit>, fill: ExprFill,) -> (GenericFill,):
+instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, fill: ExprFill,) -> (GenericFill,):
     var out: GenericFill = GenericFill()
     out.types = fill.types
     out.pool = fill.pool
     var u: I32 = 0
     while u < len(units):
-        out = scanGenericCalls(world = world, unit = units[u], unitIndex = u, work = out)
+        out = scanGenericCalls(env = env, unit = units[u], unitIndex = u, work = out)
         u = u + 1
     ; 泛型类型的实例在推导期才进池，故补推之前先算替换表：成员读据此拿到实参类型。
-    var withInstances: MemberWorld = world
+    var withInstances: MemberEnv = env
     var types: TypeTable = withInstances.types
     types.pool = out.pool
     withInstances.types = types
-    withInstances = attachTypeInstances(world = withInstances)
+    withInstances = attachTypeInstances(env = withInstances)
     out.pool = withInstances.types.pool
-    out = repinGenerics(world = withInstances, work = out)
-    out = buildMethodInstances(world = withInstances, fill = out)
+    out = repinGenerics(env = withInstances, work = out)
+    out = buildMethodInstances(env = withInstances, fill = out)
     return out
 
 ; 声明拼写：从源内区间解码，保留原始拼写。
@@ -301,9 +301,9 @@ declSpelling|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: s
     return decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
 
 ; 实例绑定：模板形参名对到实参类型；方法体的 self 字段据此定型。
-bindsOfType|func(world: MemberWorld, typeInst: TypeInstance,) -> (Array<GenericBinding>,):
+bindsOfType|func(env: MemberEnv, typeInst: TypeInstance,) -> (Array<GenericBinding>,):
     var out: Array<GenericBinding> = []
-    let unit: CompilationUnit = world.units[typeInst.unit]
+    let unit: CompilationUnit = env.units[typeInst.unit]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     let decl: DeclNode = unit.ast.decls[typeInst.decl]
     var g: I32 = 0
@@ -325,10 +325,10 @@ findInstanceByName|func(instances: Array<GenericInstance>, name: String,) -> (I3
         i = i + 1
     return -1
 
-; 块内方法：逐个建实例，符号取「方法__实例名」，体在实例世界下重推。
-buildMethodsOfBlock|func(world: MemberWorld, typeInst: TypeInstance, instName: String, unitIndex: I32, blockId: I32, work: GenericFill,) -> (GenericFill,):
+; 块内方法：逐个建实例，符号取「方法__实例名」，体在实例环境下重推。
+buildMethodsOfBlock|func(env: MemberEnv, typeInst: TypeInstance, instName: String, unitIndex: I32, blockId: I32, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
-    let unit: CompilationUnit = world.units[unitIndex]
+    let unit: CompilationUnit = env.units[unitIndex]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     let block: DeclNode = unit.ast.decls[blockId]
     var d: I32 = 0
@@ -339,15 +339,15 @@ buildMethodsOfBlock|func(world: MemberWorld, typeInst: TypeInstance, instName: S
             let methodName: String = declSpelling(unit = unit, bytes = bytes, decl = decl)
             let symbol: String = methodName + "__" + instName
             if findInstanceByName(instances = out.instances, name = symbol) < 0:
-                let binds: Array<GenericBinding> = bindsOfType(world = world, typeInst = typeInst)
-                var table: TypeTable = world.types
+                let binds: Array<GenericBinding> = bindsOfType(env = env, typeInst = typeInst)
+                var table: TypeTable = env.types
                 table.overrides = typeInst.overrides
-                var iw: MemberWorld = instanceWorld(world = world, table = table, binds = binds)
-                let instTypes: ExprTypes = makeInstanceExprTypes(units = world.units, only = unitIndex)
-                let inferred: InferUnit = inferUnitExprs(world = iw, unitIndex = unitIndex, types = instTypes)
+                var iw: MemberEnv = instanceEnv(env = env, table = table, binds = binds)
+                let instTypes: ExprTypes = makeInstanceExprTypes(units = env.units, only = unitIndex)
+                let inferred: InferUnit = inferUnitExprs(env = iw, unitIndex = unitIndex, types = instTypes)
                 var settled: TypeTable = table
                 settled.pool = inferred.pool
-                iw = instanceWorld(world = world, table = settled, binds = binds)
+                iw = instanceEnv(env = env, table = settled, binds = binds)
                 var row: GenericInstance = GenericInstance()
                 row.name = symbol
                 row.key = "method#" + instName + "#" + methodName
@@ -355,7 +355,7 @@ buildMethodsOfBlock|func(world: MemberWorld, typeInst: TypeInstance, instName: S
                 row.decl = declId
                 row.overrides = typeInst.overrides
                 row.selfType = typeInst.typeId
-                row.world = iw
+                row.env = iw
                 row.types = inferred.types
                 row.returnType = iw.types.typeOf(unit = unitIndex, decl = declId)
                 out.pool = inferred.pool
@@ -364,31 +364,31 @@ buildMethodsOfBlock|func(world: MemberWorld, typeInst: TypeInstance, instName: S
     return out
 
 ; 单个类型实例：扫全部扩展块，同名块下的方法各建一条实例。
-buildInstancesOfType|func(world: MemberWorld, typeInst: TypeInstance, work: GenericFill,) -> (GenericFill,):
+buildInstancesOfType|func(env: MemberEnv, typeInst: TypeInstance, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
     if typeInst.typeId < 0 || typeInst.typeId >= len(out.pool.entries):
         return out
     let entry: TypeEntry = out.pool.entries[typeInst.typeId]
     let instName: String = nominalSymbolText(pool = out.pool, entry = entry)
     var u: I32 = 0
-    while u < len(world.units):
-        let unit: CompilationUnit = world.units[u]
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         var d: I32 = 0
         while d < unit.ast.declCount():
             let block: DeclNode = unit.ast.decls[d]
             if isOwnerDeclCode(block.kind):
                 if declSpelling(unit = unit, bytes = bytes, decl = block) == entry.name:
-                    out = buildMethodsOfBlock(world = world, typeInst = typeInst, instName = instName, unitIndex = u, blockId = d, work = out)
+                    out = buildMethodsOfBlock(env = env, typeInst = typeInst, instName = instName, unitIndex = u, blockId = d, work = out)
             d = d + 1
         u = u + 1
     return out
 
 ; 方法实例：每个类型实例乘上它的全部方法；模板方法本身不另立实例。
-buildMethodInstances|func(world: MemberWorld, fill: GenericFill,) -> (GenericFill,):
+buildMethodInstances|func(env: MemberEnv, fill: GenericFill,) -> (GenericFill,):
     var out: GenericFill = fill
     var i: I32 = 0
-    while i < len(world.types.instances):
-        out = buildInstancesOfType(world = world, typeInst = world.types.instances[i], work = out)
+    while i < len(env.types.instances):
+        out = buildInstancesOfType(env = env, typeInst = env.types.instances[i], work = out)
         i = i + 1
     return out
