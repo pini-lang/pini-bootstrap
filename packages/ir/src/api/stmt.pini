@@ -757,12 +757,15 @@ lowerTryStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
     let stmt: StmtNode = unit.ast.stmtAt(stmtId)
     if len(stmt.kids) < 1:
         return missStmt(out = out, unit = unit, stmtId = stmtId, what = "错误处理缺语句")
-    let exprId: I32 = stmt.kids[0]
+    return lowerTryCore(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, exprId = stmt.kids[0], targetSlot = -1, failStmtId = stmtId)
+
+; 内核：语句位传 −1 丢弃结果，表达式位传刚发的槽；诊断位置一律回落到所在语句。
+lowerTryCore|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, exprId: I32, targetSlot: I32, failStmtId: I32,) -> (LowerStmt,):
     let expr: ExprNode = unit.ast.exprAt(exprId)
     if len(expr.kids) < 1:
-        return missStmt(out = out, unit = unit, stmtId = stmtId, what = "错误处理缺操作数")
+        return missStmt(out = out, unit = unit, stmtId = failStmtId, what = "错误处理缺操作数")
     if expr.body < 0:
-        return missStmt(out = out, unit = unit, stmtId = stmtId, what = "解包糖的处理器尚未降载")
+        return missStmt(out = out, unit = unit, stmtId = failStmtId, what = "解包糖的处理器尚未降载")
     var done: LowerStmt = out
     let operand: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = expr.kids[0])
     done.pool = operand.pool
@@ -772,9 +775,9 @@ lowerTryStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
         return takeStmtFailure(out = done, detail = operand.detail, offset = operand.offset)
     let operandType: I32 = irNodeAt(pool = done.pool, id = operand.id).typeId
     if operandType < 0 || operandType >= irTypeCount(map.pool):
-        return missStmt(out = done, unit = unit, stmtId = stmtId, what = "错误处理操作数类型未定")
+        return missStmt(out = done, unit = unit, stmtId = failStmtId, what = "错误处理操作数类型未定")
     if irTypeTag(irTypeAt(pool = map.pool, id = operandType).kind) != irTypeTag(.irTypeResult):
-        return missStmt(out = done, unit = unit, stmtId = stmtId, what = "错误处理操作数不是结果值")
+        return missStmt(out = done, unit = unit, stmtId = failStmtId, what = "错误处理操作数不是结果值")
     var name: String = "_"
     if expr.nameEnd > expr.nameStart:
         name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
@@ -797,9 +800,9 @@ lowerTryStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
     var node: IrNode = irMakeNode(kind = irStmtTag(.irTryStmt), typeId = -1)
     node.kids = nodes
     node.tail = 1
-    node.intValue = -1
+    node.intValue = targetSlot
     node.adopt = errSlot
-    return appendStmtNode(out = done, node = node, offset = stmt.start)
+    return appendStmtNode(out = done, node = node, offset = unit.ast.stmtAt(failStmtId).start)
 
 ; 块：进块记边界，逐条降载，退块只收回名字。
 lowerBlockOf|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, blockId: I32,) -> (LowerStmt,):
