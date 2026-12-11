@@ -112,9 +112,6 @@ dtors: Array<I32> = []
 seqSerial: I32 = 1
 ; 调度器：一次运行一份，任务表里的执行机共用这一层。
 tasks: EvalTasks = EvalTasks()
-; 中止面：任一条任务失败即整轮收场，各执行机靠自己那份失败面看见它。
-abort: Bool = false
-abortError: EvalError = EvalError()
 ; 全局锁：执行机与各表都放在共享面上，任务落真线程后靠它串起来；进程一份，取用时造。
 lock: I64 = 0
 ; 条件变量：与全局锁配对，结算、取消与收场各广播一次；等待方据此醒来重看自己那一行。
@@ -693,10 +690,6 @@ evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,
         out.failed = true
         out.error = root.error
         return out
-    if evalAbortRaised(machine = out):
-        out.failed = true
-        out.error = evalAbortErrorOf(machine = out)
-        return out
     ; 收场补一次全表上浮：父边界之后才落定的失败行没人再认领，失败不得因此消失。
     let leaked: Array<EvalError> = evalLeakedFailures(machine = out, parent = -1)
     if len(leaked) > 0:
@@ -709,11 +702,11 @@ evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
     return evalRunUntil(machine = machine, depth = 0)
 
 ; 跑到帧数回到下限：每步先自增程序计数器，再交分派；帧数不足即停，不视为停机。
-; 让出位与中止面也停循环：前者把控制权交回调度器，后者让整轮执行一起收场。
+; 让出位也停循环：把控制权交回调度器；失败位由调用方收。
 ; 调试档打开时先问停点：命中即原样返回，程序计数器留在本条，续跑靠跳过位越过它。
 evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    while !out.halted && !out.failed && !out.blocked && !evalAbortRaised(machine = out) && len(out.frames) > depth:
+    while !out.halted && !out.failed && !out.blocked && len(out.frames) > depth:
         let top: I32 = len(out.frames) - 1
         let frame: EvalFrame = out.frames[top]
         let fetched: (Bool, I64,) = evalProgramWordAt(machine = out, functionIndex = frame.function, pc = frame.pc)
@@ -1213,9 +1206,6 @@ evalTaskEntry|func(index: I64,) -> ():
 evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     while true:
-        if evalAbortRaised(machine = out):
-            evalBusyDrop(machine = out)
-            return out
         if out.cancelRequested:
             ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
             out = evalUnwindCancel(machine = out)
@@ -1339,7 +1329,7 @@ evalTaskAwait|func(machine: EvalMachine,) -> (EvalMachine,):
     while true:
         if handle != 0:
             let _ = unsafe pini_mutex_guard(handle, 0)
-        if out.shared.abort || out.cancelRequested:
+        if out.cancelRequested:
             if handle != 0:
                 let _ = unsafe pini_mutex_guard(handle, 1)
             return out
