@@ -15,6 +15,7 @@ texts: IrTextPool = IrTextPool()
 frame: LowerFrame = LowerFrame()
 loops: Array<String> = []
 ids: Array<I32> = []
+lastId: I32 = -1
 positions: Array<IrPosition> = []
 failed: Bool = false
 detail: String = ""
@@ -53,7 +54,11 @@ lowerVariableStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, byte
             return missStmt(out = done, unit = unit, stmtId = stmtId, what = "标注类型不可映射")
     var valueId: I32 = -1
     if init >= 0:
-        if typeId >= 0 && unit.ast.isArrayExpr(init) && len(unit.ast.exprAt(init).kids) == 0:
+        if unit.ast.isTryExpr(init) && typeId >= 0:
+            let zero: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irIntConst), typeId = typeId, op = 0, kids = [])
+            done.pool = zero.pool
+            valueId = zero.id
+        elif typeId >= 0 && unit.ast.isArrayExpr(init) && len(unit.ast.exprAt(init).kids) == 0:
             let empty: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irArrayLiteral), typeId = typeId, op = 0, kids = [])
             done.pool = empty.pool
             valueId = empty.id
@@ -94,6 +99,19 @@ lowerVariableStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, byte
     done.texts = placed.texts
     done = appendStmtNode(out = done, node = node, offset = stmt.start)
     done.frame = declareIrLocal(frame = done.frame, name = name, typeId = typeId, mutable = mutable)
+    if init >= 0 && unit.ast.isTryExpr(init):
+        let landedSlot: I32 = done.frame.locals[len(done.frame.locals) - 1].slot
+        ; 占位声明与 try 两条都要留：appendStmtNode 每次都重置 ids，直接返回会丢掉前一条。
+        let kept: Array<I32> = done.ids
+        let tried: LowerStmt = lowerTryCore(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, exprId = init, targetSlot = landedSlot, failStmtId = stmtId)
+        var merged: LowerStmt = tried
+        var all: Array<I32> = kept
+        var k: I32 = 0
+        while k < len(tried.ids):
+            all = all.append(tried.ids[k])
+            k = k + 1
+        merged.ids = all
+        return merged
     return done
 
 ; 右值结果：池、文本池、帧、节点下标与失败原因；六条写路共用一次右值降载。
@@ -133,6 +151,7 @@ appendStmtNode|func(out: LowerStmt, node: IrNode, offset: I32,) -> (LowerStmt,):
     done.pool = inserted.pool
     var fresh: Array<I32> = [inserted.id]
     done.ids = fresh
+    done.lastId = inserted.id
     done.positions = recordPosition(positions = done.positions, node = inserted.id, offset = offset)
     return done
 
@@ -757,12 +776,15 @@ lowerTryStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
     let stmt: StmtNode = unit.ast.stmtAt(stmtId)
     if len(stmt.kids) < 1:
         return missStmt(out = out, unit = unit, stmtId = stmtId, what = "错误处理缺语句")
-    let exprId: I32 = stmt.kids[0]
+    return lowerTryCore(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, exprId = stmt.kids[0], targetSlot = -1, failStmtId = stmtId)
+
+; 内核：语句位传 −1 丢弃结果，表达式位传刚发的槽；诊断位置一律回落到所在语句。
+lowerTryCore|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, exprId: I32, targetSlot: I32, failStmtId: I32,) -> (LowerStmt,):
     let expr: ExprNode = unit.ast.exprAt(exprId)
     if len(expr.kids) < 1:
-        return missStmt(out = out, unit = unit, stmtId = stmtId, what = "错误处理缺操作数")
+        return missStmt(out = out, unit = unit, stmtId = failStmtId, what = "错误处理缺操作数")
     if expr.body < 0:
-        return missStmt(out = out, unit = unit, stmtId = stmtId, what = "解包糖的处理器尚未降载")
+        return missStmt(out = out, unit = unit, stmtId = failStmtId, what = "解包糖的处理器尚未降载")
     var done: LowerStmt = out
     let operand: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = expr.kids[0])
     done.pool = operand.pool
@@ -772,13 +794,17 @@ lowerTryStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
         return takeStmtFailure(out = done, detail = operand.detail, offset = operand.offset)
     let operandType: I32 = irNodeAt(pool = done.pool, id = operand.id).typeId
     if operandType < 0 || operandType >= irTypeCount(map.pool):
-        return missStmt(out = done, unit = unit, stmtId = stmtId, what = "错误处理操作数类型未定")
+        return missStmt(out = done, unit = unit, stmtId = failStmtId, what = "错误处理操作数类型未定")
     if irTypeTag(irTypeAt(pool = map.pool, id = operandType).kind) != irTypeTag(.irTypeResult):
-        return missStmt(out = done, unit = unit, stmtId = stmtId, what = "错误处理操作数不是结果值")
+        return missStmt(out = done, unit = unit, stmtId = failStmtId, what = "错误处理操作数不是结果值")
     var name: String = "_"
     if expr.nameEnd > expr.nameStart:
         name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
-    let declared: LowerFrame = declareIrLocal(frame = done.frame, name = name, typeId = map.i64Id, mutable = false)
+    ; 绑定槽按结果值的 err 半定型，不再无条件按 I64：错误值虽是句柄载体，类型标注仍取名义类型。
+    var errHalf: I32 = map.i64Id
+    if len(irTypeAt(pool = map.pool, id = operandType).kids) > 1:
+        errHalf = irTypeAt(pool = map.pool, id = operandType).kids[1]
+    let declared: LowerFrame = declareIrLocal(frame = done.frame, name = name, typeId = errHalf, mutable = false)
     done.frame = declared
     let errSlot: I32 = declared.locals[len(declared.locals) - 1].slot
     let handlerPart: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = expr.body)
@@ -793,9 +819,9 @@ lowerTryStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
     var node: IrNode = irMakeNode(kind = irStmtTag(.irTryStmt), typeId = -1)
     node.kids = nodes
     node.tail = 1
-    node.intValue = -1
+    node.intValue = targetSlot
     node.adopt = errSlot
-    return appendStmtNode(out = done, node = node, offset = stmt.start)
+    return appendStmtNode(out = done, node = node, offset = unit.ast.stmtAt(failStmtId).start)
 
 ; 块：进块记边界，逐条降载，退块只收回名字。
 lowerBlockOf|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, blockId: I32,) -> (LowerStmt,):

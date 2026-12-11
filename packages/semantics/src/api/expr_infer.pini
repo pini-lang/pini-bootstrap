@@ -277,6 +277,35 @@ walkInferIf|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex:
     return out
 
 ; 匹配语句：只推主题与各分支块；模式里的绑定名不猜类型 —— 枚举载荷不在推导面。
+; 错误处理：操作数须是结果值。绑定名按 err 半定型，表达式自身取 ok 半。
+; handler 体在绑定进表之后推一遍、推完撤回，与 match 的臂内绑定同规。
+inferTry|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>,) -> (InferResult,):
+    let expr: ExprNode = unit.ast.exprAt(node)
+    let operated: I32 = unit.ast.childOf(id = node, index = 0)
+    let held: InferResult = inferNode(env = env, unit = unit, unitIndex = unitIndex, node = operated, names = names, pool = out.pool, types = out.types, bytes = bytes, expected = noExpectation())
+    out.pool = held.pool
+    out.types = held.types
+    if !isResultType(pool = out.pool, id = held.typeId):
+        return out
+    let entry: TypeEntry = out.pool.entries[held.typeId]
+    if len(entry.kids) < 2:
+        return out
+    let okHalf: I32 = entry.kids[0]
+    let errHalf: I32 = entry.kids[1]
+    if expr.body >= 0 && expr.nameEnd > expr.nameStart:
+        let bound: String = decodeRange(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+        var state: WalkState = WalkState()
+        state.table = noteName(table = names, name = bound, typeId = errHalf)
+        state.pool = out.pool
+        state.types = out.types
+        state.bytes = bytes
+        let walked: WalkState = walkInferStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = expr.body, state = state)
+        out.pool = walked.pool
+        out.types = walked.types
+    out.typeId = okHalf
+    out.types = writeExprType(table = out.types, unit = unitIndex, node = node, typeId = out.typeId)
+    return out
+
 walkInferMatch|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, state: WalkState,) -> (WalkState,):
     var out: WalkState = inferStmtKid(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, index = 0, state = state)
     let subject: I32 = unit.ast.stmtChild(id = stmtId, index = 0)
@@ -526,6 +555,8 @@ inferNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I
         if out.typeId >= 0:
             out.types = writeExprType(table = out.types, unit = unitIndex, node = node, typeId = out.typeId)
         return out
+    if unit.ast.isTryExpr(node):
+        return inferTry(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = out, bytes = bytes)
     if unit.ast.isMemberExpr(node):
         return inferMember(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = out, bytes = bytes, expected = expected)
     if unit.ast.isCallExpr(node):
