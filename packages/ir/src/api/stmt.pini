@@ -534,12 +534,68 @@ lowerDetachStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes:
     node.kids = [one.id]
     return appendStmtNode(out = done, node = node, offset = stmt.start)
 
-; 返回：有值降值，无值留空子表。
+; 返回位的合成名：与当前水位同源，撞上源码里的同名局部就顺延，免得遮蔽后别处读到它。
+tryReturnLocalName|func(frame: LowerFrame,) -> (String,):
+    var n: I32 = frame.nextSlot
+    var name: String = "__try_ok_" + semantics.countText(n)
+    while findIrLocal(frame = frame, name = name) >= 0 || findOuterLocal(frame = frame, name = name) >= 0:
+        n = n + 1
+        name = "__try_ok_" + semantics.countText(n)
+    return name
+
+; 返回位的错误处理：先开槽，让 try 把 ok 半写进槽，再读槽作出返回值。
+; 槽要由声明节点开出：发射通道按声明建栈槽，只让 try 写槽会得到没有 alloca 的槽。
+lowerReturnTry|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, stmtId: I32,) -> (LowerStmt,):
+    let stmt: StmtNode = unit.ast.stmtAt(stmtId)
+    var done: LowerStmt = out
+    let returnType: I32 = done.frame.returnType
+    if returnType < 0:
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = "错误处理带回返回值但函数无返回类型")
+    let name: String = tryReturnLocalName(frame = done.frame)
+    done.frame = declareIrLocal(frame = done.frame, name = name, typeId = returnType, mutable = false)
+    let slot: I32 = done.frame.locals[len(done.frame.locals) - 1].slot
+    let placed: TextInsert = internText(texts = done.texts, value = name)
+    done.texts = placed.texts
+    var allocNode: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = returnType)
+    allocNode.text = placed.id
+    allocNode.intValue = slot
+    ; 三步各自重置 ids，故逐条累积：声明、try、返回。
+    var all: Array<I32> = []
+    done = appendStmtNode(out = done, node = allocNode, offset = stmt.start)
+    var k: I32 = 0
+    while k < len(done.ids):
+        all = all.append(done.ids[k])
+        k = k + 1
+    let tried: LowerStmt = lowerTryCore(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, exprId = stmt.kids[0], targetSlot = slot, failStmtId = stmtId)
+    if tried.failed:
+        return tried
+    done = tried
+    k = 0
+    while k < len(tried.ids):
+        all = all.append(tried.ids[k])
+        k = k + 1
+    let load: IrLoadNode = makeLoadNode(pool = done.pool, texts = done.texts, name = name, typeId = returnType, slot = slot)
+    done.pool = load.pool
+    done.texts = load.texts
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irReturnStmt), typeId = -1)
+    node.kids = [load.id]
+    node = fillStore(node = node, pool = map.pool, nodes = done.pool, targetTypeId = returnType, valueId = load.id, sharingStructs = false, covers = false)
+    done = appendStmtNode(out = done, node = node, offset = stmt.start)
+    k = 0
+    while k < len(done.ids):
+        all = all.append(done.ids[k])
+        k = k + 1
+    done.ids = all
+    return done
+
+; 返回：有值降值，错误处理走开槽那条，无值留空子表。
 lowerReturnStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, stmtId: I32,) -> (LowerStmt,):
     let stmt: StmtNode = unit.ast.stmtAt(stmtId)
     var done: LowerStmt = out
     var kids: Array<I32> = []
     if len(stmt.kids) > 0 && stmt.kids[0] >= 0:
+        if unit.ast.isTryExpr(stmt.kids[0]):
+            return lowerReturnTry(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
         let one: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = stmt.kids[0])
         done.pool = one.pool
         done.texts = one.texts
