@@ -544,7 +544,7 @@ evalDrainDtors|func(machine: EvalMachine,) -> (EvalMachine,):
     return out
 
 ; 直接调用：按实参逐位绑定形参槽，跑到调用前深度回到原值为止；析构体走不保留的一路。
-evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>, retainArgs: Bool,) -> (EvalMachine,):
+evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>, retainArgs: Bool, using fl: FrameLimits,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
         out.failed = true
@@ -555,7 +555,7 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
         return out
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
     let base: I32 = out.slotTop
-    if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
+    if len(out.frames) >= fl.frameLimit || base + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -651,7 +651,7 @@ evalEnsureTranslated|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMac
     return out
 
 ; 进入函数：按需翻译、查帧数与槽表预算、压入口帧；不跑循环，调试入口据此先停再续。
-evalEnterFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,):
+evalEnterFunction|func(machine: EvalMachine, functionIndex: I32, using fl: FrameLimits,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if out.failed:
         return out
@@ -664,7 +664,7 @@ evalEnterFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachin
         return out
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
     let base: I32 = out.slotTop
-    if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
+    if len(out.frames) >= fl.frameLimit || base + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -972,7 +972,7 @@ evalDoSpawn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 
 ; 任务入口：在子机上压被调函数的帧并绑定实参；子机槽表从零起，故基址恒为零。
 ; 形参各持一份份额，与直接调用同口径；返回槽留 -1，任务体的结果只走结算行。
-evalEnterTask|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>,) -> (EvalMachine,):
+evalEnterTask|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>, using fl: FrameLimits,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
         out.failed = true
@@ -982,7 +982,7 @@ evalEnterTask|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVal
     if out.failed:
         return out
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
-    if size > evalSlotCapacity():
+    if size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -1438,10 +1438,10 @@ evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String,) -> ()
 ; 取消退出：帧逐层弹掉，槽区归还、析构随队列跑；结果按 err(CancelError) 收场。
 ; `defer` 体在降载期已内联到各出口，运行期没有待跑清单，故这条路不重跑它们。
 ; 退帧前先补释用户锁：退帧会把释锁指令一并弹掉，而析构体可能正要用同一把。
-evalUnwindCancel|func(machine: EvalMachine,) -> (EvalMachine,):
+evalUnwindCancel|func(machine: EvalMachine, using fl: FrameLimits,) -> (EvalMachine,):
     var out: EvalMachine = evalReleaseHeldLocks(machine = machine)
     var guard: I32 = 0
-    let limit: I32 = evalFrameLimit()
+    let limit: I32 = fl.frameLimit
     while len(out.frames) > 0 && !out.failed && guard < limit:
         out = evalDoReturn(machine = out, value = EvalValue.none)
         guard = guard + 1
@@ -2486,7 +2486,7 @@ evalDoCapture|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return out
 
 ; 间接调用：被调方是闭包值；压帧后按捕获表建立读穿，实参从 c 起连续槽。
-evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoCallClosure|func(machine: EvalMachine, word: I64, using fl: FrameLimits,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalAOf(word = word)
     let calleeAt: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
@@ -2502,7 +2502,7 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
-    if len(out.frames) >= evalFrameLimit():
+    if len(out.frames) >= fl.frameLimit:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -2511,7 +2511,7 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = callee).frameSize
     let baseAddress: I32 = out.slotTop
-    if baseAddress + size > evalSlotCapacity():
+    if baseAddress + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -2576,7 +2576,7 @@ evalDoLazyValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     return evalSetSlot(machine = out, address = target, value = cached)
 
 ; 闭包调用取值：压帧跑完，返回值从回传位取；捕获条目由返回处按帧弹出。
-evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<EvalValue>,) -> (EvalCalled,):
+evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<EvalValue>, using fl: FrameLimits,) -> (EvalCalled,):
     var built: EvalCalled = EvalCalled()
     var out: EvalMachine = machine
     if closureId < 0 || closureId >= evalClosuresLen(machine = out):
@@ -2593,7 +2593,7 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
         return built
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = callee).frameSize
     let baseAddress: I32 = out.slotTop
-    if len(out.frames) >= evalFrameLimit() || baseAddress + size > evalSlotCapacity():
+    if len(out.frames) >= fl.frameLimit || baseAddress + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return built
@@ -2625,7 +2625,7 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
     return built
 
 ; 取值调用：压帧跑到原深度，返回值从机器回传位取；调用点自己不持帧、不写返回槽。
-evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>,) -> (EvalCalled,):
+evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>, using fl: FrameLimits,) -> (EvalCalled,):
     var built: EvalCalled = EvalCalled()
     var out: EvalMachine = machine
     if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
@@ -2637,7 +2637,7 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
         return built
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
     let base: I32 = out.slotTop
-    if len(out.frames) >= evalFrameLimit() || base + size > evalSlotCapacity():
+    if len(out.frames) >= fl.frameLimit || base + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return built
@@ -2667,7 +2667,7 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
     return built
 
 ; 调用：压新帧，实参按被调函数的形参槽位搬运；帧数或槽表不足报递归太深。
-evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+evalDoCall|func(machine: EvalMachine, word: I64, using fl: FrameLimits,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let callee: I32 = evalDOf(word = word)
     let base: I32 = evalBOf(word = word)
@@ -2677,7 +2677,7 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
-    if len(out.frames) >= evalFrameLimit():
+    if len(out.frames) >= fl.frameLimit:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -2686,7 +2686,7 @@ evalDoCall|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return out
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = callee).frameSize
     let baseAddress: I32 = out.slotTop
-    if baseAddress + size > evalSlotCapacity():
+    if baseAddress + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out

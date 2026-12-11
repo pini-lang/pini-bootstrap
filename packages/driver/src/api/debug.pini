@@ -21,39 +21,25 @@ label: String = ""
 session: backend_eval.EvalDebugSession = backend_eval.EvalDebugSession()
 specs: Array<BreakSpec> = []
 
+[DebugCommands|given]
 ; 命令码：步进命令直接用调试接面的单步档，其余统一负数，免得两套编号混着判。
-debugCmdUnknown|func() -> (I32,):
-    return -1
-
-debugCmdQuit|func() -> (I32,):
-    return -2
-
-debugCmdList|func() -> (I32,):
-    return -3
-
-debugCmdClear|func() -> (I32,):
-    return -4
-
-debugCmdBreak|func() -> (I32,):
-    return -5
-
-debugCmdDrop|func() -> (I32,):
-    return -6
-
-debugCmdEnable|func() -> (I32,):
-    return -7
-
-debugCmdDisable|func() -> (I32,):
-    return -8
+unknown: I32 = -1
+quit: I32 = -2
+list: I32 = -3
+clear: I32 = -4
+breakAt: I32 = -5
+drop: I32 = -6
+enable: I32 = -7
+disable: I32 = -8
 
 ; 命令解码：先认两字母（bl 列、bc 清），再认单字母；步进四档回接面的档码。
 ; 只认前两个字素，行尾另有什么都不影响；认不出答未知。
-debugCommandOf|func(line: String,) -> (I32,):
+debugCommandOf|func(line: String, using dc: DebugCommands,) -> (I32,):
     let letters: Array<Char> = chars(line)
     if len(letters) == 0:
-        return debugCmdQuit()
+        return dc.quit
     if letters[0] == "q":
-        return debugCmdQuit()
+        return dc.quit
     if letters[0] == "s":
         return backend_eval.debugStepInto()
     if letters[0] == "n":
@@ -64,18 +50,18 @@ debugCommandOf|func(line: String,) -> (I32,):
         return backend_eval.debugContinue()
     if letters[0] == "b" && len(letters) > 1:
         if letters[1] == "l":
-            return debugCmdList()
+            return dc.list
         if letters[1] == "c":
-            return debugCmdClear()
+            return dc.clear
     if letters[0] == "b":
-        return debugCmdBreak()
+        return dc.breakAt
     if letters[0] == "d":
-        return debugCmdDrop()
+        return dc.drop
     if letters[0] == "e":
-        return debugCmdEnable()
+        return dc.enable
     if letters[0] == "x":
-        return debugCmdDisable()
-    return debugCmdUnknown()
+        return dc.disable
+    return dc.unknown
 
 ; 行号取数：跳过命令字母与空白，取第一段十进制；一个数字都没有则答负一。
 debugNumberIn|func(line: String,) -> (I32,):
@@ -229,7 +215,7 @@ debugNodeAtLine|func(module: ir.IrModule, file: String, line: I32,) -> (I32,):
 
 ; 断点命令的公共入口：行号与函数名两条路，翻不成节点或查不到条目都只提示，不改断点表。
 ; 四种动作共用一次查表；结论把会话与断点表一起交回，调用方两份都覆盖。
-runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakSpec>, module: ir.IrModule, cmd: I32, line: I32, name: String,) -> (BreakOutcome,):
+runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakSpec>, module: ir.IrModule, cmd: I32, line: I32, name: String, using dc: DebugCommands,) -> (BreakOutcome,):
     var out: BreakOutcome = BreakOutcome()
     out.session = session
     out.specs = specs
@@ -237,7 +223,7 @@ runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakS
     if !byName && line < 1:
         print("用法：b <行号|函数名>、d/e/x <行号|函数名>")
         return out
-    if cmd == debugCmdBreak():
+    if cmd == dc.breakAt:
         var one: BreakSpec = BreakSpec()
         if byName:
             if breakLabelIndex(specs = specs, label = name) >= 0:
@@ -276,7 +262,7 @@ runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakS
         else:
             print("该行没有断点", line)
         return out
-    if cmd == debugCmdDrop():
+    if cmd == dc.drop:
         if byName:
             print("已删断点", name)
         else:
@@ -284,7 +270,7 @@ runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakS
         out.specs = breakRemoveAt(specs = specs, at = at)
         out.session = syncBreaks(session = session, specs = out.specs)
         return out
-    var enable: Bool = cmd == debugCmdEnable()
+    var enable: Bool = cmd == dc.enable
     var state: String = "停用"
     if enable:
         state = "enable"
@@ -297,7 +283,7 @@ runBreakCommand|func(session: backend_eval.EvalDebugSession, specs: Array<BreakS
     return out
 
 ; 命令入口：装配失败按检查口径报错；缺入口单列一句话，不与未知命令混。
-runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
+runDebug|func(root: String, stdlib: module_loader.StdlibOption, using dc: DebugCommands,) -> ():
     let lowered: LowerOutcome = assembleWorkspace(root = root, stdlib = stdlib)
     if lowered.packages == 0:
         assert(false, "工作区装配失败")
@@ -328,24 +314,24 @@ runDebug|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
     while true:
         let line: String = readLine()
         let cmd: I32 = debugCommandOf(line = line)
-        if cmd == debugCmdQuit():
+        if cmd == dc.quit:
             print("调试结束")
             return
-        if cmd == debugCmdUnknown():
+        if cmd == dc.unknown:
             print("命令：s 单步、n 跳过、o 跳出、c 继续、b <行> breaks、d <行> 删断点")
             print("      bl 列断点、bc 清断点、e <行> enable、x <行> 停用、q 退出")
             continue
-        if cmd == debugCmdList():
+        if cmd == dc.list:
             printBreaks(specs = breaks)
             continue
-        if cmd == debugCmdClear():
+        if cmd == dc.clear:
             print("已清空断点", len(breaks))
             ; 空字面量先落带标注的局部量：直接写 `= []` 时降载推不出元素类型，函数会被丢掉。
             var emptyBreaks: Array<BreakSpec> = []
             breaks = emptyBreaks
             session = backend_eval.debugClearBreaks(session = session)
             continue
-        if cmd == debugCmdBreak() || cmd == debugCmdDrop() || cmd == debugCmdEnable() || cmd == debugCmdDisable():
+        if cmd == dc.breakAt || cmd == dc.drop || cmd == dc.enable || cmd == dc.disable:
             let done: BreakOutcome = runBreakCommand(session = session, specs = breaks, module = lowered.module, cmd = cmd, line = debugNumberIn(line = line), name = debugNameIn(line = line))
             session = done.session
             breaks = done.specs
