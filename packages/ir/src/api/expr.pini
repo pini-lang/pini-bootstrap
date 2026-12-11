@@ -1451,6 +1451,30 @@ lowerPlainCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: 
     done.id = inserted.id
     return done
 
+; 空容器构造：`Array<T>()`、`Dictionary<K, V>()`、`Set<T>()` 零条目，等价于同类型的空字面量。
+; 按语法里的类型名认（容器名只在语义层有唯一拼写），不是容器则原样交回 id = -1。
+lowerEmptyContainer|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
+    var done: LowerExpr = out
+    let expr: ExprNode = unit.ast.exprAt(id)
+    if len(expr.kids) != 0 || expr.typeId < 0 || expr.typeId >= unit.ast.typeCount():
+        return done
+    let typeNode: TypeNode = unit.ast.typeAt(expr.typeId)
+    let name: String = semantics.decodeSpelling(bytes = bytes, start = typeNode.nameStart, end = typeNode.nameEnd)
+    var nodeKind: I32 = irExprTag(.irArrayLiteral)
+    if name == "Dictionary":
+        nodeKind = irExprTag(.irDictLiteral)
+    elif name == "Set":
+        nodeKind = irExprTag(.irSetLiteral)
+    elif name != "Array":
+        return done
+    let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+    if typeId < 0:
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = nodeKind, typeId = typeId, op = 0, kids = [])
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
+
 ; 惰性引用构造：`LazyRef<T>(closure)` 只认一个初值闭包，返回 `T` 的句柄。
 ; 元素类型取自类型实参，初值闭包的返回须与它同型；不同型即缺口，不做隐式转换。
 lowerLazyRefConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
@@ -1459,7 +1483,9 @@ lowerLazyRefConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, 
     if typeId < 0:
         return missType(out = done, unit = unit, id = id, bytes = bytes)
     let expr: ExprNode = unit.ast.exprAt(id)
-    var argument: I32 = expr.kids[0]
+    var argument: I32 = -1
+    if callee == id && len(expr.kids) > 0:
+        argument = expr.kids[0]
     if callee != id:
         if len(expr.kids) != 2:
             return missNeed(out = done, unit = unit, id = id, what = "LazyRef 需要恰好一个初值闭包")
@@ -1489,7 +1515,9 @@ lowerLazyRefConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, 
 lowerUnownedRefConstruct|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
     var done: LowerExpr = out
     let expr: ExprNode = unit.ast.exprAt(id)
-    var argument: I32 = expr.kids[0]
+    var argument: I32 = -1
+    if callee == id && len(expr.kids) > 0:
+        argument = expr.kids[0]
     if callee != id:
         if len(expr.kids) != 2:
             return missNeed(out = done, unit = unit, id = id, what = "UnownedRef 需要恰好一个对象实参")
@@ -1613,6 +1641,9 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
     var caseOwner: String = ""
     var qualifiedCase: Bool = false
     if unit.ast.isGenericExpr(callee):
+        let empty: LowerExpr = lowerEmptyContainer(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = callee)
+        if empty.failed || empty.id >= 0:
+            return empty
         return lowerLazyRefConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = callee)
     if unit.ast.isMemberExpr(callee):
         let member: ExprNode = unit.ast.exprAt(callee)
@@ -2617,6 +2648,9 @@ lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: semanti
         let at: I32 = semantics.findGenericCall(calls = frame.generics.calls, unit = unitIndex, node = id)
         if at >= 0:
             return lowerGenericCall(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, instance = at)
+        let empty: LowerExpr = lowerEmptyContainer(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = id)
+        if empty.failed || empty.id >= 0:
+            return empty
         let ctorType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = frame, bytes = bytes, id = id)
         if ctorType >= 0 && ctorType < irTypeCount(map.pool) && len(unit.ast.exprAt(id).kids) == 0:
             let ctorTag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = ctorType).kind)

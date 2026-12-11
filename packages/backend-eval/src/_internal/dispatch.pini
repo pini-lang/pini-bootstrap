@@ -68,6 +68,8 @@ value: EvalValue = EvalValue.none
 value: EvalValue = EvalValue.none
 settled: Bool = false
 cancelled: Bool = false
+; 取走位：等待或聚合消费过这一行即置；边界上浮只数没人取走的失败行。
+joined: Bool = false
 
 ; 任务状态：在跑与已结算两态；取消与收场都看它，就绪与等定时已无对应物。
 [EvalTaskState]
@@ -81,6 +83,8 @@ machine: EvalMachine = EvalMachine()
 state: EvalTaskState = .evalTaskRunning
 handle: I32 = -1
 detached: Bool = false
+; 父任务下标：根任务为 -1；边界上浮按它把子任务的失败归到父任务那份结果上。
+parent: I32 = -1
 
 ; 任务表：一次运行里所有任务的登记处；下标即线程入口的实参，引用类型故就地追加。
 {EvalTasks}
@@ -108,9 +112,6 @@ dtors: Array<I32> = []
 seqSerial: I32 = 1
 ; 调度器：一次运行一份，任务表里的执行机共用这一层。
 tasks: EvalTasks = EvalTasks()
-; 中止面：任一条任务失败即整轮收场，各执行机靠自己那份失败面看见它。
-abort: Bool = false
-abortError: EvalError = EvalError()
 ; 全局锁：执行机与各表都放在共享面上，任务落真线程后靠它串起来；进程一份，取用时造。
 lock: I64 = 0
 ; 条件变量：与全局锁配对，结算、取消与收场各广播一次；等待方据此醒来重看自己那一行。
@@ -164,6 +165,8 @@ waitTarget: I32 = -1
 waitTimed: Bool = false
 cancelRequested: Bool = false
 retryPc: I32 = -1
+; 本机在任务表里的下标：派发子任务时填进子任务的父位；未登记的机器为 -1。
+taskIndex: I32 = -1
 ; 已持有的锁组位掩码：组号减一即位序，取锁置位、放锁清位；逆序即计一次违例。
 heldGroups: I32 = 0
 ; 已持有的用户锁句柄：`withLock` 取到就入栈，释锁出栈，收场时按栈补齐。
@@ -677,7 +680,8 @@ evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,
     var out: EvalMachine = evalEnterFunction(machine = machine, functionIndex = functionIndex)
     if out.failed:
         return out
-    let rootId: I32 = evalTaskAdmit(machine = out, task = out, handle = -1)
+    let rootId: I32 = evalTaskAdmit(machine = out, task = out, handle = -1, parent = -1)
+    out.taskIndex = rootId
     evalBusyTake(machine = out)
     out = evalTaskDrive(machine = out, index = rootId)
     out = evalAwaitQuiet(machine = out)
@@ -686,10 +690,11 @@ evalRunFunction|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMachine,
         out.failed = true
         out.error = root.error
         return out
-    if evalAbortRaised(machine = out):
-        out.failed = true
-        out.error = evalAbortErrorOf(machine = out)
-        return out
+    ; 收场补一次全表上浮：父边界之后才落定的失败行没人再认领，失败不得因此消失。
+    let leaked: Array<EvalError> = evalLeakedFailures(machine = out, parent = -1)
+    if len(leaked) > 0:
+        root.failed = true
+        root.error = leaked[0]
     return root
 
 ; 主循环：跑到帧表清空为止；析构体与普通调用共用下一层，区别只在停在哪一深度。
@@ -697,11 +702,11 @@ evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
     return evalRunUntil(machine = machine, depth = 0)
 
 ; 跑到帧数回到下限：每步先自增程序计数器，再交分派；帧数不足即停，不视为停机。
-; 让出位与中止面也停循环：前者把控制权交回调度器，后者让整轮执行一起收场。
+; 让出位也停循环：把控制权交回调度器；失败位由调用方收。
 ; 调试档打开时先问停点：命中即原样返回，程序计数器留在本条，续跑靠跳过位越过它。
 evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    while !out.halted && !out.failed && !out.blocked && !evalAbortRaised(machine = out) && len(out.frames) > depth:
+    while !out.halted && !out.failed && !out.blocked && len(out.frames) > depth:
         let top: I32 = len(out.frames) - 1
         let frame: EvalFrame = out.frames[top]
         let fetched: (Bool, I64,) = evalProgramWordAt(machine = out, functionIndex = frame.function, pc = frame.pc)
@@ -956,7 +961,8 @@ evalDoSpawn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = child.error
         return out
-    let childId: I32 = evalTaskAdmit(machine = out, task = child, handle = handle)
+    let childId: I32 = evalTaskAdmit(machine = out, task = child, handle = handle, parent = out.taskIndex)
+    child.taskIndex = childId
     evalBusyTake(machine = out)
     ; 派到线程池：派发只入队，子任务等父任务放开全局锁才真正开跑。
     ; 句柄不用于等待（等待走句柄表的行），故就地交回；池在入队那一刻已自持一份引用。
@@ -1200,9 +1206,6 @@ evalTaskEntry|func(index: I64,) -> ():
 evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     while true:
-        if evalAbortRaised(machine = out):
-            evalBusyDrop(machine = out)
-            return out
         if out.cancelRequested:
             ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
             out = evalUnwindCancel(machine = out)
@@ -1220,10 +1223,14 @@ evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     return out
 
 ; 正常收场：状态记完成，结果落进句柄行；根任务没有行，故只减计数。
+; 边界上浮在这一步：已落定而无人取走的子任务失败，把本任务的 ok 结果翻成 err。
 evalTaskFinish|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if index < 0 || index >= evalTasksLen(machine = out):
         return out
+    let leaked: Array<EvalError> = evalLeakedFailures(machine = out, parent = index)
+    if len(leaked) > 0 && evalIsOkResult(value = out.result):
+        out.result = tagged(evalResultErrTag(), [tagged(1, [text(evalUpfloatText(leaked = leaked))])])
     var task: EvalTask = evalTasksAt(machine = out, id = index)
     task.state = .evalTaskDone
     task.machine = out
@@ -1233,8 +1240,8 @@ evalTaskFinish|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     evalBusyDrop(machine = out)
     return out
 
-; 失败收场：分离出去的任务只把 err 落进自己的行，整轮继续；其余记进中止位一起收场。
-; 先补释还持着的用户锁，免得中止位传到别的任务时它正阻塞在那一把上。
+; 失败收场：失败落进自己的结算行，取走与否交给边界判；根任务没有行，失败位由入口读。
+; 先补释还持着的用户锁，免得其余任务在那一把上永久阻塞。
 evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = evalReleaseHeldLocks(machine = machine)
     if index < 0 || index >= evalTasksLen(machine = out):
@@ -1243,13 +1250,9 @@ evalTaskFail|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     task.state = .evalTaskDone
     task.machine = out
     evalTasksSet(machine = out, id = index, value = task)
-    if task.detached:
-        if task.handle >= 0:
-            let failure: EvalValue = tagged(evalResultErrTag(), [tagged(1, [text(out.error.message)])])
-            out = evalRowSettle(machine = out, handle = task.handle, value = failure)
-        evalBusyDrop(machine = out)
-        return out
-    evalAbortRaise(machine = out, error = out.error)
+    if task.handle >= 0:
+        let failure: EvalValue = tagged(evalResultErrTag(), [tagged(1, [text(out.error.message)])])
+        out = evalRowSettle(machine = out, handle = task.handle, value = failure)
     evalBusyDrop(machine = out)
     return out
 
@@ -1259,6 +1262,59 @@ evalRowSettle|func(machine: EvalMachine, handle: I32, value: EvalValue,) -> (Eva
     if evalFuturesClaim(machine = out, id = handle, value = value):
         evalSignal(panel = out.shared)
     return out
+
+; 标记取走：等待或聚合读走这一行之后置位；边界上浮只数没人取走的失败行。
+evalFuturesJoin|func(machine: EvalMachine, id: I32,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = evalLockHandleGroup())
+    if id >= 0 && id < len(out.shared.futures):
+        var row: EvalFuture = out.shared.futures[id]
+        row.joined = true
+        out.shared.futures[id] = row
+    evalUnlockGroup(machine = out, group = evalLockHandleGroup())
+    return
+
+; 结果标签判定：ok 只用来看要不要翻，err 只看要不要算失败。
+evalIsOkResult|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .tagged(tag, kids,):
+            return tag == evalResultOkTag()
+        case _:
+            return false
+
+evalIsErrResult|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .tagged(tag, kids,):
+            return tag == evalResultErrTag()
+        case _:
+            return false
+
+; 未取走的失败行：按父位筛（-1 即全表），只收已落定、未被取走、未 detach、非取消的 err。
+; 取消类排除：取消由等待方或聚合触发，不该再由边界报一次。
+evalLeakedFailures|func(machine: EvalMachine, parent: I32,) -> (Array<EvalError>,):
+    var leaked: Array<EvalError> = []
+    let total: I32 = evalTasksLen(machine = machine)
+    var i: I32 = 0
+    while i < total:
+        let task: EvalTask = evalTasksAt(machine = machine, id = i)
+        if !task.detached && task.handle >= 0 && task.state == .evalTaskDone:
+            if parent < 0 || task.parent == parent:
+                let row: EvalFuture = evalFuturesAt(machine = machine, id = task.handle)
+                if row.settled && !row.joined && !row.cancelled && evalIsErrResult(value = row.value):
+                    leaked = leaked.append(task.machine.error)
+        i = i + 1
+    return leaked
+
+; 上浮原因：任务体留下错误就用它；交回 err 值而无错误面的，按聚合口径给一句总述。
+evalUpfloatError|func(leaked: Array<EvalError>,) -> (EvalError,):
+    if len(leaked) > 0 && len(leaked[0].message) > 0:
+        return leaked[0]
+    let text: String = evalTextOfInt(value = len(leaked) as I64) + " 个子任务失败"
+    return evalError(code = "E5-011", message = text)
+
+evalUpfloatText|func(leaked: Array<EvalError>,) -> (String,):
+    let failure: EvalError = evalUpfloatError(leaked = leaked)
+    return failure.message
 
 ; 等一行落定或等一段时间；无句柄的等待是真睡。
 ; 无时限的等在条件变量上睡，结算、取消与收场各广播一次；带时限的按毫秒轮询，条件变量没有超时形。
@@ -1273,7 +1329,7 @@ evalTaskAwait|func(machine: EvalMachine,) -> (EvalMachine,):
     while true:
         if handle != 0:
             let _ = unsafe pini_mutex_guard(handle, 0)
-        if out.shared.abort || out.cancelRequested:
+        if out.cancelRequested:
             if handle != 0:
                 let _ = unsafe pini_mutex_guard(handle, 1)
             return out
@@ -1307,6 +1363,7 @@ evalAdoptRow|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let at: I32 = out.waitTarget
     let retry: I32 = out.retryPc
+    evalFuturesJoin(machine = out, id = out.waitsOn)
     if at >= 0:
         out = evalRetainValue(machine = out, value = value)
         out = evalSetSlot(machine = out, address = at, value = value)
@@ -1338,11 +1395,13 @@ evalAwaitQuiet|func(machine: EvalMachine,) -> (EvalMachine,):
 
 ; 入表：任务追加到表尾，答它的下标 —— 下标就是线程入口收到的那个数；handle 是结算行。
 ; machine 只用来取共享面；被登记的执行机另给，因为子任务的执行机不是发起方那一台。
-evalTaskAdmit|func(machine: EvalMachine, task: EvalMachine, handle: I32,) -> (I32,):
+; parent 是发起方任务的下标，根任务为 -1：收场时按它把子任务的失败归到父任务那份结果上。
+evalTaskAdmit|func(machine: EvalMachine, task: EvalMachine, handle: I32, parent: I32,) -> (I32,):
     var task_row: EvalTask = EvalTask()
     task_row.machine = task
     task_row.state = .evalTaskRunning
     task_row.handle = handle
+    task_row.parent = parent
     return evalTasksAdd(machine = machine, value = task_row)
 
 ; 重跑到指定指令：帧计数器退回那一格；没有帧或没有重跑点时原样返回。
