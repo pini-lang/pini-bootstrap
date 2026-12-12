@@ -131,6 +131,8 @@ lockViolations: I32 = 0
 busy: I32 = 0
 ; 让出计数：只数异步体里 `await` 未落定而挂起的那一种，与发射通道 `bodies-suspended` 同口径。
 yieldCount: I32 = 0
+; 失败记录表：一次运行累计一条，各用例只记自己那一段下标；放共享面是为了不随执行机复制。
+issues: Array<EvalIssue> = []
 
 ; 执行机：一帧栈、一张槽表与失败面，每个任务一条；共享面随构造一并建好。
 ; 引用类型：逐函数传递只传一份指针，各表因此独占，写元素不再触发整表深拷。
@@ -156,6 +158,8 @@ result: EvalValue = EvalValue.none
 testFailed: Bool = false
 testMessage: String = ""
 testNode: I32 = -1
+; 测试降载位：整模块同口径，被调函数里的断言也按测试态处置；翻译期读它。
+testMode: Bool = false
 ; 让出位与让出事由：置位即交回调度器。wakeDelay 是定时毫秒数，waitsOn 是等的句柄。
 ; waitTarget 记结果该落哪个槽；waitTimed 表示同时挂在定时堆上；retryPc 是唤醒后的重跑点。
 ; cancelRequested 是取消位：置位后本任务在下一个恢复边界退帧收场，不再往下跑。
@@ -607,7 +611,7 @@ evalEnsureTranslated|func(machine: EvalMachine, functionIndex: I32,) -> (EvalMac
         return out
     if evalProgramCodeAt(machine = out, functionIndex = functionIndex).ready:
         return out
-    let translated: EvalTranslation = evalTranslate(module = out.shared.module, functionIndex = functionIndex)
+    let translated: EvalTranslation = evalTranslate(module = out.shared.module, functionIndex = functionIndex, testMode = out.testMode)
     if translated.failed:
         out.failed = true
         out.error = translated.error
@@ -1530,8 +1534,23 @@ evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     out.error = evalError(code = "E5-006", message = message)
     return out
 
-; 断言：条件为真直落；为假时测试位置位并立即退帧，其余位与陷阱同口径。
-; 退帧不走延迟体：发射通道在这条路上也是直接返回，两侧漏掉的清理相同。
+; 零值：断言在非 void 函数里失败时顶替返回值；标量给 0 或假，引用类一律答 none。
+; 与发射通道同口径：那边引用类是空指针、打印同样出 `nil`，两侧输出才对得上。
+evalZeroOf|func(module: ir.IrModule, typeId: I32,) -> (EvalValue,):
+    if typeId < 0:
+        return EvalValue.none
+    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
+    let tag: I32 = ir.irTypeTag(entry.kind)
+    if tag == 6:
+        return EvalValue.f64(0.0)
+    if tag == 7:
+        return EvalValue.boolean(false)
+    if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 5:
+        return EvalValue.int64(0)
+    return EvalValue.none
+
+; 断言：条件为真直落；为假时按模式处置 —— 0 陷阱、1 记一条后中止本测试、2 记一条后继续。
+; 消息与位置同序写入记录表；硬断言不需要额外出口，退帧即回到驱动器。
 evalDoAssert|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     if len(out.frames) == 0:
@@ -1545,14 +1564,22 @@ evalDoAssert|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var message: String = "assert failed"
     if index >= 0 && index < len(code.texts):
         message = code.texts[index]
-    if evalBOf(word = word) == 0:
+    let mode: I32 = evalBOf(word = word)
+    if mode == 0:
         out.failed = true
         out.error = evalError(code = "E5-013", message = "断言失败：" + message)
         return out
+    var issue: EvalIssue = EvalIssue()
+    issue.message = message
+    issue.node = evalCOf(word = word)
+    out.shared.issues = out.shared.issues.append(issue)
     out.testFailed = true
+    if mode == 2:
+        return out
     out.testMessage = message
     out.testNode = evalCOf(word = word)
-    return evalDoReturn(machine = out, value = EvalValue.none)
+    let fn: IrFunction = out.shared.module.functions[out.frames[top].function]
+    return evalDoReturn(machine = out, value = evalZeroOf(module = out.shared.module, typeId = fn.returnType))
 
 ; 整份写与追加：路径与内容都按文本取，交同名 Pini 内建，失败由运行时段陷阱。
 ; 写类无返回值，目标槽不动；发射通道在这条路上也不产出值。

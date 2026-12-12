@@ -231,12 +231,13 @@ evalFail|func(emit: EvalEmit, error: EvalError,) -> (EvalEmit,):
     return out
 
 ; 翻译一个函数：扫帧大小、逐语句出指令、末尾补返回；跳转在翻译期回填。
-evalTranslate|func(module: ir.IrModule, functionIndex: I32, using codes: EvalCodes,) -> (EvalTranslation,):
+; testMode 按模块给：测试降载里所有函数同口径，被调函数内的断言也登记失败。
+evalTranslate|func(module: ir.IrModule, functionIndex: I32, testMode: Bool, using codes: EvalCodes,) -> (EvalTranslation,):
     let function: IrFunction = module.functions[functionIndex]
     var emit: EvalEmit = EvalEmit()
     emit.code.frameSize = evalFrameSize(module = module, functionIndex = functionIndex)
     emit.nextTemp = emit.code.frameSize
-    emit.isTest = function.isTest
+    emit.isTest = testMode
     emit = evalEmitRange(module = module, items = function.body, first = 0, last = len(function.body), emit = emit)
     emit = evalAppend(emit = emit, word = evalInstruction(op = codes.opReturn, a = 0, b = 0, c = 0, d = 0))
     var out: EvalTranslation = EvalTranslation()
@@ -1071,7 +1072,8 @@ evalEmitPanic|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit, using c
     return evalAppend(emit = out, word = evalInstruction(op = codes.opPanic, a = 0, b = 0, c = 0, d = index))
 
 ; 断言：条件算进临时槽，消息进函数文本表；缺消息用固定串，与发射通道同句。
-; 测试位写进指令而非另立一条码：两种处置共用一次条件求值，出口只在执行期分。
+; 处置模式写进指令位（0 陷阱、1 硬、2 软）：三种共用一次条件求值，出口只在执行期分。
+; 软断言只在测试模式成立，生产降载里出现即按缺口报，不生成指令。
 evalEmitAssert|func(module: ir.IrModule, node: ir.IrNode, nodeId: I32, emit: EvalEmit, using codes: EvalCodes,) -> (EvalEmit,):
     var out: EvalEmit = emit
     if len(node.kids) == 0:
@@ -1092,6 +1094,10 @@ evalEmitAssert|func(module: ir.IrModule, node: ir.IrNode, nodeId: I32, emit: Eva
     var flag: I32 = 0
     if out.isTest:
         flag = 1
+        if node.op == 2:
+            flag = 2
+    elif node.op == 2:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
     return evalAppend(emit = out, word = evalInstruction(op = codes.opAssert, a = slot, b = flag, c = nodeId, d = index))
 
 ; 容器字面量与元组构造：条目算进连续临时槽，指令带起始槽、条目数与种类；字典每项占两槽。

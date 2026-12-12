@@ -3085,11 +3085,32 @@ printAnyValue|func(ctx: BodyCtx, module: ir.IrModule, text: String, typeId: I32,
         return emitTuplePrint(ctx = ctx, module = module, text = text, typeId = typeId)
     return printScalar(ctx = ctx, module = module, text = text, typeId = typeId)
 
-; 展示一个值：先求值再按类别分派。
+; 展示一个值：引用类先判空，空值打 nil；其余按类别分派。
+; 空判放在这一层，字符串、容器、对象与指针共用同一条出口。
 printValue|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,):
     let one: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = nodeId)
     let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
-    return printAnyValue(ctx = one.ctx, module = module, text = one.text, typeId = node.typeId)
+    var out: BodyCtx = one.ctx
+    let ty: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    if ty == "ptr":
+        useExtern(use = out.externs, name = "printf")
+        let at: I32 = out.label
+        out.label = at + 1
+        let key: String = semantics.countText(at)
+        let nilLabel: String = labelName(prefix = "print.nil.", index = at)
+        let strLabel: String = labelName(prefix = "print.str.", index = at)
+        let endLabel: String = labelName(prefix = "print.end.", index = at)
+        appendLine(sink = out.lines, text = "  %p.nf" + key + " = icmp eq ptr " + one.text + ", null")
+        appendLine(sink = out.lines, text = "  br i1 %p.nf" + key + ", label %" + nilLabel + ", label %" + strLabel)
+        appendLine(sink = out.lines, text = nilLabel + ":")
+        appendLine(sink = out.lines, text = "  call i32 (ptr, ...) @printf(ptr @fmt_nil)")
+        appendLine(sink = out.lines, text = "  br label %" + endLabel)
+        appendLine(sink = out.lines, text = strLabel + ":")
+        let printed: BodyCtx = printAnyValue(ctx = out, module = module, text = one.text, typeId = node.typeId)
+        appendLine(sink = printed.lines, text = "  br label %" + endLabel)
+        appendLine(sink = printed.lines, text = endLabel + ":")
+        return printed
+    return printAnyValue(ctx = out, module = module, text = one.text, typeId = node.typeId)
 
 ; 位置查表：命中答位置串，未命中答空串；表按节点下标存，线性扫一遍即可。
 testLocTextOf|func(ctx: BodyCtx, node: I32,) -> (String,):
@@ -3100,9 +3121,12 @@ testLocTextOf|func(ctx: BodyCtx, node: I32,) -> (String,):
         i = i + 1
     return ""
 
-; 断言：条件为真直落；为假时测试函数置失败位并立刻返回，其余函数调陷阱。
-; 消息缺省一句固定串，不空指针；测试态的消息与位置留给报告期打印，故不归还份额。
+; 断言：条件为真直落；为假时按模式处置 —— 测试态先追加一条失败记录，
+; 软断言记完继续，硬断言记完就返回；非测试代码仍走陷阱。
+; 记录表容量 64：满了只置失败位，报告少几条但不改判定。
 emitAssert|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, nodeId: I32,) -> (BodyCtx,):
+    if !ctx.testExit && node.op == 2:
+        return addGap(ctx = ctx, gap = "expect 只在测试里可用")
     var out: BodyCtx = ctx
     if !out.testExit:
         useExtern(use = out.externs, name = "pini_panic")
@@ -3118,15 +3142,17 @@ emitAssert|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, nodeId: I32,
     out.temp = id + 1
     let msgAt: String = stringValue(lines = out.lines, pool = out.strings, index = msgIndex, temp = id)
     let at: I32 = out.label
-    out.label = at + 1
+    out.label = at + 3
+    let key: String = semantics.countText(at)
     let passLabel: String = labelName(prefix = "assert.pass.", index = at)
     let failLabel: String = labelName(prefix = "assert.fail.", index = at)
+    let recLabel: String = labelName(prefix = "assert.rec.", index = at + 1)
+    let skipLabel: String = labelName(prefix = "assert.skip.", index = at + 2)
     let endLabel: String = labelName(prefix = "assert.end.", index = at)
     appendLine(sink = out.lines, text = "  br i1 " + cond.text + ", label %" + passLabel + ", label %" + failLabel)
     appendLine(sink = out.lines, text = failLabel + ":")
     if out.testExit:
-        ; 位置与消息同序存放：驱动器只在失败时读这两格，先写位置与消息再置位，读到的是完整一对。
-        ; 查不到条目时退回用例声明文件 —— 句子没有位置（手搭 IR），报告仍指得到文件。
+        ; 位置与消息同序登记：先算位置，再按计数追加；查不到位置时退回用例声明文件。
         var locText: String = testLocTextOf(ctx = out, node = nodeId)
         if len(locText) == 0:
             locText = module.functions[out.fnIndex].sourceFile
@@ -3134,10 +3160,30 @@ emitAssert|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, nodeId: I32,
         let locId: I32 = out.temp
         out.temp = locId + 1
         let locAt: String = stringValue(lines = out.lines, pool = out.strings, index = locIndex, temp = locId)
-        appendLine(sink = out.lines, text = "  store ptr " + locAt + ", ptr @__pini_test_loc")
-        appendLine(sink = out.lines, text = "  store ptr " + msgAt + ", ptr @__pini_test_msg")
+        appendLine(sink = out.lines, text = "  %a.ic" + key + " = load i32, ptr @__pini_test_issues")
+        appendLine(sink = out.lines, text = "  %a.if" + key + " = icmp ult i32 %a.ic" + key + ", 64")
+        appendLine(sink = out.lines, text = "  br i1 %a.if" + key + ", label %" + recLabel + ", label %" + skipLabel)
+        appendLine(sink = out.lines, text = recLabel + ":")
+        appendLine(sink = out.lines, text = "  %a.mp" + key + " = getelementptr [64 x ptr], ptr @__pini_test_issue_msg, i32 0, i32 %a.ic" + key)
+        appendLine(sink = out.lines, text = "  store ptr " + msgAt + ", ptr %a.mp" + key)
+        appendLine(sink = out.lines, text = "  %a.lp" + key + " = getelementptr [64 x ptr], ptr @__pini_test_issue_loc, i32 0, i32 %a.ic" + key)
+        appendLine(sink = out.lines, text = "  store ptr " + locAt + ", ptr %a.lp" + key)
+        appendLine(sink = out.lines, text = "  %a.in" + key + " = add i32 %a.ic" + key + ", 1")
+        appendLine(sink = out.lines, text = "  store i32 %a.in" + key + ", ptr @__pini_test_issues")
+        appendLine(sink = out.lines, text = "  br label %" + skipLabel)
+        appendLine(sink = out.lines, text = skipLabel + ":")
         appendLine(sink = out.lines, text = "  store i32 1, ptr @__pini_test_failed")
-        appendLine(sink = out.lines, text = "  ret void")
+        if node.op == 2:
+            appendLine(sink = out.lines, text = "  br label %" + endLabel)
+        else:
+            appendLine(sink = out.lines, text = "  store ptr " + locAt + ", ptr @__pini_test_loc")
+            appendLine(sink = out.lines, text = "  store ptr " + msgAt + ", ptr @__pini_test_msg")
+            ; 返回按本函数类型出：断言也可能落在非 void 的辅助函数里。
+            let retType: String = llvmTypeName(pool = module.types, typeId = module.functions[out.fnIndex].returnType)
+            if retType == "void":
+                appendLine(sink = out.lines, text = "  ret void")
+            else:
+                appendLine(sink = out.lines, text = "  ret " + retType + " " + zeroTextOf(typeName = retType))
     else:
         appendLine(sink = out.lines, text = "  call void @pini_panic(ptr " + msgAt + ")")
         appendLine(sink = out.lines, text = "  br label %" + endLabel)
