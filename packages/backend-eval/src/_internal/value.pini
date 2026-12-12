@@ -1,11 +1,14 @@
 ; 集合存储盒：数组、字典、集合共用一块带份额的存储，值语义靠写前分裂维持。
 ; 复制只加一份份额，独占时就地改；`counted` 为假表示元素全是标量，分裂与归还都可整段跳过。
+; 字典另带键哈希与槽表：槽里存条目序，空表表示不建索引、按线性扫。
 {EvalSeq}
 serial: I32 = 0
 kind: I32 = 1
 counted: Bool = false
 shares: I32 = 1
 items: Array<EvalValue> = []
+keyHashes: Array<I32> = []
+slots: Array<I32> = []
 
 ; 值：标量、布尔、文本、容器、名义实例、弱引用、闭包、捕获引用与任务句柄；标签含义由静态类型定。
 ; 容器带种类码（一数组、二字典、三集合、四元组）；名义实例按下标进对象表，对象与结构体同表。
@@ -39,7 +42,7 @@ kindTuple: I32 = 4
 ; 建集合值：顺带记下元素里有没有需要计份额的（记录、容器、带标签载荷）。
 ; 序号由机器发，写回时据此认「同一个盒子」，免掉一次归还。
 ; 全标量的集合在分裂、归还时逐元素走账没有意义，标志为假即可整段跳过。
-evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>,) -> (EvalValue,):
+evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>, using vk: KindCodes,) -> (EvalValue,):
     var seq: EvalSeq = EvalSeq()
     seq.serial = evalSeqSerialTake(machine = machine)
     seq.kind = kind
@@ -58,6 +61,8 @@ evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>,) -
                 let skip: I32 = 0
         i = i + 1
     seq.counted = counted
+    if kind == vk.kindDict:
+        seq = evalDictIndexBuild(seq = seq)
     return collection(seq)
 
 ; 元素是否需要记份额：记录、容器与带标签载荷要，标量不要。
@@ -323,3 +328,155 @@ evalInsertUnique|func(items: Array<EvalValue>, value: EvalValue,) -> (Array<Eval
             return items
         i = i + 1
     return items.append(value)
+
+; 可哈希：只认标量与文本，这几种相等判据按值走；其余形状（记录、容器、带标签）答假。
+; 键里有不可哈希的项时整个字典撤回线性扫，不半建索引 —— 半张表比没有表更难查。
+evalHashable|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .int64(_,):
+            return true
+        case .f64(_,):
+            return true
+        case .boolean(_,):
+            return true
+        case .text(_,):
+            return true
+        case _:
+            return false
+    return false
+
+; 混合一步：异或后乘素数，末位掩成正数当槽位下标；溢出按语言口径回绕。
+evalMixHash|func(seed: I64, value: I64,) -> (I32,):
+    var h: I64 = seed ^ value
+    h = h * 1099511628211
+    h = h ^ (h >> 29)
+    return (h & 2147483647) as I32
+
+; 文本哈希：按 UTF-8 字节走，与相等判据同口径 —— 同字必同字节。
+evalHashText|func(body: String,) -> (I32,):
+    let bytes: Array<U8> = tempUtf8Bytes(body)
+    var h: I64 = 1469598103934665603
+    var i: I32 = 0
+    while i < len(bytes):
+        h = h ^ bytes[i] as I64
+        h = h * 1099511628211
+        i = i + 1
+    return (h & 2147483647) as I32
+
+; 键哈希：分派到各自的混合起点；不可哈希的键不该走到这里（调用方先问 evalHashable）。
+evalHashOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .int64(number,):
+            return evalMixHash(seed = 1099511628211, value = number)
+        case .f64(number,):
+            return evalMixHash(seed = 1469598103934665603, value = number as I64)
+        case .boolean(flag,):
+            var raw: I64 = 0
+            if flag:
+                raw = 1
+            return evalMixHash(seed = 1099511628211, value = raw)
+        case .text(body,):
+            return evalHashText(body = body)
+        case _:
+            return 0
+    return 0
+
+; 槽表容量：二的幂，至少十六，容得下两倍条目以便负载不过半。
+evalSlotCapacity|func(pairs: I32,) -> (I32,):
+    var capacity: I32 = 16
+    while capacity < pairs * 2:
+        capacity = capacity + capacity
+    return capacity
+
+; 落一条目：按哈希线性探测找空槽；同键不重复落，写入方先查过。
+evalDictPlace|func(seq: EvalSeq, pair: I32,) -> (EvalSeq,):
+    var out: EvalSeq = seq
+    let capacity: I32 = len(out.slots)
+    if capacity == 0:
+        return out
+    let mask: I32 = capacity - 1
+    var at: I32 = out.keyHashes[pair] & mask
+    while out.slots[at] >= 0:
+        at = at + 1 & mask
+    out.slots[at] = pair
+    return out
+
+; 建索引：条目少于八、或键里出现不可哈希的项时不建 —— 小字典线性扫更快，也更省一次分配。
+evalDictIndexBuild|func(seq: EvalSeq,) -> (EvalSeq,):
+    var out: EvalSeq = seq
+    var hashes: Array<I32> = []
+    var i: I32 = 0
+    while i + 1 < len(out.items):
+        if !evalHashable(value = out.items[i]):
+            out.keyHashes = []
+            out.slots = []
+            return out
+        hashes = hashes.append(evalHashOf(value = out.items[i]))
+        i = i + 2
+    let pairs: I32 = len(hashes)
+    if pairs < 8:
+        out.keyHashes = []
+        out.slots = []
+        return out
+    var slots: Array<I32> = []
+    var s: I32 = 0
+    let capacity: I32 = evalSlotCapacity(pairs = pairs)
+    while s < capacity:
+        slots = slots.append(-1)
+        s = s + 1
+    out.keyHashes = hashes
+    out.slots = slots
+    var pair: I32 = 0
+    while pair < pairs:
+        out = evalDictPlace(seq = out, pair = pair)
+        pair = pair + 1
+    return out
+
+; 线性扫：没有索引时的路；答条目序，缺键答 -1。
+evalDictScan|func(seq: EvalSeq, key: EvalValue,) -> (I32,):
+    let items: Array<EvalValue> = seq.items
+    var i: I32 = 0
+    while i + 1 < len(items):
+        if evalSameValue(left = items[i], right = key):
+            return i / 2
+        i = i + 2
+    return -1
+
+; 找键：有索引按索引探测，没有就线性扫；答条目序，缺键答 -1。
+evalDictFind|func(seq: EvalSeq, key: EvalValue,) -> (I32,):
+    let capacity: I32 = len(seq.slots)
+    if capacity == 0:
+        return evalDictScan(seq = seq, key = key)
+    let mask: I32 = capacity - 1
+    let hash: I32 = evalHashOf(value = key)
+    var at: I32 = hash & mask
+    var guard: I32 = 0
+    while guard < capacity:
+        let pair: I32 = seq.slots[at]
+        if pair < 0:
+            return -1
+        if seq.keyHashes[pair] == hash:
+            if evalSameValue(left = seq.items[pair * 2], right = key):
+                return pair
+        at = at + 1 & mask
+        guard = guard + 1
+    return -1
+
+; 追加入索引：键不可哈希即撤索引；负载过七成翻倍重建；条目刚过门槛时补建一次。
+evalDictInserted|func(seq: EvalSeq, key: EvalValue,) -> (EvalSeq,):
+    var out: EvalSeq = seq
+    if len(out.slots) == 0:
+        if len(out.items) / 2 == 8 && evalHashable(value = key):
+            return evalDictIndexBuild(seq = out)
+        return out
+    if !evalHashable(value = key):
+        out.keyHashes = []
+        out.slots = []
+        return out
+    var hashes: Array<I32> = out.keyHashes
+    hashes = hashes.append(evalHashOf(value = key))
+    out.keyHashes = hashes
+    let pairs: I32 = len(hashes)
+    if pairs * 4 > len(out.slots) * 3:
+        return evalDictIndexBuild(seq = out)
+    return evalDictPlace(seq = out, pair = pairs - 1)

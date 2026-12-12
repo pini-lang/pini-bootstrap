@@ -284,6 +284,9 @@ evalEnsureUniqueSeq|func(machine: EvalMachine, seq: EvalSeq,) -> (EvalSeq,):
     fresh.kind = seq.kind
     fresh.counted = seq.counted
     fresh.items = seq.items
+    ; 索引随内容走：分出来的盒子键序与原盒一致，同一张槽表对两边都成立。
+    fresh.keyHashes = seq.keyHashes
+    fresh.slots = seq.slots
     if seq.counted:
         var i: I32 = 0
         while i < len(fresh.items):
@@ -2035,11 +2038,9 @@ evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalM
                     return out
                 return evalSetSlot(machine = out, address = target, value = items[index])
             if kind == vk.kindDict:
-                var i: I32 = 0
-                while i + 1 < len(items):
-                    if evalSameValue(left = items[i], right = key):
-                        return evalSetSlot(machine = out, address = target, value = items[i + 1])
-                    i = i + 2
+                let pair: I32 = evalDictFind(seq = seq, key = key)
+                if pair >= 0:
+                    return evalSetSlot(machine = out, address = target, value = items[pair * 2 + 1])
                 out.failed = true
                 out.error = evalError(code = "E5-005", message = "字典缺键")
                 return out
@@ -2226,22 +2227,27 @@ evalDoItemSet|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (Ev
                     out = evalRetainValue(machine = out, value = value)
                 return evalSetSlot(machine = out, address = at, value = collection(one))
             if kind == vk.kindDict:
-                var i: I32 = 0
-                while i + 1 < len(items):
-                    if evalSameValue(left = items[i], right = key):
-                        let old: EvalValue = items[i + 1]
-                        var replaced: Array<EvalValue> = items
-                        replaced[i + 1] = value
-                        out = evalReleaseValue(machine = out, value = old)
-                        out = evalRetainValue(machine = out, value = value)
-                        return evalSetSlot(machine = out, address = at, value = evalCollection(machine = out, kind = kind, items = replaced))
-                    i = i + 2
-                var grown: Array<EvalValue> = items
+                ; 先在独占盒上找键：命中就地改写值格，缺键就地并两格，都不重建整份存储。
+                var one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
+                let pair: I32 = evalDictFind(seq = one, key = key)
+                if pair >= 0:
+                    let old: EvalValue = one.items[pair * 2 + 1]
+                    one.items[pair * 2 + 1] = value
+                    out = evalReleaseValue(machine = out, value = old)
+                    out = evalRetainValue(machine = out, value = value)
+                    if evalNeedsCount(value = value):
+                        one.counted = true
+                    return evalSetSlot(machine = out, address = at, value = collection(one))
+                var grown: Array<EvalValue> = one.items
                 grown = grown.append(key)
                 grown = grown.append(value)
+                one.items = grown
+                if evalNeedsCount(value = key) || evalNeedsCount(value = value):
+                    one.counted = true
                 out = evalRetainValue(machine = out, value = key)
                 out = evalRetainValue(machine = out, value = value)
-                return evalSetSlot(machine = out, address = at, value = evalCollection(machine = out, kind = kind, items = grown))
+                one = evalDictInserted(seq = one, key = key)
+                return evalSetSlot(machine = out, address = at, value = collection(one))
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标写")
             return out
