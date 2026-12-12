@@ -75,31 +75,8 @@ aggregateSizeName|func(ctx: BodyCtx, agg: String,) -> (ExprOut,):
     out.text = sizeName
     return out
 
-; 载荷搬运：从头四格之后起，字节数 = 总尺寸 − 头尺寸；源与目标各是一块箱。
-copyGivenPayload|func(ctx: BodyCtx, agg: String, dst: String, src: String, size: String, headerCount: I32,) -> (BodyCtx,):
-    var out: BodyCtx = ctx
-    let hdrId: I32 = out.temp
-    out.temp = hdrId + 1
-    let hdrAt: String = tempName(index = hdrId)
-    appendLine(sink = out.lines, text = "  " + hdrAt + " = getelementptr " + agg + ", ptr null, i32 0, i32 " + semantics.countText(headerCount))
-    let hdrBytes: String = tempName(index = out.temp)
-    out.temp = out.temp + 1
-    appendLine(sink = out.lines, text = "  " + hdrBytes + " = ptrtoint ptr " + hdrAt + " to i64")
-    let payload: String = tempName(index = out.temp)
-    out.temp = out.temp + 1
-    appendLine(sink = out.lines, text = "  " + payload + " = sub i64 " + size + ", " + hdrBytes)
-    let dstAt: String = tempName(index = out.temp)
-    out.temp = out.temp + 1
-    appendLine(sink = out.lines, text = "  " + dstAt + " = getelementptr " + agg + ", ptr " + dst + ", i32 0, i32 " + semantics.countText(headerCount))
-    let srcAt: String = tempName(index = out.temp)
-    out.temp = out.temp + 1
-    appendLine(sink = out.lines, text = "  " + srcAt + " = getelementptr " + agg + ", ptr " + src + ", i32 0, i32 " + semantics.countText(headerCount))
-    useExtern(use = out.externs, name = "memcpy")
-    appendLine(sink = out.lines, text = "  call void @memcpy(ptr " + dstAt + ", ptr " + srcAt + ", i64 " + payload + ")")
-    return out
-
-; 取用点：槽里拿程序级那一份，再复制成取用方自己的一份 —— 与 `using` 的传参值语义一致。
-; 只搬载荷：槽里那份的头由运行时段按本类型写好，连头搬会把未初始化的头带进副本。
+; 取用点：交出程序级那一份本身 —— 同一地址，写它就是写缓存；显式实参才按值各持一份。
+; 不搬载荷：槽里的箱由运行时段造好，头与载荷都是那一份。
 emitGivenInstance|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
@@ -109,18 +86,11 @@ emitGivenInstance|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (
         return done
     done.ctx.givenDefs = ensureGivenDefs(defs = done.ctx.givenDefs, module = module, typeId = node.typeId, use = done.ctx.externs)
     useExtern(use = done.ctx.externs, name = "pini_given_get")
-    useExtern(use = done.ctx.externs, name = "pini_nominal_alloc")
     let sized: ExprOut = aggregateSizeName(ctx = done.ctx, agg = agg)
     done.ctx = sized.ctx
-    let size: String = sized.text
     let boxedId: I32 = done.ctx.temp
     done.ctx.temp = boxedId + 1
     let boxed: String = tempName(index = boxedId)
-    appendLine(sink = done.ctx.lines, text = "  " + boxed + " = call ptr @pini_given_get(ptr @" + givenSlotName(typeName = entry.name) + ", ptr @" + givenInitName(typeName = entry.name) + ", i64 " + size + ")")
-    let localId: I32 = done.ctx.temp
-    done.ctx.temp = localId + 1
-    let local: String = tempName(index = localId)
-    appendLine(sink = done.ctx.lines, text = "  " + local + " = call ptr @pini_nominal_alloc(i64 " + size + ", i32 " + semantics.countText(node.typeId) + ")")
-    done.ctx = copyGivenPayload(ctx = done.ctx, agg = agg, dst = local, src = boxed, size = size, headerCount = module.slots.headSlots)
-    done.text = local
+    appendLine(sink = done.ctx.lines, text = "  " + boxed + " = call ptr @pini_given_get(ptr @" + givenSlotName(typeName = entry.name) + ", ptr @" + givenInitName(typeName = entry.name) + ", i64 " + sized.text + ")")
+    done.text = boxed
     return done
