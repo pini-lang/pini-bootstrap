@@ -1,11 +1,15 @@
-; 集合存储盒：数组、字典、集合共用一块带份额的存储，值语义靠写前分裂维持。
-; 复制只加一份份额，独占时就地改；`counted` 为假表示元素全是标量，分裂与归还都可整段跳过。
-{EvalSeq}
-serial: I32 = 0
+; 集合盒：种类、份额、条目表与字典索引。值里只存下标，写入因此不必复制整盒。
+; 份额归盒：复制值只加一份，独占时才就地改，共享时按份额分裂一次。
+; 字典另带键哈希与槽表：槽里存条目序，容量为零表示不建索引、按线性扫。
+{EvalBox}
 kind: I32 = 1
+refs: I32 = 1
 counted: Bool = false
-shares: I32 = 1
+pairs: I32 = 0
 items: Array<EvalValue> = []
+keyHashes: Array<I32> = []
+slots: Array<I32> = []
+slotCapacity: I32 = 0
 
 ; 值：标量、布尔、文本、容器、名义实例、弱引用、闭包、捕获引用与任务句柄；标签含义由静态类型定。
 ; 容器带种类码（一数组、二字典、三集合、四元组）；名义实例按下标进对象表，对象与结构体同表。
@@ -17,7 +21,7 @@ f64(F64,)
 boolean(Bool,)
 text(String,)
 tagged(I32, Array<EvalValue>,)
-collection(EvalSeq,)
+collection(I32,)
 record(I32,)
 weakRef(I32,)
 slotRef(I32,)
@@ -36,29 +40,28 @@ kindSet: I32 = 3
 ; 份额随成员逐项走：造时逐项保留，存储盒归零时逐项归还，元组本身不另记一份。
 kindTuple: I32 = 4
 
-; 建集合值：顺带记下元素里有没有需要计份额的（记录、容器、带标签载荷）。
-; 序号由机器发，写回时据此认「同一个盒子」，免掉一次归还。
+; 造盒：份额从一起算，条目按种类定对数；字典顺手建索引。值里只回一个下标。
 ; 全标量的集合在分裂、归还时逐元素走账没有意义，标志为假即可整段跳过。
-evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>,) -> (EvalValue,):
-    var seq: EvalSeq = EvalSeq()
-    seq.serial = evalSeqSerialTake(machine = machine)
-    seq.kind = kind
-    seq.items = items
+evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>, using vk: KindCodes,) -> (EvalValue,):
+    var box: EvalBox = EvalBox()
+    box.kind = kind
+    box.items = items
+    if kind == vk.kindDict:
+        box.pairs = len(items) / 2
+    else:
+        box.pairs = len(items)
     var counted: Bool = false
     var i: I32 = 0
     while i < len(items):
-        match items[i]:
-            case .record(_,):
-                counted = true
-            case .collection(_,):
-                counted = true
-            case .tagged(_, _,):
-                counted = true
-            case _:
-                let skip: I32 = 0
+        if evalNeedsCount(value = items[i]):
+            counted = true
         i = i + 1
-    seq.counted = counted
-    return collection(seq)
+    box.counted = counted
+    let id: I32 = len(machine.shared.boxes)
+    machine.shared.boxes = machine.shared.boxes.append(box)
+    if kind == vk.kindDict:
+        evalDictIndexBuild(machine = machine, id = id)
+    return collection(id)
 
 ; 元素是否需要记份额：记录、容器与带标签载荷要，标量不要。
 evalNeedsCount|func(value: EvalValue,) -> (Bool,):
@@ -136,7 +139,7 @@ evalTextOfFloat|func(value: F64,) -> (String,):
     return "\(value)"
 
 ; 值拼写：打印与诊断共用一份；聚合值的拼写要静态类型才分得出 some 与 ok，留待该族的打印约定。
-evalTextOf|func(value: EvalValue, using vk: KindCodes,) -> (String,):
+evalTextOf|func(machine: EvalMachine, value: EvalValue, using vk: KindCodes,) -> (String,):
     match value:
         case .none:
             return "nil"
@@ -152,12 +155,13 @@ evalTextOf|func(value: EvalValue, using vk: KindCodes,) -> (String,):
             return body
         case .tagged(_, _,):
             return "tagged"
-        case .collection(seq,):
-            if seq.kind == vk.kindDict:
-                return evalTextOfDict(items = seq.items)
-            if seq.kind == vk.kindSet:
-                return evalTextOfSeq(items = seq.items, open = "{", close = "}")
-            return evalTextOfSeq(items = seq.items, open = "[", close = "]")
+        case .collection(id,):
+            let box: EvalBox = evalBoxOf(machine = machine, id = id)
+            if box.kind == vk.kindDict:
+                return evalTextOfDict(machine = machine, items = box.items)
+            if box.kind == vk.kindSet:
+                return evalTextOfSeq(machine = machine, items = box.items, open = "{", close = "}")
+            return evalTextOfSeq(machine = machine, items = box.items, open = "[", close = "]")
         case .record(_,):
             ; 名义实例没有值拼写：发射通道把箱当 C 串打，首位为零即空行，这里照同一读数。
             return ""
@@ -197,30 +201,30 @@ evalFloatOf|func(value: EvalValue,) -> (F64,):
     return 0.0
 
 ; 序列拼写：开口、逗号分隔、闭口；元素按自身形态递归拼，嵌套容器因此也能出。
-evalTextOfSeq|func(items: Array<EvalValue>, open: String, close: String,) -> (String,):
+evalTextOfSeq|func(machine: EvalMachine, items: Array<EvalValue>, open: String, close: String,) -> (String,):
     var out: String = open
     var i: I32 = 0
     while i < len(items):
         if i > 0:
             out = out + ", "
-        out = out + evalTextOf(value = items[i])
+        out = out + evalTextOf(machine = machine, value = items[i])
         i = i + 1
     return out + close
 
 ; 字典拼写：条目按键值两格一组，组间逗号，键值之间冒号空格。
-evalTextOfDict|func(items: Array<EvalValue>,) -> (String,):
+evalTextOfDict|func(machine: EvalMachine, items: Array<EvalValue>,) -> (String,):
     var out: String = "{"
     var i: I32 = 0
     while i + 1 < len(items):
         if i > 0:
             out = out + ", "
-        out = out + evalTextOf(value = items[i]) + ": " + evalTextOf(value = items[i + 1])
+        out = out + evalTextOf(machine = machine, value = items[i]) + ": " + evalTextOf(machine = machine, value = items[i + 1])
         i = i + 2
     return out + "}"
 
 ; 值相等：按键比较；容器逐项递归比较，字典因此按键值对整体比。
 ; 集合去重与字典键命中都用它，故布尔与整数不可互认。
-evalSameValue|func(left: EvalValue, right: EvalValue,) -> (Bool,):
+evalSameValue|func(machine: EvalMachine, left: EvalValue, right: EvalValue,) -> (Bool,):
     match left:
         case .int64(first,):
             match right:
@@ -251,15 +255,17 @@ evalSameValue|func(left: EvalValue, right: EvalValue,) -> (Bool,):
                 case .tagged(otherTag, otherPayload,):
                     if tag != otherTag:
                         return false
-                    return evalSameItems(left = payload, right = otherPayload)
+                    return evalSameItems(machine = machine, left = payload, right = otherPayload)
                 case _:
                     return false
-        case .collection(seq,):
+        case .collection(id,):
             match right:
                 case .collection(other,):
-                    if seq.kind != other.kind:
+                    let box: EvalBox = evalBoxOf(machine = machine, id = id)
+                    let peer: EvalBox = evalBoxOf(machine = machine, id = other)
+                    if box.kind != peer.kind:
                         return false
-                    return evalSameItems(left = seq.items, right = other.items)
+                    return evalSameItems(machine = machine, left = box.items, right = peer.items)
                 case _:
                     return false
         case .record(id,):
@@ -305,21 +311,278 @@ evalSameValue|func(left: EvalValue, right: EvalValue,) -> (Bool,):
     return false
 
 ; 逐项相等：长度先判，再逐个递归；空表相等。
-evalSameItems|func(left: Array<EvalValue>, right: Array<EvalValue>,) -> (Bool,):
+evalSameItems|func(machine: EvalMachine, left: Array<EvalValue>, right: Array<EvalValue>,) -> (Bool,):
     if len(left) != len(right):
         return false
     var i: I32 = 0
     while i < len(left):
-        if !evalSameValue(left = left[i], right = right[i]):
+        if !evalSameValue(machine = machine, left = left[i], right = right[i]):
             return false
         i = i + 1
     return true
 
 ; 集合插入：已有相等元素即原样返回，否则追加；顺序即源序。
-evalInsertUnique|func(items: Array<EvalValue>, value: EvalValue,) -> (Array<EvalValue>,):
+evalInsertUnique|func(machine: EvalMachine, items: Array<EvalValue>, value: EvalValue,) -> (Array<EvalValue>,):
     var i: I32 = 0
     while i < len(items):
-        if evalSameValue(left = items[i], right = value):
+        if evalSameValue(machine = machine, left = items[i], right = value):
             return items
         i = i + 1
     return items.append(value)
+
+; 可哈希：只认标量与文本，这几种相等判据按值走；其余形状（记录、容器、带标签）答假。
+; 键里有不可哈希的项时整个字典撤回线性扫，不半建索引 —— 半张表比没有表更难查。
+evalHashable|func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .int64(_,):
+            return true
+        case .f64(_,):
+            return true
+        case .boolean(_,):
+            return true
+        case .text(_,):
+            return true
+        case _:
+            return false
+    return false
+
+; 混合一步：异或后乘素数，末位掩成正数当槽位下标；溢出按语言口径回绕。
+evalMixHash|func(seed: I64, value: I64,) -> (I32,):
+    var h: I64 = seed ^ value
+    h = h * 1099511628211
+    h = h ^ (h >> 29)
+    return (h & 2147483647) as I32
+
+; 文本哈希：按 UTF-8 字节走，与相等判据同口径 —— 同字必同字节。
+evalHashText|func(body: String,) -> (I32,):
+    let bytes: Array<U8> = tempUtf8Bytes(body)
+    var h: I64 = 1469598103934665603
+    var i: I32 = 0
+    while i < len(bytes):
+        h = h ^ bytes[i] as I64
+        h = h * 1099511628211
+        i = i + 1
+    return (h & 2147483647) as I32
+
+; 键哈希：分派到各自的混合起点；不可哈希的键不该走到这里（调用方先问 evalHashable）。
+evalHashOf|func(value: EvalValue,) -> (I32,):
+    match value:
+        case .int64(number,):
+            return evalMixHash(seed = 1099511628211, value = number)
+        case .f64(number,):
+            return evalMixHash(seed = 1469598103934665603, value = number as I64)
+        case .boolean(flag,):
+            var raw: I64 = 0
+            if flag:
+                raw = 1
+            return evalMixHash(seed = 1099511628211, value = raw)
+        case .text(body,):
+            return evalHashText(body = body)
+        case _:
+            return 0
+    return 0
+
+; 槽表容量：二的幂，负载不超过四分之三，且一定留至少一个空槽（否则探测无终点）。
+; 与宿主哈希表同一口径：桶数取二的幂，掩码即桶数减一。
+evalSlotCapacity|func(pairs: I32,) -> (I32,):
+    var capacity: I32 = 16
+    while capacity * 3 < pairs * 4 || capacity <= pairs:
+        capacity = capacity + capacity
+    return capacity
+
+; 取盒：越界或无效下标答空盒，读方据此不猜；写方走下面的路径写，不经局部副本。
+evalBoxOf|func(machine: EvalMachine, id: I32,) -> (EvalBox,):
+    if id < 0 || id >= len(machine.shared.boxes):
+        return EvalBox()
+    return machine.shared.boxes[id]
+
+; 写前分裂：盒被多处持有时复制一份（条目各补一份份额），独占则原样交回。
+; 判据只此一处 —— 语言级数组自带的那份份额不再参与何时复制。
+evalBoxMutable|func(machine: EvalMachine, id: I32,) -> (I32,):
+    if id < 0 || id >= len(machine.shared.boxes):
+        return id
+    if machine.shared.boxes[id].refs <= 1:
+        return id
+    let one: EvalBox = machine.shared.boxes[id]
+    var fresh: EvalBox = EvalBox()
+    fresh.kind = one.kind
+    fresh.counted = one.counted
+    fresh.pairs = one.pairs
+    fresh.items = one.items
+    fresh.keyHashes = one.keyHashes
+    fresh.slots = one.slots
+    fresh.slotCapacity = one.slotCapacity
+    let next: I32 = len(machine.shared.boxes)
+    machine.shared.boxes = machine.shared.boxes.append(fresh)
+    if one.counted:
+        var i: I32 = 0
+        while i < len(one.items):
+            evalRetainValue(machine = machine, value = one.items[i])
+            i = i + 1
+    machine.shared.boxes[id].refs = machine.shared.boxes[id].refs - 1
+    return next
+
+; 条目附加：盒独占时就是就地增长 —— 不取副本，故不触发整表复制；对数由调用方按种类加。
+evalBoxAppend|func(machine: EvalMachine, id: I32, value: EvalValue,) -> ():
+    machine.shared.boxes[id].items = machine.shared.boxes[id].items.append(value)
+    return
+
+; 条目改写：按格就地写，同样不取副本。
+evalBoxSetItem|func(machine: EvalMachine, id: I32, at: I32, value: EvalValue,) -> ():
+    machine.shared.boxes[id].items[at] = value
+    return
+
+; 探测结论：命中的条目序、将来的落位与是否命中；落位只在未命中时给出。
+(EvalProbe)
+pair: I32 = -1
+hole: I32 = -1
+found: Bool = false
+
+; 落一槽：盒里按哈希线性探测找空槽；同键不重复落，写入方先查过。
+evalDictPlace|func(machine: EvalMachine, id: I32, pair: I32,) -> ():
+    let capacity: I32 = machine.shared.boxes[id].slotCapacity
+    if capacity <= 0:
+        return
+    let mask: I32 = capacity - 1
+    var at: I32 = machine.shared.boxes[id].keyHashes[pair] & mask
+    while machine.shared.boxes[id].slots[at] >= 0:
+        at = at + 1 & mask
+    machine.shared.boxes[id].slots[at] = pair
+    return
+
+; 建索引：条目少于八、或键里出现不可哈希的项时不建 —— 小字典线性扫更快，也更省一次分配。
+evalDictIndexBuild|func(machine: EvalMachine, id: I32,) -> ():
+    let items: Array<EvalValue> = machine.shared.boxes[id].items
+    var hashes: Array<I32> = []
+    var hashable: Bool = true
+    var i: I32 = 0
+    while i + 1 < len(items):
+        if !evalHashable(value = items[i]):
+            hashable = false
+            break
+        hashes = hashes.append(evalHashOf(value = items[i]))
+        i = i + 2
+    machine.shared.boxes[id].keyHashes = hashes
+    machine.shared.boxes[id].slots = []
+    machine.shared.boxes[id].slotCapacity = 0
+    let pairs: I32 = len(hashes)
+    if !hashable || pairs < 8:
+        return
+    var slots: Array<I32> = []
+    var s: I32 = 0
+    let capacity: I32 = evalSlotCapacity(pairs = pairs)
+    while s < capacity:
+        slots = slots.append(-1)
+        s = s + 1
+    machine.shared.boxes[id].slots = slots
+    machine.shared.boxes[id].slotCapacity = capacity
+    var pair: I32 = 0
+    while pair < pairs:
+        evalDictPlace(machine = machine, id = id, pair = pair)
+        pair = pair + 1
+    return
+
+; 线性扫：没有索引时的路；答条目序，缺键答 -1。
+evalDictScan|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (I32,):
+    let items: Array<EvalValue> = machine.shared.boxes[id].items
+    var i: I32 = 0
+    while i + 1 < len(items):
+        if evalSameValue(machine = machine, left = items[i], right = key):
+            return i / 2
+        i = i + 2
+    return -1
+
+; 找键：一次探测答两件事 —— 命中给条目序，未命中给将来的落位；没有索引就线性扫。
+evalDictFind|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (EvalProbe,):
+    var out: EvalProbe = EvalProbe()
+    let capacity: I32 = machine.shared.boxes[id].slotCapacity
+    if capacity <= 0:
+        out.pair = evalDictScan(machine = machine, id = id, key = key)
+        out.found = out.pair >= 0
+        return out
+    let mask: I32 = capacity - 1
+    let hash: I32 = evalHashOf(value = key)
+    var at: I32 = hash & mask
+    var guard: I32 = 0
+    while guard < capacity:
+        let pair: I32 = machine.shared.boxes[id].slots[at]
+        if pair < 0:
+            out.hole = at
+            return out
+        if machine.shared.boxes[id].keyHashes[pair] == hash:
+            let items: Array<EvalValue> = machine.shared.boxes[id].items
+            if evalSameValue(machine = machine, left = items[pair * 2], right = key):
+                out.pair = pair
+                out.hole = at
+                out.found = true
+                return out
+        at = at + 1 & mask
+        guard = guard + 1
+    return out
+
+; 追加入索引：键不可哈希即撤索引；负载过七成翻倍重建；落位沿用查键时找到的那个槽。
+evalDictInserted|func(machine: EvalMachine, id: I32, key: EvalValue, hole: I32,) -> ():
+    if machine.shared.boxes[id].slotCapacity <= 0:
+        if machine.shared.boxes[id].pairs == 8 && evalHashable(value = key):
+            evalDictIndexBuild(machine = machine, id = id)
+        return
+    if !evalHashable(value = key):
+        machine.shared.boxes[id].keyHashes = []
+        machine.shared.boxes[id].slots = []
+        machine.shared.boxes[id].slotCapacity = 0
+        return
+    machine.shared.boxes[id].keyHashes = machine.shared.boxes[id].keyHashes.append(evalHashOf(value = key))
+    let pairs: I32 = len(machine.shared.boxes[id].keyHashes)
+    if pairs * 4 > machine.shared.boxes[id].slotCapacity * 3:
+        evalDictIndexBuild(machine = machine, id = id)
+        return
+    if hole >= 0:
+        machine.shared.boxes[id].slots[hole] = pairs - 1
+        return
+    evalDictPlace(machine = machine, id = id, pair = pairs - 1)
+    return
+
+; 同盒判定：两个值指同一个盒下标才算；写回时据此免掉一次归还。
+evalSameSeqOf|func(left: EvalValue, right: EvalValue,) -> (Bool,):
+    match left:
+        case .collection(one,):
+            match right:
+                case .collection(other,):
+                    return one == other
+                case _:
+                    return false
+        case _:
+            return false
+    return false
+
+; 函数式追加：造一只新盒接管条目再加一格，原盒不动 —— 值语义靠这一步，就地写会写穿。
+evalBoxCopyAppend|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (I32,):
+    let one: EvalBox = evalBoxOf(machine = machine, id = id)
+    var box: EvalBox = EvalBox()
+    box.kind = one.kind
+    box.counted = one.counted
+    box.pairs = one.pairs
+    box.items = one.items
+    box.keyHashes = one.keyHashes
+    box.slots = one.slots
+    box.slotCapacity = one.slotCapacity
+    if one.counted:
+        var i: I32 = 0
+        while i < len(one.items):
+            evalRetainValue(machine = machine, value = one.items[i])
+            i = i + 1
+    box.items = box.items.append(value)
+    box.pairs = box.pairs + 1
+    if evalNeedsCount(value = value):
+        box.counted = true
+        evalRetainValue(machine = machine, value = value)
+    let next: I32 = len(machine.shared.boxes)
+    machine.shared.boxes = machine.shared.boxes.append(box)
+    return next
+
+; 盒自检：对数与条目表必须相符（字典两格一对）；给调试入口用，热路径不挂它。
+evalBoxCheck|func(machine: EvalMachine, id: I32, using vk: KindCodes,) -> (Bool,):
+    let box: EvalBox = evalBoxOf(machine = machine, id = id)
+    if box.kind == vk.kindDict:
+        return len(box.items) == box.pairs * 2
+    return len(box.items) == box.pairs

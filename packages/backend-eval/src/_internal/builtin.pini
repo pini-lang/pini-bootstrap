@@ -148,11 +148,12 @@ evalIsMutexClass|func(module: ir.IrModule, id: I32,) -> (Bool,):
     return evalIsTypeClass(module = module, id = id, want = ir.irTypeTag(.irTypeMutex))
 
 ; 数组条目：不是数组答空表；是否数组另判，调用方据此报无效操作。
-evalListOf|func(value: EvalValue, using vk: KindCodes,) -> (Array<EvalValue>,):
+evalListOf|func(machine: EvalMachine, value: EvalValue, using vk: KindCodes,) -> (Array<EvalValue>,):
     match value:
-        case .collection(seq,):
-            if seq.kind == vk.kindList:
-                return seq.items
+        case .collection(id,):
+            let box: EvalBox = evalBoxOf(machine = machine, id = id)
+            if box.kind == vk.kindList:
+                return box.items
             let blank: Array<EvalValue> = []
             return blank
         case _:
@@ -162,10 +163,10 @@ evalListOf|func(value: EvalValue, using vk: KindCodes,) -> (Array<EvalValue>,):
     return blank
 
 ; 数组判定：种类码为数组才答真。
-evalIsList|func(value: EvalValue, using vk: KindCodes,) -> (Bool,):
+evalIsList|func(machine: EvalMachine, value: EvalValue, using vk: KindCodes,) -> (Bool,):
     match value:
-        case .collection(seq,):
-            return seq.kind == vk.kindList
+        case .collection(id,):
+            return evalBoxOf(machine = machine, id = id).kind == vk.kindList
         case _:
             return false
     return false
@@ -185,11 +186,11 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
     if code == 码.append:
         if argc < 2:
             return evalBuiltinBad(machine = out, name = "Array.append")
-        if !evalIsList(value = args[0]):
+        if !evalIsList(machine = out, value = args[0]):
             return evalBuiltinBad(machine = out, name = "Array.append")
         match args[0]:
-            case .collection(seq,):
-                let grown: EvalSeq = evalSeqAppend(machine = out, seq = seq, value = args[1])
+            case .collection(id,):
+                let grown: I32 = evalBoxCopyAppend(machine = out, id = id, value = args[1])
                 out = evalSetSlot(machine = out, address = target, value = collection(grown))
                 return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
             case _:
@@ -197,15 +198,16 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using 码: BuiltinCodes, u
     if code == 码.appendInPlace:
         if argc < 2:
             return evalBuiltinBad(machine = out, name = "Array.appendInPlace")
-        if !evalIsList(value = args[0]):
+        if !evalIsList(machine = out, value = args[0]):
             return evalBuiltinBad(machine = out, name = "Array.appendInPlace")
         match args[0]:
-            case .collection(seq,):
+            case .collection(id,):
                 ; 结果写回接收者本身，故独占时就地增长；共享时先分裂，语义与函数式追加一致。
-                var one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
-                one.items = one.items.append(args[1])
+                let one: I32 = evalBoxMutable(machine = out, id = id)
+                evalBoxAppend(machine = out, id = one, value = args[1])
+                out.shared.boxes[one].pairs = out.shared.boxes[one].pairs + 1
                 if evalNeedsCount(value = args[1]):
-                    one.counted = true
+                    out.shared.boxes[one].counted = true
                     out = evalRetainValue(machine = out, value = args[1])
                 out = evalSetSlot(machine = out, address = target, value = collection(one))
                 return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
@@ -339,14 +341,15 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
         if len(args) < 1:
             return evalBuiltinBad(machine = out, name = "joinAll")
         match args[0]:
-            case .collection(seq,):
+            case .collection(id,):
+                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
                 var pending: I32 = -1
                 var firstError: EvalValue = EvalValue.none
                 var hasError: Bool = false
                 var payloads: Array<EvalValue> = []
                 var i: I32 = 0
-                while i < len(seq.items):
-                    match seq.items[i]:
+                while i < len(items):
+                    match items[i]:
                         case .future(id,):
                             if id < 0 || id >= evalFuturesLen(machine = out):
                                 return evalBuiltinBad(machine = out, name = "joinAll")
@@ -375,8 +378,8 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
                     i = i + 1
                 if hasError:
                     var j: I32 = 0
-                    while j < len(seq.items):
-                        match seq.items[j]:
+                    while j < len(items):
+                        match items[j]:
                             case .future(id2,):
                                 let row2: EvalFuture = evalFuturesAt(machine = out, id = id2)
                                 if !row2.settled:
