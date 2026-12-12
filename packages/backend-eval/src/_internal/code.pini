@@ -186,6 +186,16 @@ evalInstruction|func(op: I32, a: I32, b: I32, c: I32, d: I32, using 码: EvalCod
     let high: I64 = d & mask << 50
     return low | mid | high
 
+; 下标溢出：超限值装进字段后会被掩码截成另一个号，故在下标进字段之前就置失败位。
+; 槽号另受单帧上限约束，这里只守常量表与跳转目标两类无界下标。
+evalFieldOverflow|func(emit: EvalEmit, what: String, value: I32, using 码: EvalCodes,) -> (EvalEmit,):
+    var out: EvalEmit = emit
+    if (value as I64) <= 码.fieldMask:
+        return out
+    out.failed = true
+    out.error = evalFieldOverflowError(what = what, value = value)
+    return out
+
 ; 取指令码。
 evalOpOf|func(word: I64, using 码: EvalCodes,) -> (I32,):
     return (word & 码.opMask) as I32
@@ -468,10 +478,14 @@ evalEmitIf|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit, using 码:
     out = evalPatchJump(emit = out, at = jumpIfAt, target = elseAt)
     return evalPatchJump(emit = out, at = jumpEndAt, target = endAt)
 
-; 回填跳转：目标写进按需字段，其余字段原样保留；下标越界即原样返回。
-evalPatchJump|func(emit: EvalEmit, at: I32, target: I32,) -> (EvalEmit,):
+; 回填跳转：目标写进按需字段，其余字段原样保留；占位下标越界即原样返回。
+; 目标本身超十四位同样不行 —— 掩码会把它截成另一个位置，静默跳错。
+evalPatchJump|func(emit: EvalEmit, at: I32, target: I32, using 码: EvalCodes,) -> (EvalEmit,):
     var out: EvalEmit = emit
     if at < 0 || at >= len(out.code.words):
+        return out
+    out = evalFieldOverflow(emit = out, what = "跳转目标", value = target)
+    if out.failed:
         return out
     let word: I64 = out.code.words[at]
     let op: I32 = evalOpOf(word = word)
@@ -705,6 +719,9 @@ evalEmitInt|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEm
     var value: I64 = node.intValue
     if evalIsByteType(module = module, id = node.typeId):
         value = evalSignedByteOf(raw = value)
+    out = evalFieldOverflow(emit = out, what = "常量表", value = index)
+    if out.failed:
+        return out
     out.code.constants = out.code.constants.append(value)
     return evalAppend(emit = out, word = evalInstruction(op = 1, a = target, b = 0, c = 0, d = index))
 
@@ -712,6 +729,9 @@ evalEmitInt|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEm
 evalEmitFloat|func(node: ir.IrNode, target: I32, emit: EvalEmit, using 码: EvalCodes,) -> (EvalEmit,):
     var out: EvalEmit = emit
     let index: I32 = len(out.code.floats)
+    out = evalFieldOverflow(emit = out, what = "浮点常量表", value = index)
+    if out.failed:
+        return out
     out.code.floats = out.code.floats.append(node.floatValue)
     return evalAppend(emit = out, word = evalInstruction(op = 码.opFloatConst, a = target, b = 0, c = 0, d = index))
 
@@ -719,6 +739,9 @@ evalEmitFloat|func(node: ir.IrNode, target: I32, emit: EvalEmit, using 码: Eval
 evalEmitText|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit, using 码: EvalCodes,) -> (EvalEmit,):
     var out: EvalEmit = emit
     let index: I32 = len(out.code.texts)
+    out = evalFieldOverflow(emit = out, what = "文本表", value = index)
+    if out.failed:
+        return out
     out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
     return evalAppend(emit = out, word = evalInstruction(op = 码.opTextConst, a = target, b = 0, c = 0, d = index))
 
@@ -1042,6 +1065,9 @@ evalEmitPayloadGet|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit:
 evalEmitPanic|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit, using 码: EvalCodes,) -> (EvalEmit,):
     var out: EvalEmit = emit
     let index: I32 = len(out.code.texts)
+    out = evalFieldOverflow(emit = out, what = "陷阱文本表", value = index)
+    if out.failed:
+        return out
     out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
     return evalAppend(emit = out, word = evalInstruction(op = 码.opPanic, a = 0, b = 0, c = 0, d = index))
 
@@ -1060,6 +1086,9 @@ evalEmitAssert|func(module: ir.IrModule, node: ir.IrNode, nodeId: I32, emit: Eva
         let msgNode: IrNode = ir.irNodeAt(pool = module.nodes, id = node.kids[1])
         message = ir.textAt(module = module, id = msgNode.text)
     let index: I32 = len(out.code.texts)
+    out = evalFieldOverflow(emit = out, what = "断言文本表", value = index)
+    if out.failed:
+        return out
     out.code.texts = out.code.texts.append(message)
     var flag: I32 = 0
     if out.isTest:
@@ -1359,6 +1388,9 @@ evalEmitTry|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit, using 码
     let zero: I32 = out.nextTemp
     out.nextTemp = zero + 1
     let constAt: I32 = len(out.code.constants)
+    out = evalFieldOverflow(emit = out, what = "常量表", value = constAt)
+    if out.failed:
+        return out
     out.code.constants = out.code.constants.append(0)
     out = evalAppend(emit = out, word = evalInstruction(op = 1, a = zero, b = 0, c = 0, d = constAt))
     let flag: I32 = out.nextTemp
@@ -1502,6 +1534,9 @@ evalEmitForIn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit, using �
     let idxSlot: I32 = out.nextTemp
     out.nextTemp = idxSlot + 1
     let zeroAt: I32 = len(out.code.constants)
+    out = evalFieldOverflow(emit = out, what = "常量表", value = zeroAt)
+    if out.failed:
+        return out
     out.code.constants = out.code.constants.append(0)
     out = evalAppend(emit = out, word = evalInstruction(op = 1, a = idxSlot, b = 0, c = 0, d = zeroAt))
     let lenSlot: I32 = out.nextTemp
@@ -1511,6 +1546,9 @@ evalEmitForIn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit, using �
     let oneSlot: I32 = out.nextTemp
     out.nextTemp = oneSlot + 1
     let oneAt: I32 = len(out.code.constants)
+    out = evalFieldOverflow(emit = out, what = "常量表", value = oneAt)
+    if out.failed:
+        return out
     out.code.constants = out.code.constants.append(1)
     out = evalAppend(emit = out, word = evalInstruction(op = 1, a = oneSlot, b = 0, c = 0, d = oneAt))
     out = evalAppend(emit = out, word = evalInstruction(op = 码.opLen, a = lenSlot, b = iterSlot, c = 0, d = 0))
