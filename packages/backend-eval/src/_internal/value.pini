@@ -382,10 +382,11 @@ evalHashOf|func(value: EvalValue,) -> (I32,):
             return 0
     return 0
 
-; 槽表容量：二的幂，至少十六，容得下两倍条目以便负载不过半。
+; 槽表容量：二的幂，负载不超过四分之三，且一定留至少一个空槽（否则探测无终点）。
+; 与宿主哈希表同一口径：桶数取二的幂，掩码即桶数减一。
 evalSlotCapacity|func(pairs: I32,) -> (I32,):
     var capacity: I32 = 16
-    while capacity < pairs * 2:
+    while capacity * 3 < pairs * 4 || capacity <= pairs:
         capacity = capacity + capacity
     return capacity
 
@@ -430,6 +431,12 @@ evalBoxAppend|func(machine: EvalMachine, id: I32, value: EvalValue,) -> ():
 evalBoxSetItem|func(machine: EvalMachine, id: I32, at: I32, value: EvalValue,) -> ():
     machine.shared.boxes[id].items[at] = value
     return
+
+; 探测结论：命中的条目序、将来的落位与是否命中；落位只在未命中时给出。
+(EvalProbe)
+pair: I32 = -1
+hole: I32 = -1
+found: Bool = false
 
 ; 落一槽：盒里按哈希线性探测找空槽；同键不重复落，写入方先查过。
 evalDictPlace|func(machine: EvalMachine, id: I32, pair: I32,) -> ():
@@ -485,11 +492,14 @@ evalDictScan|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (I32,):
         i = i + 2
     return -1
 
-; 找键：有索引按索引探测，没有就线性扫；答条目序，缺键答 -1。
-evalDictFind|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (I32,):
+; 找键：一次探测答两件事 —— 命中给条目序，未命中给将来的落位；没有索引就线性扫。
+evalDictFind|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (EvalProbe,):
+    var out: EvalProbe = EvalProbe()
     let capacity: I32 = machine.shared.boxes[id].slotCapacity
     if capacity <= 0:
-        return evalDictScan(machine = machine, id = id, key = key)
+        out.pair = evalDictScan(machine = machine, id = id, key = key)
+        out.found = out.pair >= 0
+        return out
     let mask: I32 = capacity - 1
     let hash: I32 = evalHashOf(value = key)
     var at: I32 = hash & mask
@@ -497,17 +507,21 @@ evalDictFind|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (I32,):
     while guard < capacity:
         let pair: I32 = machine.shared.boxes[id].slots[at]
         if pair < 0:
-            return -1
+            out.hole = at
+            return out
         if machine.shared.boxes[id].keyHashes[pair] == hash:
             let items: Array<EvalValue> = machine.shared.boxes[id].items
             if evalSameValue(machine = machine, left = items[pair * 2], right = key):
-                return pair
+                out.pair = pair
+                out.hole = at
+                out.found = true
+                return out
         at = at + 1 & mask
         guard = guard + 1
-    return -1
+    return out
 
-; 追加入索引：键不可哈希即撤索引；负载过七成翻倍重建；条目刚过门槛时补建一次。
-evalDictInserted|func(machine: EvalMachine, id: I32, key: EvalValue,) -> ():
+; 追加入索引：键不可哈希即撤索引；负载过七成翻倍重建；落位沿用查键时找到的那个槽。
+evalDictInserted|func(machine: EvalMachine, id: I32, key: EvalValue, hole: I32,) -> ():
     if machine.shared.boxes[id].slotCapacity <= 0:
         if machine.shared.boxes[id].pairs == 8 && evalHashable(value = key):
             evalDictIndexBuild(machine = machine, id = id)
@@ -521,6 +535,9 @@ evalDictInserted|func(machine: EvalMachine, id: I32, key: EvalValue,) -> ():
     let pairs: I32 = len(machine.shared.boxes[id].keyHashes)
     if pairs * 4 > machine.shared.boxes[id].slotCapacity * 3:
         evalDictIndexBuild(machine = machine, id = id)
+        return
+    if hole >= 0:
+        machine.shared.boxes[id].slots[hole] = pairs - 1
         return
     evalDictPlace(machine = machine, id = id, pair = pairs - 1)
     return
