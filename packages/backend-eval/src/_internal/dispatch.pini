@@ -98,6 +98,8 @@ module: ir.IrModule = ir.IrModule()
 rootPath: String = ""
 program: EvalProgram = EvalProgram()
 records: Array<EvalRecord> = []
+; 集合盒表：数组、字典、集合各占一行，值里只存下标；份额归这一行。
+boxes: Array<EvalBox> = []
 givens: Array<EvalGiven> = []
 weaks: Array<EvalWeak> = []
 closures: Array<EvalClosure> = []
@@ -227,10 +229,10 @@ evalRetainValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     match value:
         case .record(id,):
             evalRecordsGain(machine = out, id = id)
-        case .collection(seq,):
-            ; 存储盒按份共享：复制只加一份，元素份额由盒子统一持有一次。
-            if seq.shares > 0:
-                seq.shares = seq.shares + 1
+        case .collection(id,):
+            ; 盒按份共享：复制只加一份，元素份额由盒子统一持有一次。
+            if id >= 0 && id < len(out.shared.boxes):
+                out.shared.boxes[id].refs = out.shared.boxes[id].refs + 1
         case .tagged(_, payload,):
             var i: I32 = 0
             while i < len(payload):
@@ -251,19 +253,22 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue, using dk: Dispatch
             if drop.kind == dk.recordObject:
                 return out
             return evalSweepRecord(machine = out, id = id)
-        case .collection(seq,):
-            ; 与保留同口径：份额归零才逐元素还给元素一次，此后盒子作废。
-            if seq.shares <= 0:
+        case .collection(id,):
+            ; 与保留同口径：份额归零才逐元素还一次；盒留在表里，不复用也不清空。
+            if id < 0 || id >= len(out.shared.boxes):
                 return out
-            seq.shares = seq.shares - 1
-            if seq.shares > 0:
+            if out.shared.boxes[id].refs <= 0:
                 return out
-            if seq.counted:
-                var i: I32 = len(seq.items) - 1
+            out.shared.boxes[id].refs = out.shared.boxes[id].refs - 1
+            if out.shared.boxes[id].refs > 0:
+                return out
+            if out.shared.boxes[id].counted:
+                let items: Array<EvalValue> = out.shared.boxes[id].items
+                var i: I32 = len(items) - 1
                 while i >= 0:
-                    out = evalReleaseValue(machine = out, value = seq.items[i])
+                    out = evalReleaseValue(machine = out, value = items[i])
                     i = i - 1
-            ; 存储不清空：借出方（如遍历源）还握着这块存储，清空会让它读到长度零。
+            ; 盒不清空：借出方（如遍历源）还握着这份下标，清空会让它读到长度零。
             return out
         case .tagged(_, payload,):
             var i: I32 = len(payload) - 1
@@ -273,59 +278,6 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue, using dk: Dispatch
         case _:
             return out
     return out
-
-; 写前分裂：存储被多处持有时换一块独占存储，元素各补一份份额；独占则原样返回。
-; 机器是引用类型，表里的改动随对象走，故只把盒子交回调用方。
-; 全标量存储不必补份额，宿主数组按写时复制增长，分裂只在共享时发生一次。
-evalEnsureUniqueSeq|func(machine: EvalMachine, seq: EvalSeq,) -> (EvalSeq,):
-    if seq.shares <= 1:
-        return seq
-    var fresh: EvalSeq = EvalSeq()
-    fresh.kind = seq.kind
-    fresh.counted = seq.counted
-    fresh.items = seq.items
-    ; 索引随内容走：分出来的盒子键序与原盒一致，同一张槽表对两边都成立。
-    fresh.keyHashes = seq.keyHashes
-    fresh.slots = seq.slots
-    if seq.counted:
-        var i: I32 = 0
-        while i < len(fresh.items):
-            let kept: EvalMachine = evalRetainValue(machine = machine, value = fresh.items[i])
-            i = i + 1
-    seq.shares = seq.shares - 1
-    return fresh
-
-; 追加：新盒接管原存储，宿主按写时复制扩容；元素份额随盒转移，只有新元素补一份。
-; 接收者在这里是借出的值，就地改会连带改到同名的旧变量，故追加一律产出新盒。
-evalSeqAppend|func(machine: EvalMachine, seq: EvalSeq, value: EvalValue,) -> (EvalSeq,):
-    var fresh: EvalSeq = EvalSeq()
-    fresh.serial = evalSeqSerialTake(machine = machine)
-    fresh.kind = seq.kind
-    fresh.items = seq.items
-    fresh.counted = seq.counted
-    if seq.counted:
-        var i: I32 = 0
-        while i < len(fresh.items):
-            let kept: EvalMachine = evalRetainValue(machine = machine, value = fresh.items[i])
-            i = i + 1
-    fresh.items = fresh.items.append(value)
-    if evalNeedsCount(value = value):
-        fresh.counted = true
-        let kept: EvalMachine = evalRetainValue(machine = machine, value = value)
-    return fresh
-
-; 同盒判定：两个值指向同一块存储才算；写回时据此免掉一次归还。
-evalSameSeqOf|func(left: EvalValue, right: EvalValue,) -> (Bool,):
-    match left:
-        case .collection(one,):
-            match right:
-                case .collection(other,):
-                    return one.serial == other.serial
-                case _:
-                    return false
-        case _:
-            return false
-    return false
 
 ; 扫字段：逐个归还字段份额后置回收位；对象由析构排空在跑完 deinit 之后调它。
 evalSweepRecord|func(machine: EvalMachine, id: I32,) -> (EvalMachine,):
@@ -378,10 +330,10 @@ evalCopyValue|func(machine: EvalMachine, value: EvalValue,) -> (EvalCopiedValue,
         case .record(id,):
             let copied: EvalCopied = evalCopyRecord(machine = machine, id = id)
             out.value = record(copied.id)
-        case .collection(seq,):
-            if seq.shares > 0:
-                seq.shares = seq.shares + 1
-            out.value = collection(seq)
+        case .collection(id,):
+            if id >= 0 && id < len(machine.shared.boxes):
+                machine.shared.boxes[id].refs = machine.shared.boxes[id].refs + 1
+            out.value = collection(id)
         case .tagged(tag, payload,):
             var next: Array<EvalValue> = []
             var i: I32 = 0
@@ -1483,7 +1435,7 @@ evalDoBinary|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let left: EvalValue = evalGetSlot(machine = out, address = leftAt)
     let right: EvalValue = evalGetSlot(machine = out, address = rightAt)
-    let computed: EvalComputed = evalCompute(op = evalDOf(word = word), left = left, right = right)
+    let computed: EvalComputed = evalCompute(machine = out, op = evalDOf(word = word), left = left, right = right)
     if computed.failed:
         out.failed = true
         out.error = computed.error
@@ -1495,7 +1447,7 @@ evalDoPrint|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let held: EvalValue = evalGetSlot(machine = out, address = address)
-    print(evalTextOf(value = held))
+    print(evalTextOf(machine = out, value = held))
     return out
 
 ; 跳转：目标写进程序计数器；跳转目标在翻译期已回填。
@@ -1853,7 +1805,7 @@ evalDoCollection|func(machine: EvalMachine, word: I64, using dk: DispatchCodes, 
         let one: EvalValue = evalGetSlot(machine = out, address = base + i)
         if kind == vk.kindSet:
             let before: I32 = len(items)
-            items = evalInsertUnique(items = items, value = one)
+            items = evalInsertUnique(machine = out, items = items, value = one)
             if len(items) > before:
                 out = evalRetainValue(machine = out, value = one)
         else:
@@ -1908,7 +1860,7 @@ evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes, using vk:
         var joined: String = ""
         var k: I32 = 0
         while k < len(ops):
-            joined = joined + evalTextOf(value = ops[k])
+            joined = joined + evalTextOf(machine = out, value = ops[k])
             k = k + 1
         return evalSetSlot(machine = out, address = target, value = EvalValue.text(joined))
     if sub == 码.textSubErrorMessage:
@@ -1940,8 +1892,8 @@ evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes, using vk:
         return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = vk.kindList, items = items))
     if sub == 码.textSubJoin:
         match ops[0]:
-            case .collection(seq,):
-                let items: Array<EvalValue> = seq.items
+            case .collection(id,):
+                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
                 var parts: Array<String> = []
                 var k: I32 = 0
                 while k < len(items):
@@ -1964,8 +1916,8 @@ evalDoText|func(machine: EvalMachine, word: I64, using 码: EvalCodes, using vk:
                 if sub == 码.textSubSlice:
                     return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.slice(lo, hi)))
                 return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.substring(lo, hi)))
-            case .collection(seq,):
-                let items: Array<EvalValue> = seq.items
+            case .collection(id,):
+                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
                 var from: I32 = lo
                 var to: I32 = hi
                 if from < 0:
@@ -2000,12 +1952,8 @@ evalDoLen|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMa
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     match source:
-        case .collection(seq,):
-            let kind: I32 = seq.kind
-            let items: Array<EvalValue> = seq.items
-            var count: I32 = len(items)
-            if kind == vk.kindDict:
-                count = count / 2
+        case .collection(id,):
+            let count: I32 = evalBoxOf(machine = out, id = id).pairs
             return evalSetSlot(machine = out, address = target, value = int64(count))
         case .text(body,):
             return evalSetSlot(machine = out, address = target, value = int64(len(body)))
@@ -2025,9 +1973,9 @@ evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalM
     let container: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let key: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     match container:
-        case .collection(seq,):
-            let kind: I32 = seq.kind
-            let items: Array<EvalValue> = seq.items
+        case .collection(id,):
+            let kind: I32 = evalBoxOf(machine = out, id = id).kind
+            let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
             if kind == vk.kindList:
                 let index: I32 = evalIntOf(value = key) as I32
                 if index < 0 || index >= len(items):
@@ -2038,7 +1986,7 @@ evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalM
                     return out
                 return evalSetSlot(machine = out, address = target, value = items[index])
             if kind == vk.kindDict:
-                let pair: I32 = evalDictFind(seq = seq, key = key)
+                let pair: I32 = evalDictFind(machine = out, id = id, key = key)
                 if pair >= 0:
                     return evalSetSlot(machine = out, address = target, value = items[pair * 2 + 1])
                 out.failed = true
@@ -2076,9 +2024,10 @@ evalDoTupleItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (
     var items: Array<EvalValue> = []
     var arity: I32 = -1
     match source:
-        case .collection(seq,):
-            if seq.kind == vk.kindTuple:
-                items = seq.items
+        case .collection(id,):
+            let box: EvalBox = evalBoxOf(machine = out, id = id)
+            if box.kind == vk.kindTuple:
+                items = box.items
                 arity = len(items)
         case _:
             let notTuple: I32 = -1
@@ -2108,9 +2057,10 @@ evalDoOptionalGet|func(machine: EvalMachine, word: I64, using dk: DispatchCodes,
     var isList: Bool = false
     var isText: Bool = false
     match source:
-        case .collection(seq,):
-            if seq.kind == vk.kindList:
-                items = seq.items
+        case .collection(id,):
+            let box: EvalBox = evalBoxOf(machine = out, id = id)
+            if box.kind == vk.kindList:
+                items = box.items
                 isList = true
         case .text(one,):
             body = one
@@ -2144,9 +2094,9 @@ evalDoPos|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMa
     let container: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
     let position: I32 = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
     match container:
-        case .collection(seq,):
-            let kind: I32 = seq.kind
-            let items: Array<EvalValue> = seq.items
+        case .collection(id,):
+            let kind: I32 = evalBoxOf(machine = out, id = id).kind
+            let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
             var at: I32 = position
             if kind == vk.kindDict:
                 at = position * 2 + evalDOf(word = word)
@@ -2189,10 +2139,10 @@ evalDoSeqOwn|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let at: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let value: EvalValue = evalGetSlot(machine = out, address = at)
     match value:
-        case .collection(seq,):
-            if seq.shares <= 1:
+        case .collection(id,):
+            let one: I32 = evalBoxMutable(machine = out, id = id)
+            if one == id:
                 return out
-            let one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
             return evalSetSlot(machine = out, address = at, value = collection(one))
         case _:
             return out
@@ -2206,47 +2156,44 @@ evalDoItemSet|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (Ev
     let value: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
     let container: EvalValue = evalGetSlot(machine = out, address = at)
     match container:
-        case .collection(seq,):
-            let kind: I32 = seq.kind
-            let items: Array<EvalValue> = seq.items
+        case .collection(id,):
+            ; 先在独占盒上找键：命中就地改写值格，缺键就地并两格，都不重建整份存储。
+            let one: I32 = evalBoxMutable(machine = out, id = id)
+            let kind: I32 = out.shared.boxes[one].kind
+            let total: I32 = out.shared.boxes[one].pairs
             if kind == vk.kindList:
                 let index: I32 = evalIntOf(value = key) as I32
-                if index < 0 || index >= len(items):
+                if index < 0 || index >= total:
                     out.failed = true
                     let spot: String = "数组下标越界（写）：" + evalTextOfInt(value = index)
-                    let pair: String = spot + "/" + evalTextOfInt(value = len(items))
-                    out.error = evalError(code = "E5-005", message = pair)
+                    let pairText: String = spot + "/" + evalTextOfInt(value = total)
+                    out.error = evalError(code = "E5-005", message = pairText)
                     return out
-                ; 写前分裂：盒子独占时直接改这一格，共享时先换一块独占存储。
-                var one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
-                let old: EvalValue = one.items[index]
-                one.items[index] = value
+                let old: EvalValue = out.shared.boxes[one].items[index]
+                evalBoxSetItem(machine = out, id = one, at = index, value = value)
                 out = evalReleaseValue(machine = out, value = old)
                 if evalNeedsCount(value = value):
-                    one.counted = true
+                    out.shared.boxes[one].counted = true
                     out = evalRetainValue(machine = out, value = value)
                 return evalSetSlot(machine = out, address = at, value = collection(one))
             if kind == vk.kindDict:
-                ; 先在独占盒上找键：命中就地改写值格，缺键就地并两格，都不重建整份存储。
-                var one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
-                let pair: I32 = evalDictFind(seq = one, key = key)
+                let pair: I32 = evalDictFind(machine = out, id = one, key = key)
                 if pair >= 0:
-                    let old: EvalValue = one.items[pair * 2 + 1]
-                    one.items[pair * 2 + 1] = value
+                    let old: EvalValue = out.shared.boxes[one].items[pair * 2 + 1]
+                    evalBoxSetItem(machine = out, id = one, at = pair * 2 + 1, value = value)
                     out = evalReleaseValue(machine = out, value = old)
                     out = evalRetainValue(machine = out, value = value)
                     if evalNeedsCount(value = value):
-                        one.counted = true
+                        out.shared.boxes[one].counted = true
                     return evalSetSlot(machine = out, address = at, value = collection(one))
-                var grown: Array<EvalValue> = one.items
-                grown = grown.append(key)
-                grown = grown.append(value)
-                one.items = grown
+                evalBoxAppend(machine = out, id = one, value = key)
+                evalBoxAppend(machine = out, id = one, value = value)
+                out.shared.boxes[one].pairs = out.shared.boxes[one].pairs + 1
                 if evalNeedsCount(value = key) || evalNeedsCount(value = value):
-                    one.counted = true
+                    out.shared.boxes[one].counted = true
                 out = evalRetainValue(machine = out, value = key)
                 out = evalRetainValue(machine = out, value = value)
-                one = evalDictInserted(seq = one, key = key)
+                evalDictInserted(machine = out, id = one, key = key)
                 return evalSetSlot(machine = out, address = at, value = collection(one))
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：集合没有下标写")
@@ -2410,7 +2357,7 @@ evalDoPrintMulti|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         let held: EvalValue = evalGetSlot(machine = out, address = base + i)
         if i > 0:
             line = line + " "
-        line = line + evalTextOf(value = held)
+        line = line + evalTextOf(machine = out, value = held)
         i = i + 1
     print(line)
     return out
@@ -2759,7 +2706,7 @@ evalIntOperandOk|func(value: EvalValue,) -> (Bool,):
             return false
 
 ; 二元求值：文本先走串面（拼接与比较），其余按算术与比较两族；未登记即缺口。
-evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+evalCompute|func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
     if evalHeldTextOf(value = left) >= 0 || evalHeldTextOf(value = right) >= 0:
         return evalTextBinary(op = op, left = left, right = right)
     if evalIsFloatValue(value = left) || evalIsFloatValue(value = right):
@@ -2769,7 +2716,7 @@ evalCompute|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,)
             return evalOperandError(op = op)
         return evalArithmetic(op = op, left = left, right = right)
     if op >= 6 && op <= 11:
-        return evalCompare(op = op, left = left, right = right)
+        return evalCompare(machine = machine, op = op, left = left, right = right)
     if op >= 12 && op <= 16:
         if !evalIntOperandOk(value = left) || !evalIntOperandOk(value = right):
             return evalOperandError(op = op)
@@ -2923,12 +2870,12 @@ evalArithmetic|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalCompute
 ; 比较：整数按有符号比，结果恒为布尔；字符串面随字符串族补。
 ; 比较：带标签值（枚举、可选、结果）按用例与载荷比，其余按整数比。
 ; 结构比较与宿主同向；发射通道改用例标签以外的口径另有缺口，本包不照抄它的实现。
-evalCompare|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+evalCompare|func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
     var out: EvalComputed = EvalComputed()
     let leftTag: I32 = evalTagOf(value = left)
     let rightTag: I32 = evalTagOf(value = right)
     if leftTag >= 0 || rightTag >= 0:
-        let same: Bool = evalSameValue(left = left, right = right)
+        let same: Bool = evalSameValue(machine = machine, left = left, right = right)
         if op == 6:
             out.value = boolean(same)
             return out
@@ -2994,15 +2941,15 @@ evalDoNormalizeBytes|func(machine: EvalMachine, word: I64, using vk: KindCodes,)
     let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let held: EvalValue = evalGetSlot(machine = out, address = address)
     match held:
-        case .collection(seq,):
-            if seq.kind != vk.kindList:
+        case .collection(id,):
+            let one: I32 = evalBoxMutable(machine = out, id = id)
+            if out.shared.boxes[one].kind != vk.kindList:
                 return out
-            var one: EvalSeq = evalEnsureUniqueSeq(machine = out, seq = seq)
             var i: I32 = 0
-            while i < len(one.items):
-                match one.items[i]:
+            while i < out.shared.boxes[one].pairs:
+                match out.shared.boxes[one].items[i]:
                     case .int64(raw,):
-                        one.items[i] = int64(evalSignedByteOf(raw = raw))
+                        evalBoxSetItem(machine = out, id = one, at = i, value = int64(evalSignedByteOf(raw = raw)))
                     case _:
                         pass
                 i = i + 1
