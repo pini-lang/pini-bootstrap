@@ -22,6 +22,7 @@ storeNotIterable
 storeIterableArity
 storeBadLoopPattern
 storeForeignReadonly
+storeDeferBodyExit
 
 ; 存储错误：类别、文件、源内偏移、相关名字、运算符与期望/实得文本。
 (StoreError)
@@ -49,6 +50,8 @@ defers: Array<I32> = []
 gaps: Array<TypeGap> = []
 strict: Bool = false
 failed: Bool = false
+; 延迟体标记：进 defer 体置位、出体还原；体内 return / break / continue 据此判。
+inDeferBody: Bool = false
 
 ; 字节视图：检查状态带着整单元视图；单独调用未带时现转一次，保证两种入口都可用。
 storeBytes|func(unit: module_loader.CompilationUnit, out: StoreCheck,) -> (Array<U8>,):
@@ -92,6 +95,8 @@ storeErrorName|func(_kind: StoreErrorKind,) -> (String,):
             return "遍历模式不合法"
         case .storeForeignReadonly:
             return "只读外部数据符号被赋值"
+        case .storeDeferBodyExit:
+            return "延迟体改变出口"
     return "语句错误"
 
 ; 同一类别判定：枚举相等比较不可用，按名称比。
@@ -129,6 +134,8 @@ storeErrorCode|func(_kind: StoreErrorKind,) -> (String,):
             return "E4-001"
         case .storeForeignReadonly:
             return "E4-039"
+        case .storeDeferBodyExit:
+            return "E2-007"
     return "E4-001"
 
 ; 造错误：位置取语句或初值起点，运算符只对赋值类错误填。
@@ -457,11 +464,23 @@ walkStoreBlock|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInd
     inner.scope = leaveScope(inner.scope)
     return inner
 
+; 出口关键字：调用方已判类别，非 return / break 一律答 continue。
+deferExitKeyword|func(ast: Ast, stmtId: I32,) -> (String,):
+    if ast.isReturnStmt(stmtId):
+        return "return"
+    if ast.isBreakStmt(stmtId):
+        return "break"
+    return "continue"
+
 ; 走一条语句：声明与赋值就地判，控制流逐个下钻到块，其余语句不归本层。
 walkStoreStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     if stmtId < 0 || stmtId >= unit.ast.stmtCount():
         return out
     let ast: Ast = unit.ast
+    ; 延迟体只做清理：体内出现出口即拒，位置落在那条语句上。
+    if out.inDeferBody && (ast.isReturnStmt(stmtId) || ast.isBreakStmt(stmtId) || ast.isContinueStmt(stmtId)):
+        let keyword: String = deferExitKeyword(ast = ast, stmtId = stmtId)
+        return appendStoreError(out = out, unit = unit, offset = ast.stmtAt(stmtId).start, kind = .storeDeferBodyExit, name = keyword, op = "", expected = "", got = "")
     if ast.isVariableStmt(stmtId):
         return checkVariableDecl(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isAssignStmt(stmtId):
