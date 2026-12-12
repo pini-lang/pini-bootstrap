@@ -563,6 +563,114 @@ checkTryNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex
         return out
     return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprCallFailed, name = "try", detail = "try 的 err 半须是错误值", code = "E4-001")
 
+; 位置白名单：集出三处根形的 try 节点号 —— 语句位、变量初值位、返回位。
+; 闭包体不经语句树到达，故另按表达式表扫出函数字面量，再走它们的体块。
+collectTryRoots|func(unit: module_loader.CompilationUnit,) -> (Array<I32>,):
+    var roots: Array<I32> = []
+    let declCount: I32 = unit.ast.declCount()
+    var i: I32 = 0
+    while i < declCount:
+        let fnBody: I32 = unit.ast.decls[i].body
+        if fnBody >= 0:
+            roots = walkTryBlock(unit = unit, blockId = fnBody, roots = roots)
+        i = i + 1
+    let exprCount: I32 = unit.ast.exprCount()
+    var e: I32 = 0
+    while e < exprCount:
+        if unit.ast.isFunctionExpr(e):
+            let closureBody: I32 = closureBodyOf(unit = unit, exprId = e)
+            if closureBody >= 0:
+                roots = walkTryBlock(unit = unit, blockId = closureBody, roots = roots)
+        e = e + 1
+    return roots
+
+; 函数字面量的体块在 kids 末位；末位不是块即没有体，答 -1。
+closureBodyOf|func(unit: module_loader.CompilationUnit, exprId: I32,) -> (I32,):
+    let kids: Array<I32> = unit.ast.exprAt(exprId).kids
+    if len(kids) == 0:
+        return -1
+    let last: I32 = kids[len(kids) - 1]
+    if unit.ast.isBlockStmt(last):
+        return last
+    return -1
+
+; 记一个根：只有真正的 try 表达式入表，初值与返回值的其余形状不看。
+addTryRoot|func(unit: module_loader.CompilationUnit, exprId: I32, roots: Array<I32>,) -> (Array<I32>,):
+    if exprId < 0 || exprId >= unit.ast.exprCount():
+        return roots
+    if !unit.ast.isTryExpr(exprId):
+        return roots
+    if containsId(items = roots, value = exprId):
+        return roots
+    return roots.append(exprId)
+
+; 走一块：块 kids 是语句，逐条交给语句侧。
+walkTryBlock|func(unit: module_loader.CompilationUnit, blockId: I32, roots: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = roots
+    let kids: Array<I32> = unit.ast.stmtAt(blockId).kids
+    var i: I32 = 0
+    while i < len(kids):
+        out = walkTryStmt(unit = unit, stmtId = kids[i], roots = out)
+        i = i + 1
+    return out
+
+; 走一条语句：三处根形各记一次，控制流按块下钻，defer 的 kid 就是被推后的那条语句。
+; 条件、可迭代值与匹配主体不进白名单 —— 它们不是三处之一。
+walkTryStmt|func(unit: module_loader.CompilationUnit, stmtId: I32, roots: Array<I32>,) -> (Array<I32>,):
+    if stmtId < 0 || stmtId >= unit.ast.stmtCount():
+        return roots
+    let ast: Ast = unit.ast
+    if ast.isExpressionStmt(stmtId):
+        return addTryRoot(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 0), roots = roots)
+    if ast.isVariableStmt(stmtId):
+        return addTryRoot(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 1), roots = roots)
+    if ast.isReturnStmt(stmtId):
+        return addTryRoot(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 0), roots = roots)
+    if ast.isBlockStmt(stmtId):
+        return walkTryBlock(unit = unit, blockId = stmtId, roots = roots)
+    if ast.isDeferStmt(stmtId):
+        return walkTryStmt(unit = unit, stmtId = ast.stmtChild(id = stmtId, index = 0), roots = roots)
+    if ast.isWhileStmt(stmtId):
+        var out: Array<I32> = roots
+        let kids: Array<I32> = ast.stmtAt(stmtId).kids
+        var i: I32 = 1
+        while i < len(kids):
+            out = walkTryStmt(unit = unit, stmtId = kids[i], roots = out)
+            i = i + 1
+        return out
+    if ast.isForStmt(stmtId):
+        var out: Array<I32> = roots
+        let kids: Array<I32> = ast.stmtAt(stmtId).kids
+        var i: I32 = 2
+        while i < len(kids):
+            out = walkTryStmt(unit = unit, stmtId = kids[i], roots = out)
+            i = i + 1
+        return out
+    if ast.isIfStmt(stmtId):
+        var out: Array<I32> = roots
+        let kids: Array<I32> = ast.stmtAt(stmtId).kids
+        let count: I32 = len(kids)
+        if count > 1:
+            out = walkTryStmt(unit = unit, stmtId = kids[1], roots = out)
+        var i: I32 = 2
+        while i < count:
+            if i + 1 < count:
+                out = walkTryStmt(unit = unit, stmtId = kids[i + 1], roots = out)
+                i = i + 2
+            else:
+                out = walkTryStmt(unit = unit, stmtId = kids[i], roots = out)
+                i = i + 1
+        return out
+    if ast.isMatchStmt(stmtId):
+        var out: Array<I32> = roots
+        let kids: Array<I32> = ast.stmtAt(stmtId).kids
+        var i: I32 = 2
+        while i < len(kids):
+            out = walkTryStmt(unit = unit, stmtId = kids[i], roots = out)
+            i = i + 2
+        return out
+    return roots
+
 ; 单元检查：逐个表达式节点分派；同一节点只走一条分支。
 ; 被调名字由调用节点报（未定义函数是 E3-002），标识符扫描跳过它，免得同一名字报两条。
 checkUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (ExprCheck,):
@@ -586,6 +694,7 @@ checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips
     let shadow: Array<String> = localOnlyNames(unit = unit)
     var callees: Array<I32> = calleeNodeIds(unit = unit)
     let refs: Array<I32> = declReferenceExprs(unit = unit)
+    let tryRoots: Array<I32> = collectTryRoots(unit = unit)
     var r: I32 = 0
     while r < len(refs):
         callees = callees.append(refs[r])
@@ -617,6 +726,8 @@ checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips
             out = checkJoinNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         elif unit.ast.isTryExpr(i):
             out = checkTryNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
+            if !containsId(items = tryRoots, value = i):
+                out = appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(i).start, kind = .exprCallFailed, name = "try", detail = "try 只许语句位、变量初值位与返回位三处；先取到变量里再展开", code = "E4-001")
         elif unit.ast.isWeakRefExpr(i):
             out = checkWeakRefNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         i = i + 1
