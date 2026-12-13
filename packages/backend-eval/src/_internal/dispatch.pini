@@ -143,6 +143,8 @@ slots: Array<EvalValue> = []
 ; 槽表逻辑长度：物理数组只增不减，帧基址与读界都取这里；返回只改它，不搬数组。
 slotTop: I32 = 0
 frames: Array<EvalFrame> = []
+; 帧表逻辑深度：物理数组留待复用，返回只减深度，不逐帧搬前缀。
+frameCount: I32 = 0
 captureStack: Array<EvalCaptureFrame> = []
 freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
@@ -431,9 +433,9 @@ evalFreshFreeIndex|func(machine: EvalMachine,) -> (I32,):
 ; 记新鲜份额：槽址、记录下标与所属帧基址；声明槽不进账，只有临时槽会被自动归还。
 evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         return out
-    let frame: EvalFrame = out.frames[len(out.frames) - 1]
+    let frame: EvalFrame = out.frames[out.frameCount - 1]
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = frame.function).frameSize
     if address < frame.slotBase + size:
         return out
@@ -526,7 +528,7 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
         return out
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
     let base: I32 = out.slotTop
-    if len(out.frames) >= fl.frameLimit || base + size > fl.slotCapacity:
+    if out.frameCount >= fl.frameLimit || base + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -542,17 +544,28 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
         if retainArgs:
             out = evalRetainValue(machine = out, value = args[i])
         i = i + 1
-    let depth: I32 = len(out.frames)
+    let depth: I32 = out.frameCount
     var fresh: EvalFrame = evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0)
     if depth > 0:
         fresh.returnPc = out.frames[depth - 1].pc
-    out.frames = out.frames.append(fresh)
+    out = evalPushFrame(machine = out, frame = fresh)
     out = evalRunUntil(machine = out, depth = depth)
     if out.blocked:
         ; 析构体要当场跑完再扫字段，中途让出就没人接着排空，故按缺口点名。
         out.blocked = false
         out.failed = true
         out.error = evalError(code = "E5-011", message = "让步只许发生在任务顶层：析构体里不可挂起")
+    return out
+
+; 压帧：深度处已有槽位就覆写，否则追加；物理数组因此只长到最大深度。
+; 返回只减深度，下一帧复用同一槽位，故长跑不随调用次数涨内存。
+evalPushFrame|func(machine: EvalMachine, frame: EvalFrame,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.frameCount < len(out.frames):
+        out.frames[out.frameCount] = frame
+    else:
+        out.frames = out.frames.append(frame)
+    out.frameCount = out.frameCount + 1
     return out
 
 ; 铺帧：把本帧槽区清成空值；物理槽表跨帧留用，未写的槽不能读到上一帧的残值。
@@ -639,14 +652,14 @@ evalEnterFunction|func(machine: EvalMachine, functionIndex: I32, using fl: Frame
         return out
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
     let base: I32 = out.slotTop
-    if len(out.frames) >= fl.frameLimit || base + size > fl.slotCapacity:
+    if out.frameCount >= fl.frameLimit || base + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
     out.slots = evalReserve(slots = out.slots, want = base + size)
     out.slotTop = base + size
     out = evalClearFrameSlots(machine = out, base = base, size = size)
-    out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0))
+    out = evalPushFrame(machine = out, frame = evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0))
     return out
 
 ; 跑入口函数：进帧后登记成根任务，由本线程推进，跑完再等子孙任务收场。
@@ -681,8 +694,8 @@ evalLoop|func(machine: EvalMachine,) -> (EvalMachine,):
 ; 调试档打开时先问停点：命中即原样返回，程序计数器留在本条，续跑靠跳过位越过它。
 evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    while !out.halted && !out.failed && !out.blocked && len(out.frames) > depth:
-        let top: I32 = len(out.frames) - 1
+    while !out.halted && !out.failed && !out.blocked && out.frameCount > depth:
+        let top: I32 = out.frameCount - 1
         let frame: EvalFrame = out.frames[top]
         let fetched: (Bool, I64,) = evalProgramWordAt(machine = out, functionIndex = frame.function, pc = frame.pc)
         if !fetched.0:
@@ -690,13 +703,13 @@ evalRunUntil|func(machine: EvalMachine, depth: I32,) -> (EvalMachine,):
             continue
         if out.debug.enabled:
             let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = frame.function)
-            let checked: EvalStopCheck = evalCheckStop(debug = out.debug, points = out.breakpoints, code = code, pc = frame.pc, depth = len(out.frames))
+            let checked: EvalStopCheck = evalCheckStop(debug = out.debug, points = out.breakpoints, code = code, pc = frame.pc, depth = out.frameCount)
             out.debug = checked.debug
             if checked.reason != 0:
                 out.debug.paused = true
                 out.debug.reason = checked.reason
                 out.debug.stopPc = frame.pc
-                out.debug.stopDepth = len(out.frames)
+                out.debug.stopDepth = out.frameCount
                 return out
         let word: I64 = fetched.1
         var advanced: EvalFrame = frame
@@ -835,9 +848,9 @@ evalStep|func(machine: EvalMachine, word: I64, using codes: EvalCodes,) -> (Eval
 
 ; 槽址：帧基址加帧内偏移；同一偏移在不同帧上落在不同槽。
 evalSlotAddress|func(machine: EvalMachine, offset: I32,) -> (I32,):
-    if len(machine.frames) == 0:
+    if machine.frameCount == 0:
         return offset
-    return machine.frames[len(machine.frames) - 1].slotBase + offset
+    return machine.frames[machine.frameCount - 1].slotBase + offset
 
 ; 写槽：只在越过物理长度时扩表；写高即抬高逻辑栈顶；覆盖即同址旧账作废。
 evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (EvalMachine,):
@@ -847,9 +860,9 @@ evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (Eval
     out.slots[address] = value
     if address >= out.slotTop:
         out.slotTop = address + 1
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         return out
-    let base: I32 = out.frames[len(out.frames) - 1].slotBase
+    let base: I32 = out.frames[out.frameCount - 1].slotBase
     return evalDropFreshAt(machine = out, base = base, address = address)
 
 ; 读槽：越界答空值，不猜。
@@ -871,7 +884,7 @@ evalSetSlotOwned|func(machine: EvalMachine, address: I32, value: EvalValue, usin
 ; 装常量：按需字段是常量表下标，越界即缺口。
 evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = out.frames[top].function)
     let index: I32 = evalDOf(word = word)
     if index < 0 || index >= len(code.constants):
@@ -884,7 +897,7 @@ evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 浮点常量：取浮点常量表下标，写浮点值；越界即缺口，不拿整数常量顶上。
 evalDoFloatConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = out.frames[top].function)
     let index: I32 = evalDOf(word = word)
     if index < 0 || index >= len(code.floats):
@@ -986,7 +999,7 @@ evalEnterTask|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVal
         out.slots[at] = args[i]
         out = evalRetainValue(machine = out, value = args[i])
         i = i + 1
-    out.frames = out.frames.append(evalFrame(function = functionIndex, returnSlot = -1, slotBase = 0, cleanBase = 0))
+    out = evalPushFrame(machine = out, frame = evalFrame(function = functionIndex, returnSlot = -1, slotBase = 0, cleanBase = 0))
     return out
 
 ; 等待：取句柄行的结算值，补一份份额后写目标槽；未落定与不是句柄各报专门原因。
@@ -1375,9 +1388,9 @@ evalTaskAdmit|func(machine: EvalMachine, task: EvalMachine, handle: I32, parent:
 
 ; 重跑到指定指令：帧计数器退回那一格；没有帧或没有重跑点时原样返回。
 evalRewindTo|func(machine: EvalMachine, pc: I32,) -> (EvalMachine,):
-    if pc < 0 || len(machine.frames) == 0:
+    if pc < 0 || machine.frameCount == 0:
         return machine
-    let top: I32 = len(machine.frames) - 1
+    let top: I32 = machine.frameCount - 1
     var frame: EvalFrame = machine.frames[top]
     frame.pc = pc
     machine.frames[top] = frame
@@ -1411,7 +1424,7 @@ evalUnwindCancel|func(machine: EvalMachine, using fl: FrameLimits, using dk: Dis
     var out: EvalMachine = evalReleaseHeldLocks(machine = machine)
     var guard: I32 = 0
     let limit: I32 = fl.frameLimit
-    while len(out.frames) > 0 && !out.failed && guard < limit:
+    while out.frameCount > 0 && !out.failed && guard < limit:
         out = evalDoReturn(machine = out, value = EvalValue.none)
         guard = guard + 1
     out.cancelRequested = false
@@ -1422,9 +1435,9 @@ evalUnwindCancel|func(machine: EvalMachine, using fl: FrameLimits, using dk: Dis
 
 ; 捕获盒查找：按当前闭包帧的捕获表把槽号翻成盒下标；不是闭包帧或未捕获答 -1。
 evalCaptureCellOf|func(machine: EvalMachine, offset: I32,) -> (I32,):
-    if len(machine.frames) == 0:
+    if machine.frameCount == 0:
         return -1
-    let at: I32 = machine.frames[len(machine.frames) - 1].captureAt
+    let at: I32 = machine.frames[machine.frameCount - 1].captureAt
     if at < 0 || at >= len(machine.captureStack):
         return -1
     let cap: EvalCaptureFrame = machine.captureStack[at]
@@ -1479,7 +1492,7 @@ evalDoPrint|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 跳转：目标写进程序计数器；跳转目标在翻译期已回填。
 evalDoJump|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     var frame: EvalFrame = out.frames[top]
     frame.pc = evalDOf(word = word)
     out.frames[top] = frame
@@ -1492,7 +1505,7 @@ evalDoJumpIf|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     let truth: Bool = evalTruthOf(value = evalGetSlot(machine = out, address = address))
     if truth != (evalBOf(word = word) != 0):
         return out
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     var frame: EvalFrame = out.frames[top]
     frame.pc = evalDOf(word = word)
     out.frames[top] = frame
@@ -1548,7 +1561,7 @@ evalDoBoolConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 消息取函数文本表，节点号在 a 位；报告据此换算位置。
 evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = out.frames[top].function)
     let index: I32 = evalDOf(word = word)
     var message: String = "match 未穷尽"
@@ -1559,7 +1572,7 @@ evalDoPanic|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 按值陷阱：a 是消息槽；值与断言失败同一条出口，消息取槽里的文本。
 evalDoPanicValue|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         return out
     let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let message: String = evalTextOf(machine = out, value = evalGetSlot(machine = out, address = address))
@@ -1600,12 +1613,12 @@ evalZeroOf|func(module: ir.IrModule, typeId: I32,) -> (EvalValue,):
 ; 消息与位置同序写入记录表；硬断言不需要额外出口，退帧即回到驱动器。
 evalDoAssert|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         return out
     let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     if evalTruthOf(value = evalGetSlot(machine = out, address = address)):
         return out
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = out.frames[top].function)
     let index: I32 = evalDOf(word = word)
     var message: String = "assert failed"
@@ -1845,15 +1858,15 @@ evalDoReleaseSlot|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 语句边界：先清本帧没交出去的临时份额，再排空析构队列；deinit 的输出因此与语句对齐。
 evalDoStmtEnd|func(machine: EvalMachine,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         return out
-    out = evalFlushFresh(machine = out, base = out.frames[len(out.frames) - 1].slotBase)
+    out = evalFlushFresh(machine = out, base = out.frames[out.frameCount - 1].slotBase)
     return evalDrainDtors(machine = out)
 
 ; 文本常量：取函数文本表里的串写目标槽；下标越界即缺口，不拿空串顶上。
 evalDoTextConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = out.frames[top].function)
     let index: I32 = evalDOf(word = word)
     if index < 0 || index >= len(code.texts):
@@ -2455,12 +2468,12 @@ evalDoCapture|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：捕获的目标不是闭包")
         return out
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         out.failed = true
         out.error = evalError(code = "E5-006", message = "无效操作：捕获不在帧内")
         return out
     let slot: I32 = evalBOf(word = word)
-    let address: I32 = out.frames[len(out.frames) - 1].slotBase + slot
+    let address: I32 = out.frames[out.frameCount - 1].slotBase + slot
     let current: EvalValue = evalGetSlot(machine = out, address = address)
     var cell: I32 = evalHeldSlotRefOf(value = current)
     if cell < 0:
@@ -2491,7 +2504,7 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64, using fl: FrameLimits,) 
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
-    if len(out.frames) >= fl.frameLimit:
+    if out.frameCount >= fl.frameLimit:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -2517,12 +2530,12 @@ evalDoCallClosure|func(machine: EvalMachine, word: I64, using fl: FrameLimits,) 
         out = evalRetainValue(machine = out, value = argValue)
         i = i + 1
     out.captureStack = out.captureStack.append(evalCaptureFrameOf(machine = out, closureId = closureId, callee = callee))
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let resumeAt: I32 = out.frames[top].pc
     var fresh: EvalFrame = evalFrame(function = callee, returnSlot = target, slotBase = baseAddress, cleanBase = 0)
     fresh.returnPc = resumeAt
     fresh.captureAt = len(out.captureStack) - 1
-    out.frames = out.frames.append(fresh)
+    out = evalPushFrame(machine = out, frame = fresh)
     return out
 
 ; 惰性引用：构造只包闭包，不求值；复制共享同一条目。
@@ -2582,7 +2595,7 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
         return built
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = callee).frameSize
     let baseAddress: I32 = out.slotTop
-    if len(out.frames) >= fl.frameLimit || baseAddress + size > fl.slotCapacity:
+    if out.frameCount >= fl.frameLimit || baseAddress + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return built
@@ -2597,12 +2610,12 @@ evalCallClosureReturning|func(machine: EvalMachine, closureId: I32, args: Array<
         out.slots[at] = args[i]
         i = i + 1
     out.captureStack = out.captureStack.append(evalCaptureFrameOf(machine = out, closureId = closureId, callee = callee))
-    let depth: I32 = len(out.frames)
+    let depth: I32 = out.frameCount
     var fresh: EvalFrame = evalFrame(function = callee, returnSlot = -1, slotBase = baseAddress, cleanBase = 0)
     if depth > 0:
         fresh.returnPc = out.frames[depth - 1].pc
     fresh.captureAt = len(out.captureStack) - 1
-    out.frames = out.frames.append(fresh)
+    out = evalPushFrame(machine = out, frame = fresh)
     out = evalRunUntil(machine = out, depth = depth)
     if out.blocked:
         ; 内联跑的那条闭包没交回值就要让出：上下文救不回来，按缺口点名，不硬续。
@@ -2626,7 +2639,7 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
         return built
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
     let base: I32 = out.slotTop
-    if len(out.frames) >= fl.frameLimit || base + size > fl.slotCapacity:
+    if out.frameCount >= fl.frameLimit || base + size > fl.slotCapacity:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return built
@@ -2640,11 +2653,11 @@ evalCallReturning|func(machine: EvalMachine, functionIndex: I32, args: Array<Eva
         out.slots = evalReserve(slots = out.slots, want = at + 1)
         out.slots[at] = args[i]
         i = i + 1
-    let depth: I32 = len(out.frames)
+    let depth: I32 = out.frameCount
     var fresh: EvalFrame = evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0)
     if depth > 0:
         fresh.returnPc = out.frames[depth - 1].pc
-    out.frames = out.frames.append(fresh)
+    out = evalPushFrame(machine = out, frame = fresh)
     out = evalRunUntil(machine = out, depth = depth)
     if out.blocked:
         ; 给定初值要当场交出值，交不出就报缺口：这一处不是任务的顶层，无从恢复。
@@ -2666,7 +2679,7 @@ evalDoCall|func(machine: EvalMachine, word: I64, using fl: FrameLimits,) -> (Eva
         out.failed = true
         out.error = evalError(code = "E5-008", message = "值不可调用")
         return out
-    if len(out.frames) >= fl.frameLimit:
+    if out.frameCount >= fl.frameLimit:
         out.failed = true
         out.error = evalDepthError(offset = -1)
         return out
@@ -2694,21 +2707,21 @@ evalDoCall|func(machine: EvalMachine, word: I64, using fl: FrameLimits,) -> (Eva
         ; 形参各持一份份额：结构体与对象都是箱，实参借出、被调方出口归还。
         out = evalRetainValue(machine = out, value = argValue)
         i = i + 1
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let resumeAt: I32 = out.frames[top].pc
     var fresh: EvalFrame = evalFrame(function = callee, returnSlot = target, slotBase = baseAddress, cleanBase = 0)
     fresh.returnPc = resumeAt
-    out.frames = out.frames.append(fresh)
+    out = evalPushFrame(machine = out, frame = fresh)
     return out
 
 ; 返回指令：按被调函数的返回类型决定要不要取值；空返回不带值。
 ; 返回值的接收动作写在按需字段里：移交、保留或拷一份，确保帧拆掉后调用方仍握得住。
 evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         out.halted = true
         return out
-    let function: IrFunction = out.shared.module.functions[out.frames[len(out.frames) - 1].function]
+    let function: IrFunction = out.shared.module.functions[out.frames[out.frameCount - 1].function]
     if function.returnType < 0:
         return evalDoReturn(machine = out, value = EvalValue.none)
     let source: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
@@ -2723,19 +2736,14 @@ evalDoReturnWord|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
 ; 顺序不可换：析构输出要在调用方继续之前出现，返回值则已按接收动作握在调用方名下。
 evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     var out: EvalMachine = machine
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         out.halted = true
         return out
-    let top: I32 = len(out.frames) - 1
+    let top: I32 = out.frameCount - 1
     let done: EvalFrame = out.frames[top]
     out = evalReleaseFrame(machine = out, functionIndex = done.function, base = done.slotBase)
     out = evalFlushFresh(machine = out, base = done.slotBase)
-    var kept: Array<EvalFrame> = []
-    var i: I32 = 0
-    while i < top:
-        kept = kept.append(out.frames[i])
-        i = i + 1
-    out.frames = kept
+    out.frameCount = top
     if done.captureAt >= 0:
         var keptCap: Array<EvalCaptureFrame> = []
         var c: I32 = 0
@@ -2748,11 +2756,11 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     out = evalDrainDtors(machine = out)
     if done.returnSlot < 0:
         out.result = value
-    if len(out.frames) == 0:
+    if out.frameCount == 0:
         out.result = value
         out.halted = true
         return out
-    let callerTop: I32 = len(out.frames) - 1
+    let callerTop: I32 = out.frameCount - 1
     var caller: EvalFrame = out.frames[callerTop]
     caller.pc = done.returnPc
     out.frames[callerTop] = caller
