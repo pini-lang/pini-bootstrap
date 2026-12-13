@@ -262,6 +262,22 @@ checkMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
         return out
     return appendExprError(out = out, unit = unit, offset = site.offset, kind = .exprCallFailed, name = memberName, detail = callErrorName(checked.error.kind), code = callErrorCode(checked.error.kind))
 
+; 结果构造载荷：`ok` 对 T、`err` 对 E；无期望时推断侧已把两侧定成同一型，自然通过。
+checkResultConstructPayload|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, node: I32, name: String, out: ExprCheck,) -> (ExprCheck,):
+    if len(unit.ast.exprAt(node).kids) != 2:
+        return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprCallFailed, name = name, detail = "结果构造需要恰好一个载荷", code = "E4-002")
+    let callType: I32 = exprTypeAt(table = types, unit = unitIndex, node = node)
+    if callType >= 0 && callType < len(env.types.pool.entries):
+        let carried: TypeEntry = env.types.pool.entries[callType]
+        if isTypeClass(kind = carried.kind, expected = .typeClassResult) && len(carried.kids) >= 2:
+            var slot: I32 = 1
+            if name == "ok":
+                slot = 0
+            let argument: I32 = exprTypeAt(table = types, unit = unitIndex, node = unit.ast.exprAt(node).kids[1])
+            if argument >= 0 && !isAssignable(pool = env.types.pool, from = argument, to = carried.kids[slot]):
+                return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprCallFailed, name = name, detail = "结果载荷与期望不符", code = "E4-001")
+    return out
+
 ; 调用形状：被调是顶层函数或内建时按签名对实参标签与个数；外部符号只判 unsafe 上下文。
 ; 变参尾与回调判据要实参类型，本层拿不到；未定义函数由本节点报 E3-002。
 checkCallNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, shadow: Array<String>, skips: Array<String>, types: ExprTypes, ranges: UnsafeRanges, node: I32, out: ExprCheck,) -> (ExprCheck,):
@@ -270,6 +286,12 @@ checkCallNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInde
         return out
     if unit.ast.isMemberExpr(callee):
         return checkMemberCall(env = env, unit = unit, unitIndex = unitIndex, bytes = bytes, shadow = shadow, types = types, node = node, out = out)
+    if unit.ast.isCaseExpr(callee):
+        let caseExpr: ExprNode = unit.ast.exprAt(callee)
+        let caseName: String = decodeRange(bytes = bytes, start = caseExpr.nameStart, end = caseExpr.nameEnd)
+        if caseName == "ok" || caseName == "err":
+            return checkResultConstructPayload(env = env, unit = unit, unitIndex = unitIndex, types = types, node = node, name = caseName, out = out)
+        return out
     if !unit.ast.isIdentifierExpr(callee):
         return out
     let calleeExpr: ExprNode = unit.ast.exprAt(callee)
@@ -281,11 +303,9 @@ checkCallNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInde
         return out
     if name == "UnownedRef":
         return checkUnownedRefCall(env = env, unit = unit, unitIndex = unitIndex, types = types, ranges = ranges, node = node, callee = callee, out = out)
-    ; `ok` / `err` 是结果构造内建，名字不进符号表；只判恰好一个实参。
+    ; `ok` / `err` 是结果构造内建，名字不进符号表；判恰好一个实参与载荷对位。
     if name == "ok" || name == "err":
-        if len(unit.ast.exprAt(node).kids) != 2:
-            return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprCallFailed, name = name, detail = "结果构造需要恰好一个载荷", code = "E4-002")
-        return out
+        return checkResultConstructPayload(env = env, unit = unit, unitIndex = unitIndex, types = types, node = node, name = name, out = out)
     if name == "load" || name == "store":
         var pointerSite: CallSite = CallSite()
         pointerSite.name = name
@@ -545,8 +565,7 @@ checkWeakRefNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitI
         return out
     return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprMemberFailed, name = entry.name, detail = "weak 的操作数必须是对象", code = "E4-042")
 
-; 错误处理：操作数须是结果值，err 半须是错误值（`Error` / `CancelError`）。
-; 规范 8.4 只覆盖错误值这一种，其余形态报一条缺口式诊断，不静默放过。
+; 错误处理：操作数须是结果值；错误侧按 `E` 绑定，任意具体类型都收。
 checkTryNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
     let operand: I32 = unit.ast.childOf(id = node, index = 0)
     let typeId: I32 = exprTypeAt(table = types, unit = unitIndex, node = operand)
@@ -555,12 +574,7 @@ checkTryNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex
     let entry: TypeEntry = env.types.pool.entries[typeId]
     if !isTypeClass(kind = entry.kind, expected = .typeClassResult):
         return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprCallFailed, name = "try", detail = "try 的操作数须是结果值", code = "E4-001")
-    if len(entry.kids) < 2:
-        return out
-    let errHalf: TypeEntry = env.types.pool.entries[entry.kids[1]]
-    if errHalf.name == "ErrorValue":
-        return out
-    return appendExprError(out = out, unit = unit, offset = unit.ast.exprAt(node).start, kind = .exprCallFailed, name = "try", detail = "try 的 err 半须是错误值", code = "E4-001")
+    return out
 
 ; 位置白名单：集出三处根形的 try 节点号 —— 语句位、变量初值位、返回位。
 ; 闭包体与 handler 体都挂在表达式上、不经语句树到达，故另按表达式表补走这两类块。
