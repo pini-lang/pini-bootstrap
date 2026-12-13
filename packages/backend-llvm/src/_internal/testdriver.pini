@@ -75,10 +75,28 @@ driverText|func(sink: LineSink, bundle: EmitPass, value: String, temp: I32,) -> 
 emitTestDriver|func(sink: LineSink, module: ir.IrModule, plan: EmitTestPlan, bundle: EmitPass,) -> (Array<String>,):
     useExtern(use = bundle.externs, name = "printf")
     useExtern(use = bundle.externs, name = "pini_set_program_base")
+    useExtern(use = bundle.externs, name = "pini_error_message")
+    useExtern(use = bundle.externs, name = "pini_nominal_release")
+    ; 逐用例工具帧：用例体放进包装函数；任务壳已声明过的陷阱入口不再重复声明。
+    if len(bundle.taskDefs.names) == 0:
+        appendLine(sink = sink, text = "declare i32 @pini_trap_run(ptr, ptr, ptr, ptr)")
+        appendLine(sink = sink, text = "")
+    var w: I32 = 0
+    while w < len(plan.selection):
+        let at: I32 = findIrFunctionIndex(module = module, name = plan.selection[w])
+        if at >= 0:
+            appendLine(sink = sink, text = "define internal i32 @__pini_test_case_" + semantics.countText(w) + "() {")
+            appendLine(sink = sink, text = "entry:")
+            appendLine(sink = sink, text = "  call void @" + ir.mangleName(name = plan.selection[w]) + "(" + testArgs(module = module, fn = module.functions[at]) + ")")
+            appendLine(sink = sink, text = "  ret i32 0")
+            appendLine(sink = sink, text = "}")
+            appendLine(sink = sink, text = "")
+        w = w + 1
     appendLine(sink = sink, text = "define i32 @__pini_test_main() {")
     appendLine(sink = sink, text = "entry:")
     appendLine(sink = sink, text = "  %d.fails = alloca i32")
     appendLine(sink = sink, text = "  store i32 0, ptr %d.fails")
+    appendLine(sink = sink, text = "  %d.trap = alloca { i64, i64, i64 }, align 8")
     var g: I32 = 0
     while g < len(plan.groups):
         appendLine(sink = sink, text = "  %d.g" + semantics.countText(g) + " = alloca i32")
@@ -116,9 +134,16 @@ emitTestDriver|func(sink: LineSink, module: ir.IrModule, plan: EmitTestPlan, bun
         basePtrs = basePtrs.append(basePtr)
         g = g + 1
     var namePtrs: Array<String> = []
+    var locPtrs: Array<String> = []
     i = 0
     while i < len(plan.selection):
         namePtrs = namePtrs.append(driverText(sink = sink, bundle = bundle, value = plan.selection[i], temp = temp))
+        temp = temp + 1
+        let at: I32 = findIrFunctionIndex(module = module, name = plan.selection[i])
+        var loc: String = ""
+        if at >= 0:
+            loc = module.functions[at].sourceFile
+        locPtrs = locPtrs.append(driverText(sink = sink, bundle = bundle, value = loc, temp = temp))
         temp = temp + 1
         i = i + 1
     g = 0
@@ -135,7 +160,35 @@ emitTestDriver|func(sink: LineSink, module: ir.IrModule, plan: EmitTestPlan, bun
                 appendLine(sink = sink, text = "  store ptr null, ptr @__pini_test_loc")
                 appendLine(sink = sink, text = "  %d.s" + semantics.countText(j) + " = load i32, ptr @__pini_test_issues")
                 appendLine(sink = sink, text = "  store i32 %d.s" + semantics.countText(j) + ", ptr %d.ib" + semantics.countText(j))
-                appendLine(sink = sink, text = "  call void @" + ir.mangleName(name = plan.selection[j]) + "(" + testArgs(module = module, fn = fn) + ")")
+                let key: String = semantics.countText(j)
+                appendLine(sink = sink, text = "  store { i64, i64, i64 } zeroinitializer, ptr %d.trap")
+                appendLine(sink = sink, text = "  call i32 @pini_trap_run(ptr @__pini_test_case_" + key + ", ptr null, ptr null, ptr %d.trap)")
+                appendLine(sink = sink, text = "  %d.tt" + key + " = load i64, ptr %d.trap")
+                appendLine(sink = sink, text = "  %d.tz" + key + " = icmp eq i64 %d.tt" + key + ", 1")
+                appendLine(sink = sink, text = "  br i1 %d.tz" + key + ", label %d.trap." + key + ", label %d.after." + key)
+                appendLine(sink = sink, text = "d.trap." + key + ":")
+                appendLine(sink = sink, text = "  %d.ta" + key + " = getelementptr { i64, i64, i64 }, ptr %d.trap, i32 0, i32 2")
+                appendLine(sink = sink, text = "  %d.te" + key + " = load ptr, ptr %d.ta" + key)
+                appendLine(sink = sink, text = "  %d.tm" + key + " = call ptr @pini_error_message(ptr %d.te" + key + ")")
+                appendLine(sink = sink, text = "  store ptr %d.tm" + key + ", ptr @__pini_test_msg")
+                appendLine(sink = sink, text = "  store ptr " + locPtrs[j] + ", ptr @__pini_test_loc")
+                appendLine(sink = sink, text = "  store i32 1, ptr @__pini_test_failed")
+                appendLine(sink = sink, text = "  call i32 @pini_nominal_release(ptr %d.te" + key + ")")
+                ; 报告按失败记录表逐条印；陷阱不经过断言点，这一条要在这里补记。
+                appendLine(sink = sink, text = "  %d.ic" + key + " = load i32, ptr @__pini_test_issues")
+                appendLine(sink = sink, text = "  %d.ir" + key + " = icmp ult i32 %d.ic" + key + ", 64")
+                appendLine(sink = sink, text = "  br i1 %d.ir" + key + ", label %d.rec." + key + ", label %d.skip." + key)
+                appendLine(sink = sink, text = "d.rec." + key + ":")
+                appendLine(sink = sink, text = "  %d.mp" + key + " = getelementptr [64 x ptr], ptr @__pini_test_issue_msg, i32 0, i32 %d.ic" + key)
+                appendLine(sink = sink, text = "  store ptr %d.tm" + key + ", ptr %d.mp" + key)
+                appendLine(sink = sink, text = "  %d.lp" + key + " = getelementptr [64 x ptr], ptr @__pini_test_issue_loc, i32 0, i32 %d.ic" + key)
+                appendLine(sink = sink, text = "  store ptr " + locPtrs[j] + ", ptr %d.lp" + key)
+                appendLine(sink = sink, text = "  %d.in" + key + " = add i32 %d.ic" + key + ", 1")
+                appendLine(sink = sink, text = "  store i32 %d.in" + key + ", ptr @__pini_test_issues")
+                appendLine(sink = sink, text = "  br label %d.skip." + key)
+                appendLine(sink = sink, text = "d.skip." + key + ":")
+                appendLine(sink = sink, text = "  br label %d.after." + key)
+                appendLine(sink = sink, text = "d.after." + key + ":")
                 appendLine(sink = sink, text = "  %d.t" + semantics.countText(j) + " = load i32, ptr @__pini_test_issues")
                 appendLine(sink = sink, text = "  store i32 %d.t" + semantics.countText(j) + ", ptr %d.ie" + semantics.countText(j))
                 appendLine(sink = sink, text = "  %d.f" + semantics.countText(j) + " = load i32, ptr @__pini_test_failed")

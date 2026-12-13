@@ -498,6 +498,26 @@ compoundSubscript|func(out: LowerStmt, unit: module_loader.CompilationUnit, byte
     node = fillStore(node = node, pool = map.pool, nodes = done.pool, targetTypeId = typeId, valueId = sum.id, sharingStructs = true, covers = true)
     return appendStmtNode(out = done, node = node, offset = unit.ast.stmtAt(stmtId).start)
 
+; 不可达：与 panic 共用条件陷阱节点，条件恒假、消息是常量，测试降载据此登记失败。
+lowerUnreachableStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, map: TypeMap, stmtId: I32,) -> (LowerStmt,):
+    var done: LowerStmt = out
+    if map.booleanId < 0 || map.stringId < 0:
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = "不可达缺布尔或字串类型")
+    var fals: IrNode = irMakeNode(kind = irExprTag(.irBoolConst), typeId = map.booleanId)
+    let insertedFalse: IrNodeInsert = irAppendNode(pool = done.pool, node = fals)
+    done.pool = insertedFalse.pool
+    let placed: TextInsert = internText(texts = done.texts, value = "unreachable")
+    done.texts = placed.texts
+    var message: IrNode = irMakeNode(kind = irExprTag(.irStringConst), typeId = map.stringId)
+    message.text = placed.id
+    let insertedMessage: IrNodeInsert = irAppendNode(pool = done.pool, node = message)
+    done.pool = insertedMessage.pool
+    let trap: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irAssertCall), typeId = -1, op = 0, kids = [insertedFalse.id, insertedMessage.id])
+    done.pool = trap.pool
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irExprStmt), typeId = -1)
+    node.kids = [trap.id]
+    return appendStmtNode(out = done, node = node, offset = unit.ast.stmtAt(stmtId).start)
+
 ; 表达式语句：求值并丢弃结果。
 lowerExprStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, stmtId: I32,) -> (LowerStmt,):
     let stmt: StmtNode = unit.ast.stmtAt(stmtId)
@@ -1251,6 +1271,8 @@ lowerStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array
         return lowerDetachStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
     if unit.ast.isPassStmt(stmtId):
         return out
+    if unit.ast.isUnreachableStmt(stmtId):
+        return lowerUnreachableStmt(out = out, unit = unit, map = map, stmtId = stmtId)
     ; 捕获声明只在语义层生效：降载按首次使用登记捕获，声明行不产节点。
     if unit.ast.isCaptureStmt(stmtId):
         return out
