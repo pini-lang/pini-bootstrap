@@ -11,8 +11,9 @@ strlen: (String,) -> (U64,)
 atoi: (String,) -> (I32,)
 labs: (I64,) -> (I64,)
 
-; 锁三条：句柄一律 I64 收发，不经真实指针，故解释面接得住，直接调即可。
-; 它们只服务翻译期为 `withLock` 装的三段，不进按名分发 —— 用户写不到这三个名字。
+; 锁族句柄一律 I64 收发，不经真实指针，故解释面接得住。
+; 造锁与条件变量四条按名登记：本包源码在解释面上自跑时要先造句柄，不登记即停在「值不可调用」。
+; 取放仍不登记 —— 分发表的实现体自己调它们；取放另立 `pini_mutex_guard`，由 mode 分。
 [lock|foreign]
 pini_mutex_new: () -> (I64,)
 pini_mutex_lock: (I64,) -> (I32,)
@@ -41,6 +42,14 @@ strlen: I32 = 17
 atoi: I32 = 18
 labs: I32 = 19
 mutexGuard: I32 = 20
+; 造锁：只为本包源码在解释面上自跑时取到句柄；用户程序写不到这个名字之外的取放。
+mutexNew: I32 = 21
+; 造条件变量：同造锁，句柄收发，只为本包在解释面上自跑。
+condNew: I32 = 22
+; 广播唤醒：结算与取消都要用它，同一理由按名登记。
+condBroadcast: I32 = 23
+; 等一次信号：句柄加互斥体两个 I64，只在本包自跑的等待路径上出现。
+condWait: I32 = 24
 ; 首个外来码：分派据此把外来面与普通内建分开。
 first: I32 = 15
 
@@ -58,6 +67,14 @@ evalForeignOf|func(name: String, using fc: ForeignCodes,) -> (I32,):
         return fc.labs
     if name == "pini_mutex_guard":
         return fc.mutexGuard
+    if name == "pini_mutex_new":
+        return fc.mutexNew
+    if name == "pini_cond_new":
+        return fc.condNew
+    if name == "pini_cond_broadcast":
+        return fc.condBroadcast
+    if name == "pini_cond_wait":
+        return fc.condWait
     return -1
 
 ; 声明面判定：按名字取声明行下标，未声明答负一。
@@ -135,5 +152,20 @@ evalForeignCall|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
         let handle: I64 = evalIntOf(value = args[0])
         let mode: I32 = evalIntOf(value = args[1]) as I32
         let status: I32 = unsafe pini_mutex_guard(handle, mode)
+        return evalSetSlot(machine = out, address = target, value = int64(status as I64))
+    if code == fc.mutexNew:
+        ; 句柄按 I64 交回；零也照写，由取放侧按失败处理，不在这里折成缺口。
+        return evalSetSlot(machine = out, address = target, value = int64(unsafe pini_mutex_new()))
+    if code == fc.condNew:
+        return evalSetSlot(machine = out, address = target, value = int64(unsafe pini_cond_new()))
+    if code == fc.condBroadcast:
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "pini_cond_broadcast")
+        unsafe pini_cond_broadcast(evalIntOf(value = args[0]))
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    if code == fc.condWait:
+        if len(args) < 2:
+            return evalBuiltinBad(machine = out, name = "pini_cond_wait")
+        let status: I32 = unsafe pini_cond_wait(evalIntOf(value = args[0]), evalIntOf(value = args[1]))
         return evalSetSlot(machine = out, address = target, value = int64(status as I64))
     return evalBuiltinBad(machine = out, name = "外来码 " + evalTextOfInt(value = code))
