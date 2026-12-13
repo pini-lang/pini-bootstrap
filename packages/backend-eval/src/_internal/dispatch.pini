@@ -852,6 +852,16 @@ evalGetSlot|func(machine: EvalMachine, address: I32,) -> (EvalValue,):
         return EvalValue.none
     return machine.slots[address]
 
+; 交出元素：写槽之外再留一份并记新鲜账，故这一份要么被接收动作接走、要么由语句边界归还。
+; 只借出不记账时，元素只剩容器那一份，临时槽一释放就把活值降到零，扫空之后被读。
+evalSetSlotOwned|func(machine: EvalMachine, address: I32, value: EvalValue, using dk: DispatchCodes,) -> (EvalMachine,):
+    var out: EvalMachine = evalSetSlot(machine = machine, address = address, value = value)
+    let tag: I32 = evalFreshTagOf(value = value)
+    if tag < 0:
+        return out
+    out = evalRetainValue(machine = out, value = value)
+    return evalMarkFresh(machine = out, address = address, id = tag)
+
 ; 装常量：按需字段是常量表下标，越界即缺口。
 evalDoConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
@@ -2018,7 +2028,7 @@ evalDoLen|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMa
 
 ; 下标读：数组按序、字典按键；越界与缺键同码，与运行时的 panic 口径一致。
 ; 集合没有下标读，类型检查本应拦下；走到这里即报无效操作，不按序兜底。
-evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
+evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes, using dk: DispatchCodes,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     let container: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
@@ -2035,11 +2045,11 @@ evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalM
                     let pair: String = spot + "/" + evalTextOfInt(value = len(items))
                     out.error = evalError(code = "E5-005", message = pair)
                     return out
-                return evalSetSlot(machine = out, address = target, value = items[index])
+                return evalSetSlotOwned(machine = out, address = target, value = items[index])
             if kind == vk.kindDict:
                 let probe: EvalProbe = evalDictFind(machine = out, id = id, key = key)
                 if probe.found:
-                    return evalSetSlot(machine = out, address = target, value = items[probe.pair * 2 + 1])
+                    return evalSetSlotOwned(machine = out, address = target, value = items[probe.pair * 2 + 1])
                 out.failed = true
                 out.error = evalError(code = "E5-005", message = "字典缺键")
                 return out
