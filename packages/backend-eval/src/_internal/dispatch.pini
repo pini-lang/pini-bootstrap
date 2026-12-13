@@ -145,6 +145,10 @@ slotTop: I32 = 0
 frames: Array<EvalFrame> = []
 ; 帧表逻辑深度：物理数组留待复用，返回只减深度，不逐帧搬前缀。
 frameCount: I32 = 0
+; 当前帧基址与指令字缓存的落点：每步写槽都读基址、每步取指都读指令字，
+; 拿空间换掉的是「逐次查帧表」与「逐次取程序组锁」两笔账。
+baseNow: I32 = 0
+wordCache: Array<Array<I64> > = []
 captureStack: Array<EvalCaptureFrame> = []
 freshSlots: Array<I32> = []
 freshIds: Array<I32> = []
@@ -437,16 +441,16 @@ evalMarkFresh|func(machine: EvalMachine, address: I32, id: I32,) -> (EvalMachine
         return out
     let frame: EvalFrame = out.frames[out.frameCount - 1]
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = frame.function).frameSize
-    if address < frame.slotBase + size:
+    if address < out.baseNow + size:
         return out
-    out = evalDropFreshAt(machine = out, base = frame.slotBase, address = address)
+    out = evalDropFreshAt(machine = out, base = out.baseNow, address = address)
     if id == -1:
         return out
     let at: I32 = evalFreshFreeIndex(machine = out)
     if at >= 0:
         out.freshSlots[at] = address
         out.freshIds[at] = id
-        out.freshBases[at] = frame.slotBase
+        out.freshBases[at] = out.baseNow
         return out
     out.freshSlots = out.freshSlots.append(address)
     out.freshIds = out.freshIds.append(id)
@@ -566,6 +570,7 @@ evalPushFrame|func(machine: EvalMachine, frame: EvalFrame,) -> (EvalMachine,):
     else:
         out.frames = out.frames.append(frame)
     out.frameCount = out.frameCount + 1
+    out.baseNow = frame.slotBase
     return out
 
 ; 铺帧：把本帧槽区清成空值；物理槽表跨帧留用，未写的槽不能读到上一帧的残值。
@@ -619,6 +624,8 @@ evalBuildProgram|func(machine: EvalMachine,) -> (EvalMachine,):
     program.words = words
     program.ready = true
     evalProgramSet(machine = out, program = program)
+    let noWords: Array<Array<I64> > = []
+    out.wordCache = noWords
     return out
 
 ; 按需翻译：首次调用时建这一份，失败即记缺口；已就绪的原样返回。
@@ -850,7 +857,7 @@ evalStep|func(machine: EvalMachine, word: I64, using codes: EvalCodes,) -> (Eval
 evalSlotAddress|func(machine: EvalMachine, offset: I32,) -> (I32,):
     if machine.frameCount == 0:
         return offset
-    return machine.frames[machine.frameCount - 1].slotBase + offset
+    return machine.baseNow + offset
 
 ; 写槽：只在越过物理长度时扩表；写高即抬高逻辑栈顶；覆盖即同址旧账作废。
 evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (EvalMachine,):
@@ -860,10 +867,9 @@ evalSetSlot|func(machine: EvalMachine, address: I32, value: EvalValue,) -> (Eval
     out.slots[address] = value
     if address >= out.slotTop:
         out.slotTop = address + 1
-    if out.frameCount == 0:
+    if out.frameCount == 0 || len(out.freshSlots) == 0:
         return out
-    let base: I32 = out.frames[out.frameCount - 1].slotBase
-    return evalDropFreshAt(machine = out, base = base, address = address)
+    return evalDropFreshAt(machine = out, base = out.baseNow, address = address)
 
 ; 读槽：越界答空值，不猜。
 evalGetSlot|func(machine: EvalMachine, address: I32,) -> (EvalValue,):
@@ -2744,6 +2750,10 @@ evalDoReturn|func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
     out = evalReleaseFrame(machine = out, functionIndex = done.function, base = done.slotBase)
     out = evalFlushFresh(machine = out, base = done.slotBase)
     out.frameCount = top
+    if top == 0:
+        out.baseNow = 0
+    else:
+        out.baseNow = out.frames[top - 1].slotBase
     if done.captureAt >= 0:
         var keptCap: Array<EvalCaptureFrame> = []
         var c: I32 = 0

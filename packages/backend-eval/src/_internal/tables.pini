@@ -559,18 +559,40 @@ evalProgramCodeSet|func(machine: EvalMachine, functionIndex: I32, code: EvalFunc
     return
 
 ; 取指：锁内判越界并交出指令字，答（在范围内, 指令字）。调用方不必持有整份代码结构。
+; 取指：先读本机的指令字缓存，未命中才进程序组锁并补缓存。
+; 函数体的码一经翻译不再改，缓存留一份快照即可；建程序时整份清掉。
 evalProgramWordAt|func(machine: EvalMachine, functionIndex: I32, pc: I32, using dk: DispatchCodes,) -> (Bool, I64,):
     var out: EvalMachine = machine
     var inside: Bool = false
     var word: I64 = 0
-    evalLockGroup(machine = out, group = dk.lockProgramGroup)
-    if functionIndex >= 0 && functionIndex < len(out.shared.program.words):
-        let words: Array<I64> = out.shared.program.words[functionIndex]
-        if pc >= 0 && pc < len(words):
-            word = words[pc]
-            inside = true
-    evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
+    var ready: Bool = false
+    if functionIndex >= 0 && functionIndex < len(out.wordCache):
+        let cached: Array<I64> = out.wordCache[functionIndex]
+        if len(cached) > 0:
+            ready = true
+            if pc >= 0 && pc < len(cached):
+                inside = true
+                word = cached[pc]
+    if !ready:
+        evalLockGroup(machine = out, group = dk.lockProgramGroup)
+        if functionIndex >= 0 && functionIndex < len(out.shared.program.words):
+            let words: Array<I64> = out.shared.program.words[functionIndex]
+            if pc >= 0 && pc < len(words):
+                word = words[pc]
+                inside = true
+        evalUnlockGroup(machine = out, group = dk.lockProgramGroup)
+        if inside:
+            out = evalWordCacheSet(machine = out, functionIndex = functionIndex, words = out.shared.program.words[functionIndex])
     return (inside, word,)
+
+; 补缓存：按函数下标铺到等长，再写入快照。
+evalWordCacheSet|func(machine: EvalMachine, functionIndex: I32, words: Array<I64>,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    while len(out.wordCache) <= functionIndex:
+        let empty: Array<I64> = []
+        out.wordCache = out.wordCache.append(empty)
+    out.wordCache[functionIndex] = words
+    return out
 
 ; 序号发号：取号与自增是一段，分开就两次取同一号。
 evalSeqSerialTake|func(machine: EvalMachine, using dk: DispatchCodes,) -> (I32,):
