@@ -104,6 +104,17 @@ exportFunctionText|func(module: ir.IrModule, item: ir.IrExportFunction, use: Ext
         b = b + 1
     let args: String = joinText(callArgList(module = module, item = item))
     let callee: String = "@" + ir.mangleName(name = item.pinName) + "(" + args + ")"
+    var prefix: String = ""
+    if len(item.errorCodes) > 0:
+        let table: String = "@__pini_err_codes_" + ir.mangleName(name = item.pinName)
+        var values: String = ""
+        var k: I32 = 0
+        while k < len(item.errorCodes):
+            if k > 0:
+                values = values + ", "
+            values = values + "i32 " + semantics.countText(item.errorCodes[k])
+            k = k + 1
+        prefix = table + " = private constant [" + semantics.countText(len(item.errorCodes)) + " x i32] [" + values + "]\n"
     if status:
         body = body + " %r = call " + retSpelling + " " + callee + "\n"
         b = 0
@@ -111,7 +122,6 @@ exportFunctionText|func(module: ir.IrModule, item: ir.IrExportFunction, use: Ext
             useExtern(use = use, name = "pini_str_release")
             body = body + " call void @pini_str_release(ptr %s" + semantics.countText(borrows[b]) + ")\n"
             b = b + 1
-        useExtern(use = use, name = "pini_error_code")
         body = body + " %tag = extractvalue " + retSpelling + " %r, 0\n"
         body = body + " %ok = icmp eq i64 %tag, 0\n"
         body = body + " br i1 %ok, label %export.ok, label %export.err\n"
@@ -121,8 +131,18 @@ exportFunctionText|func(module: ir.IrModule, item: ir.IrExportFunction, use: Ext
             body = body + " store " + llvmTypeName(pool = module.types, typeId = payload) + " %value, ptr %out\n"
         body = body + " br label %export.done\n"
         body = body + "export.err:\n"
-        body = body + " %errWord = extractvalue " + retSpelling + " %r, 2\n"
-        body = body + " %errCode = call i32 @pini_error_code(i64 %errWord)\n"
+        body = body + " %errPtr = extractvalue " + retSpelling + " %r, 2\n"
+        if item.errorTagged:
+            body = body + " %errTagPtr = getelementptr i8, ptr %errPtr, i64 24\n"
+            body = body + " %errTag = load i32, ptr %errTagPtr\n"
+            if len(item.errorCodes) > 0:
+                let table: String = "@__pini_err_codes_" + ir.mangleName(name = item.pinName)
+                body = body + " %errAt = getelementptr [" + semantics.countText(len(item.errorCodes)) + " x i32], ptr " + table + ", i64 0, i64 %errTag\n"
+                body = body + " %errCode = load i32, ptr %errAt\n"
+            else:
+                body = body + " %errCode = add i32 " + semantics.countText(item.errorBaseCode) + ", %errTag\n"
+        else:
+            body = body + " %errCode = add i32 " + semantics.countText(item.errorBaseCode) + ", 0\n"
         body = body + " br label %export.done\n"
         body = body + "export.done:\n"
         body = body + " %code = phi i32 [ 0, %export.ok ], [ %errCode, %export.err ]\n"
@@ -143,7 +163,7 @@ exportFunctionText|func(module: ir.IrModule, item: ir.IrExportFunction, use: Ext
             body = body + " call void @pini_str_release(ptr %s" + semantics.countText(borrows[b]) + ")\n"
             b = b + 1
         body = body + " ret void\n"
-    return body + "}\n\n"
+    return prefix + body + "}\n\n"
 
 ; 结果载荷：空元组按无载荷处理，C 侧只剩状态码，不留出参。
 resultPayload|func(pool: ir.IrTypePool, typeId: I32,) -> (I32,):

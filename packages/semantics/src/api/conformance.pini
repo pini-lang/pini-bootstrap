@@ -1,0 +1,88 @@
+[conformance|import]
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 特征满足：声明行与方法集两检。错误准入、`稳定码` 前置与导出面共用这一处，
+; 同一个问题不在这三处各写一份字符串匹配。
+; 声明行读类型体的 `实现:` 行；方法集按名字、元数与返回类型比对，不看实现体。
+
+; 错误特征名：进错误集的第一检看它是否出现在 `实现:` 行。
+errorTraitName|func() -> (String,):
+    return "Error"
+
+; 实现特征名：从声明体的 `实现:` 行读，按出现次序返回。
+implementsOf|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode, bytes: Array<U8>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isImplementsDeclCode(kid.kind):
+            let name: String = declaredTypeName(unit = unit, typeId = kid.typeId)
+            if len(name) > 0:
+                out = out.append(name)
+        i = i + 1
+    return out
+
+; 声明行是否写了该特征。
+declaresTrait|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode, traitName: String,) -> (Bool,):
+    let traits: Array<String> = implementsOf(unit = unit, decl = decl, bytes = module_loader.unitBytes(unit))
+    return hasTextIn(items = traits, value = traitName)
+
+; 返回位是否单个 String：`message()` 的签名要求，裸 String 与单元素元组都收。
+returnsString|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode,) -> (Bool,):
+    let ret: I32 = decl.typeId
+    if ret < 0 || ret >= len(unit.ast.types):
+        return false
+    let node: TypeNode = unit.ast.types[ret]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    if syntax.isNamedTypeCode(node.kind):
+        return decodeSpelling(bytes = bytes, start = node.nameStart, end = node.nameEnd) == "String"
+    if !syntax.isTupleTypeCode(node.kind) || len(node.kids) != 1:
+        return false
+    let elem: TypeNode = unit.ast.types[node.kids[0]]
+    if !syntax.isNamedTypeCode(elem.kind):
+        return false
+    return decodeSpelling(bytes = bytes, start = elem.nameStart, end = elem.nameEnd) == "String"
+
+; 无参方法：`message()` 的元数要求。
+hasNoParams|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isParamDeclCode(kid.kind):
+            return false
+        i = i + 1
+    return true
+
+; 方法集是否含 `message() -> (String,)`：方法写在同名扩展块里，类型体只收字段。
+hasMessageMethod|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode,) -> (Bool,):
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let typeName: String = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+    var i: I32 = 0
+    while i < len(unit.ast.items):
+        let item: DeclNode = unit.ast.decls[unit.ast.items[i]]
+        if syntax.isExtensionDeclCode(item.kind):
+            let owner: String = decodeSpelling(bytes = bytes, start = item.nameStart, end = item.nameEnd)
+            if owner == typeName && blockHasMessage(unit = unit, block = item):
+                return true
+        i = i + 1
+    return false
+
+; 扩展块里的 `message` 签名：名字对、有接收者、无额外形参、返回 String。
+blockHasMessage|func(unit: module_loader.CompilationUnit, block: syntax.DeclNode,) -> (Bool,):
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var i: I32 = 0
+    while i < len(block.kids):
+        let kid: DeclNode = unit.ast.decls[block.kids[i]]
+        if syntax.isFunctionDeclCode(kid.kind):
+            let name: String = decodeSpelling(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
+            if name == "message" && kid.isSelf && hasNoParams(unit = unit, decl = kid) && returnsString(unit = unit, decl = kid):
+                return true
+        i = i + 1
+    return false
+
+; 错误准入：声明行写 `Error` 且方法集满足 `message()`，两步都过才算实现。
+implementsErrorTrait|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode,) -> (Bool,):
+    if !declaresTrait(unit = unit, decl = decl, traitName = errorTraitName()):
+        return false
+    return hasMessageMethod(unit = unit, decl = decl)

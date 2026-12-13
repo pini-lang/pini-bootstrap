@@ -788,6 +788,47 @@ inferActuals|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex
     done.typeId = et.unsetTypeId
     return done
 
+; 结果构造：两半都按期望定型；无期望时 `ok` 取载荷、`err` 的错误侧取载荷类型。
+inferResultConstruct|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation, isOk: Bool,) -> (InferResult,):
+    var done: InferResult = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = out, bytes = bytes)
+    let expr: ExprNode = unit.ast.exprAt(node)
+    if len(expr.kids) != 2:
+        return done
+    let argument: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
+    if argument < 0:
+        return done
+    var okType: I32 = -1
+    var errType: I32 = -1
+    if expected.hasExpected && expected.typeId >= 0 && expected.typeId < len(done.pool.entries):
+        var expectedId: I32 = expected.typeId
+        let holder: TypeEntry = done.pool.entries[expectedId]
+        if isTypeClass(kind = holder.kind, expected = .typeClassTuple) && len(holder.kids) == 1:
+            expectedId = holder.kids[0]
+        if expectedId >= 0 && expectedId < len(done.pool.entries):
+            let wanted: TypeEntry = done.pool.entries[expectedId]
+            if isTypeClass(kind = wanted.kind, expected = .typeClassResult) && len(wanted.kids) >= 2:
+                okType = wanted.kids[0]
+                errType = wanted.kids[1]
+    if isOk:
+        if okType < 0:
+            okType = argument
+    else:
+        if errType < 0:
+            errType = argument
+    if okType < 0:
+        let empty: TypeInsert = intern(pool = done.pool, kind = .typeClassTuple, name = "", kids = [], ret = -1)
+        done.pool = empty.pool
+        okType = empty.id
+    if errType < 0:
+        let fallback: TypeInsert = errorValueType(pool = done.pool)
+        done.pool = fallback.pool
+        errType = fallback.id
+    let settled: TypeInsert = resultTypeOf(pool = done.pool, elem = okType, error = errType)
+    done.pool = settled.pool
+    done.typeId = settled.id
+    done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
+    return done
+
 ; 调用推断：先推被调者，再按泛型构造、成员、用例、自由函数四路分流；实参据形参或期望定型。
 inferCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, node: I32, names: NameTable, out: InferResult, bytes: Array<U8>, expected: Expectation,) -> (InferResult,):
     var done: InferResult = out
@@ -811,6 +852,8 @@ inferCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I
         ; 前导点用例被调：`.some(v)` 的载荷即实参类型，结果 `Optional<载荷>`；枚举用例交回实参推。
         let calleeExpr: ExprNode = unit.ast.exprAt(callee)
         let caseName: String = decodeRange(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
+        if caseName == "ok" || caseName == "err":
+            return inferResultConstruct(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = done, bytes = bytes, expected = expected, isOk = caseName == "ok")
         done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
         if caseName == "some" && len(expr.kids) == 2:
             let argument: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
@@ -833,29 +876,7 @@ inferCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I
     let calleeExpr: ExprNode = unit.ast.exprAt(callee)
     let name: String = decodeRange(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
     if name == "ok" || name == "err":
-        ; 结果构造：`ok(v)` 的载荷进 ok 槽；`err(e)` 的 ok 槽取期望类型的载荷，缺期望按空元组。
-        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
-        if len(expr.kids) != 2:
-            return done
-        let argument: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
-        if argument < 0:
-            return done
-        var payload: I32 = argument
-        if name == "err":
-            payload = -1
-            if expected.hasExpected && expected.typeId >= 0 && expected.typeId < len(done.pool.entries):
-                let wanted: TypeEntry = done.pool.entries[expected.typeId]
-                if isTypeClass(kind = wanted.kind, expected = .typeClassResult) && len(wanted.kids) > 0:
-                    payload = wanted.kids[0]
-            if payload < 0:
-                let empty: TypeInsert = intern(pool = done.pool, kind = .typeClassTuple, name = "", kids = [], ret = -1)
-                done.pool = empty.pool
-                payload = empty.id
-        let settled: TypeInsert = resultType(pool = done.pool, elem = payload)
-        done.pool = settled.pool
-        done.typeId = settled.id
-        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
-        return done
+        return inferResultConstruct(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = done, bytes = bytes, expected = expected, isOk = name == "ok")
     if name == "LazyRef":
         ; 省略类型实参的写法：元素类型取初值闭包的返回。
         done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)

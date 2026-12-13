@@ -47,6 +47,8 @@ SECTION_FAMILY = {
     "2.17": "lazyRef",
     # 2.18 无主引用：同样是不透明引用句柄，只是不计数、不跟踪存活。
     "2.18": "lazyRef",
+    # 2.19 陷阱：与调用同族 —— 断言与 panic 都是「不返回的调用」。
+    "2.19": "calls",
 }
 
 NODE_FAMILY = {"foreignDataAddress": "pointers"}

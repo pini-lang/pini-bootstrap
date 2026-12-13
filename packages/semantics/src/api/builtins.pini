@@ -26,8 +26,6 @@ builtinDictValue
 builtinOptionalValue
 builtinResultString
 builtinResultVoid
-builtinError
-builtinCancelError
 builtinPointerU8
 builtinI64
 builtinMutex
@@ -103,10 +101,6 @@ builtinShapeName|func(_shape: BuiltinShape,) -> (String,):
             return "字符串结果"
         case .builtinResultVoid:
             return "空结果"
-        case .builtinError:
-            return "错误"
-        case .builtinCancelError:
-            return "取消错误"
         case .builtinPointerU8:
             return "字节指针"
         case .builtinI64:
@@ -222,6 +216,7 @@ builtinMemberTable|func() -> (Array<BuiltinMember>,):
     out = out.append(makeBuiltin(owner = "AtomicBool", name = "load", params = noParams(), ret = .builtinBool))
     out = out.append(makeBuiltin(owner = "AtomicBool", name = "store", params = oneParam(name = "value", shape = .builtinBool), ret = .builtinVoid))
     out = out.append(makeBuiltin(owner = "AtomicBool", name = "cas", params = twoParams(first = "expected", firstShape = .builtinBool, second = "new", secondShape = .builtinBool), ret = .builtinBool))
+    out = out.append(makeBuiltin(owner = "ErrorValue", name = "message", params = noParams(), ret = .builtinString))
     return out
 
 ; 函数表：按收集、值、字符、读写、数学、并发、C 边界的次序排。
@@ -230,10 +225,11 @@ builtinFunctionTable|func() -> (Array<BuiltinFunction>,):
     out = out.append(makeFunction(name = "len", params = oneSizedParam("value"), ret = .builtinI32, variadic = false))
     out = out.append(makeFunction(name = "print", params = oneParam(name = "value", shape = .builtinAny), ret = .builtinVoid, variadic = true))
     out = out.append(makeFunction(name = "assert", params = twoParams(first = "条件", firstShape = .builtinBool, second = "消息", secondShape = .builtinString), ret = .builtinVoid, variadic = true))
+    ; 无条件陷阱：消息必填；测试降载登记失败，生产构建终止进程。
+    out = out.append(makeFunction(name = "panic", params = oneParam(name = "消息", shape = .builtinString), ret = .builtinVoid, variadic = false))
+    ; 软断言：失败记一条后继续；只在测试降载里成立，生产构建里出现即按缺口报。
+    out = out.append(makeFunction(name = "expect", params = twoParams(first = "条件", firstShape = .builtinBool, second = "消息", secondShape = .builtinString), ret = .builtinVoid, variadic = true))
     out = out.append(makeFunction(name = "F64", params = oneParam(name = "value", shape = .builtinAny), ret = .builtinF64, variadic = false))
-    ; 错误构造：消息串进、错误值出；取消错误与业务错误并列，判别只经 `isCancel`。
-    out = out.append(makeFunction(name = "Error", params = oneParam(name = "message", shape = .builtinString), ret = .builtinError, variadic = false))
-    out = out.append(makeFunction(name = "CancelError", params = oneParam(name = "message", shape = .builtinString), ret = .builtinCancelError, variadic = false))
     out = out.append(makeFunction(name = "is_letter", params = oneParam(name = "value", shape = .builtinChar), ret = .builtinBool, variadic = false))
     out = out.append(makeFunction(name = "is_ascii_digit", params = oneParam(name = "value", shape = .builtinChar), ret = .builtinBool, variadic = false))
     out = out.append(makeFunction(name = "is_number", params = oneParam(name = "value", shape = .builtinChar), ret = .builtinBool, variadic = false))
@@ -265,7 +261,6 @@ builtinFunctionTable|func() -> (Array<BuiltinFunction>,):
     out = out.append(makeFunction(name = "tan", params = oneParam(name = "x", shape = .builtinF64), ret = .builtinF64, variadic = false))
     out = out.append(makeFunction(name = "sleep", params = oneParam(name = "ms", shape = .builtinI32), ret = .builtinVoid, variadic = false))
     ; 并发自由函数：返回形状待定（任务句柄与结果都由降载面给），此处只锁名字与个数。
-    out = out.append(makeFunction(name = "isCancel", params = oneParam(name = "e", shape = .builtinError), ret = .builtinBool, variadic = false))
     out = out.append(makeFunction(name = "joinAll", params = oneParam(name = "futures", shape = .builtinAny), ret = .builtinAny, variadic = false))
     out = out.append(makeFunction(name = "joinWithin", params = twoParams(first = "future", firstShape = .builtinAny, second = "ms", secondShape = .builtinI32), ret = .builtinAny, variadic = false))
     ; 同步原语构造：锁无形参；原子各收一个初值，构造后就是那个值。
@@ -333,6 +328,10 @@ wrapArg|func(pool: TypePool, kind: TypeClass, name: String, child: I32,) -> (Typ
 scalarType|func(pool: TypePool, name: String,) -> (TypeInsert,):
     return intern(pool = pool, kind = .typeClassScalar, name = name, kids = [], ret = -1)
 
+; 错误值类型：`ErrorValue` 由标准库声明成枚举，这里只按名驻留。
+errorValueType|func(pool: TypePool,) -> (TypeInsert,):
+    return intern(pool = pool, kind = .typeClassEnum, name = "ErrorValue", kids = [], ret = -1)
+
 ; 数组返回：元素形状逐个驻留成 `Array<T>`。
 arrayType|func(pool: TypePool, elem: I32,) -> (TypeInsert,):
     return wrapArg(pool = pool, kind = .typeClassCollection, name = "Array", child = elem)
@@ -342,15 +341,21 @@ arrayOf|func(pool: TypePool, name: String,) -> (TypeInsert,):
     let elem: TypeInsert = scalarType(pool = pool, name = name)
     return arrayType(pool = elem.pool, elem = elem.id)
 
-; 结果返回：元素与错误实参各驻留一次，错误实参固定内建 `Error`。
+; 结果返回：两个实参都进类型；任一侧缺席答未定。
+resultTypeOf|func(pool: TypePool, elem: I32, error: I32,) -> (TypeInsert,):
+    if elem < 0 || error < 0:
+        return hitType(pool = pool, id = -1)
+    var kids: Array<I32> = []
+    kids = kids.append(elem)
+    kids = kids.append(error)
+    return intern(pool = pool, kind = .typeClassResult, name = "Result", kids = kids, ret = -1)
+
+; 结果返回：单实参入口固定 `ErrorValue`，供 `^T` 与无期望的 `ok` 用。
 resultType|func(pool: TypePool, elem: I32,) -> (TypeInsert,):
     if elem < 0:
         return hitType(pool = pool, id = -1)
-    let errorType: TypeInsert = scalarType(pool = pool, name = "Error")
-    var kids: Array<I32> = []
-    kids = kids.append(elem)
-    kids = kids.append(errorType.id)
-    return intern(pool = errorType.pool, kind = .typeClassResult, name = "Result", kids = kids, ret = -1)
+    let errorType: TypeInsert = errorValueType(pool = pool)
+    return resultTypeOf(pool = errorType.pool, elem = elem, error = errorType.id)
 
 ; 空结果：`^()` 的元素是空元组。
 resultVoid|func(_pool: TypePool,) -> (TypeInsert,):
@@ -421,10 +426,6 @@ builtinShapeType|func(pool: TypePool, shape: BuiltinShape, kids: Array<I32>,) ->
         return resultType(pool = text.pool, elem = text.id)
     if isBuiltinShape(shape = shape, expected = .builtinResultVoid):
         return resultVoid(pool)
-    if isBuiltinShape(shape = shape, expected = .builtinError):
-        return scalarType(pool = pool, name = "Error")
-    if isBuiltinShape(shape = shape, expected = .builtinCancelError):
-        return scalarType(pool = pool, name = "CancelError")
     if isBuiltinShape(shape = shape, expected = .builtinPointerU8):
         return pointerU8(pool)
     if isBuiltinShape(shape = shape, expected = .builtinI64):
