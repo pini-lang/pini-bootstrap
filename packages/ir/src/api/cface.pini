@@ -13,11 +13,15 @@ typeId: I32 = -1
 isUsing: Bool = false
 
 ; 导出函数：C 名、Pini 名、形参表与返回类型；返回 -1 表示空返回。
+; 错误码三项只在返回位是 Result 时有意义：基址、是否带标签与按 tag 索引的码表。
 (IrExportFunction)
 cName: String = ""
 pinName: String = ""
 params: Array<IrExportParam> = []
 returnType: I32 = -1
+errorBaseCode: I32 = 1
+errorTagged: Bool = false
+errorCodes: Array<I32> = []
 
 ; 导出字段：名字已转写为 C 标识符。
 (IrExportField)
@@ -61,8 +65,37 @@ findDeclByName|func(table: IrDeclTable, name: String,) -> (I32,):
         i = i + 1
     return -1
 
+; 返回位的错误码：结果取第二实参；枚举按名查码表，`ErrorValue` 固定基址 1、按标签加。
+exportErrorInfo|func(pool: IrTypePool, returnType: I32, codes: Array<semantics.CodeEntry>,) -> (I32, Bool, Array<I32>,):
+    let none: Array<I32> = []
+    if returnType < 0 || returnType >= irTypeCount(pool):
+        return (1, false, none,)
+    let entry: IrTypeEntry = irTypeAt(pool = pool, id = returnType)
+    if irTypeTag(entry.kind) != irTypeTag(.irTypeResult) || len(entry.kids) < 2:
+        return (1, false, none,)
+    let errorId: I32 = entry.kids[1]
+    if errorId < 0 || errorId >= irTypeCount(pool):
+        return (1, false, none,)
+    let error: IrTypeEntry = irTypeAt(pool = pool, id = errorId)
+    let name: String = error.name
+    if name == "ErrorValue":
+        return (1, true, none,)
+    let isEnum: Bool = irTypeTag(error.kind) == irTypeTag(.irTypeEnumeration)
+    var base: I32 = 1
+    var table: Array<I32> = []
+    var i: I32 = 0
+    while i < len(codes):
+        if codes[i].typeName == name:
+            if len(table) == 0:
+                base = codes[i].code
+            table = table.append(codes[i].code)
+        i = i + 1
+    if isEnum:
+        return (base, true, table,)
+    return (base, false, none,)
+
 ; 条目：右端是自由函数就出函数项，是给定块就出取址项；其余在语义层已拒，这里跳过。
-makeExportEntry|func(block: IrExportBlock, unit: module_loader.CompilationUnit, bytes: Array<U8>, functions: Array<IrFunction>, decls: IrDeclTable, entry: syntax.DeclNode,) -> (IrExportBlock,):
+makeExportEntry|func(block: IrExportBlock, unit: module_loader.CompilationUnit, bytes: Array<U8>, functions: Array<IrFunction>, decls: IrDeclTable, pool: IrTypePool, codes: Array<semantics.CodeEntry>, entry: syntax.DeclNode,) -> (IrExportBlock,):
     var out: IrExportBlock = block
     let cName: String = support.cNameEscape(semantics.decodeSpelling(bytes = bytes, start = entry.nameStart, end = entry.nameEnd))
     if len(entry.kids) == 0:
@@ -76,6 +109,10 @@ makeExportEntry|func(block: IrExportBlock, unit: module_loader.CompilationUnit, 
             item.cName = cName
             item.pinName = symbolName
             item.returnType = functions[f].returnType
+            let info = exportErrorInfo(pool = pool, returnType = functions[f].returnType, codes = codes)
+            item.errorBaseCode = info.0
+            item.errorTagged = info.1
+            item.errorCodes = info.2
             var p: I32 = 0
             while p < len(functions[f].params):
                 var param: IrExportParam = IrExportParam()
@@ -103,8 +140,9 @@ makeExportEntry|func(block: IrExportBlock, unit: module_loader.CompilationUnit, 
     return out
 
 ; 导出块：挑出带 `|c` 条目的那一块；一个模块只认第一块。
-makeExportBlock|func(env: semantics.MemberEnv, functions: Array<IrFunction>, decls: IrDeclTable,) -> (IrExportBlock,):
+makeExportBlock|func(env: semantics.MemberEnv, functions: Array<IrFunction>, decls: IrDeclTable, pool: IrTypePool,) -> (IrExportBlock,):
     var out: IrExportBlock = IrExportBlock()
+    let codes: Array<semantics.CodeEntry> = semantics.checkErrorCodes(env = env).entries
     var u: I32 = 0
     while u < len(env.units):
         let unit: CompilationUnit = env.units[u]
@@ -131,7 +169,7 @@ makeExportBlock|func(env: semantics.MemberEnv, functions: Array<IrFunction>, dec
                     out.shutdownName = blockName + "_shutdown"
                     var e: I32 = 0
                     while e < len(chosen):
-                        out = makeExportEntry(block = out, unit = unit, bytes = bytes, functions = functions, decls = decls, entry = unit.ast.decls[chosen[e]])
+                        out = makeExportEntry(block = out, unit = unit, bytes = bytes, functions = functions, decls = decls, pool = pool, codes = codes, entry = unit.ast.decls[chosen[e]])
                         e = e + 1
                     return out
             i = i + 1

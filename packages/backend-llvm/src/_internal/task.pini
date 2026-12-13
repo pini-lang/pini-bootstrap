@@ -62,10 +62,11 @@ ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32, testMode: 
     if callee.returnType < 0:
         return out
     let retEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = callee.returnType)
-    if ir.irTypeTag(retEntry.kind) != ir.irResultTypeTag() || len(retEntry.kids) != 1:
+    if ir.irTypeTag(retEntry.kind) != ir.irResultTypeTag() || len(retEntry.kids) < 2:
         return out
     let retSpelling: String = llvmTypeName(pool = module.types, typeId = callee.returnType)
     let okSpelling: String = llvmTypeName(pool = module.types, typeId = retEntry.kids[0])
+    let errSpelling: String = llvmTypeName(pool = module.types, typeId = retEntry.kids[1])
     var body: String = ""
     var args: String = ""
     var i: I32 = 0
@@ -118,7 +119,7 @@ ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32, testMode: 
     body = body + "  %os = getelementptr i8, ptr %out, i64 8\n"
     body = body + "  store i64 " + word + ", ptr %os\n"
     body = body + "  %es = getelementptr i8, ptr %out, i64 16\n"
-    body = body + "  store i64 " + err + ", ptr %es\n"
+    body = body + "  store " + errSpelling + " " + err + ", ptr %es\n"
     body = body + "  ret i32 0\n"
     if len(out.names) == 0:
         out.lines = out.lines.append("declare i32 @pini_trap_run(ptr, ptr, ptr, ptr)\n\n")
@@ -134,7 +135,7 @@ ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32, testMode: 
     out.names = out.names.append(name)
     return out
 
-; 三槽 → Result 聚合：标签、ok 载荷、错误字各取一格，错误字恒为 i64。
+; 三槽 → Result 聚合：标签、ok 载荷、错误载荷各取一格，两格按自己的类型读写。
 collectTaskResult|func(out: ExprOut, module: ir.IrModule, typeId: I32, slot: String,) -> (ExprOut,):
     var done: ExprOut = out
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
@@ -142,6 +143,9 @@ collectTaskResult|func(out: ExprOut, module: ir.IrModule, typeId: I32, slot: Str
     var okSpelling: String = "i64"
     if len(entry.kids) > 0:
         okSpelling = llvmTypeName(pool = module.types, typeId = entry.kids[0])
+    var errSpelling: String = "i64"
+    if len(entry.kids) > 1:
+        errSpelling = llvmTypeName(pool = module.types, typeId = entry.kids[1])
     let base: I32 = done.ctx.temp
     done.ctx.temp = base + 4
     let tag: String = tempName(index = base)
@@ -154,7 +158,7 @@ collectTaskResult|func(out: ExprOut, module: ir.IrModule, typeId: I32, slot: Str
     appendLine(sink = done.ctx.lines, text = "  " + errAt + " = getelementptr i8, ptr " + slot + ", i64 16")
     let err: String = tempName(index = base + 4)
     done.ctx.temp = base + 5
-    appendLine(sink = done.ctx.lines, text = "  " + err + " = load i64, ptr " + errAt)
+    appendLine(sink = done.ctx.lines, text = "  " + err + " = load " + errSpelling + ", ptr " + errAt)
     let withTag: String = tempName(index = done.ctx.temp)
     done.ctx.temp = done.ctx.temp + 1
     appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + spelling + " undef, i64 " + tag + ", 0")
@@ -163,7 +167,7 @@ collectTaskResult|func(out: ExprOut, module: ir.IrModule, typeId: I32, slot: Str
     appendLine(sink = done.ctx.lines, text = "  " + withOk + " = insertvalue " + spelling + " " + withTag + ", " + okSpelling + " " + ok + ", 1")
     let filled: String = tempName(index = done.ctx.temp)
     done.ctx.temp = done.ctx.temp + 1
-    appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + spelling + " " + withOk + ", i64 " + err + ", 2")
+    appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + spelling + " " + withOk + ", " + errSpelling + " " + err + ", 2")
     done.text = filled
     return done
 
@@ -279,12 +283,15 @@ emitResultConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) ->
     var okSpelling: String = "i64"
     if len(entry.kids) > 0:
         okSpelling = llvmTypeName(pool = module.types, typeId = entry.kids[0])
+    var errSpelling: String = "i64"
+    if len(entry.kids) > 1:
+        errSpelling = llvmTypeName(pool = module.types, typeId = entry.kids[1])
     let withTag: String = tempName(index = done.ctx.temp)
     done.ctx.temp = done.ctx.temp + 1
     appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + spelling + " undef, i64 " + semantics.countText(node.op) + ", 0")
     let filled: String = tempName(index = done.ctx.temp)
     done.ctx.temp = done.ctx.temp + 1
-    ; 载荷按自身类型入槽；ok 槽先对齐结果类型，err 槽一律擦成一个机器字。
+    ; 载荷按自身类型入槽：ok 对 T、err 对 E，两侧都不再擦成一个机器字。
     let payloadType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     let payloadSpelling: String = llvmTypeName(pool = module.types, typeId = payloadType)
     if node.op == 0:
@@ -301,22 +308,17 @@ emitResultConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) ->
         done.ctx = adoptValue(ctx = done.ctx, module = module, name = value, typeId = entry.kids[0], adopt = adopt)
         appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + spelling + " " + withTag + ", " + okSpelling + " " + value + ", 1")
     else:
-        ; 错误槽装的是运行时段错误对象的句柄，不是消息串本身：先装箱再入槽。
-        ; 直接把串句柄擦进槽，读侧会按错误对象解，原生当场崩。
-        var word: String = one.text
-        if payloadSpelling == "ptr":
-            useExtern(use = done.ctx.externs, name = "pini_error_create")
-            let boxId: I32 = done.ctx.temp
-            done.ctx.temp = boxId + 1
-            let boxed: String = tempName(index = boxId)
-            appendLine(sink = done.ctx.lines, text = "  " + boxed + " = call i64 @pini_error_create(ptr " + one.text + ")")
-            word = boxed
-        else:
-            let op: String = widenSpelling(name = payloadSpelling)
-            if len(op) > 0:
-                word = tempName(index = done.ctx.temp)
-                done.ctx.temp = done.ctx.temp + 1
-                appendLine(sink = done.ctx.lines, text = "  " + word + " = " + op + " " + payloadSpelling + " " + one.text + " to i64")
-        appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + spelling + " " + withTag + ", i64 " + word + ", 2")
+        var value: String = one.text
+        if payloadSpelling != errSpelling:
+            let shaped: ExprOut = storeValue(ctx = done.ctx, module = module, text = one.text, fromType = payloadType, toType = entry.kids[1])
+            done.ctx = shaped.ctx
+            value = shaped.text
+        ; 错误值同样由聚合持有：枚举箱按新份额移交，别名先留一份。
+        let effect: I32 = ir.irShareEffectOf(pool = module.types, nodes = module.nodes, nodeId = node.kids[0])
+        var adopt: I32 = 3
+        if effect == 1:
+            adopt = 1
+        done.ctx = adoptValue(ctx = done.ctx, module = module, name = value, typeId = entry.kids[1], adopt = adopt)
+        appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + spelling + " " + withTag + ", " + errSpelling + " " + value + ", 2")
     done.text = filled
     return done

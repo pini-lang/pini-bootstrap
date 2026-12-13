@@ -42,11 +42,6 @@ addMapError|func(map: TypeMap, kind: LowerErrorKind, detail: String,) -> (TypeMa
 ; 标量映射：只收 IR 有宽度的九种；名字未登记即能力缺口。
 mapScalar|func(map: TypeMap, name: String, semanticId: I32,) -> (TypeMap,):
     var out: TypeMap = map
-    ; 错误字在 Result 里已经类型擦除，IR 侧只有 i64：与 i64 同形驻留，构造与读取才有宽度。
-    if name == "ErrorValue":
-        let inserted: IrTypeInsert = irScalarType(pool = out.pool, kind = .irTypeI64, name = "i64")
-        out.pool = inserted.pool
-        return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
     if name == "I8":
         let inserted: IrTypeInsert = irScalarType(pool = out.pool, kind = .irTypeI8, name = "i8")
         out.pool = inserted.pool
@@ -193,16 +188,18 @@ mapFunction|func(map: TypeMap, pool: semantics.TypePool, entry: semantics.TypeEn
     out.pool = inserted.pool
     return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
 
-; 结果映射：只保留 ok 侧，错误槽类型擦除；缺席即放弃。
+; 结果映射：两个实参都进类型；错误侧按名义枚举映射，任一侧缺席即放弃。
 mapResult|func(map: TypeMap, pool: semantics.TypePool, kids: Array<I32>, semanticId: I32,) -> (TypeMap,):
     var out: TypeMap = map
-    if len(kids) == 0:
-        return addMapError(map = out, kind = .lowerUnsupportedType, detail = "结果缺载荷")
+    if len(kids) < 2:
+        return addMapError(map = out, kind = .lowerUnsupportedType, detail = "结果缺实参")
     out = mapSemanticType(map = out, pool = pool, id = kids[0])
+    out = mapSemanticType(map = out, pool = pool, id = kids[1])
     let ok: I32 = irIdOf(map = out, semanticId = kids[0])
-    if ok < 0:
+    let error: I32 = irIdOf(map = out, semanticId = kids[1])
+    if ok < 0 || error < 0:
         return out
-    let inserted: IrTypeInsert = irInternType(pool = out.pool, kind = .irTypeResult, name = "", kids = [ok], ret = -1, uses = [], flags = 0)
+    let inserted: IrTypeInsert = irInternType(pool = out.pool, kind = .irTypeResult, name = "", kids = [ok, error], ret = -1, uses = [], flags = 0)
     out.pool = inserted.pool
     return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
 
@@ -219,9 +216,6 @@ mapSemanticType|func(map: TypeMap, pool: semantics.TypePool, id: I32,) -> (TypeM
     if irIdOf(map = out, semanticId = id) >= 0:
         return out
     let entry: TypeEntry = pool.entries[id]
-    ; 错误值按名擦成 i64：类型面是标准库枚举，表示面仍是 Result 里的一个机器字。
-    if entry.name == "ErrorValue":
-        return mapScalar(map = out, name = entry.name, semanticId = id)
     if semantics.isScalarClass(entry.kind):
         return mapScalar(map = out, name = entry.name, semanticId = id)
     if semantics.isOpaqueClass(entry.kind):
