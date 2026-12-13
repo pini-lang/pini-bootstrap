@@ -345,6 +345,33 @@ retainAggregateValue|func(ctx: BodyCtx, module: ir.IrModule, name: String, typeI
         let chosen: String = tempName(index = chosenAt)
         appendLine(sink = out.lines, text = "  " + chosen + " = select i1 " + cmpText + ", " + memberSpelling + " " + valueText + ", " + memberSpelling + " " + zeroTextOf(typeName = memberSpelling))
         return adoptValue(ctx = out, module = module, name = chosen, typeId = memberType, adopt = 3)
+    if tag == ir.irTypeTag(.irTypeResult):
+        if len(entry.kids) < 2:
+            return out
+        var member: I32 = 0
+        while member < 2:
+            let memberType: I32 = entry.kids[member]
+            if ir.irHoldsShare(pool = module.types, typeId = memberType):
+                let memberSpelling: String = llvmTypeName(pool = module.types, typeId = memberType)
+                let rTagAt: I32 = out.temp
+                out.temp = rTagAt + 1
+                let rTag: String = tempName(index = rTagAt)
+                appendLine(sink = out.lines, text = "  " + rTag + " = extractvalue " + aggregate + " " + name + ", 0")
+                let rCmpAt: I32 = out.temp
+                out.temp = rCmpAt + 1
+                let rCmp: String = tempName(index = rCmpAt)
+                appendLine(sink = out.lines, text = "  " + rCmp + " = icmp eq i64 " + rTag + ", " + semantics.countText(member))
+                let rValueAt: I32 = out.temp
+                out.temp = rValueAt + 1
+                let rValue: String = tempName(index = rValueAt)
+                appendLine(sink = out.lines, text = "  " + rValue + " = extractvalue " + aggregate + " " + name + ", " + semantics.countText(member + 1))
+                let rChosenAt: I32 = out.temp
+                out.temp = rChosenAt + 1
+                let rChosen: String = tempName(index = rChosenAt)
+                appendLine(sink = out.lines, text = "  " + rChosen + " = select i1 " + rCmp + ", " + memberSpelling + " " + rValue + ", " + memberSpelling + " " + zeroTextOf(typeName = memberSpelling))
+                out = adoptValue(ctx = out, module = module, name = rChosen, typeId = memberType, adopt = 3)
+            member = member + 1
+        return out
     if tag == ir.irTypeTag(.irTypeTuple):
         var i: I32 = 0
         while i < len(entry.kids):
@@ -393,6 +420,33 @@ releaseAggregateValue|func(ctx: BodyCtx, module: ir.IrModule, name: String, type
         let chosen: String = tempName(index = chosenAt)
         appendLine(sink = out.lines, text = "  " + chosen + " = select i1 " + cmpText + ", " + memberSpelling + " " + valueText + ", " + memberSpelling + " " + zeroTextOf(typeName = memberSpelling))
         return releaseValue(ctx = out, module = module, name = chosen, typeId = memberType)
+    if tag == ir.irTypeTag(.irTypeResult):
+        if len(entry.kids) < 2:
+            return out
+        var member: I32 = 0
+        while member < 2:
+            let memberType: I32 = entry.kids[member]
+            if ir.irHoldsShare(pool = module.types, typeId = memberType):
+                let memberSpelling: String = llvmTypeName(pool = module.types, typeId = memberType)
+                let dTagAt: I32 = out.temp
+                out.temp = dTagAt + 1
+                let dTag: String = tempName(index = dTagAt)
+                appendLine(sink = out.lines, text = "  " + dTag + " = extractvalue " + aggregate + " " + name + ", 0")
+                let dCmpAt: I32 = out.temp
+                out.temp = dCmpAt + 1
+                let dCmp: String = tempName(index = dCmpAt)
+                appendLine(sink = out.lines, text = "  " + dCmp + " = icmp eq i64 " + dTag + ", " + semantics.countText(member))
+                let dValueAt: I32 = out.temp
+                out.temp = dValueAt + 1
+                let dValue: String = tempName(index = dValueAt)
+                appendLine(sink = out.lines, text = "  " + dValue + " = extractvalue " + aggregate + " " + name + ", " + semantics.countText(member + 1))
+                let dChosenAt: I32 = out.temp
+                out.temp = dChosenAt + 1
+                let dChosen: String = tempName(index = dChosenAt)
+                appendLine(sink = out.lines, text = "  " + dChosen + " = select i1 " + dCmp + ", " + memberSpelling + " " + dValue + ", " + memberSpelling + " " + zeroTextOf(typeName = memberSpelling))
+                out = releaseValue(ctx = out, module = module, name = dChosen, typeId = memberType)
+            member = member + 1
+        return out
     if tag == ir.irTypeTag(.irTypeTuple):
         var i: I32 = 0
         while i < len(entry.kids):
@@ -4936,6 +4990,7 @@ emitTry|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
         return addGap(ctx = out, gap = "错误处理缺操作数")
     let operand: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
     out = operand.ctx
+    let owned: Bool = isHeld(ctx = out, name = operand.text)
     let typeId: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     if typeId < 0 || typeId >= ir.irTypeCount(module.types):
         return addGap(ctx = out, gap = "错误处理操作数类型未定")
@@ -4971,16 +5026,25 @@ emitTry|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
         appendLine(sink = out.lines, text = "  " + valueName + " = extractvalue " + aggregate + " " + operand.text + ", 1")
         if (node.intValue as I32) >= 0:
             let payloadName: String = llvmTypeName(pool = module.types, typeId = payloadType)
+            ; 槽持有一份独立份额：先保留再写；聚合那份由本支末尾整块归还抵掉。
+            out = adoptValue(ctx = out, module = module, name = valueName, typeId = payloadType, adopt = 3)
             appendLine(sink = out.lines, text = "  store " + payloadName + " " + valueName + ", ptr " + slotNameOf(ctx = out, slot = node.intValue as I32))
-        elif ir.irHoldsShare(pool = module.types, typeId = payloadType):
-            out = releaseValue(ctx = out, module = module, name = valueName, typeId = payloadType)
+    if owned:
+        ; 操作数是本层新造的临时聚合：成员已各自留份，整块归还后销账，语句收尾不再还第二次。
+        out = forgetShare(ctx = out, name = operand.text)
+        out = releaseAggregateValue(ctx = out, module = module, name = operand.text, typeId = typeId)
     appendLine(sink = out.lines, text = "  br label %" + endLabel)
     appendLine(sink = out.lines, text = errLabel + ":")
     let errId: I32 = out.temp
     out.temp = errId + 1
     let errName: String = tempName(index = errId)
     appendLine(sink = out.lines, text = "  " + errName + " = extractvalue " + aggregate + " " + operand.text + ", 2")
+    if len(entry.kids) > 1:
+        out = adoptValue(ctx = out, module = module, name = errName, typeId = entry.kids[1], adopt = 3)
     appendLine(sink = out.lines, text = "  store " + errSpelling + " " + errName + ", ptr " + errSlot.text)
+    if owned:
+        out = forgetShare(ctx = out, name = operand.text)
+        out = releaseAggregateValue(ctx = out, module = module, name = operand.text, typeId = typeId)
     var handlerIds: Array<I32> = []
     var i: I32 = 1
     while i < len(node.kids):
