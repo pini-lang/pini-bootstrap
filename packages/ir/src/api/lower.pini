@@ -49,6 +49,8 @@ closureId: I32 = -1
 captures: Array<IrCaptureSlot> = []
 ; 函数值适配器：非空即目标函数名；体由发射期按目标签名拼，不走语句表。
 adapterTarget: String = ""
+; 声明面标记：本包有体、本轮只登记签名。切段降载时干净包停在这一态，跨包调用靠它出声明。
+declOnly: Bool = false
 
 ; 外部数据符号：名字与 IR 类型；发射期按它出 `external global` 声明。
 (IrExternData)
@@ -111,10 +113,13 @@ unitIndex: I32 = 0
 bytes: Array<U8> = []
 ; 泛型实例表：逐实例换环境与类型表后降载模板体，调用点按它查实例名。
 generics: semantics.GenericFill = GenericFill()
-; 闭包编号水位：跨单元、跨实例共用一格，逐闭包递增。
-closureSerial: I32 = 0
 ; 实例方法的 self 类型：语义层给的实例下标，模板方法留 -1 走按名查。
 selfType: I32 = -1
+; 声明面索引：每个单元在函数表里的起址与条数；体面据此就地补体，不按名字回查全表。
+unitStart: Array<I32> = []
+unitCount: Array<I32> = []
+; 实例声明下标：与实例表同序，值是该实例的声明在函数表里的位置，缺席记 -1。
+instanceShell: Array<I32> = []
 
 ; 声明名：从源内区间解码，保留原始拼写。
 declName|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode,) -> (String,):
@@ -173,29 +178,25 @@ lowerParams|func(state: LowerState, unit: module_loader.CompilationUnit, decl: s
         i = i + 1
     return out
 
-; 单函数：播种函数帧取参数与返回类型，再降语句体；owner 非空即方法。
-; overrideName 非空时覆盖声明名，泛型实例的符号因此与实例表同名。
-; 体降不了就整函数留空并记一条缺口：半截体在发射期能跑却少了语句。
-lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32, owner: String, overrideName: String,) -> (LowerState,):
+; 函数声明：名字、形参、返回类型与标志；体留空，declOnly 记「本包有体」。
+; 播种失败只记缺口、不进函数表：半张声明面会让下游的跨包调用找不到符号。
+lowerFunctionShell|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32, owner: String, overrideName: String,) -> (LowerState,):
     var out: LowerState = state
     let decl: DeclNode = unit.ast.decls[declId]
     let seed: BodySeed = semantics.seedFunctionScope(env = out.env, unitIndex = out.unitIndex, declId = declId, bytes = out.bytes, selfType = out.selfType)
+    let declared: String = irFunctionName(unit = unit, bytes = out.bytes, decl = decl, owner = owner)
     if !seed.valid:
-        let name: String = irFunctionName(unit = unit, bytes = out.bytes, decl = decl, owner = owner)
-        out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = decl.start, detail = name + "：函数帧播种失败"))
-        var blank: IrFunction = IrFunction()
-        blank.name = name
-        blank.sourceFile = unit.path
-        out.functions = out.functions.append(blank)
+        out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = decl.start, detail = declared + "：函数帧播种失败"))
         return out
     var fn: IrFunction = IrFunction()
-    fn.name = irFunctionName(unit = unit, bytes = out.bytes, decl = decl, owner = owner)
+    fn.name = declared
     if len(overrideName) > 0:
         fn.name = overrideName
     fn.isTest = decl.isTest
     fn.isUnsafe = decl.isUnsafe
     fn.isAsync = decl.isAsync
     fn.sourceFile = unit.path
+    fn.declOnly = true
     if !semantics.isVoidReturn(pool = out.env.types.pool, id = seed.returnType):
         fn.returnType = irIdOf(map = out.map, semanticId = seed.returnType)
     elif decl.isAsync:
@@ -211,9 +212,34 @@ lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declI
     if decl.isAsync && fn.returnType < 0:
         ; 无载荷的异步体在自举侧没有结算值可交，交缺口而不是发一个签名对不上的任务体。
         out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = decl.start, detail = fn.name + "：异步函数需带载荷返回"))
-        out.functions = out.functions.append(fn)
         return out
     fn.params = lowerParams(state = out, unit = unit, decl = decl, scope = seed.scope)
+    out.functions = out.functions.append(fn)
+    return out
+
+; 单元内声明定位：在本单元的声明区间里按名字找条目，未命中答 -1。
+findShell|func(state: LowerState, unitIndex: I32, name: String,) -> (I32,):
+    if unitIndex < 0 || unitIndex >= len(state.unitStart) || unitIndex >= len(state.unitCount):
+        return -1
+    var i: I32 = state.unitStart[unitIndex]
+    let end: I32 = i + state.unitCount[unitIndex]
+    while i < end && i < len(state.functions):
+        if state.functions[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 函数体：把声明面那一条就地补成带体条目；闭包在降载中产生，随后追加到函数表末尾。
+; 体降不了时声明原样留着并记缺口：发射期只出声明，缺定义留给链接期报。
+lowerFunctionBodyAt|func(state: LowerState, at: I32, unit: module_loader.CompilationUnit, declId: I32, owner: String, overrideName: String,) -> (LowerState,):
+    var out: LowerState = state
+    if at < 0 || at >= len(out.functions):
+        return out
+    let decl: DeclNode = unit.ast.decls[declId]
+    let seed: BodySeed = semantics.seedFunctionScope(env = out.env, unitIndex = out.unitIndex, declId = declId, bytes = out.bytes, selfType = out.selfType)
+    if !seed.valid:
+        return out
+    var fn: IrFunction = out.functions[at]
     if decl.body >= 0:
         var start: LowerStmt = LowerStmt()
         start.pool = out.nodes
@@ -221,13 +247,11 @@ lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declI
         start.frame = seedLowerFrame(scope = seed.scope, map = out.map, env = out.env, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
         start.frame.isAsync = decl.isAsync
         start.frame.returnType = fn.returnType
-        start.frame.closureSerial = out.closureSerial
         let body: LowerStmt = lowerBlockOf(out = start, unit = unit, bytes = out.bytes, map = out.map, types = out.types, unitIndex = out.unitIndex, blockId = decl.body)
         out.nodes = body.pool
         out.texts = body.texts
         if body.failed:
             out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = body.offset, detail = fn.name + "：" + body.detail))
-            out.functions = out.functions.append(fn)
             return out
         fn.body = body.ids
         fn.positions = body.positions
@@ -239,13 +263,22 @@ lowerFunction|func(state: LowerState, unit: module_loader.CompilationUnit, declI
             if !functionNameTaken(functions = out.functions, name = produced.name):
                 out.functions = out.functions.append(produced)
             c = c + 1
-        out.closureSerial = body.frame.closureSerial
-    out.functions = out.functions.append(fn)
+        fn.declOnly = false
+    out.functions[at] = fn
     return out
 
-; 给定块的初始化函数：零参、返回该类型，体是「字段初值展开」的构造。
-; 取用点按约定名引用它，故名字进模块时不动；字段缺初值即缺口，不按零值编造实例。
-lowerGivenMaker|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
+; 函数体按名定位：声明面缺席时整条跳过，单包路径与切段路径共用这一处。
+lowerFunctionBody|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32, owner: String, overrideName: String,) -> (LowerState,):
+    var out: LowerState = state
+    let decl: DeclNode = unit.ast.decls[declId]
+    let declared: String = irFunctionName(unit = unit, bytes = out.bytes, decl = decl, owner = owner)
+    var name: String = declared
+    if len(overrideName) > 0:
+        name = overrideName
+    return lowerFunctionBodyAt(state = out, at = findShell(state = out, unitIndex = out.unitIndex, name = name), unit = unit, declId = declId, owner = owner, overrideName = overrideName)
+
+; 给定块声明：零参、返回该类型的初始化函数；字段缺初值或类型未进池即缺口，不编造实例。
+lowerGivenMakerShell|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
     var out: LowerState = state
     let decl: DeclNode = unit.ast.decls[declId]
     let name: String = declName(unit = unit, bytes = out.bytes, decl = decl)
@@ -263,6 +296,23 @@ lowerGivenMaker|func(state: LowerState, unit: module_loader.CompilationUnit, dec
     if typeId < 0:
         out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = .lowerMissingCapability, file = unit.path, offset = decl.start, detail = name + "：给定块类型未进池"))
         return out
+    var fn: IrFunction = IrFunction()
+    fn.name = "__given_make_" + name
+    fn.returnType = typeId
+    fn.sourceFile = unit.path
+    fn.declOnly = true
+    out.functions = out.functions.append(fn)
+    return out
+
+; 给定块初始化体：字段初值展开成一条 return；声明面缺席即跳过。
+lowerGivenMakerBody|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
+    var out: LowerState = state
+    let decl: DeclNode = unit.ast.decls[declId]
+    let name: String = declName(unit = unit, bytes = out.bytes, decl = decl)
+    let at: I32 = findShell(state = out, unitIndex = out.unitIndex, name = "__given_make_" + name)
+    if at < 0:
+        return out
+    var fn: IrFunction = out.functions[at]
     var ref: DeclRef = semantics.DeclRef()
     ref.unit = out.unitIndex
     ref.decl = declId
@@ -270,35 +320,29 @@ lowerGivenMaker|func(state: LowerState, unit: module_loader.CompilationUnit, dec
     one.pool = out.nodes
     one.texts = out.texts
     one.frame = seedLowerFrame(scope = semantics.ScopeStack(), map = out.map, env = out.env, decls = out.decls, generics = out.generics, macros = out.macros, unitPackages = out.unitPackages)
-    one.frame.closureSerial = out.closureSerial
-    let built: LowerExpr = lowerConstructDefaults(out = one, map = out.map, types = out.types, ref = ref, typeId = typeId)
-    var fn: IrFunction = IrFunction()
-    fn.name = "__given_make_" + name
-    fn.returnType = typeId
-    fn.sourceFile = unit.path
+    let built: LowerExpr = lowerConstructDefaults(out = one, map = out.map, types = out.types, ref = ref, typeId = fn.returnType)
     var back: IrNode = irMakeNode(kind = irStmtTag(.irReturnStmt), typeId = -1)
     back.kids = [built.id]
     let placed: IrNodeInsert = irAppendNode(pool = built.pool, node = back)
     fn.body = [placed.id]
+    fn.declOnly = false
     out.nodes = placed.pool
     out.texts = built.texts
-    out.closureSerial = built.frame.closureSerial
-    out.functions = out.functions.append(fn)
+    out.functions[at] = fn
     return out
 
-; 单声明：函数直接降；类型与扩展块下钻到成员函数，owner 取块名，顺序即声明序。
-; 带类型形参的函数是模板，实例由实例表另降，这里不进函数表。
-lowerDeclBody|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
+; 单声明（声明面）：函数与给定块各登记一条；类型与扩展块下钻到成员函数，owner 取块名。
+; 带类型形参的函数与类型块是模板，实例由实例表另降，这里不进函数表。
+lowerDeclShape|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
     var out: LowerState = state
     let decl: DeclNode = unit.ast.decls[declId]
     if syntax.isFunctionDeclCode(decl.kind):
         if len(decl.generic) > 0:
             return out
-        return lowerFunction(state = out, unit = unit, declId = declId, owner = "", overrideName = "")
+        return lowerFunctionShell(state = out, unit = unit, declId = declId, owner = "", overrideName = "")
     if syntax.isGivenDeclCode(decl.kind):
-        return lowerGivenMaker(state = out, unit = unit, declId = declId)
+        return lowerGivenMakerShell(state = out, unit = unit, declId = declId)
     if semantics.isTypeDecl(decl) || syntax.isExtensionDeclCode(decl.kind):
-        ; 带类型形参的类型块与扩展块是模板：成员体由实例表另降，这里不进函数表。
         if len(decl.generic) > 0:
             return out
         let owner: String = declName(unit = unit, bytes = out.bytes, decl = decl)
@@ -308,12 +352,45 @@ lowerDeclBody|func(state: LowerState, unit: module_loader.CompilationUnit, declI
         while i < len(decl.kids):
             let child: DeclNode = unit.ast.decls[decl.kids[i]]
             if syntax.isFunctionDeclCode(child.kind) && len(child.generic) == 0:
-                out = lowerFunction(state = out, unit = unit, declId = decl.kids[i], owner = owner, overrideName = "")
+                out = lowerFunctionShell(state = out, unit = unit, declId = decl.kids[i], owner = owner, overrideName = "")
             i = i + 1
     return out
 
-; 单单元：按顶层声明序走；单元序由调用方给，降载不再排序。
-lowerUnit|func(state: LowerState, unit: module_loader.CompilationUnit,) -> (LowerState,):
+; 单声明（体面）：与声明面同一条遍历与同一组条件，故条数必然对齐。
+lowerDeclBody|func(state: LowerState, unit: module_loader.CompilationUnit, declId: I32,) -> (LowerState,):
+    var out: LowerState = state
+    let decl: DeclNode = unit.ast.decls[declId]
+    if syntax.isFunctionDeclCode(decl.kind):
+        if len(decl.generic) > 0:
+            return out
+        return lowerFunctionBody(state = out, unit = unit, declId = declId, owner = "", overrideName = "")
+    if syntax.isGivenDeclCode(decl.kind):
+        return lowerGivenMakerBody(state = out, unit = unit, declId = declId)
+    if semantics.isTypeDecl(decl) || syntax.isExtensionDeclCode(decl.kind):
+        if len(decl.generic) > 0:
+            return out
+        let owner: String = declName(unit = unit, bytes = out.bytes, decl = decl)
+        if syntax.isExtensionDeclCode(decl.kind) && isGenericTemplateOwner(env = out.env, name = owner):
+            return out
+        var i: I32 = 0
+        while i < len(decl.kids):
+            let child: DeclNode = unit.ast.decls[decl.kids[i]]
+            if syntax.isFunctionDeclCode(child.kind) && len(child.generic) == 0:
+                out = lowerFunctionBody(state = out, unit = unit, declId = decl.kids[i], owner = owner, overrideName = "")
+            i = i + 1
+    return out
+
+; 单单元声明：按顶层声明序登记，起址与条数记进索引，体面据此就地补体。
+lowerUnitShells|func(state: LowerState, unit: module_loader.CompilationUnit,) -> (LowerState,):
+    var out: LowerState = state
+    var i: I32 = 0
+    while i < len(unit.ast.items):
+        out = lowerDeclShape(state = out, unit = unit, declId = unit.ast.items[i])
+        i = i + 1
+    return out
+
+; 单单元体：与声明面同序走后补体；单元序由调用方给，降载不再排序。
+lowerUnitBodiesOf|func(state: LowerState, unit: module_loader.CompilationUnit,) -> (LowerState,):
     var out: LowerState = state
     var i: I32 = 0
     while i < len(unit.ast.items):
@@ -321,10 +398,63 @@ lowerUnit|func(state: LowerState, unit: module_loader.CompilationUnit,) -> (Lowe
         i = i + 1
     return out
 
-; 入口：先建类型映射与声明面、槽位面，再逐单元降函数表。
-; 映射错误与函数级失败分表存放：前者没有对应函数，不能参与「每个空体一条」的对照。
+; 实例声明：模板体另降，声明面只登记签名；环境与类型表逐实例换，与体面同一套换法。
+lowerInstanceShell|func(state: LowerState, index: I32,) -> (LowerState,):
+    var out: LowerState = state
+    let inst: GenericInstance = out.generics.instances[index]
+    let savedEnv: MemberEnv = out.env
+    let savedTypes: semantics.ExprTypes = out.types
+    let savedSelf: I32 = out.selfType
+    let savedUnit: I32 = out.unitIndex
+    let savedBytes: Array<U8> = out.bytes
+    out.env = inst.env
+    out.types = inst.types
+    out.unitIndex = inst.unit
+    out.selfType = inst.selfType
+    out.bytes = module_loader.unitBytes(inst.env.units[inst.unit])
+    let before: I32 = len(out.functions)
+    out = lowerFunctionShell(state = out, unit = inst.env.units[inst.unit], declId = inst.decl, owner = "", overrideName = inst.name)
+    out.env = savedEnv
+    out.types = savedTypes
+    out.selfType = savedSelf
+    out.unitIndex = savedUnit
+    out.bytes = savedBytes
+    if len(out.functions) > before:
+        out.instanceShell = out.instanceShell.append(before)
+    else:
+        out.instanceShell = out.instanceShell.append(-1)
+    return out
+
+; 实例体：按实例表下标找它自己的声明位；缺席即跳过，不按名字猜。
+lowerInstanceBody|func(state: LowerState, index: I32,) -> (LowerState,):
+    var out: LowerState = state
+    if index < 0 || index >= len(out.instanceShell):
+        return out
+    let at: I32 = out.instanceShell[index]
+    if at < 0:
+        return out
+    let inst: GenericInstance = out.generics.instances[index]
+    let savedEnv: MemberEnv = out.env
+    let savedTypes: semantics.ExprTypes = out.types
+    let savedSelf: I32 = out.selfType
+    let savedUnit: I32 = out.unitIndex
+    let savedBytes: Array<U8> = out.bytes
+    out.env = inst.env
+    out.types = inst.types
+    out.unitIndex = inst.unit
+    out.selfType = inst.selfType
+    out.bytes = module_loader.unitBytes(inst.env.units[inst.unit])
+    out = lowerFunctionBodyAt(state = out, at = at, unit = inst.env.units[inst.unit], declId = inst.decl, owner = "", overrideName = inst.name)
+    out.env = savedEnv
+    out.types = savedTypes
+    out.selfType = savedSelf
+    out.unitIndex = savedUnit
+    out.bytes = savedBytes
+    return out
+
+; 声明面：类型映射、声明表、槽位面与逐单元的函数声明；全图一趟，体一条都不降。
 ; 声明面与槽位面在建类型池之后折，故它们的类型下标与节点同域。
-lowerWorkspace|func(input: LowerEnv,) -> (IrModule,):
+lowerDeclarations|func(input: LowerEnv,) -> (LowerState,):
     var state: LowerState = LowerState()
     state.env = input.env
     state.types = input.types
@@ -338,25 +468,36 @@ lowerWorkspace|func(input: LowerEnv,) -> (IrModule,):
     while u < len(input.env.units):
         state.unitIndex = u
         state.bytes = module_loader.unitBytes(input.env.units[u])
-        state = lowerUnit(state = state, unit = input.env.units[u])
+        let before: I32 = len(state.functions)
+        state = lowerUnitShells(state = state, unit = input.env.units[u])
+        state.unitStart = state.unitStart.append(before)
+        state.unitCount = state.unitCount.append(len(state.functions) - before)
         u = u + 1
-    ; 实例体在模板单元上降；环境与类型表逐实例换，函数名取实例符号。
     var g: I32 = 0
     while g < len(input.generics.instances):
-        let inst: GenericInstance = input.generics.instances[g]
-        let savedEnv: MemberEnv = state.env
-        let savedTypes: ExprTypes = state.types
-        let savedSelf: I32 = state.selfType
-        state.env = inst.env
-        state.types = inst.types
-        state.unitIndex = inst.unit
-        state.selfType = inst.selfType
-        state.bytes = module_loader.unitBytes(inst.env.units[inst.unit])
-        state = lowerFunction(state = state, unit = inst.env.units[inst.unit], declId = inst.decl, owner = "", overrideName = inst.name)
-        state.env = savedEnv
-        state.types = savedTypes
-        state.selfType = savedSelf
+        state = lowerInstanceShell(state = state, index = g)
         g = g + 1
+    return state
+
+; 体面：只补给定单元与实例的体；闭包在补体过程中追加，声明面区间因此不受影响。
+lowerBodies|func(state: LowerState, units: Array<I32>, instances: Array<I32>,) -> (LowerState,):
+    var out: LowerState = state
+    var i: I32 = 0
+    while i < len(units):
+        let u: I32 = units[i]
+        if u >= 0 && u < len(out.env.units):
+            out.unitIndex = u
+            out.bytes = module_loader.unitBytes(out.env.units[u])
+            out = lowerUnitBodiesOf(state = out, unit = out.env.units[u])
+        i = i + 1
+    i = 0
+    while i < len(instances):
+        out = lowerInstanceBody(state = out, index = instances[i])
+        i = i + 1
+    return out
+
+; 模块装配：把降载状态折成后端只读的那张模块。
+assembleModule|func(state: LowerState, input: LowerEnv,) -> (IrModule,):
     var out: IrModule = IrModule()
     out.types = state.map.pool
     out.nodes = state.nodes
@@ -370,6 +511,27 @@ lowerWorkspace|func(input: LowerEnv,) -> (IrModule,):
     out.errors = state.errors
     out.typeErrors = state.map.errors
     return out
+
+; 全量降载：声明面与体面都走全图；单单元、测试与转储都从这里进。
+lowerWorkspace|func(input: LowerEnv,) -> (IrModule,):
+    var units: Array<I32> = []
+    var i: I32 = 0
+    while i < len(input.env.units):
+        units = units.append(i)
+        i = i + 1
+    var instances: Array<I32> = []
+    i = 0
+    while i < len(input.generics.instances):
+        instances = instances.append(i)
+        i = i + 1
+    return lowerWorkspaceSliced(input = input, units = units, instances = instances)
+
+; 切段降载：声明面照全图建，体面只补给定单元与实例。
+; 两条路走同一份声明面与同一套补体次序，故同一个包的 .ll 在切段与全量下逐字节相同。
+lowerWorkspaceSliced|func(input: LowerEnv, units: Array<I32>, instances: Array<I32>,) -> (IrModule,):
+    var state: LowerState = lowerDeclarations(input = input)
+    state = lowerBodies(state = state, units = units, instances = instances)
+    return assembleModule(state = state, input = input)
 
 ; 外部数据符号合并：同名只留一条，类型取先登记的那条；顺序即首次使用序。
 mergeExternData|func(table: Array<IrExternData>, more: Array<IrExternData>,) -> (Array<IrExternData>,):
