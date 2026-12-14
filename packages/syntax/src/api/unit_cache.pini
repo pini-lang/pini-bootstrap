@@ -1,0 +1,328 @@
+; 单元缓存载荷：解析与展开的全部产物。文本与字节视图不在其中，调用方从磁盘重填。
+; 缓存只替代词法与语法这两步；语义各层读到的仍是同一棵池化的树。
+[unit_cache|import]
+support = "../../../support"
+diagnosticsModule = "../../../diagnostics"
+
+(UnitPayload)
+ok: Bool = false
+ast: Ast = Ast()
+segments: Array<Segment> = []
+issues: Array<LexIssue> = []
+warnings: Array<LexWarning> = []
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+
+; 格式版本：字段序、行记号或枚举短码一改就要升；旧文件随即读不成载荷，按未命中处理。
+unitCacheVersion|func() -> (I32,):
+    return 2
+
+; 编码：头段给版本与四池容量，随后逐池逐节点一行，末尾接词法三表与诊断。
+; 容量写进头段是为了让截断的文件能被认出来：节点数对不上即整份作废。
+encodeUnitPayload|func(ast: Ast, segments: Array<Segment>, issues: Array<LexIssue>, warnings: Array<LexWarning>, diagnostics: Array<diagnosticsModule.Diagnostic>,) -> (String,):
+    var text: String = "v\t" + support.intText(value = unitCacheVersion()) + "\n"
+    text = text + "ast\t" + support.intText(value = len(ast.types)) + "\t" + support.intText(value = len(ast.exprs)) + "\t" + support.intText(value = len(ast.stmts)) + "\t" + support.intText(value = len(ast.decls)) + "\t" + support.intText(value = len(ast.items)) + "\n"
+    var i: I32 = 0
+    while i < len(ast.types):
+        let one: TypeNode = ast.types[i]
+        text = text + "t\t" + support.intText(value = one.kind) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\t" + support.intText(value = one.nameStart) + "\t" + support.intText(value = one.nameEnd) + "\t" + support.intText(value = one.ret) + "\t" + fieldText(value = one.labels) + "\t" + ucKidsText(items = one.kids) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(ast.exprs):
+        let one: ExprNode = ast.exprs[i]
+        text = text + "e\t" + support.intText(value = one.kind) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\t" + support.intText(value = one.nameStart) + "\t" + support.intText(value = one.nameEnd) + "\t" + support.intText(value = one.op) + "\t" + support.intText(value = one.typeId) + "\t" + support.intText(value = one.body) + "\t" + ucFlagText(value = one.isAsync) + "\t" + support.intText(value = one.labelStart) + "\t" + support.intText(value = one.labelEnd) + "\t" + ucKidsText(items = one.kids) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(ast.stmts):
+        let one: StmtNode = ast.stmts[i]
+        text = text + "s\t" + support.intText(value = one.kind) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\t" + support.intText(value = one.op) + "\t" + support.intText(value = one.typeId) + "\t" + support.intText(value = one.nameStart) + "\t" + support.intText(value = one.nameEnd) + "\t" + ucKidsText(items = one.kids) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(ast.decls):
+        let one: DeclNode = ast.decls[i]
+        text = text + "d\t" + support.intText(value = one.kind) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\t" + support.intText(value = one.nameStart) + "\t" + support.intText(value = one.nameEnd) + "\t" + support.intText(value = one.typeId) + "\t" + support.intText(value = one.body) + "\t" + ucFlagText(value = one.mutable) + "\t" + ucFlagText(value = one.isTest) + "\t" + ucFlagText(value = one.isFunc) + "\t" + ucFlagText(value = one.returnNested) + "\t" + ucFlagText(value = one.isForeign) + "\t" + ucFlagText(value = one.isUnsafe) + "\t" + ucFlagText(value = one.isOwn) + "\t" + ucFlagText(value = one.isUsing) + "\t" + ucFlagText(value = one.isSelf) + "\t" + ucFlagText(value = one.isAsync) + "\t" + ucKidsText(items = one.kids) + "\t" + ucKidsText(items = one.generic) + "\t" + ucFlagText(value = one.composed) + "\t" + support.intText(value = one.blockForm) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(ast.items):
+        text = text + "i\t" + support.intText(value = ast.items[i]) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(segments):
+        let one: Segment = segments[i]
+        text = text + "g\t" + support.intText(value = ucSegmentKindCode(value = one.kind)) + "\t" + support.intText(value = one.code) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(issues):
+        let one: LexIssue = issues[i]
+        text = text + "q\t" + support.intText(value = ucIssueKindCode(value = one.kind)) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(warnings):
+        let one: LexWarning = warnings[i]
+        text = text + "w\t" + support.intText(value = ucWarningKindCode(value = one.kind)) + "\t" + support.intText(value = ucTextRoleCode(value = one.role)) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\n"
+        i = i + 1
+    return text + diagnosticsModule.replayEncode(items = diagnostics)
+
+; 解码：版本不符、容量对不上或读不出头段都答未命中，绝不返回半棵树。
+decodeUnitPayload|func(text: String,) -> (UnitPayload,):
+    var out: UnitPayload = UnitPayload()
+    var diagText: String = ""
+    var wantTypes: I32 = -1
+    var wantExprs: I32 = -1
+    var wantStmts: I32 = -1
+    var wantDecls: I32 = -1
+    var wantItems: I32 = -1
+    let lines: Array<String> = text.split("\n")
+    var i: I32 = 0
+    while i < len(lines):
+        let fields: Array<String> = lines[i].split("\t")
+        let tag: String = fields[0]
+        if tag == "v":
+            if ucFieldAt(fields = fields, at = 1) != support.intText(value = unitCacheVersion()):
+                return out
+            out.ok = true
+        elif tag == "ast":
+            wantTypes = support.intField(text = ucFieldAt(fields = fields, at = 1))
+            wantExprs = support.intField(text = ucFieldAt(fields = fields, at = 2))
+            wantStmts = support.intField(text = ucFieldAt(fields = fields, at = 3))
+            wantDecls = support.intField(text = ucFieldAt(fields = fields, at = 4))
+            wantItems = support.intField(text = ucFieldAt(fields = fields, at = 5))
+        elif tag == "t":
+            out.ast.types = out.ast.types.append(ucTypeNodeOf(fields = fields))
+        elif tag == "e":
+            out.ast.exprs = out.ast.exprs.append(ucExprNodeOf(fields = fields))
+        elif tag == "s":
+            out.ast.stmts = out.ast.stmts.append(ucStmtNodeOf(fields = fields))
+        elif tag == "d":
+            out.ast.decls = out.ast.decls.append(ucDeclNodeOf(fields = fields))
+        elif tag == "i":
+            out.ast.items = out.ast.items.append(support.intField(text = ucFieldAt(fields = fields, at = 1)))
+        elif tag == "g":
+            out.segments = out.segments.append(ucSegmentOf(fields = fields))
+        elif tag == "q":
+            out.issues = out.issues.append(ucIssueOf(fields = fields))
+        elif tag == "w":
+            out.warnings = out.warnings.append(ucWarningOf(fields = fields))
+        elif tag == "diag" || tag == "label" || tag == "note":
+            diagText = diagText + lines[i] + "\n"
+        i = i + 1
+    if !out.ok:
+        return out
+    if wantTypes != len(out.ast.types) || wantExprs != len(out.ast.exprs) || wantStmts != len(out.ast.stmts) || wantDecls != len(out.ast.decls) || wantItems != len(out.ast.items):
+        out.ok = false
+        return out
+    out.diagnostics = diagnosticsModule.replayDecode(text = diagText)
+    return out
+
+; 字段取值：越界答空串，缺项按默认值读，坏文件不因少一列就崩。
+ucFieldAt|func(fields: Array<String>, at: I32,) -> (String,):
+    if at < 0 || at >= len(fields):
+        return ""
+    return fields[at]
+
+; 布尔文本：真写 1、假写 0。
+ucFlagText|func(value: Bool,) -> (String,):
+    if value:
+        return "1"
+    return "0"
+
+; 池下标表：逗号分隔；空表答空串，读回时按空段跳过。
+ucKidsText|func(items: Array<I32>,) -> (String,):
+    if len(items) == 0:
+        return "-"
+    var text: String = ""
+    var i: I32 = 0
+    while i < len(items):
+        if i > 0:
+            text = text + ","
+        text = text + support.intText(value = items[i])
+        i = i + 1
+    return text
+
+; 字段哨兵：空串写一个短横。内建切分会丢掉空段，中间字段一空就整体左移错位。
+fieldText|func(value: String,) -> (String,):
+    if len(value) == 0:
+        return "-"
+    return support.escapeFieldText(text = value)
+
+; 哨兵读回：短横答空串，其余按转义还原。
+fieldValue|func(text: String,) -> (String,):
+    if text == "-":
+        return ""
+    return support.unescapeFieldText(text = text)
+
+; 池下标表读回：空串答空表。
+ucKidsOf|func(text: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    if len(text) == 0 || text == "-":
+        return out
+    let parts: Array<String> = text.split(",")
+    var i: I32 = 0
+    while i < len(parts):
+        out = out.append(support.intField(text = parts[i]))
+        i = i + 1
+    return out
+
+ucTypeNodeOf|func(fields: Array<String>,) -> (TypeNode,):
+    var one: TypeNode = TypeNode()
+    one.kind = support.intField(text = ucFieldAt(fields = fields, at = 1))
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    one.nameStart = support.intField(text = ucFieldAt(fields = fields, at = 4))
+    one.nameEnd = support.intField(text = ucFieldAt(fields = fields, at = 5))
+    one.ret = support.intField(text = ucFieldAt(fields = fields, at = 6))
+    one.labels = fieldValue(text = ucFieldAt(fields = fields, at = 7))
+    one.kids = ucKidsOf(text = ucFieldAt(fields = fields, at = 8))
+    return one
+
+ucExprNodeOf|func(fields: Array<String>,) -> (ExprNode,):
+    var one: ExprNode = ExprNode()
+    one.kind = support.intField(text = ucFieldAt(fields = fields, at = 1))
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    one.nameStart = support.intField(text = ucFieldAt(fields = fields, at = 4))
+    one.nameEnd = support.intField(text = ucFieldAt(fields = fields, at = 5))
+    one.op = support.intField(text = ucFieldAt(fields = fields, at = 6))
+    one.typeId = support.intField(text = ucFieldAt(fields = fields, at = 7))
+    one.body = support.intField(text = ucFieldAt(fields = fields, at = 8))
+    one.isAsync = ucFieldAt(fields = fields, at = 9) == "1"
+    one.labelStart = support.intField(text = ucFieldAt(fields = fields, at = 10))
+    one.labelEnd = support.intField(text = ucFieldAt(fields = fields, at = 11))
+    one.kids = ucKidsOf(text = ucFieldAt(fields = fields, at = 12))
+    return one
+
+ucStmtNodeOf|func(fields: Array<String>,) -> (StmtNode,):
+    var one: StmtNode = StmtNode()
+    one.kind = support.intField(text = ucFieldAt(fields = fields, at = 1))
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    one.op = support.intField(text = ucFieldAt(fields = fields, at = 4))
+    one.typeId = support.intField(text = ucFieldAt(fields = fields, at = 5))
+    one.nameStart = support.intField(text = ucFieldAt(fields = fields, at = 6))
+    one.nameEnd = support.intField(text = ucFieldAt(fields = fields, at = 7))
+    one.kids = ucKidsOf(text = ucFieldAt(fields = fields, at = 8))
+    return one
+
+ucDeclNodeOf|func(fields: Array<String>,) -> (DeclNode,):
+    var one: DeclNode = DeclNode()
+    one.kind = support.intField(text = ucFieldAt(fields = fields, at = 1))
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    one.nameStart = support.intField(text = ucFieldAt(fields = fields, at = 4))
+    one.nameEnd = support.intField(text = ucFieldAt(fields = fields, at = 5))
+    one.typeId = support.intField(text = ucFieldAt(fields = fields, at = 6))
+    one.body = support.intField(text = ucFieldAt(fields = fields, at = 7))
+    one.mutable = ucFieldAt(fields = fields, at = 8) == "1"
+    one.isTest = ucFieldAt(fields = fields, at = 9) == "1"
+    one.isFunc = ucFieldAt(fields = fields, at = 10) == "1"
+    one.returnNested = ucFieldAt(fields = fields, at = 11) == "1"
+    one.isForeign = ucFieldAt(fields = fields, at = 12) == "1"
+    one.isUnsafe = ucFieldAt(fields = fields, at = 13) == "1"
+    one.isOwn = ucFieldAt(fields = fields, at = 14) == "1"
+    one.isUsing = ucFieldAt(fields = fields, at = 15) == "1"
+    one.isSelf = ucFieldAt(fields = fields, at = 16) == "1"
+    one.isAsync = ucFieldAt(fields = fields, at = 17) == "1"
+    one.kids = ucKidsOf(text = ucFieldAt(fields = fields, at = 18))
+    one.generic = ucKidsOf(text = ucFieldAt(fields = fields, at = 19))
+    one.composed = ucFieldAt(fields = fields, at = 20) == "1"
+    one.blockForm = support.intField(text = ucFieldAt(fields = fields, at = 21))
+    return one
+
+ucSegmentOf|func(fields: Array<String>,) -> (Segment,):
+    var one: Segment = Segment()
+    one.kind = ucSegmentKindAt(code = support.intField(text = ucFieldAt(fields = fields, at = 1)))
+    one.code = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 4))
+    return one
+
+ucIssueOf|func(fields: Array<String>,) -> (LexIssue,):
+    var one: LexIssue = LexIssue()
+    one.kind = ucIssueKindAt(code = support.intField(text = ucFieldAt(fields = fields, at = 1)))
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    return one
+
+ucWarningOf|func(fields: Array<String>,) -> (LexWarning,):
+    var one: LexWarning = LexWarning()
+    one.kind = ucWarningKindAt(code = support.intField(text = ucFieldAt(fields = fields, at = 1)))
+    one.role = ucTextRoleAt(code = support.intField(text = ucFieldAt(fields = fields, at = 2)))
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 4))
+    return one
+
+; 段类别短码：字面量与插值两支，次序与枚举定义一致。
+ucSegmentKindCode|func(value: SegmentKind,) -> (I32,):
+    match value:
+        case .segmentLiteral:
+            return 0
+        case .segmentInterpolation:
+            return 1
+    return 0
+
+ucSegmentKindAt|func(code: I32,) -> (SegmentKind,):
+    if code == 1:
+        return .segmentInterpolation
+    return .segmentLiteral
+
+; 词法问题短码：与枚举定义同序；新增项追加在末尾，不插队。
+ucIssueKindCode|func(value: LexIssueKind,) -> (I32,):
+    match value:
+        case .issueTabIndent:
+            return 0
+        case .issueBom:
+            return 1
+        case .issueUnknownByte:
+            return 2
+        case .issueUnterminatedString:
+            return 3
+        case .issueBadEscape:
+            return 4
+        case .issueNumberFormat:
+            return 5
+        case .issueUnterminatedInterpolation:
+            return 6
+        case .issueMisplacedCombiningMark:
+            return 7
+        case .issueMixedScripts:
+            return 8
+    return 0
+
+ucIssueKindAt|func(code: I32,) -> (LexIssueKind,):
+    if code == 1:
+        return .issueBom
+    if code == 2:
+        return .issueUnknownByte
+    if code == 3:
+        return .issueUnterminatedString
+    if code == 4:
+        return .issueBadEscape
+    if code == 5:
+        return .issueNumberFormat
+    if code == 6:
+        return .issueUnterminatedInterpolation
+    if code == 7:
+        return .issueMisplacedCombiningMark
+    if code == 8:
+        return .issueMixedScripts
+    return .issueTabIndent
+
+; 词法警告短码：目前只有双向控制字符一支。
+ucWarningKindCode|func(value: LexWarningKind,) -> (I32,):
+    return 0
+
+ucWarningKindAt|func(code: I32,) -> (LexWarningKind,):
+    return .warningBidiControlInText
+
+; 文本角色短码：注释与字符串两支。
+ucTextRoleCode|func(value: LexTextRole,) -> (I32,):
+    match value:
+        case .textComment:
+            return 0
+        case .textString:
+            return 1
+    return 0
+
+ucTextRoleAt|func(code: I32,) -> (LexTextRole,):
+    if code == 1:
+        return .textString
+    return .textComment

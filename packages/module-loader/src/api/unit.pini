@@ -1,6 +1,7 @@
 [unit|import]
 syntax = "../../../syntax"
 diagnostics = "../../../diagnostics"
+package = "../../../package"
 
 ; 编译单元：归一后的源文本、工作区相对路径、语法树与语法诊断、词法问题分列。
 ; 字节视图在装载时填一次：语义各层按单元取用，不再各自转换整份文本。
@@ -21,15 +22,24 @@ unitBytes|func(_unit: CompilationUnit,) -> (Array<U8>,):
     return tempUtf8Bytes(_unit.text)
 
 ; 单元装载结果：失败时 unit 无效，成功时 error 无效；调用方只看 failed 分流。
+; `cached` 只表示这一份是从缓存取的，装载成败与它无关。
 (UnitLoad)
 unit: CompilationUnit = CompilationUnit()
 error: LoadError = LoadError()
 failed: Bool = false
+cached: Bool = false
+
+; 单元缓存：目录为空即不启用；身份含编译器版本与格式版本，任一变化都换键。
+(UnitCache)
+dir: String = ""
+identity: String = ""
 
 ; 装载结果：按路径升序的单元与装载期错误；错误非空时单元集不完整。
 (LoadResult)
 units: Array<CompilationUnit> = []
 errors: Array<LoadError> = []
+; 从缓存取回的单元数：解析面读它，产物与诊断不受影响。
+cachedUnits: I32 = 0
 
 ((LoadResult))
 ; 可用：没有任何装载期错误。
@@ -52,17 +62,22 @@ diagnosticCount|self() -> (I32,):
         i = i + 1
     return total
 
-; 从文本建单元：文本检查、换行归一、解析、展开四步；检查不过不解析，错误带偏移。
-; 展开的诊断并入单元诊断：码与位置同宿主，行列由渲染期按标量计。
+; 从文本建单元：文本检查、换行归一之后交给 buildUnit；检查不过不解析，错误带偏移。
 loadUnit|func(path: String, text: String,) -> (UnitLoad,):
-    var out: UnitLoad = UnitLoad()
     let check: SourceCheck = checkSourceText(text)
     if !check.passed:
+        var out: UnitLoad = UnitLoad()
         out.failed = true
         out.error = makeSourceError(kind = check.kind, path = path, offset = check.offset)
         return out
     let normalized: String = normalizeNewlines(text)
     let bytes: Array<U8> = tempUtf8Bytes(normalized)
+    return buildUnit(path = path, normalized = normalized, bytes = bytes)
+
+; 解析与展开：入参是已归一的文本与它的字节视图，不再重查文本。
+; 展开的诊断并入单元诊断：码与位置同宿主，行列由渲染期按标量计。
+buildUnit|func(path: String, normalized: String, bytes: Array<U8>,) -> (UnitLoad,):
+    var out: UnitLoad = UnitLoad()
     let parsed: ParseResult = syntax.parseFile(text = normalized, file = path)
     let expanded: ExpandOutcome = syntax.expandUnrolls(ast = parsed.ast, bytes = bytes)
     var unit: CompilationUnit = CompilationUnit()
@@ -81,3 +96,71 @@ loadUnit|func(path: String, text: String,) -> (UnitLoad,):
         e = e + 1
     out.unit = unit
     return out
+
+; 缓存键：身份与归一文一起取摘要。文本变或编译器、格式版本变都换键。
+unitCacheKey|func(cache: UnitCache, text: String,) -> (String,):
+    return package.sha256Hex(cache.identity + "\n" + text)
+
+; 缓存路径：键即内容摘要，同内容共享一条，不必转义源路径。
+unitCachePath|func(cache: UnitCache, key: String,) -> (String,):
+    return cache.dir + "/" + key + ".unit"
+
+; 带缓存的单元构造：命中即反序列化，未命中才解析并把结果写回。
+; 文本与字节视图始终按磁盘这一份填，缓存只替换词法与语法两步，语义层看到的是同一棵树。
+loadUnitCached|func(path: String, text: String, cache: UnitCache,) -> (UnitLoad,):
+    let check: SourceCheck = checkSourceText(text)
+    if !check.passed:
+        var bad: UnitLoad = UnitLoad()
+        bad.failed = true
+        bad.error = makeSourceError(kind = check.kind, path = path, offset = check.offset)
+        return bad
+    let normalized: String = normalizeNewlines(text)
+    let bytes: Array<U8> = tempUtf8Bytes(normalized)
+    if len(cache.dir) == 0:
+        return buildUnit(path = path, normalized = normalized, bytes = bytes)
+    let key: String = unitCacheKey(cache = cache, text = normalized)
+    let hit: syntax.UnitPayload = readUnitCache(path = unitCachePath(cache = cache, key = key))
+    if hit.ok:
+        var out: UnitLoad = UnitLoad()
+        out.unit = unitFromPayload(path = path, normalized = normalized, bytes = bytes, payload = hit)
+        out.cached = true
+        return out
+    let built: UnitLoad = buildUnit(path = path, normalized = normalized, bytes = bytes)
+    if !built.failed:
+        writeUnitCache(path = unitCachePath(cache = cache, key = key), unit = built.unit)
+    return built
+
+; 读缓存：缺文件、读不出、格式不符都答未命中，调用方回落解析。
+readUnitCache|func(path: String,) -> (syntax.UnitPayload,):
+    let read = tryReadFile(path)
+    match read:
+        case .ok(text,):
+            return syntax.decodeUnitPayload(text = text)
+        case .err(_reason,):
+            return syntax.UnitPayload()
+    return syntax.UnitPayload()
+
+; 写缓存：目录不在就先建；写失败不当作装载错误，缓存只是加速。
+writeUnitCache|func(path: String, unit: CompilationUnit,) -> ():
+    let dir: String = parentOf(path = path)
+    if len(dir) > 0:
+        ensureDir(dir)
+    writeFile(path, syntax.encodeUnitPayload(ast = unit.ast, segments = unit.segments, issues = unit.issues, warnings = unit.warnings, diagnostics = unit.diagnostics))
+    return
+
+; 从载荷组装单元：四张表与诊断直接取缓存，文本与字节用本轮读到的这一份。
+unitFromPayload|func(path: String, normalized: String, bytes: Array<U8>, payload: syntax.UnitPayload,) -> (CompilationUnit,):
+    var unit: CompilationUnit = CompilationUnit()
+    unit.path = path
+    unit.text = normalized
+    unit.bytes = bytes
+    unit.segments = payload.segments
+    unit.ast = payload.ast
+    unit.diagnostics = payload.diagnostics
+    unit.issues = payload.issues
+    unit.warnings = payload.warnings
+    return unit
+
+; 缓存身份：编译器版本与格式版本各管一段，任一变化都换键，旧文件随即读不成载荷。
+unitCacheIdentity|func() -> (String,):
+    return package.cacheIdentity(compiler = "pini " + package.piniVersion()) + " unit" + "\(syntax.unitCacheVersion())"
