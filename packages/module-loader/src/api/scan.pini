@@ -1,0 +1,278 @@
+; 依赖扫描：只读文本、算文件摘要、抽导入块，不建语法树。
+; 判定与文件级粒度都以这里的结果为输入，故读不出或读不懂一律标为不可扫：宁可重算，不可误判干净。
+[scan|import]
+package = "../../../package"
+
+; 单个文件：根相对路径、文本摘要与它声明的导入边；ok 为假表示头段读不懂。
+(ScannedFile)
+path: String = ""
+digest: String = ""
+imports: Array<String> = []
+ok: Bool = true
+
+; 包扫描：名、根、文件表、聚合摘要、包级边与不可扫文件数。
+; 文件表用 `路径=摘要` 一行一项，排序交给台账侧，扫描不改次序。
+(PackageScan)
+name: String = ""
+rootPath: String = ""
+files: Array<ScannedFile> = []
+source: String = ""
+imports: Array<String> = []
+unscannable: I32 = 0
+
+; 工作区扫描：按计划拓扑序的包与收集期错误。
+(WorkspaceScan)
+packages: Array<PackageScan> = []
+errors: Array<LoadError> = []
+
+; 导入抽取：包名集合与「头段是否读得懂」。
+(ImportExtract)
+names: Array<String> = []
+ok: Bool = true
+
+; 表项追加：同名不重复，顺序按首见，排序交给渲染。
+appendScannedName|func(items: Array<String>, value: String,) -> (Array<String>,):
+    if hasScannedName(items = items, value = value):
+        return items
+    return items.append(value)
+
+; 表内命中：逐项相等。
+hasScannedName|func(items: Array<String>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 导入首行 `[名字|import]`：方括号包住整行、竖线只有一根、右段是 import、名字非空且无空白。
+importBlockName|func(line: String,) -> (String,):
+    if len(line) < 10:
+        return ""
+    if !(line.substring(0, 1) == "[") || !(line.substring(len(line) - 1, len(line)) == "]"):
+        return ""
+    let inner: String = line.substring(1, len(line) - 1)
+    let parts: Array<String> = inner.split("|")
+    if len(parts) != 2:
+        return ""
+    if parts[1] != "import":
+        return ""
+    if len(parts[0]) == 0 || hasImportSpace(text = parts[0]):
+        return ""
+    return parts[0]
+
+; 条目行 `别名 = "路径"`：等号左侧非空且无空白，右侧以引号开头，取首个引号串。
+importEntryValue|func(line: String,) -> (String,):
+    let eq: I32 = line.indexOf("=")
+    if eq <= 0:
+        return ""
+    let key: String = package.trimSpace(line.substring(0, eq))
+    if len(key) == 0 || hasImportSpace(text = key):
+        return ""
+    let value: String = package.trimSpace(line.substring(eq + 1, len(line)))
+    if len(value) < 2 || !(value.substring(0, 1) == "\""):
+        return ""
+    var close: I32 = -1
+    var i: I32 = 1
+    while i < len(value):
+        if value.substring(i, i + 1) == "\"":
+            close = i
+            break
+        i = i + 1
+    if close < 0:
+        return ""
+    return value.substring(1, close)
+
+; 空白判定：只认空格与制表符；名字里出现即不是合法的导入键。
+hasImportSpace|func(text: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(text):
+        let one: String = text.substring(i, i + 1)
+        if one == " " || one == "\t":
+            return true
+        i = i + 1
+    return false
+
+; 顶级声明首行：顶格且以块记号开头，或形如 `名|标签(`；导入块由它隐式关闭。
+; 认标签而不只认 func：测试用的 `名|test(` 同样是顶级声明，只认 func 会把块误判成没关。
+isTopLevelHead|func(line: String, raw: String,) -> (Bool,):
+    if len(line) == 0 || !(line == raw):
+        return false
+    let head: String = line.substring(0, 1)
+    if head == "(" || head == "{" || head == "[" || head == "<":
+        return true
+    let bar: I32 = line.indexOf("|")
+    let paren: I32 = line.indexOf("(")
+    return bar > 0 && paren > bar
+
+; 按根相对路径取包名：计划里包根的精确匹配，未命中答空串。
+planNameAtRoot|func(plan: BuildPlan, rootPath: String,) -> (String,):
+    var i: I32 = 0
+    while i < len(plan.packages):
+        if plan.packages[i].rootPath == rootPath:
+            return plan.packages[i].name
+        i = i + 1
+    return ""
+
+; 相对路径归一：`.` 与空段丢弃，`..` 弹一级，弹空即越界（越界答空串，由调用方判不可扫）。
+normalizeScanPath|func(path: String,) -> (String,):
+    let raw: Array<String> = path.split("/")
+    var stack: Array<String> = []
+    var i: I32 = 0
+    while i < len(raw):
+        let part: String = raw[i]
+        if part == "." || len(part) == 0:
+            i = i + 1
+            continue
+        if part == "..":
+            if len(stack) == 0:
+                return ""
+            stack = dropScanLast(items = stack)
+        else:
+            stack = stack.append(part)
+        i = i + 1
+    var joined: String = ""
+    i = 0
+    while i < len(stack):
+        if i > 0:
+            joined = joined + "/"
+        joined = joined + stack[i]
+        i = i + 1
+    return joined
+
+; 去掉末元素：数组按值传递，重建一份比原地删除更直白。
+dropScanLast|func(items: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(items) - 1:
+        out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 导入抽取：逐行扫全文，顶格的导入首行开块，块内只认条目行；块由下一个顶级声明关闭。
+; 块内出现第二块首行、读不懂的行、解不成包名的目标，都记 ok=假，调用方据此判该包脏。
+importsOf|func(path: String, text: String, plan: BuildPlan,) -> (ImportExtract,):
+    var out: ImportExtract = ImportExtract()
+    let dir: String = parentOf(path = path)
+    let lines: Array<String> = text.split("\n")
+    var inBlock: Bool = false
+    var i: I32 = 0
+    while i < len(lines):
+        let raw: String = lines[i]
+        let line: String = package.trimSpace(raw)
+        if inBlock:
+            if len(line) == 0 || package.startsWith(text = line, prefix = ";"):
+                i = i + 1
+                continue
+            let target: String = importEntryValue(line = line)
+            if len(target) > 0:
+                let joined: String = joinRel(parent = dir, child = target)
+                let name: String = planNameAtRoot(plan = plan, rootPath = normalizeScanPath(path = joined))
+                if len(name) == 0:
+                    out.ok = false
+                else:
+                    out.names = appendScannedName(items = out.names, value = name)
+                i = i + 1
+                continue
+            if len(importBlockName(line = line)) > 0:
+                out.ok = false
+                inBlock = false
+                i = i + 1
+                continue
+            if isTopLevelHead(line = line, raw = raw):
+                inBlock = false
+                continue
+            out.ok = false
+            i = i + 1
+            continue
+        if len(importBlockName(line = line)) > 0 && line == raw:
+            inBlock = true
+        i = i + 1
+    return out
+
+; 单文件：读得出才扫；读不出即不可扫，摘要与边都留空。
+scanFile|func(absPath: String, unitPath: String, plan: BuildPlan,) -> (ScannedFile,):
+    let read = tryReadFile(absPath)
+    match read:
+        case .ok(text,):
+            return scannedFromText(path = unitPath, text = text, plan = plan)
+        case .err(_reason,):
+            return unscannableFile(path = unitPath)
+
+; 扫一份文本：摘要取原文，抽边取同一份文本；两者同源，摘要变则边必重看。
+scannedFromText|func(path: String, text: String, plan: BuildPlan,) -> (ScannedFile,):
+    var out: ScannedFile = ScannedFile()
+    out.path = path
+    out.digest = package.sha256Hex(text)
+    let extracted: ImportExtract = importsOf(path = path, text = text, plan = plan)
+    out.imports = extracted.names
+    out.ok = extracted.ok
+    return out
+
+; 不可扫文件：只留路径，摘要为空；台账侧据此记零键，该包每轮重做。
+unscannableFile|func(path: String,) -> (ScannedFile,):
+    var out: ScannedFile = ScannedFile()
+    out.path = path
+    out.ok = false
+    return out
+
+; 包扫描：按 target 收集源码集后逐文件扫，再并入计划登记的生成模块产物。
+; 生成模块按产物路径读，不解析也不建单元：与装载层同一条来源，路径即单元路径。
+scanPackage|func(plan: BuildPlan, pk: PackagePlan,) -> (PackageScan,):
+    var out: PackageScan = PackageScan()
+    out.name = pk.name
+    out.rootPath = pk.rootPath
+    let abs: String = plan.rootPath + "/" + pk.rootPath
+    let set: SourceSet = collectPackage(packageAbs = abs, plan = pk)
+    var parts: Array<String> = []
+    var i: I32 = 0
+    while i < len(set.files):
+        let one: ScannedFile = scanFile(absPath = set.files[i].absPath, unitPath = set.files[i].unitPath, plan = plan)
+        out.files = out.files.append(one)
+        if one.ok:
+            parts = parts.append(one.path + "=" + one.digest)
+            var k: I32 = 0
+            while k < len(one.imports):
+                out.imports = appendScannedName(items = out.imports, value = one.imports[k])
+                k = k + 1
+        else:
+            out.unscannable = out.unscannable + 1
+        i = i + 1
+    var s: I32 = 0
+    while s < len(pk.steps):
+        let output: String = pk.steps[s].outputPath
+        let full: String = plan.rootPath + "/" + output
+        if exists(full):
+            parts = parts.append(output + "=" + package.sha256Hex(readFile(full)))
+        s = s + 1
+    out.source = package.filesDigest(text = package.filesText(files = parts))
+    return out
+
+; 工作区扫描：按计划拓扑序逐包扫，收集期错误原样带出，不在这里分流。
+scanWorkspace|func(plan: BuildPlan,) -> (WorkspaceScan,):
+    var out: WorkspaceScan = WorkspaceScan()
+    if !plan.isOK():
+        return out
+    var i: I32 = 0
+    while i < len(plan.packages):
+        out.packages = out.packages.append(scanPackage(plan = plan, pk = plan.packages[i]))
+        i = i + 1
+    return out
+
+; 按包名取扫描结果：未命中答空表；判定按计划序逐包比对。
+scanOf|func(ws: WorkspaceScan, name: String,) -> (PackageScan,):
+    var i: I32 = 0
+    while i < len(ws.packages):
+        if ws.packages[i].name == name:
+            return ws.packages[i]
+        i = i + 1
+    return PackageScan()
+
+; 不可扫总数：门禁读它，非零说明扫描面不足，读数里必须看得见。
+unscannableTotal|func(ws: WorkspaceScan,) -> (I32,):
+    var total: I32 = 0
+    var i: I32 = 0
+    while i < len(ws.packages):
+        total = total + ws.packages[i].unscannable
+        i = i + 1
+    return total

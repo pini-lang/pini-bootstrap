@@ -152,6 +152,7 @@ interfaceDriftDiagnostics|func(root: String, records: Array<semantics.InterfaceR
     return out
 
 ; 写接口缓存：按包序先判复用，命中不重算公开面；快照文本变了才重写，最后写记录。
+; 复用判据是包输入键，快照摘要另比一次：记录只描述上次写入，产物被换掉时键仍相等。
 ; 包序即计划拓扑序，依赖先于下游，故下游判失效时上游摘要已经就位。
 writeInterfaces|func(root: String, stdlib: module_loader.StdlibOption,) -> (InterfacesWrite,):
     var out: InterfacesWrite = InterfacesWrite()
@@ -159,6 +160,9 @@ writeInterfaces|func(root: String, stdlib: module_loader.StdlibOption,) -> (Inte
     if !plan.isOK():
         print("interfaces-plan-failed", plan.errorCount())
         return out
+    let identity: String = buildIdentity()
+    let planRead: PlanRead = package.readPlanFile(root = root, profile = plan.profile)
+    let scanned: module_loader.WorkspaceScan = module_loader.scanWorkspace(plan = plan)
     let ws: WorkspaceUnits = module_loader.loadWorkspaceGrouped(plan, stdlib = stdlib)
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
     let build: EnvBuild = buildEnv(units = units, packages = ws.packages)
@@ -175,14 +179,23 @@ writeInterfaces|func(root: String, stdlib: module_loader.StdlibOption,) -> (Inte
             return out
         let path: String = package.interfaceArtifactPath(root = root, profile = plan.profile, name = pk.name)
         let claimed: Array<CompilationUnit> = withoutStdlib(units = pk.units)
-        let source: String = packageSourceDigestOf(units = claimed, root = root)
+        let scan: module_loader.PackageScan = module_loader.scanOf(ws = scanned, name = pk.name)
+        let source: String = scan.source
+        let files: Array<String> = scanFileParts(pk = scan)
+        var generated: String = ""
+        let plannedAt: I32 = planPackageIndex(plan = plan, name = pk.name)
+        if plannedAt >= 0:
+            generated = package.generatedFace(scriptHash = plan.packages[plannedAt].scriptHash, ffi = package.ffiPlanText(plan.packages[plannedAt].ffi), macros = package.macroRowsText(macros = planRead.macros, package = pk.name))
         let deps: Array<InterfaceDep> = currentDeps(records = records, plan = plan, name = pk.name)
+        ; 不可扫的包一律不写键：扫描面不完整时无法证明源码未变，宁可每轮重算。
+        var key: String = package.packageInputKey(identity = identity, profile = plan.profile, name = pk.name, source = source, deps = deps, generated = generated)
+        if scan.unscannable > 0:
+            key = ""
         let seen: I32 = package.findEntryName(entries = old.entries, name = pk.name)
         var keep: InterfaceEntry = package.InterfaceEntry()
         var text: String = ""
-        if seen >= 0 && exists(path) && interfaceReusable(recorded = old.entries[seen], source = source, deps = deps, artifactText = readFile(path)):
+        if seen >= 0 && exists(path) && package.entryKeyReusable(recorded = old.entries[seen], key = key, artifactText = readFile(path)):
             keep = old.entries[seen]
-            keep.deps = deps
             text = readFile(path)
             out.reused = out.reused + 1
         else:
@@ -191,11 +204,14 @@ writeInterfaces|func(root: String, stdlib: module_loader.StdlibOption,) -> (Inte
             keep.name = pk.name
             keep.path = ".build/" + plan.profile + "/packages/" + pk.name + "/interface.api.txt"
             keep.hash = package.sha256Hex(text)
-            keep.deps = deps
             out.changed = out.changed + 1
             if !exists(path) || readFile(path) != text:
                 writeFile(path, text)
+        keep.deps = deps
+        keep.imports = scan.imports
+        keep.files = files
         keep.source = source
+        keep.key = key
         _ledger.entries = _ledger.entries.append(keep)
         var rec: InterfaceRecord = semantics.InterfaceRecord()
         rec.name = pk.name
@@ -205,6 +221,19 @@ writeInterfaces|func(root: String, stdlib: module_loader.StdlibOption,) -> (Inte
     writeFile(package.interfacesFilePath(root = root, profile = plan.profile), package.ledgerText(_ledger))
     out.ok = true
     out.packages = len(ws.packages)
+    let unusable: I32 = module_loader.unscannableTotal(ws = scanned)
+    if unusable > 0:
+        print("interfaces-unscannable", unusable)
+    return out
+
+; 文件表：只收读得懂的文件，`路径=摘要` 一项一条；排序与拼接交给台账渲染。
+scanFileParts|func(pk: module_loader.PackageScan,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(pk.files):
+        if pk.files[i].ok:
+            out = out.append(pk.files[i].path + "=" + pk.files[i].digest)
+        i = i + 1
     return out
 
 ; 接口读取：按记录打印每包摘要与快照文本，供下游工具读导出面而不重算公开面。
@@ -229,3 +258,62 @@ printInterfaceLedger|func(root: String,) -> ():
             print("interface-missing", one.name, one.path)
         i = i + 1
     return
+
+; 增量读数：逐包打印判脏结论，键与写记录同一套算法，读数因此可作判据。
+; 三态：clean 自身与上游都未变、dirty 自身输入变了、wait 上游脏而自身未定。
+printInterfaceGraph|func(root: String,) -> ():
+    let plan: BuildPlan = package.planEntry(root)
+    if !plan.isOK():
+        print("interfaces-plan-failed", plan.errorCount())
+        return
+    let identity: String = buildIdentity()
+    let planRead: PlanRead = package.readPlanFile(root = root, profile = plan.profile)
+    let scanned: module_loader.WorkspaceScan = module_loader.scanWorkspace(plan = plan)
+    let old: InterfaceUse = readInterfaceLedger(root = root, profile = plan.profile)
+    var states: Array<String> = []
+    var i: I32 = 0
+    while i < len(plan.packages):
+        let planned: PackagePlan = plan.packages[i]
+        let scan: module_loader.PackageScan = module_loader.scanOf(ws = scanned, name = planned.name)
+        let recordedAt: I32 = package.findEntryName(entries = old.entries, name = planned.name)
+        var state: String = "clean"
+        var key: String = ""
+        if scan.unscannable > 0:
+            state = "dirty"
+        elif recordedAt < 0:
+            state = "dirty"
+        else:
+            let recorded: InterfaceEntry = old.entries[recordedAt]
+            key = package.packageInputKey(identity = identity, profile = plan.profile, name = planned.name, source = scan.source, deps = recorded.deps, generated = package.generatedFace(scriptHash = planned.scriptHash, ffi = package.ffiPlanText(planned.ffi), macros = package.macroRowsText(macros = planRead.macros, package = planned.name)))
+            if key != recorded.key:
+                state = "dirty"
+            elif !exists(package.interfaceArtifactPath(root = root, profile = plan.profile, name = planned.name)):
+                state = "dirty"
+            elif depDirty(plan = plan, states = states, name = planned.name):
+                state = "wait"
+        states = states.append(state)
+        print("node", planned.name, state, keyHead(key = key))
+        i = i + 1
+    print("graph-ok", len(plan.packages), module_loader.unscannableTotal(ws = scanned))
+    return
+
+; 上游是否已判脏：依赖表里任一包的状态不是 clean 即为真；包名未进计划表的不算。
+depDirty|func(plan: BuildPlan, states: Array<String>, name: String,) -> (Bool,):
+    let at: I32 = planPackageIndex(plan = plan, name = name)
+    if at < 0:
+        return false
+    var i: I32 = 0
+    while i < len(plan.packages[at].requires):
+        let dep: I32 = planPackageIndex(plan = plan, name = plan.packages[at].requires[i])
+        if dep >= 0 && dep < len(states) && states[dep] != "clean":
+            return true
+        i = i + 1
+    return false
+
+; 键前缀：读数只给八位，够分辨同一包的前后两次；空键答 `-`，表示本轮不写键。
+keyHead|func(key: String,) -> (String,):
+    if len(key) == 0:
+        return "-"
+    if len(key) <= 8:
+        return key
+    return key.substring(0, 8)
