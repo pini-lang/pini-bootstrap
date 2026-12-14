@@ -314,10 +314,13 @@ gaps: Array<semantics.TypeGap> = []
 ; 带跳过表的装配（已有一份推导结果）：跳过名不报未定义，留给 E4-046 说「生成面没翻译」。
 ; 跳过表按单元所属包取，表与成员环境由调用方给：检查一处推一次，体检查与表达式检查不再各推一遍。
 ; 严格模式下这一面的缺口（实参与下标）与诊断一并带回。
-exprBundleWith|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>, types: semantics.ExprTypes, skips: Array<package.PlanSkip>, unitPackages: Array<String>, strict: Bool,) -> (ExprDiagnostics,):
+exprBundleWith|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>, types: semantics.ExprTypes, skips: Array<package.PlanSkip>, unitPackages: Array<String>, strict: Bool, checked: semantics.CheckSet,) -> (ExprDiagnostics,):
     var out: ExprDiagnostics = ExprDiagnostics()
     var u: I32 = 0
     while u < len(units):
+        if !semantics.unitChecked(set = checked, at = u):
+            u = u + 1
+            continue
         let names: Array<String> = module_loader.skipNamesFor(items = skips, package = module_loader.packageNameAt(items = unitPackages, index = u))
         let check: ExprCheck = semantics.checkUnitExprsGated(env = env, unitIndex = u, types = types, skips = names, strict = strict)
         var one: Array<Diagnostic> = exprDiagnostics(check)
@@ -334,7 +337,7 @@ exprBundleWith|func(env: semantics.MemberEnv, units: Array<module_loader.Compila
 
 ; 只要诊断的入口：调用方不看缺口时走这一条。
 exprPackageDiagnosticsWith|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>, types: semantics.ExprTypes, skips: Array<package.PlanSkip>, unitPackages: Array<String>, strict: Bool,) -> (Array<diagnosticsModule.Diagnostic>,):
-    return exprBundleWith(env = env, units = units, types = types, skips = skips, unitPackages = unitPackages, strict = strict).diagnostics
+    return exprBundleWith(env = env, units = units, types = types, skips = skips, unitPackages = unitPackages, strict = strict, checked = semantics.CheckSet()).diagnostics
 
 ; 带跳过表的装配：浅链自推一份再转调，仅供只跑表达式面的调用方（测试与单文件腿）。
 exprPackageDiagnosticsSkipping|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>, skips: Array<package.PlanSkip>, unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
@@ -344,12 +347,15 @@ exprPackageDiagnosticsSkipping|func(env: semantics.MemberEnv, units: Array<modul
 ; 宏常量诊断：声明的宏在计划里没有值报 E4-044；生成面跳过的名字报 E4-046。
 ; 两条都按单元所属包查表：同名宏与同名跳过项在别包声明时不串到本包。
 ; 生成面跳过名连调用位一起查：函数式宏被跳过时，用户写的正是调用。
-macroDiagnostics|func(units: Array<module_loader.CompilationUnit>, env: semantics.MemberEnv, macros: Array<package.PlanMacro>, skips: Array<package.PlanSkip>, unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
+macroDiagnostics|func(units: Array<module_loader.CompilationUnit>, env: semantics.MemberEnv, macros: Array<package.PlanMacro>, skips: Array<package.PlanSkip>, unitPackages: Array<String>, checked: semantics.CheckSet,) -> (Array<diagnosticsModule.Diagnostic>,):
     var out: Array<Diagnostic> = []
     if !hasDeclaredMacro(env = env) && len(skips) == 0:
         return out
     var u: I32 = 0
     while u < len(units):
+        if !semantics.unitChecked(set = checked, at = u):
+            u = u + 1
+            continue
         let unit: CompilationUnit = units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
         let locals: Array<String> = semantics.localOnlyNames(unit = unit)
@@ -591,10 +597,13 @@ inferWorkspaceDeep|func(env: semantics.MemberEnv, units: Array<module_loader.Com
     return out
 
 ; 整工作区体检查：逐单元逐顶层声明走一遍，错误按单元与声明序追加。
-bodyPackageDiagnostics|func(env: semantics.MemberEnv, types: semantics.ExprTypes, units: Array<module_loader.CompilationUnit>, strict: Bool,) -> (BodyDiagnostics,):
+bodyPackageDiagnostics|func(env: semantics.MemberEnv, types: semantics.ExprTypes, units: Array<module_loader.CompilationUnit>, strict: Bool, checked: semantics.CheckSet,) -> (BodyDiagnostics,):
     var out: BodyDiagnostics = BodyDiagnostics()
     var u: I32 = 0
     while u < len(units):
+        if !semantics.unitChecked(set = checked, at = u):
+            u = u + 1
+            continue
         let bytes: Array<U8> = tempUtf8Bytes(units[u].text)
         var i: I32 = 0
         while i < len(units[u].ast.items):
@@ -692,6 +701,15 @@ finishReport|func(root: String, packages: I32, diagnostics: Array<diagnosticsMod
     out.errorCount = errorCountOf(items = out.diagnostics)
     if out.errorCount > 0:
         out.exitCode = 1
+    return out
+
+; 并入诊断：逐项追加，保持原序；攒缓存的那份与渲染那份因此同序。
+appendDiags|func(items: Array<Diagnostic>, extra: Array<Diagnostic>,) -> (Array<Diagnostic>,):
+    var out: Array<Diagnostic> = items
+    var i: I32 = 0
+    while i < len(extra):
+        out = out.append(extra[i])
+        i = i + 1
     return out
 
 ; 错误计数：只数错误级，警告不进这个数；短路与退出码都看它。
@@ -821,6 +839,18 @@ checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bo
 checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool,) -> (WorkspaceReport,):
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
     let unitPackages: Array<String> = module_loader.unitPackagesOf(ws = ws, units = units)
+    ; 缓存面：只有包图在、且不是严格模式才谈回放。严格模式的缺口不进缓存，两种口径混用会串档。
+    var cacheable: Bool = false
+    var states: DirtyStates = DirtyStates()
+    var dirty: Array<String> = []
+    var checked: semantics.CheckSet = semantics.CheckSet()
+    if plan.packageCount() > 0 && !strict:
+        cacheable = true
+        states = dirtyStatesOf(root = root, plan = plan)
+        dirty = checkDirtyNames(root = root, profile = plan.profile, states = states)
+        checked = checkSetOf(units = units, ws = ws, names = dirty)
+    ; 可切片诊断：那几趟逐单元趟的产物，按包落缓存，故与全量诊断分开攒。
+    var sliceable: Array<Diagnostic> = []
     var diagnostics: Array<Diagnostic> = loadDiagnostics(ws)
     var lexical: Array<Diagnostic> = lexicalDiagnostics(units)
     var i: I32 = 0
@@ -855,12 +885,14 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     while i < len(typed):
         diagnostics = diagnostics.append(typed[i])
         i = i + 1
-    var lifecycle: Array<Diagnostic> = lifecycleDiagnostics(semantics.checkLifecycleShapes(units = units))
+    var lifecycle: Array<Diagnostic> = lifecycleDiagnostics(semantics.checkLifecycleShapes(units = units, checked = checked))
+    sliceable = appendDiags(items = sliceable, extra = lifecycle)
     i = 0
     while i < len(lifecycle):
         diagnostics = diagnostics.append(lifecycle[i])
         i = i + 1
-    var givens: Array<Diagnostic> = givenDiagnostics(semantics.checkGivenShapes(units = units))
+    var givens: Array<Diagnostic> = givenDiagnostics(semantics.checkGivenShapes(units = units, checked = checked))
+    sliceable = appendDiags(items = sliceable, extra = givens)
     i = 0
     while i < len(givens):
         diagnostics = diagnostics.append(givens[i])
@@ -886,7 +918,8 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     while i < len(codes):
         diagnostics = diagnostics.append(codes[i])
         i = i + 1
-    var foreignErrors: Array<Diagnostic> = foreignDiagnostics(semantics.checkForeignPackage(units = units, types = build.types))
+    var foreignErrors: Array<Diagnostic> = foreignDiagnostics(semantics.checkForeignPackage(units = units, types = build.types, checked = checked))
+    sliceable = appendDiags(items = sliceable, extra = foreignErrors)
     i = 0
     while i < len(foreignErrors):
         diagnostics = diagnostics.append(foreignErrors[i])
@@ -902,14 +935,15 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         diagnostics = diagnostics.append(cross[i])
         i = i + 1
     let bodyTypes: InferredEnv = inferWorkspaceDeep(env = env, units = units)
-    let bodies: BodyDiagnostics = bodyPackageDiagnostics(env = bodyTypes.env, types = bodyTypes.types, units = units, strict = strict)
+    let bodies: BodyDiagnostics = bodyPackageDiagnostics(env = bodyTypes.env, types = bodyTypes.types, units = units, strict = strict, checked = checked)
+    sliceable = appendDiags(items = sliceable, extra = bodies.diagnostics)
     var gaps: Array<TypeGap> = bodies.gaps
     i = 0
     while i < len(bodies.diagnostics):
         diagnostics = diagnostics.append(bodies.diagnostics[i])
         i = i + 1
     if strict:
-        let params: Array<TypeGap> = semantics.collectParamGapsAll(units = units, types = bodyTypes.types, pool = bodyTypes.env.types.pool)
+        let params: Array<TypeGap> = semantics.collectParamGapsAll(units = units, types = bodyTypes.types, pool = bodyTypes.env.types.pool, checked = checked)
         var p: I32 = 0
         while p < len(params):
             gaps = gaps.append(params[p])
@@ -919,7 +953,8 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         while i < len(paramsDiag):
             diagnostics = diagnostics.append(paramsDiag[i])
             i = i + 1
-    let exprs: ExprDiagnostics = exprBundleWith(env = bodyTypes.env, units = units, types = bodyTypes.types, skips = ws.skips, unitPackages = unitPackages, strict = strict)
+    let exprs: ExprDiagnostics = exprBundleWith(env = bodyTypes.env, units = units, types = bodyTypes.types, skips = ws.skips, unitPackages = unitPackages, strict = strict, checked = checked)
+    sliceable = appendDiags(items = sliceable, extra = exprs.diagnostics)
     i = 0
     while i < len(exprs.gaps):
         gaps = gaps.append(exprs.gaps[i])
@@ -934,17 +969,26 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     while i < len(exprGapItems):
         diagnostics = diagnostics.append(exprGapItems[i])
         i = i + 1
-    var macroErrors: Array<Diagnostic> = macroDiagnostics(units = units, env = env, macros = ws.macros, skips = ws.skips, unitPackages = unitPackages)
+    var macroErrors: Array<Diagnostic> = macroDiagnostics(units = units, env = env, macros = ws.macros, skips = ws.skips, unitPackages = unitPackages, checked = checked)
+    sliceable = appendDiags(items = sliceable, extra = macroErrors)
     i = 0
     while i < len(macroErrors):
         diagnostics = diagnostics.append(macroErrors[i])
         i = i + 1
+    var drifted: Bool = false
     if plan.packageCount() > 0:
         var drift: Array<Diagnostic> = interfaceDriftDiagnostics(root = root, records = packageInterfaces(ws, env = env), plan = plan)
+        drifted = len(drift) > 0
         i = 0
         while i < len(drift):
             diagnostics = diagnostics.append(drift[i])
             i = i + 1
+    ; 回放与落缓存：待检包之外的包取回上次的诊断；写回只写本轮实检的包。
+    ; 缓存内容取 sliceable 而非全量，全局判断的那几条因此不会被打包进包缓存。
+    ; 台账漂移时整轮停用：键是按台账里的依赖摘要算的，台账不可信，键就与内容对不上。
+    if cacheable && !drifted:
+        diagnostics = replayDiagnostics(root = root, profile = plan.profile, states = states, dirty = dirty, fresh = diagnostics)
+        writeDirtyDiags(root = root, profile = plan.profile, states = states, dirty = dirty, items = sliceable, ws = ws)
     var final: Array<Diagnostic> = diagnostics
     var finalGaps: Array<TypeGap> = gaps
     if strict:

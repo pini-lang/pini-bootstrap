@@ -1,0 +1,156 @@
+; 检查回放：干净包的逐单元诊断按包缓存，下一轮直接取回，不重跑那几趟。
+; 只缓存落在包源文件上的诊断：台账漂移、清单与装载这类全局判断每轮都要重算，
+; 缓存下来会把一次性的旧结论重放成常驻错误。
+[check_replay|import]
+module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
+semantics = "../../../semantics"
+
+; 缓存路径：与逐包产物同目录，删产物目录即一并清掉。
+checkDiagPath|func(root: String, profile: String, name: String,) -> (String,):
+    return root + "/.build/" + profile + "/packages/" + name + "/check.diag"
+
+; 读回结果：ok 为假表示缓存缺失或首行读不出，调用方按未命中处理。
+(CheckDiagRead)
+ok: Bool = false
+key: String = ""
+items: Array<diagnosticsModule.Diagnostic> = []
+
+; 读缓存：首行是键，其后是诊断；键由调用方与当前包输入键比对。
+readCheckDiag|func(path: String,) -> (CheckDiagRead,):
+    var out: CheckDiagRead = CheckDiagRead()
+    let read = tryReadFile(path)
+    match read:
+        case .ok(text,):
+            let lines: Array<String> = diagnosticsModule.replayLines(text = text)
+            if len(lines) < 1:
+                return out
+            let head: Array<String> = diagnosticsModule.replayTabs(text = lines[0])
+            if len(head) < 2 || head[0] != "key":
+                return out
+            out.key = head[1]
+            out.items = diagnosticsModule.replayDecode(text = bodyAfter(lines = lines))
+            out.ok = true
+        case .err(_reason,):
+            return out
+    return out
+
+; 正文：首行之后的部分，行间补回换行。
+bodyAfter|func(lines: Array<String>,) -> (String,):
+    var out: String = ""
+    var i: I32 = 1
+    while i < len(lines):
+        if i > 1:
+            out = out + "\n"
+        out = out + lines[i]
+        i = i + 1
+    return out
+
+; 写入：首行是键，其后是编码后的诊断；空诊断也写，否则没出过诊断的包永远等不到缓存。
+; 产物目录不在就不写：检查不该替构建建树，缺缓存只是下次再检一遍。
+writeCheckDiag|func(root: String, profile: String, name: String, key: String, items: Array<diagnosticsModule.Diagnostic>,) -> ():
+    let dir: String = root + "/.build/" + profile + "/packages/" + name
+    if !isDir(dir):
+        return
+    writeFile(checkDiagPath(root = root, profile = profile, name = name), "key\t" + key + "\n" + diagnosticsModule.replayEncode(items = items))
+    return
+
+; 待检包：状态不是 clean 的，加上「记干净但缓存不可用」的。
+; 后者必须并进来：干净包缺缓存时若仍按干净跳过，它的诊断会整批消失。
+checkDirtyNames|func(root: String, profile: String, states: DirtyStates,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(states.names):
+        var need: Bool = states.states[i] != "clean"
+        if !need:
+            let read: CheckDiagRead = readCheckDiag(path = checkDiagPath(root = root, profile = profile, name = states.names[i]))
+            need = !read.ok || read.key != states.keys[i]
+        if need:
+            out = out.append(states.names[i])
+        i = i + 1
+    return out
+
+; 检查集：给出待检包的单元下标；一个都不必检时整体置 off，逐单元趟整个不做。
+checkSetOf|func(units: Array<module_loader.CompilationUnit>, ws: module_loader.WorkspaceUnits, names: Array<String>,) -> (semantics.CheckSet,):
+    var out: semantics.CheckSet = semantics.CheckSet()
+    if len(names) == 0:
+        out.skipAll = true
+        return out
+    var i: I32 = 0
+    while i < len(units):
+        if checkHasName(items = names, value = ws.packageOf(units[i].path)):
+            out.units = out.units.append(i)
+        i = i + 1
+    return out
+
+; 名单命中：空名不配任何包，故按整串比。
+checkHasName|func(items: Array<String>, value: String,) -> (Bool,):
+    if len(value) == 0:
+        return false
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 按包取诊断：只收落在该包源文件上的那些。
+diagsOfPackage|func(items: Array<diagnosticsModule.Diagnostic>, ws: module_loader.WorkspaceUnits, name: String,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(items):
+        if ws.packageOf(items[i].file) == name && isSourcePath(path = items[i].file):
+            out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 源文件判定：以 `.pini` 结尾才算落在源码上；包名与清单路径都不是源文件。
+isSourcePath|func(path: String,) -> (Bool,):
+    return len(path) > 5 && path.substring(len(path) - 5, len(path)) == ".pini"
+
+; 诊断键：文件、码与首个主标签起点三者合一；无标签时起点记 -1。
+diagKey|func(item: diagnosticsModule.Diagnostic,) -> (String,):
+    var at: I32 = -1
+    var i: I32 = 0
+    while i < len(item.labels) && at < 0:
+        if item.labels[i].primary:
+            at = item.labels[i].start
+        i = i + 1
+    if at < 0 && len(item.labels) > 0:
+        at = item.labels[0].start
+    return item.file + "|" + item.code + "|" + diagnosticsModule.replayIntText(value = at)
+
+; 键命中：逐个比，命中即停。
+hasDiagKey|func(items: Array<diagnosticsModule.Diagnostic>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if diagKey(item = items[i]) == value:
+            return true
+        i = i + 1
+    return false
+
+; 回放合并：新生在前、回放在后，键已出现的不再追加。
+; 新生在前是为了让同一处诊断优先取本轮的说法，回放只补本轮没跑的包。
+replayDiagnostics|func(root: String, profile: String, states: DirtyStates, dirty: Array<String>, fresh: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = fresh
+    var i: I32 = 0
+    while i < len(states.names):
+        if !checkHasName(items = dirty, value = states.names[i]):
+            let read: CheckDiagRead = readCheckDiag(path = checkDiagPath(root = root, profile = profile, name = states.names[i]))
+            if read.ok && read.key == states.keys[i]:
+                var k: I32 = 0
+                while k < len(read.items):
+                    if !hasDiagKey(items = out, value = diagKey(item = read.items[k])):
+                        out = out.append(read.items[k])
+                    k = k + 1
+        i = i + 1
+    return out
+
+; 落缓存：待检包各自写回，身上带本轮算出的键；空表也写，否则下次仍等不到缓存。
+writeDirtyDiags|func(root: String, profile: String, states: DirtyStates, dirty: Array<String>, items: Array<diagnosticsModule.Diagnostic>, ws: module_loader.WorkspaceUnits,) -> ():
+    var i: I32 = 0
+    while i < len(states.names):
+        if checkHasName(items = dirty, value = states.names[i]):
+            writeCheckDiag(root = root, profile = profile, name = states.names[i], key = states.keys[i], items = diagsOfPackage(items = items, ws = ws, name = states.names[i]))
+        i = i + 1
+    return
