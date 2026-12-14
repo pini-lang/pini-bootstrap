@@ -1,0 +1,56 @@
+; 测试缓存：固定目录，文本各不相同，同文本才共用一条。
+测试缓存|func() -> (UnitCache,):
+    var out: UnitCache = UnitCache()
+    out.dir = "/tmp/pini-unit-cache-test"
+    out.identity = "unit-cache-test-identity"
+    return out
+
+; 命中：同一文本第二次走缓存，未命中时解析；两路的树与记号段同形。
+命中与解析同形|test() -> ():
+    let text: String = "; 缓存命中样例\n主|func(x: I32,) -> (I32,):\n    return x + 1\n"
+    let cache: UnitCache = 测试缓存()
+    if len(cache.dir) > 0:
+        ensureDir(cache.dir)
+    let first: UnitLoad = loadUnitCached(path = "t.pini", text = text, cache = cache)
+    assert(!first.failed, "首轮应装载成功")
+    assert(!first.cached, "首轮不应命中缓存")
+    let second: UnitLoad = loadUnitCached(path = "t.pini", text = text, cache = cache)
+    assert(!second.failed, "二轮应装载成功")
+    assert(second.cached, "同文本二轮应命中缓存")
+    assert(len(second.unit.ast.decls) == len(first.unit.ast.decls), "声明池应同条数")
+    assert(len(second.unit.segments) == len(first.unit.segments), "记号段应同条数")
+    assert(len(second.unit.ast.exprs) == len(first.unit.ast.exprs), "表达式池应同条数")
+    assert(len(second.unit.diagnostics) == len(first.unit.diagnostics), "诊断应同条数")
+    return
+
+; 文本变即失效：键取内容摘要，改一个字就换一条，不沿用旧树。
+改文本失效|test() -> ():
+    let one: String = "; 改文本样例一\n主|func() -> (I32,):\n    return 1\n"
+    let two: String = "; 改文本样例二\n主|func() -> (I32,):\n    return 2\n"
+    let cache: UnitCache = 测试缓存()
+    if len(cache.dir) > 0:
+        ensureDir(cache.dir)
+    let first: UnitLoad = loadUnitCached(path = "t.pini", text = one, cache = cache)
+    assert(!first.failed, "首轮应成功")
+    let changed: UnitLoad = loadUnitCached(path = "t.pini", text = two, cache = cache)
+    assert(!changed.failed, "改后应成功")
+    assert(!changed.cached, "文本变了不应命中")
+    let again: UnitLoad = loadUnitCached(path = "t.pini", text = two, cache = cache)
+    assert(again.cached, "改后的文本二轮应命中")
+    return
+
+; 坏缓存回落：把缓存文件写成垃圾，下一次回落解析且结果仍可用。
+坏缓存回落|test() -> ():
+    let text: String = "; 坏缓存样例\n主|func() -> ():\n    return\n"
+    var cache: UnitCache = 测试缓存()
+    if len(cache.dir) > 0:
+        ensureDir(cache.dir)
+    let first: UnitLoad = loadUnitCached(path = "t.pini", text = text, cache = cache)
+    assert(!first.failed, "首轮应成功")
+    let key: String = unitCacheKey(cache = cache, text = text)
+    writeFile(unitCachePath(cache = cache, key = key), "v\t1\nast\t9\t9\t9\t9\t9\n")
+    let after: UnitLoad = loadUnitCached(path = "t.pini", text = text, cache = cache)
+    assert(!after.failed, "缓存坏时应回落解析而不是失败")
+    assert(!after.cached, "坏缓存不应算命中")
+    assert(len(after.unit.ast.decls) == len(first.unit.ast.decls), "回落结果应与首轮同形")
+    return

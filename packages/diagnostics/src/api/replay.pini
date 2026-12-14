@@ -1,3 +1,6 @@
+[replay|import]
+support = "../../../support"
+
 ; 诊断回放：编解码与短码，只服务按包缓存，不进任何渲染路径。
 ; 格式是内部约定，字段序与分隔符一改即等于缓存格式升版：旧文件会读不成条目，按缺失处理。
 
@@ -67,18 +70,18 @@ replayEncode|func(items: Array<Diagnostic>,) -> (String,):
     var i: I32 = 0
     while i < len(items):
         let one: Diagnostic = items[i]
-        text = text + "diag\t" + replayEscape(text = one.file) + "\t" + replayIntText(value = replayCategoryCode(one.category)) + "\t" + replayIntText(value = replaySeverityCode(one.severity)) + "\t" + replayEscape(text = one.code) + "\t" + replayEscape(text = one.message) + "\n"
+        text = text + "diag\t" + support.escapeFieldText(text = one.file) + "\t" + support.intText(value = replayCategoryCode(one.category)) + "\t" + support.intText(value = replaySeverityCode(one.severity)) + "\t" + support.escapeFieldText(text = one.code) + "\t" + support.escapeFieldText(text = one.message) + "\n"
         var k: I32 = 0
         while k < len(one.labels):
             let mark: Label = one.labels[k]
             var flag: String = "0"
             if mark.primary:
                 flag = "1"
-            text = text + "label\t" + replayIntText(value = mark.start) + "\t" + replayIntText(value = mark.end) + "\t" + flag + "\t" + replayEscape(text = mark.message) + "\n"
+            text = text + "label\t" + support.intText(value = mark.start) + "\t" + support.intText(value = mark.end) + "\t" + flag + "\t" + support.escapeFieldText(text = mark.message) + "\n"
             k = k + 1
         k = 0
         while k < len(one.notes):
-            text = text + "note\t" + replayEscape(text = one.notes[k]) + "\n"
+            text = text + "note\t" + support.escapeFieldText(text = one.notes[k]) + "\n"
             k = k + 1
         i = i + 1
     return text
@@ -88,153 +91,38 @@ replayDecode|func(text: String,) -> (Array<Diagnostic>,):
     var out: Array<Diagnostic> = []
     var current: Diagnostic = Diagnostic()
     var open: Bool = false
-    let lines: Array<String> = replayLines(text = text)
+    let lines: Array<String> = text.split("\n")
     var i: I32 = 0
     while i < len(lines):
-        let fields: Array<String> = replayTabs(text = lines[i])
+        let fields: Array<String> = lines[i].split("\t")
         let tag: String = fields[0]
-        if tag == "diag" && len(fields) >= 6:
+        ; 内建切分会丢掉尾部空字段，故下限比字段数少一位，缺的按空处理。
+        if tag == "diag" && len(fields) >= 5:
             if open:
                 out = out.append(current)
             var one: Diagnostic = Diagnostic()
-            one.file = replayUnescape(text = fields[1])
-            one.category = replayCategoryAt(code = replayIntField(text = fields[2]))
-            one.severity = replaySeverityAt(code = replayIntField(text = fields[3]))
-            one.code = replayUnescape(text = fields[4])
-            one.message = replayUnescape(text = fields[5])
+            one.file = support.unescapeFieldText(text = fields[1])
+            one.category = replayCategoryAt(code = support.intField(text = fields[2]))
+            one.severity = replaySeverityAt(code = support.intField(text = fields[3]))
+            one.code = support.unescapeFieldText(text = fields[4])
+            if len(fields) >= 6:
+                one.message = support.unescapeFieldText(text = fields[5])
             current = one
             open = true
-        elif tag == "label" && len(fields) >= 5 && open:
+        elif tag == "label" && len(fields) >= 4 && open:
             var mark: Label = Label()
-            mark.start = replayIntField(text = fields[1])
-            mark.end = replayIntField(text = fields[2])
+            mark.start = support.intField(text = fields[1])
+            mark.end = support.intField(text = fields[2])
             mark.primary = fields[3] == "1"
-            mark.message = replayUnescape(text = fields[4])
+            if len(fields) >= 5:
+                mark.message = support.unescapeFieldText(text = fields[4])
             current.labels = current.labels.append(mark)
-        elif tag == "note" && len(fields) >= 2 && open:
-            current.notes = current.notes.append(replayUnescape(text = fields[1]))
+        elif tag == "note" && open:
+            var note: String = ""
+            if len(fields) >= 2:
+                note = support.unescapeFieldText(text = fields[1])
+            current.notes = current.notes.append(note)
         i = i + 1
     if open:
         out = out.append(current)
     return out
-
-; 字段转义：反斜杠、制表符与换行写成两个字符，其余原样。
-replayEscape|func(text: String,) -> (String,):
-    var out: String = ""
-    var i: I32 = 0
-    while i < len(text):
-        let one: Char = text[i]
-        if ord(one) == 92:
-            out = out + "\\\\"
-        elif ord(one) == 9:
-            out = out + "\\t"
-        elif ord(one) == 10:
-            out = out + "\\n"
-        else:
-            out = out + one
-        i = i + 1
-    return out
-
-; 字段还原：只认这三个转义，其余反斜杠原样保留，未知转义不猜。
-replayUnescape|func(text: String,) -> (String,):
-    var out: String = ""
-    var i: I32 = 0
-    while i < len(text):
-        let one: Char = text[i]
-        if ord(one) == 92 && i + 1 < len(text):
-            let next: Char = text[i + 1]
-            if ord(next) == 92:
-                out = out + "\\"
-                i = i + 2
-                continue
-            if ord(next) == 116:
-                out = out + "\t"
-                i = i + 2
-                continue
-            if ord(next) == 110:
-                out = out + "\n"
-                i = i + 2
-                continue
-        out = out + one
-        i = i + 1
-    return out
-
-; 按行切：空行也算一行，末尾无换行时不补空行。
-replayLines|func(text: String,) -> (Array<String>,):
-    var out: Array<String> = []
-    var rest: String = text
-    var guard: I32 = 0
-    while guard < 2000000:
-        let at: I32 = rest.indexOf("\n")
-        if at < 0:
-            if len(rest) > 0:
-                out = out.append(rest)
-            return out
-        out = out.append(rest.slice(0, at))
-        rest = rest.slice(at + 1, len(rest))
-        guard = guard + 1
-    return out
-
-; 按制表符切：空段保留，末位空字段因此不算丢失。
-replayTabs|func(text: String,) -> (Array<String>,):
-    var out: Array<String> = []
-    var rest: String = text
-    var guard: I32 = 0
-    while guard < 200000:
-        let at: I32 = rest.indexOf("\t")
-        if at < 0:
-            out = out.append(rest)
-            return out
-        out = out.append(rest.slice(0, at))
-        rest = rest.slice(at + 1, len(rest))
-        guard = guard + 1
-    return out
-
-; 整数转文本：缓存里的位置与短码都是非负数。
-replayIntText|func(value: I32,) -> (String,):
-    if value == 0:
-        return "0"
-    var n: I32 = value
-    if n < 0:
-        n = 0 - n
-    var digits: String = ""
-    while n > 0:
-        digits = replayDigitChar(value = n - n / 10 * 10) + digits
-        n = n / 10
-    if value < 0:
-        return "-" + digits
-    return digits
-
-; 数字位字符：0 到 9 各对应一个字符，调用方保证入参在范围内。
-replayDigitChar|func(value: I32,) -> (String,):
-    var i: I32 = 0
-    while i < 10:
-        if i == value:
-            return "\(i)"
-        i = i + 1
-    return "0"
-
-; 十进制读回：只认可选负号与数字，遇陌生字符即停。
-replayIntField|func(text: String,) -> (I32,):
-    var i: I32 = 0
-    var sign: I32 = 1
-    if len(text) > 0 && text.slice(0, 1) == "-":
-        sign = -1
-        i = 1
-    var value: I32 = 0
-    while i < len(text):
-        let digit: I32 = replayDigitOf(char = text.slice(i, i + 1))
-        if digit < 0:
-            return sign * value
-        value = value * 10 + digit
-        i = i + 1
-    return sign * value
-
-; 数字位：一位十进制字符答 0 到 9，其余答 -1。
-replayDigitOf|func(char: String,) -> (I32,):
-    var i: I32 = 0
-    while i < 10:
-        if char == "\(i)":
-            return i
-        i = i + 1
-    return -1

@@ -167,6 +167,48 @@ collectPackage|func(packageAbs: String, plan: PackagePlan,) -> (SourceSet,):
     return out
 
 ; 装载一个包：先按全部 target 收集去重，再逐个解析；同一文件不因多 target 解析两遍。
+; 带缓存的包装载：逐文件过户缓存，命中即反序列化，未命中才解析。
+loadPackageCached|func(packageAbs: String, plan: PackagePlan, cache: UnitCache,) -> (LoadResult,):
+    var out: LoadResult = LoadResult()
+    let set: SourceSet = collectPackage(packageAbs = packageAbs, plan = plan)
+    out.errors = set.errors
+    var i: I32 = 0
+    while i < len(set.files):
+        let loaded: UnitLoad = loadUnitFileCached(absPath = set.files[i].absPath, unitPath = set.files[i].unitPath, cache = cache)
+        if loaded.failed:
+            out.errors = out.errors.append(loaded.error)
+        else:
+            out.units = out.units.append(loaded.unit)
+            if loaded.cached:
+                out.cachedUnits = out.cachedUnits + 1
+        i = i + 1
+    return out
+
+; 读单个源文件（带缓存）：存在性与可读性判法同无缓存那条。
+loadUnitFileCached|func(absPath: String, unitPath: String, cache: UnitCache,) -> (UnitLoad,):
+    var out: UnitLoad = UnitLoad()
+    if !exists(absPath):
+        out.failed = true
+        out.error = makeLoadError(kind = .errorFileMissing, path = unitPath, detail = "")
+        return out
+    let read = tryReadFile(absPath)
+    match read:
+        case .ok(text,):
+            return loadUnitCached(path = unitPath, text = text, cache = cache)
+        case .err(_reason,):
+            out.failed = true
+            out.error = makeLoadError(kind = .errorFileUnreadable, path = unitPath, detail = "读取内建拒绝该文件")
+            return out
+
+; 工作区缓存：目录在 profile 下；计划缺根或缺 profile 时不启用，装出的单元照旧可用。
+workspaceUnitCache|func(plan: BuildPlan,) -> (UnitCache,):
+    var out: UnitCache = UnitCache()
+    if len(plan.rootPath) == 0 || len(plan.profile) == 0:
+        return out
+    out.dir = plan.rootPath + "/.build/" + plan.profile + "/units"
+    out.identity = unitCacheIdentity()
+    return out
+
 loadPackage|func(packageAbs: String, plan: PackagePlan,) -> (LoadResult,):
     var out: LoadResult = LoadResult()
     let set: SourceSet = collectPackage(packageAbs = packageAbs, plan = plan)
@@ -205,9 +247,11 @@ loadWorkspace|func(_plan: BuildPlan,) -> (LoadResult,):
     var out: LoadResult = LoadResult()
     if !_plan.isOK():
         return out
+    let cache: UnitCache = workspaceUnitCache(plan = _plan)
     var i: I32 = 0
     while i < len(_plan.packages):
-        let loaded: LoadResult = loadPackage(packageAbs = _plan.rootPath + "/" + _plan.packages[i].rootPath, plan = _plan.packages[i])
+        let loaded: LoadResult = loadPackageCached(packageAbs = _plan.rootPath + "/" + _plan.packages[i].rootPath, plan = _plan.packages[i], cache = cache)
+        out.cachedUnits = out.cachedUnits + loaded.cachedUnits
         var u: I32 = 0
         while u < len(loaded.units):
             out.units = out.units.append(loaded.units[u])
@@ -238,6 +282,8 @@ packages: Array<PackageUnits> = []
 errors: Array<LoadError> = []
 macros: Array<PlanMacro> = []
 skips: Array<PlanSkip> = []
+; 从单元缓存取回的单元数：解析面读它；语义、产物与诊断不受缓存影响。
+cachedUnits: I32 = 0
 
 ; 单文件装载：一个入口文件自成一组，单元路径按调用方给的写法记，诊断里与输入一致。
 ; 没有包图，import 别的包因此不成立——「单文件即独立程序」正是这个意思。
@@ -267,10 +313,12 @@ loadWorkspaceGrouped|func(_plan: BuildPlan, stdlib: StdlibOption,) -> (Workspace
     let planRead: PlanRead = package.readPlanFile(root = _plan.rootPath, profile = _plan.profile)
     out.macros = planRead.macros
     out.skips = planRead.skips
+    let cache: UnitCache = workspaceUnitCache(plan = _plan)
     var i: I32 = 0
     while i < len(_plan.packages):
         let planned: PackagePlan = _plan.packages[i]
-        let loaded: LoadResult = loadPackage(packageAbs = _plan.rootPath + "/" + planned.rootPath, plan = planned)
+        let loaded: LoadResult = loadPackageCached(packageAbs = _plan.rootPath + "/" + planned.rootPath, plan = planned, cache = cache)
+        out.cachedUnits = out.cachedUnits + loaded.cachedUnits
         var group: PackageUnits = PackageUnits()
         group.name = planned.name
         group.rootPath = planned.rootPath

@@ -487,6 +487,9 @@ EOF
 pkg_expect "内部改动应只重算支持包" "interfaces-ok 3 1 2" "$("$pini" interfaces "$pkg_fixture" --no-stdlib 2>&1)"
 pkg_expect "内部改动应只重发支持包" "emit-packages-ok 3 1 2 " "$("$pini" emit "$pkg_fixture" --packages --no-stdlib 2>&1)"
 pkg_expect "逐包记录后检查应通过" "workspace-ok" "$("$pini" check "$pkg_fixture" --no-stdlib 2>&1)"
+rm -rf "$pkg_fixture/.build/debug/units"
+pkg_expect "删单元缓存后首轮应全解析" "unit-cache 0 4" "$("$pini" emit "$pkg_fixture" --packages --no-stdlib 2>&1)"
+pkg_expect "同源二轮应全命中" "unit-cache 4 0" "$("$pini" emit "$pkg_fixture" --packages --no-stdlib 2>&1)"
 
 # 分波与共享缓存：分波出依赖深度，单包发射只换本包记录，缓存按输入指纹跨构建复用。
 wave_expect() {
