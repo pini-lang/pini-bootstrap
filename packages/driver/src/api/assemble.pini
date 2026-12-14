@@ -17,21 +17,33 @@ packages: I32 = 0
 typed: I32 = 0
 units: module_loader.WorkspaceUnits = WorkspaceUnits()
 
-; 装配并降载：一条链走到底，诊断只打规划错误；结构违约由调用方读 check。
-; 入口由 loadEntry 收口：目录走包图，单文件走单文件通道，二者共用这一次降载。
-assembleWorkspace|func(root: String, stdlib: module_loader.StdlibOption,) -> (LowerOutcome,):
-    var out: LowerOutcome = LowerOutcome()
+; 前半段：规划、装载、成员环境、填表、泛型实例、形态与槽位；体一条都不降。
+; 切段降载与全量降载共用这一份前半段，两条路因此看到同一张环境与同一份实例表。
+(FrontHalf)
+ok: Bool = false
+packages: I32 = 0
+plan: package.BuildPlan = BuildPlan()
+units: module_loader.WorkspaceUnits = WorkspaceUnits()
+env: semantics.MemberEnv = MemberEnv()
+generics: semantics.GenericFill = GenericFill()
+shapes: semantics.ShapeTable = ShapeTable()
+layouts: semantics.LayoutTable = LayoutTable()
+unitPackages: Array<String> = []
+typed: I32 = 0
+
+; 前半段入口：规划失败或装载失败即 ok=假，调用方据此收场，不往下发半份环境。
+frontHalf|func(root: String, stdlib: module_loader.StdlibOption,) -> (FrontHalf,):
+    var out: FrontHalf = FrontHalf()
     let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib)
     if len(entry.plan.errors) > 0 || !entry.ok:
         print("workspace-plan-failed", len(entry.plan.errors) + len(entry.units.errors))
         return out
+    out.plan = entry.plan
     out.units = entry.units
     out.packages = entry.packages
-    out.plan = entry.plan
-    let ws: WorkspaceUnits = entry.units
-    let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
-    let unitPackages: Array<String> = module_loader.unitPackagesOf(ws = ws, units = units)
-    let build: EnvBuild = buildEnv(units = units, packages = ws.packages)
+    let units: Array<CompilationUnit> = collectWorkspaceUnits(entry.units)
+    out.unitPackages = module_loader.unitPackagesOf(ws = entry.units, units = units)
+    let build: EnvBuild = buildEnv(units = units, packages = entry.units.packages)
     let fill: ExprFill = semantics.fillExprTypes(env = build.env, units = units)
     let generics: GenericFill = semantics.instantiateGenerics(env = build.env, units = units, fill = fill)
     var env: MemberEnv = build.env
@@ -39,18 +51,40 @@ assembleWorkspace|func(root: String, stdlib: module_loader.StdlibOption,) -> (Lo
     types.pool = generics.pool
     env.types = types
     env = semantics.attachTypeInstances(env = env)
-    var input: LowerEnv = ir.LowerEnv()
-    input.env = env
-    input.types = generics.types
-    input.generics = generics
-    input.macros = macroRows(items = ws.macros)
-    input.unitPackages = unitPackages
-    let shapes: ShapeTable = semantics.makeShapeTable(env)
-    input.shapes = shapes
-    input.layouts = semantics.layoutAll(shapes = shapes, pool = env.types.pool)
-    out.module = ir.lowerWorkspace(input = input)
-    out.check = ir.validateModule(module = out.module)
+    out.env = env
+    out.generics = generics
     out.typed = typedExprCount(table = fill.types)
+    let shapes: ShapeTable = semantics.makeShapeTable(env)
+    out.shapes = shapes
+    out.layouts = semantics.layoutAll(shapes = shapes, pool = env.types.pool)
+    out.ok = true
+    return out
+
+; 降载入参：把前半段折成降载层读得懂的一份；两处入口共用这一段，字段不许各拼一套。
+lowerEnvOf|func(fh: FrontHalf,) -> (ir.LowerEnv,):
+    var input: ir.LowerEnv = ir.LowerEnv()
+    input.env = fh.env
+    input.types = fh.generics.types
+    input.generics = fh.generics
+    input.macros = macroRows(items = fh.units.macros)
+    input.unitPackages = fh.unitPackages
+    input.shapes = fh.shapes
+    input.layouts = fh.layouts
+    return input
+
+; 装配并降载：前半段加一次全量降载，诊断只打规划错误；结构违约由调用方读 check。
+; 入口由 loadEntry 收口：目录走包图，单文件走单文件通道，二者共用这一次降载。
+assembleWorkspace|func(root: String, stdlib: module_loader.StdlibOption,) -> (LowerOutcome,):
+    var out: LowerOutcome = LowerOutcome()
+    let fh: FrontHalf = frontHalf(root = root, stdlib = stdlib)
+    if !fh.ok:
+        return out
+    out.units = fh.units
+    out.packages = fh.packages
+    out.plan = fh.plan
+    out.module = ir.lowerWorkspace(input = lowerEnvOf(fh = fh))
+    out.check = ir.validateModule(module = out.module)
+    out.typed = fh.typed
     return out
 
 ; 分段降载：按 stage 逐段加深，只服务性能定位；读数进标准输出，产物不完整。

@@ -464,7 +464,9 @@ cat > "$pkg_fixture/support/src/api.pini" <<EOF
     return x + 2
 EOF
 pkg_expect "实现改动应只重算支持包" "interfaces-ok 3 1 2" "$("$pini" interfaces "$pkg_fixture" --no-stdlib 2>&1)"
-pkg_expect "实现改动应只重发支持包" "emit-packages-ok 3 1 2 " "$("$pini" emit "$pkg_fixture" --packages --no-stdlib 2>&1)"
+emit_out="$("$pini" emit "$pkg_fixture" --packages --no-stdlib 2>&1)"
+pkg_expect "实现改动应只重发支持包" "emit-packages-ok 3 1 2 " "$emit_out"
+pkg_expect "实现改动应只降支持包" "emit-sliced 1 1" "$emit_out"
 cat > "$pkg_fixture/support/src/api.pini" <<EOF
 ; 支持包：返回值改成 I64，公开接口变化。
 公开|func(x: I32,) -> (I64,):

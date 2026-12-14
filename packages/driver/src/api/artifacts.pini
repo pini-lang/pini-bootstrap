@@ -2,6 +2,7 @@
 package = "../../../package"
 module_loader = "../../../module-loader"
 ir = "../../../ir"
+semantics = "../../../semantics"
 backend_kit = "../../../backend-kit"
 backend_llvm = "../../../backend-llvm"
 
@@ -99,8 +100,8 @@ withoutArtifactName|func(entries: Array<package.ArtifactEntry>, name: String,) -
         i = i + 1
     return out
 
-; 发射产物：接口记录先在，缺记录不发射；按计划拓扑序逐包判输入指纹，命中不发射。
-; onlyName 非空时只发该包，记录里其余包条目保留；cacheDir 非空时按输入指纹共享产物。
+; 发射产物：接口记录先在，缺记录不发射；按包判指纹，只降只发脏包，干净包沿用 .ll。
+; 降载走切段入口：声明面照全图建，体面只补脏包与其新实例，故干净包一个体都不降。
 writeArtifacts|func(root: String, stdlib: module_loader.StdlibOption, onlyName: String, cacheDir: String, using bk: BackendCodes,) -> (ArtifactWrite,):
     var out: ArtifactWrite = ArtifactWrite()
     let plan: BuildPlan = package.planEntry(root)
@@ -112,25 +113,50 @@ writeArtifacts|func(root: String, stdlib: module_loader.StdlibOption, onlyName: 
     if !ledger.ok:
         print("emit-packages-blocked", "接口记录不可用", ledger.path)
         return out
-    let lowered: LowerOutcome = assembleWorkspace(root = root, stdlib = stdlib)
-    if lowered.packages == 0:
+    let fh: FrontHalf = frontHalf(root = root, stdlib = stdlib)
+    if !fh.ok || fh.packages == 0:
         return out
-    if len(lowered.check.errors) > 0:
-        print("emit-packages-blocked", len(lowered.check.errors))
-        return out
-    if !requireNoLowerGaps(module = lowered.module):
-        print("emit-packages-gaps", len(lowered.module.errors))
-        return out
-    let module: IrModule = lowered.module
+    let units: Array<CompilationUnit> = collectWorkspaceUnits(fh.units)
     let old: ArtifactUse = readArtifactLedger(root = root, profile = profile)
+    ; 先定脏集：选中、指纹不符或产物缺盘的包才进降载体面与发射；其余只接旧记录。
+    var inputs: Array<String> = []
+    var emitSet: Array<String> = []
+    var dirtyUnits: Array<I32> = []
+    var dirtyInstances: Array<I32> = []
+    var p: I32 = 0
+    while p < len(plan.packages):
+        let planned: PackagePlan = plan.packages[p]
+        let input: String = packageEmitDigest(source = packageSourceDigestOf(units = packageUnitsOf(fh.units, name = planned.name), root = root), deps = packageDeps(entries = ledger.entries, requires = planned.requires), instances = instanceDigestOf(units = units, fh = fh, name = planned.name))
+        inputs = inputs.append(input)
+        let path: String = package.artifactPath(root = root, profile = profile, name = planned.name)
+        let seen: I32 = package.findArtifactName(entries = old.entries, name = planned.name)
+        var reusable: Bool = false
+        if seen >= 0 && exists(path):
+            reusable = artifactReusable(recordedInput = old.entries[seen].input, recordedHash = old.entries[seen].hash, currentInput = input, artifactText = readFile(path))
+        let selected: Bool = len(onlyName) == 0 || planned.name == onlyName
+        if selected && !reusable:
+            emitSet = emitSet.append(planned.name)
+            dirtyUnits = appendAll(items = dirtyUnits, more = unitIndicesOf(units = units, fh = fh, name = planned.name))
+            dirtyInstances = appendAll(items = dirtyInstances, more = instanceIndicesOf(units = units, fh = fh, name = planned.name))
+        p = p + 1
+    ; 读数：本轮的脏包数与被降的单元数；判据读它，改一个包只该动这两处。
+    print("emit-sliced", len(emitSet), len(dirtyUnits))
+    ; 只降脏包：一个包都不脏时整段跳过，声明面也不必建。
+    var module: IrModule = ir.IrModule()
+    if len(emitSet) > 0:
+        module = ir.lowerWorkspaceSliced(input = lowerEnvOf(fh = fh), units = dirtyUnits, instances = dirtyInstances)
+        if !requireNoLowerGaps(module = module):
+            print("emit-packages-gaps", len(module.errors))
+            return out
     let entry: BackendEntry = backend_kit.makeBackendOf(name = "llvm", outputCode = bk.outputNativeCode, families = backend_llvm.llvmFamilies(), entry = 2)
     var record: ArtifactLedger = package.ArtifactLedger()
     record.profile = profile
     if len(onlyName) > 0:
         record.entries = withoutArtifactName(entries = old.entries, name = onlyName)
-    var p: I32 = 0
+    p = 0
     while p < len(plan.packages):
         let planned: PackagePlan = plan.packages[p]
+        ; 未选中的包原样接回旧条目：单包发射只换本包记录，别的包不在此重发也不在此判废。
         if len(onlyName) > 0 && planned.name != onlyName:
             p = p + 1
             continue
@@ -139,24 +165,19 @@ writeArtifacts|func(root: String, stdlib: module_loader.StdlibOption, onlyName: 
             print("emit-packages-failed", planned.name, "缺产物目录", dir)
             return out
         let path: String = package.artifactPath(root = root, profile = profile, name = planned.name)
-        let source: String = packageSourceDigestOf(units = withoutStdlib(units = packageUnitsOf(lowered.units, name = planned.name)), root = root)
         let deps: Array<InterfaceDep> = packageDeps(entries = ledger.entries, requires = planned.requires)
-        let input: String = packageInputDigest(source = source, deps = deps)
+        let input: String = inputs[p]
         let seen: I32 = package.findArtifactName(entries = old.entries, name = planned.name)
         let cachePath: String = cacheDir + "/" + input + "/" + planned.name + ".ll"
-        var one: ArtifactEntry = package.ArtifactEntry()
+        var one: package.ArtifactEntry = package.ArtifactEntry()
         var text: String = ""
         if len(cacheDir) > 0 && exists(cachePath):
             text = readFile(cachePath)
             if !exists(path) || readFile(path) != text:
                 writeFile(path, text)
-            one.name = planned.name
-            one.path = ".build/" + profile + "/packages/" + planned.name + "/" + planned.name + ".ll"
-            one.hash = package.sha256Hex(text)
-            one.input = input
-            one.deps = deps
+            one = artifactEntryOf(name = planned.name, profile = profile, text = text, input = input, deps = deps)
             out.cached = out.cached + 1
-        elif seen >= 0 && exists(path) && artifactReusable(recordedInput = old.entries[seen].input, recordedHash = old.entries[seen].hash, currentInput = input, artifactText = readFile(path)):
+        elif !hasEmitName(items = emitSet, value = planned.name) && seen >= 0 && exists(path):
             one = old.entries[seen]
             text = readFile(path)
             out.reused = out.reused + 1
@@ -175,11 +196,7 @@ writeArtifacts|func(root: String, stdlib: module_loader.StdlibOption, onlyName: 
                 writeFile(cachePath, text)
             if !exists(path) || readFile(path) != text:
                 writeFile(path, text)
-            one.name = planned.name
-            one.path = ".build/" + profile + "/packages/" + planned.name + "/" + planned.name + ".ll"
-            one.hash = package.sha256Hex(text)
-            one.input = input
-            one.deps = deps
+            one = artifactEntryOf(name = planned.name, profile = profile, text = text, input = input, deps = deps)
             out.emitted = out.emitted + 1
         record.entries = record.entries.append(one)
         out.packages = out.packages + 1
@@ -189,6 +206,77 @@ writeArtifacts|func(root: String, stdlib: module_loader.StdlibOption, onlyName: 
     writeFile(package.artifactLedgerPath(root = root, profile = profile), package.artifactLedgerText(record))
     out.ok = true
     return out
+
+; 表项追加：整段并入，保持源序；脏集按包累积，故只拼接不去重。
+appendAll|func(items: Array<I32>, more: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = items
+    var i: I32 = 0
+    while i < len(more):
+        out = out.append(more[i])
+        i = i + 1
+    return out
+
+; 名单命中：逐项相等。
+hasEmitName|func(items: Array<String>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 产物条目：名字、根相对路径、文本摘要、输入指纹与依赖摘要一次填齐。
+artifactEntryOf|func(name: String, profile: String, text: String, input: String, deps: Array<package.InterfaceDep>,) -> (package.ArtifactEntry,):
+    var out: package.ArtifactEntry = package.ArtifactEntry()
+    out.name = name
+    out.path = ".build/" + profile + "/packages/" + name + "/" + name + ".ll"
+    out.hash = package.sha256Hex(text)
+    out.input = input
+    out.deps = deps
+    return out
+
+; 包内单元下标：按装载分组的归属取，顺序即单元表顺序。
+unitIndicesOf|func(units: Array<CompilationUnit>, fh: FrontHalf, name: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(units):
+        if fh.units.packageOf(units[i].path) == name:
+            out = out.append(i)
+        i = i + 1
+    return out
+
+; 实例归属包名：模板单元所在包；单元越界答空串。
+instancePackageOf|func(units: Array<CompilationUnit>, fh: FrontHalf, at: I32,) -> (String,):
+    let inst: GenericInstance = fh.generics.instances[at]
+    if inst.unit < 0 || inst.unit >= len(units):
+        return ""
+    return fh.units.packageOf(units[inst.unit].path)
+
+; 实例下标表：本包模板被实例化的那些，按实例表顺序。
+instanceIndicesOf|func(units: Array<CompilationUnit>, fh: FrontHalf, name: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(fh.generics.instances):
+        if instancePackageOf(units = units, fh = fh, at = i) == name:
+            out = out.append(i)
+        i = i + 1
+    return out
+
+; 实例集合摘要：本包名下实例符号按名排序后聚合；新实例落在本包即换摘要，本包因而重发。
+instanceDigestOf|func(units: Array<CompilationUnit>, fh: FrontHalf, name: String,) -> (String,):
+    var names: Array<String> = []
+    var i: I32 = 0
+    while i < len(fh.generics.instances):
+        if instancePackageOf(units = units, fh = fh, at = i) == name:
+            names = names.append(fh.generics.instances[i].name)
+        i = i + 1
+    let sorted: Array<String> = package.sortedTexts(names)
+    var body: String = ""
+    i = 0
+    while i < len(sorted):
+        body = body + sorted[i] + "\n"
+        i = i + 1
+    return package.sha256Hex(body)
 
 ; 分波读数：每波一行，包名按计划序，供外部步骤并行调度。
 printPlanWaves|func(_plan: package.BuildPlan,) -> ():
