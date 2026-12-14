@@ -5,13 +5,19 @@ name: String = ""
 hash: String = ""
 
 ; 接口条目：包名、根相对快照路径、整份文本摘要、本包源码摘要与依赖接口摘要；
-; 依赖为空表示不依赖别的包；源码摘要为空表示旧记录，调用方当未命中处理。
+; 文件表按文件记摘要，与源码摘要同源；导入表是扫描出的包间边，与依赖表互为核对；
+; 依赖为空表示不依赖别的包；单元与诊断两格留空即该项缓存不存在。
 (InterfaceEntry)
 name: String = ""
 path: String = ""
 hash: String = ""
 source: String = ""
 deps: Array<InterfaceDep> = []
+imports: Array<String> = []
+files: Array<String> = []
+units: String = ""
+diag: String = ""
+key: String = ""
 
 ; 接口记录：profile 与按包名排好的条目。
 (InterfaceLedger)
@@ -20,7 +26,7 @@ entries: Array<InterfaceEntry> = []
 
 ; 记录版本：格式改了就升，旧记录读回按版本不符处理。
 interfaceLedgerVersion|func() -> (I32,):
-    return 2
+    return 3
 
 ; 记录路径：`<根>/.build/<profile>/interfaces.toml`。
 interfacesFilePath|func(root: String, profile: String,) -> (String,):
@@ -81,6 +87,7 @@ sortEntries|func(entries: Array<InterfaceEntry>,) -> (Array<InterfaceEntry>,):
     return out
 
 ; 渲染：头段一次、条目逐段；依赖串与路径都带引号，行序固定。
+; 导入表与文件表无条件写出：空表也是记录内容，省略会让「没记」与「没有」分不开。
 ledgerText|func(_ledger: InterfaceLedger,) -> (String,):
     var text: String = "[interfaces]\nversion = \(interfaceLedgerVersion())\nprofile = \"" + _ledger.profile + "\"\n"
     let entries: Array<InterfaceEntry> = sortEntries(entries = _ledger.entries)
@@ -93,8 +100,65 @@ ledgerText|func(_ledger: InterfaceLedger,) -> (String,):
         text = text + "hash = \"" + one.hash + "\"\n"
         text = text + "source = \"" + one.source + "\"\n"
         text = text + "deps = \"" + depsText(deps = one.deps) + "\"\n"
+        text = text + "imports = \"" + importsText(imports = one.imports) + "\"\n"
+        text = text + "files = \"" + filesText(files = one.files) + "\"\n"
+        if len(one.units) > 0:
+            text = text + "units = \"" + one.units + "\"\n"
+        if len(one.diag) > 0:
+            text = text + "diag = \"" + one.diag + "\"\n"
+        text = text + "key = \"" + one.key + "\"\n"
         i = i + 1
     return text
+
+; 导入串：包名字节序逗号分隔；空表答空串。
+importsText|func(imports: Array<String>,) -> (String,):
+    let sorted: Array<String> = sortedTexts(imports)
+    var text: String = ""
+    var i: I32 = 0
+    while i < len(sorted):
+        if i > 0:
+            text = text + ","
+        text = text + sorted[i]
+        i = i + 1
+    return text
+
+; 文件串：`相对路径=文件摘要` 逗号分隔，按路径字节序；写入即排序，读回不必再排。
+filesText|func(files: Array<String>,) -> (String,):
+    let sorted: Array<String> = sortedTexts(files)
+    var text: String = ""
+    var i: I32 = 0
+    while i < len(sorted):
+        if i > 0:
+            text = text + ","
+        text = text + sorted[i]
+        i = i + 1
+    return text
+
+; 逗号表解析：导入表与文件表共用；空项跳过，项内不校验形状。
+parseLedgerList|func(text: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    if len(text) == 0:
+        return out
+    let parts: Array<String> = text.split(",")
+    var i: I32 = 0
+    while i < len(parts):
+        let one: String = trimSpace(parts[i])
+        if len(one) > 0:
+            out = out.append(one)
+        i = i + 1
+    return out
+
+; 源码摘要：文件表按路径排序后逐行 `项 + 换行` 拼起来再取摘要；与装载层逐单元算出的值同式。
+; 两处必须逐字节同值：一处是判定用的聚合，一处是旧记录里的字段，分叉即缓存自相矛盾。
+filesDigest|func(text: String,) -> (String,):
+    let files: Array<String> = parseLedgerList(text = text)
+    let sorted: Array<String> = sortedTexts(files)
+    var body: String = ""
+    var i: I32 = 0
+    while i < len(sorted):
+        body = body + sorted[i] + "\n"
+        i = i + 1
+    return sha256Hex(body)
 
 ; 记录读取结果：profile、条目与不合法原因；errors 非空时条目表不可用。
 (LedgerRead)
@@ -112,6 +176,7 @@ findEntryName|func(entries: Array<InterfaceEntry>, name: String,) -> (I32,):
     return -1
 
 ; 解析记录：版本不符或形状非法答不合法原因；重复包名与缺 package 各记一条。
+; 源码摘要与文件表聚合值不一致的条目丢弃：自相矛盾的记录不猜哪一侧对，重算不算错误。
 parseLedger|func(text: String, path: String,) -> (LedgerRead,):
     var out: LedgerRead = LedgerRead()
     let doc: TomlDocument = parseToml(text = text, path = path)
@@ -129,10 +194,18 @@ parseLedger|func(text: String, path: String,) -> (LedgerRead,):
         one.path = tomlRowValue(doc = doc, table = "interface", row = r, key = "path")
         one.hash = tomlRowValue(doc = doc, table = "interface", row = r, key = "hash")
         one.source = tomlRowValue(doc = doc, table = "interface", row = r, key = "source")
+        one.files = parseLedgerList(text = tomlRowValue(doc = doc, table = "interface", row = r, key = "files"))
+        one.imports = parseLedgerList(text = tomlRowValue(doc = doc, table = "interface", row = r, key = "imports"))
+        one.units = tomlRowValue(doc = doc, table = "interface", row = r, key = "units")
+        one.diag = tomlRowValue(doc = doc, table = "interface", row = r, key = "diag")
+        one.key = tomlRowValue(doc = doc, table = "interface", row = r, key = "key")
         if len(one.name) == 0:
             out.errors = out.errors.append(manifestError(kind = .errorMissingKey, path = path, detail = "interface 条目缺 package"))
         elif findEntryName(entries = out.entries, name = one.name) >= 0:
             out.errors = out.errors.append(manifestError(kind = .errorDuplicateKey, path = path, detail = "接口记录里包名重复：" + one.name))
+        elif !entryDigestsAgree(entry = one):
+            r = r + 1
+            continue
         else:
             let parsed: DepParse = parseDeps(text = tomlRowValue(doc = doc, table = "interface", row = r, key = "deps"), path = path, owner = one.name)
             one.deps = parsed.deps
@@ -140,3 +213,9 @@ parseLedger|func(text: String, path: String,) -> (LedgerRead,):
             out.entries = out.entries.append(one)
         r = r + 1
     return out
+
+; 摘要一致性：文件表为空时只看源码摘要是否为空，两侧都空即旧记录；否则聚合值须与字段相等。
+entryDigestsAgree|func(entry: InterfaceEntry,) -> (Bool,):
+    if len(entry.files) == 0:
+        return len(entry.source) == 0
+    return filesDigest(text = filesText(files = entry.files)) == entry.source

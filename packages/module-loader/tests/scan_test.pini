@@ -1,0 +1,79 @@
+[scan_test|import]
+package = "../../package"
+
+; 在计划里按包名定位：找不到答 -1，调用方据此报出可读的失败。
+扫描包下标|func(plan: BuildPlan, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(plan.packages):
+        if plan.packages[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 造一份只用于抽边的最小计划：根与两个包根，不碰磁盘。
+扫描造计划|func(root: String,) -> (BuildPlan,):
+    var out: BuildPlan = BuildPlan()
+    out.rootPath = root
+    out.profile = "debug"
+    var 应用: PackagePlan = package.PackagePlan()
+    应用.name = "app"
+    应用.rootPath = "app"
+    var 支持: PackagePlan = package.PackagePlan()
+    支持.name = "support"
+    支持.rootPath = "support"
+    var 数学: PackagePlan = package.PackagePlan()
+    数学.name = "math"
+    数学.rootPath = "math"
+    out.packages = [应用, 支持, 数学]
+    return out
+
+; 抽边：注释与空行跳过，两条导入各解成包名；块由下一个顶级声明关闭，其后的赋值行不再收。
+导入抽取|test() -> ():
+    let 文本: String = "; 说明\n[api|import]\n工具 = \"../../support\"\n; 块内注释\n_数学 = \"../../math\"\n\n(点)\nx: I32 = 0\n杂项 = \"../../math\"\n"
+    let 计划: BuildPlan = 扫描造计划(root = "work")
+    let 抽: ImportExtract = importsOf(path = "app/src/api.pini", text = 文本, plan = 计划)
+    assert(抽.ok, "形状合规应读得懂")
+    assert(len(抽.names) == 2, "只收导入块内的两条，实得 \(len(抽.names))")
+    assert(抽.names[0] == "support" && 抽.names[1] == "math", "按首见次序")
+    return
+
+; 读不懂：坏条目行、解不成包名的目标、同一文件第二个导入块，都判不可扫；行不吞也不猜。
+导入不可扫|test() -> ():
+    let 计划: BuildPlan = 扫描造计划(root = "work")
+    let 坏行: ImportExtract = importsOf(path = "app/src/api.pini", text = "[api|import]\n没有等号的一行\n", plan = 计划)
+    assert(!坏行.ok, "坏条目行应判不可扫")
+    let 无主: ImportExtract = importsOf(path = "app/src/api.pini", text = "[api|import]\n邻居 = \"../../邻居\"\n", plan = 计划)
+    assert(!无主.ok, "目标不在计划里应判不可扫")
+    assert(len(无主.names) == 0, "解不成的边不收")
+    let 两块: ImportExtract = importsOf(path = "app/src/api.pini", text = "[api|import]\n工具 = \"../../support\"\n\n[别的|import]\n别的包 = \"../../math\"\n", plan = 计划)
+    assert(!两块.ok, "两个导入块应判不可扫")
+    let 空: ImportExtract = importsOf(path = "app/src/api.pini", text = "(点)\nx: I32 = 0\n", plan = 计划)
+    assert(空.ok && len(空.names) == 0, "没有导入块是合规的空表")
+    return
+
+; 路径归一：`.` 与空段丢弃，`..` 弹一级；弹空答空串，由调用方判不可扫。
+扫描路径归一|test() -> ():
+    assert(normalizeScanPath(path = "a/b/../c") == "a/c", "上溯一级")
+    assert(normalizeScanPath(path = "a/./b//c") == "a/b/c", "点段与空段丢弃")
+    assert(normalizeScanPath(path = "../a") == "", "越出根答空串")
+    assert(normalizeScanPath(path = "a/b/../../c/d") == "c/d", "连退两级")
+    return
+
+; 真工作区：逐包扫一遍，不可扫必须为零，边要与 require 对上；这是扫描面的门禁判据。
+扫描真工作区|test() -> ():
+    let root: String = moduleRoot() + "/../.."
+    let plan: BuildPlan = package.planWorkspace(root)
+    assert(plan.isOK(), "自举工作区计划应可用")
+    let ws: WorkspaceScan = scanWorkspace(plan = plan)
+    assert(len(ws.packages) == plan.packageCount(), "逐包一份扫描结果")
+    assert(unscannableTotal(ws = ws) == 0, "不可扫文件应为零，实得 \(unscannableTotal(ws = ws))")
+    let at: I32 = 扫描包下标(plan = plan, name = "driver")
+    assert(at >= 0, "计划里应有 driver")
+    let 驱动: PackageScan = scanOf(ws = ws, name = "driver")
+    assert(len(驱动.files) > 10, "driver 的文件表应有十余项")
+    assert(len(驱动.source) == 64, "聚合摘要是 sha256 十六进制")
+    assert(hasScannedName(items = 驱动.imports, value = "semantics"), "driver 导入语义包")
+    assert(hasScannedName(items = 驱动.imports, value = "package"), "driver 导入清单包")
+    let 支持: PackageScan = scanOf(ws = ws, name = "support")
+    assert(len(支持.imports) == 0, "support 不依赖别的包")
+    return

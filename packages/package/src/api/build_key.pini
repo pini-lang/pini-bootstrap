@@ -1,0 +1,53 @@
+; 包输入键：增量判定的唯一依据，把身份、包名、源码、依赖与生成面压成一个摘要。
+; 五者缺一都会误判干净：漏身份则换编译器沿用旧产物，漏宏则改头文件不换键。
+buildKeyVersion|func() -> (String,):
+    return "build-key/1"
+
+; 身份：编译器自述加键格式版本；编译器变了而自述没变时台账会误判，故发包须随版本升此值。
+cacheIdentity|func(compiler: String,) -> (String,):
+    return compiler + " " + buildKeyVersion()
+
+; 生成面：构建脚本摘要、FFI 配置行与本包宏常量行三者合一；三样都进降载，漏一项即静默沿用旧产物。
+generatedFace|func(scriptHash: String, ffi: String, macros: String,) -> (String,):
+    return sha256Hex("script=" + scriptHash + "\nffi=" + ffi + "\nmacros=" + macros)
+
+; 包输入键：字段按名逐行拼接后取摘要；依赖表按声明顺序，故同一依赖集合换序也换键。
+packageInputKey|func(identity: String, profile: String, name: String, source: String, deps: Array<InterfaceDep>, generated: String,) -> (String,):
+    var text: String = "identity=" + identity
+    text = text + "\nprofile=" + profile
+    text = text + "\npackage=" + name
+    text = text + "\nsource=" + source
+    text = text + "\ndeps=" + depsText(deps = deps)
+    text = text + "\ngenerated=" + generated
+    return sha256Hex(text)
+
+; 宏行：只取本包的行，按名字排序，逐行 `名=状态:类型:值`；缺值取理由码，缺理由为空。
+macroRowsText|func(macros: Array<PlanMacro>, package: String,) -> (String,):
+    var rows: Array<String> = []
+    var i: I32 = 0
+    while i < len(macros):
+        let one: PlanMacro = macros[i]
+        if one.package == package:
+            var row: String = one.name + "=" + one.state + ":" + one.type
+            if len(one.value) > 0:
+                row = row + ":" + one.value
+            else:
+                row = row + ":" + one.reason
+            rows = rows.append(row)
+        i = i + 1
+    let sorted: Array<String> = sortedTexts(rows)
+    var text: String = ""
+    i = 0
+    while i < len(sorted):
+        text = text + sorted[i] + "\n"
+        i = i + 1
+    return text
+
+; 条目仍然可用：键与记录相等、快照摘要与记录相等、快照仍在盘上；任一条不成立都重算。
+; 快照摘要重算一次是必要的：记录只描述上次写入，产物被换掉时键仍然相等。
+entryKeyReusable|func(recorded: InterfaceEntry, key: String, artifactText: String,) -> (Bool,):
+    if len(recorded.key) == 0 || len(recorded.hash) == 0:
+        return false
+    if recorded.key != key:
+        return false
+    return sha256Hex(artifactText) == recorded.hash

@@ -1,0 +1,78 @@
+; 键与摘要：包输入键的每个分量都必须能单独改键，源码摘要按文件表聚合。
+; 这些判据是增量编译的地基，任一条松掉都会把改动误判成干净。
+
+; 文件串：输入乱序不影响输出，按路径字节序排列后逗号连接。
+建键文件串|test() -> ():
+    assert(filesText(files = ["b=2", "a=1"]) == "a=1,b=2", "按路径排序")
+    assert(filesText(files = []) == "", "空表答空串")
+    assert(filesText(files = ["a=1", "a=1"]) == "a=1,a=1", "重复项不合并")
+    return
+
+; 源码摘要：文件表按路径排序后逐行拼接再取摘要，与装载层同一式子。
+建键源码摘要|test() -> ():
+    let 期望: String = sha256Hex("a.pini=11\nb.pini=22\n")
+    assert(filesDigest(text = "b.pini=22,a.pini=11") == 期望, "输入乱序同值")
+    assert(filesDigest(text = "a.pini=11,b.pini=22") == 期望, "输入顺同值")
+    assert(filesDigest(text = "a.pini=11") != 期望, "少一项即变")
+    assert(filesDigest(text = "") == sha256Hex(""), "空表取空串摘要")
+    return
+
+; 包输入键：身份、包名、源码、依赖、生成面五者任一变化都换键。
+建键五分量|test() -> ():
+    var 空依赖: Array<InterfaceDep> = []
+    let 基: String = packageInputKey(identity = "id", profile = "debug", name = "app", source = "s1", deps = 空依赖, generated = "g1")
+    assert(len(基) == 64, "键是 sha256 十六进制")
+    assert(基 == packageInputKey(identity = "id", profile = "debug", name = "app", source = "s1", deps = 空依赖, generated = "g1"), "同一输入同键")
+    assert(基 != packageInputKey(identity = "id2", profile = "debug", name = "app", source = "s1", deps = 空依赖, generated = "g1"), "身份变换键")
+    assert(基 != packageInputKey(identity = "id", profile = "release", name = "app", source = "s1", deps = 空依赖, generated = "g1"), "profile 变换键")
+    assert(基 != packageInputKey(identity = "id", profile = "debug", name = "lib", source = "s1", deps = 空依赖, generated = "g1"), "包名变换键")
+    assert(基 != packageInputKey(identity = "id", profile = "debug", name = "app", source = "s2", deps = 空依赖, generated = "g1"), "源码变换键")
+    assert(基 != packageInputKey(identity = "id", profile = "debug", name = "app", source = "s1", deps = 空依赖, generated = "g2"), "生成面变换键")
+    var 依赖: InterfaceDep = InterfaceDep()
+    依赖.name = "support"
+    依赖.hash = "h1"
+    assert(基 != packageInputKey(identity = "id", profile = "debug", name = "app", source = "s1", deps = [依赖], generated = "g1"), "依赖变换键")
+    return
+
+; 生成面：脚本、FFI 与宏常量三样各改一件都换摘要。
+建键生成面|test() -> ():
+    let 基: String = generatedFace(scriptHash = "s", ffi = "f", macros = "m")
+    assert(基 == generatedFace(scriptHash = "s", ffi = "f", macros = "m"), "同一输入同值")
+    assert(基 != generatedFace(scriptHash = "s2", ffi = "f", macros = "m"), "脚本变换值")
+    assert(基 != generatedFace(scriptHash = "s", ffi = "f2", macros = "m"), "FFI 变换值")
+    assert(基 != generatedFace(scriptHash = "s", ffi = "f", macros = "m2"), "宏变换值")
+    return
+
+; 宏行：只取本包、按名字排序、缺值写理由码；别的包的行不进本包生成面。
+建键宏行|test() -> ():
+    var 甲: PlanMacro = PlanMacro()
+    甲.package = "app"
+    甲.name = "宽度"
+    甲.state = "value"
+    甲.type = "I32"
+    甲.value = "8"
+    var 乙: PlanMacro = PlanMacro()
+    乙.package = "app"
+    乙.name = "高度"
+    乙.state = "unresolved"
+    乙.type = "I32"
+    乙.reason = "header-missing"
+    var 丙: PlanMacro = PlanMacro()
+    丙.package = "lib"
+    丙.name = "别的"
+    丙.state = "value"
+    丙.type = "I32"
+    丙.value = "1"
+    let 行: String = macroRowsText(macros = [甲, 乙, 丙], package = "app")
+    assert(行 == "宽度=value:I32:8\n高度=unresolved:I32:header-missing\n", "按名字排序且只取本包，实得：" + 行)
+    assert(macroRowsText(macros = [甲, 乙, 丙], package = "lib") == "别的=value:I32:1\n", "另一包只留自己那行")
+    assert(macroRowsText(macros = [], package = "app") == "", "无行答空串")
+    return
+
+; 身份：格式版本并进身份串，换键格式即换身份，旧缓存随之全脏。
+建键身份|test() -> ():
+    let 甲: String = cacheIdentity(compiler = "Pini 0.56.0")
+    assert(甲 == cacheIdentity(compiler = "Pini 0.56.0"), "同一编译器同身份")
+    assert(甲 != cacheIdentity(compiler = "Pini 0.57.0"), "版本变换身份")
+    assert(甲.indexOf(buildKeyVersion()) > 0, "身份含键格式版本")
+    return
