@@ -1,17 +1,23 @@
 ; 语言内标准库：前端装配期并入每个模块，不需要 import；用户写同名项时那份生效，本文件对应项不参与本次编译。
 ; 注意  成员形态只收宿主原生尚未提供的；与原生同名的条目会经 body-first 通道压过原生实现，不写在这里。
 ; 函数形态收需要元素类型参数的算法，首参是容器；调用点须写显式类型实参。
+
+; 复杂度记法：n 为接收者字素数，m 为串参数字素数，w 为宽度，t 为次数。
+; 计时口径取 LLVM 运行时段：len 读缓存头 O(1)；slice 整串解码重扫 O(n)；自赋值拼接按片长摊还。
 [[String]]
 ; 两端去空格：只剥 U+0020，与 trimLeft / trimRight 同口径；制表符不算空白。
+; 复杂度 O(n)：trimLeft 与 trimRight 各扫并复制一遍整串，共两次线性分配。
 trim|self() -> (String,):
     return self.trimLeft().trimRight()
 ; 前缀判定：长度不足即假，否则按 slice 逐字素比较；空前缀恒真（slice(0, 0) 得空串）。
+; 复杂度 O(n + m)：slice(0, m) 仍要整串解码重扫，并非 O(m)；等值比较 O(m)。
 startsWith|self(_prefix: String,) -> (Bool,):
     var m = len(_prefix)
     if m > len(self):
         return false
     return self.slice(0, m) == _prefix
 ; 后缀判定：与前缀同规，比较尾部切片；空后缀恒真。
+; 复杂度 O(n)：slice(n - m, n) 仍要整串解码重扫；等值比较 O(m)。
 endsWith|self(_suffix: String,) -> (Bool,):
     var n = len(self)
     var m = len(_suffix)
@@ -19,6 +25,7 @@ endsWith|self(_suffix: String,) -> (Bool,):
         return false
     return self.slice(n - m, n) == _suffix
 ; 全部替换：按子串匹配，不做字符集解释；空模板原样返回，不插入也不删除。
+; 复杂度 O(n² + 输出长)：至多 n 轮、每轮 slice 为 O(n)；自赋值拼接摊还线性。
 replace|self(_old: String, _new: String,) -> (String,):
     var n = len(self)
     var m = len(_old)
@@ -39,6 +46,7 @@ replace|self(_old: String, _new: String,) -> (String,):
             i = i + 1
     return out
 ; 重复拼接：次数非正得空串；次数按入参原样消费，不夹取上限。
+; 复杂度 O(n·t)（结果长）：自赋值拼接就地倍增，摊还按追加的片长计。
 repeat|self(_times: I32,) -> (String,):
     var out = ""
     var i = 0
@@ -47,6 +55,7 @@ repeat|self(_times: I32,) -> (String,):
         i = i + 1
     return out
 ; 左填充：目标宽度按字素计，填充串整体重复到够宽再截断；空填充串原样返回。
+; 复杂度 O(n + w + m)；非 ASCII 起始的填充令 len 缓存失效，填充循环退化为 O(w²/m)。
 padLeft|self(_width: I32, _fill: String,) -> (String,):
     var n = len(self)
     var m = len(_fill)
@@ -62,6 +71,7 @@ padLeft|self(_width: I32, _fill: String,) -> (String,):
         out = out.slice(0, need)
     return out + self
 ; 右填充：与左填充同规，填充串接在接收者之后。
+; 复杂度 O(n + w + m)；非 ASCII 起始的填充令 len 缓存失效，填充循环退化为 O(w²/m)。
 padRight|self(_width: I32, _fill: String,) -> (String,):
     var n = len(self)
     var m = len(_fill)
@@ -77,6 +87,7 @@ padRight|self(_width: I32, _fill: String,) -> (String,):
         out = out.slice(0, need)
     return self + out
 ; 末次出现：与 indexOf 同规取字素下标；空模板答 len(self)，缺席答 -1。
+; 复杂度 O(n²)：至多 n 个起点，每次 slice(i, i + m) 均为 O(n)。
 lastIndexOf|self(_needle: String,) -> (I32,):
     var n = len(self)
     var m = len(_needle)
@@ -89,9 +100,11 @@ lastIndexOf|self(_needle: String,) -> (I32,):
         i = i - 1
     return -1
 ; 判空：按字素数判定，空白不算空；口径与 len 一致。
+; 复杂度 O(1)：len 读字素缓存头；非 ASCII 串首次取长需 O(n)。
 isEmpty|self() -> (Bool,):
     return len(self) == 0
 ; 计数：按子串非重叠匹配；空模板答零，与 replace 的空模板口径一致。
+; 复杂度 O(n²)：至多 n 个起点，每次 slice(i, i + m) 均为 O(n)。
 count|self(_sub: String,) -> (I32,):
     var n = len(self)
     var m = len(_sub)
@@ -107,6 +120,7 @@ count|self(_sub: String,) -> (I32,):
             i = i + 1
     return total
 ; 去前缀：首段相等才剥，未命中原样返回；空前缀剥出空段，结果仍是原串。
+; 复杂度 O(n)：判前缀与去前缀各做一次 slice，每次按整串长 O(n)。
 stripPrefix|self(_prefix: String,) -> (String,):
     var m = len(_prefix)
     if m > len(self):
@@ -115,6 +129,7 @@ stripPrefix|self(_prefix: String,) -> (String,):
         return self.slice(m, len(self))
     return self
 ; 去后缀：尾段相等才剥，未命中原样返回；尾部切片按字素下标。
+; 复杂度 O(n)：尾部比较与去后缀各做一次 slice，每次按整串长 O(n)。
 stripSuffix|self(_suffix: String,) -> (String,):
     var n = len(self)
     var m = len(_suffix)
@@ -124,6 +139,7 @@ stripSuffix|self(_suffix: String,) -> (String,):
         return self.slice(0, n - m)
     return self
 ; 补前缀：已带前缀则原样返回，否则拼在前面；空前缀恒判为已带。
+; 复杂度 O(n + m)：判前缀走一次 O(n) slice；缺前缀时拼接复制两串。
 ensurePrefix|self(_prefix: String,) -> (String,):
     var m = len(_prefix)
     if m > len(self):
@@ -132,6 +148,7 @@ ensurePrefix|self(_prefix: String,) -> (String,):
         return self
     return _prefix + self
 ; 补后缀：已带后缀则原样返回，否则拼在后面；空后缀恒判为已带。
+; 复杂度 O(n + m)：判后缀走一次 O(n) slice；缺后缀时拼接复制两串。
 ensureSuffix|self(_suffix: String,) -> (String,):
     var n = len(self)
     var m = len(_suffix)
@@ -141,6 +158,7 @@ ensureSuffix|self(_suffix: String,) -> (String,):
         return self
     return self + _suffix
 ; 逆序：按字素倒拼成新串，接收者不动；空串得空串。
+; 复杂度 O(n²)：逐字素共 n 轮，每轮 slice(i, i + 1) 重扫整串 O(n)。
 reversed|self() -> (String,):
     var out = ""
     var i = len(self) - 1
@@ -149,11 +167,13 @@ reversed|self() -> (String,):
         i = i - 1
     return out
 ; 首字母大写：只抬首字素，其余原样；空串得空串。
+; 复杂度 O(n)：两次 slice 各扫描整串，upper 与拼接按结果长线性。
 capitalized|self() -> (String,):
     if len(self) == 0:
         return self
     return self.slice(0, 1).upper() + self.slice(1, len(self))
 ; 居中：左右均分填充，奇数余量给右侧；空填充或已够宽原样返回。
+; 复杂度 O(n + w + m)；非 ASCII 起始的填充令 len 缓存失效，两侧填充循环退化为 O(w²/m)。
 center|self(_width: I32, _fill: String,) -> (String,):
     var n = len(self)
     var m = len(_fill)
@@ -176,6 +196,7 @@ center|self(_width: I32, _fill: String,) -> (String,):
         rpad = rpad.slice(0, right)
     return lpad + self + rpad
 ; 截断：取前 width 个字素；非正宽度得空串，越界得原串。
+; 复杂度 O(n)：命中时 slice(0, w) 仍扫描整串；非正宽或越界直接返回 O(1)。
 truncate|self(_width: I32,) -> (String,):
     if _width <= 0:
         return ""
