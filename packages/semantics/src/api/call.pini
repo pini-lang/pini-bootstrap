@@ -22,11 +22,12 @@ given: Bool = false
 sized: Bool = false
 takesLabel: Bool = true
 
-; 调用点：符号下标、内建函数下标、函数值类型、实参、诊断位置与所在单元。
+; 调用点：符号下标、内建下标、函数值或成员签名类型、实参、诊断位置与所在单元。
 (CallSite)
 symbol: I32 = -1
 builtin: I32 = -1
 calleeType: I32 = -1
+signature: I32 = -1
 name: String = ""
 file: String = ""
 offset: I32 = 0
@@ -321,12 +322,36 @@ symbolDecl|func(env: MemberEnv, symbol: I32,) -> (DeclRef,):
     let entry: Symbol = env.table.symbolAt(symbol)
     return lookupDecl(index = env.decls, file = entry.file, offset = entry.offset)
 
-; 命名调用：形参来自声明，返回类型取绑定；标签与默认值都参与判定。
+; 实参形参表：标签、默认值与取用位取声明，类型取已替换的方法签名。
+; 泛型默认方法的声明形参仍是模板名，实参比对与回调推断要用替换后的函数类型。
+substitutedParams|func(env: MemberEnv, ref: DeclRef, signatureId: I32, pool: TypePool,) -> (Array<CallParam>,):
+    let declared: Array<CallParam> = declParams(env = env, ref = ref)
+    if signatureId < 0 || signatureId >= len(pool.entries):
+        return declared
+    let entry: TypeEntry = pool.entries[signatureId]
+    if !isTypeClass(kind = entry.kind, expected = .typeClassFunction) || len(entry.kids) != len(declared):
+        return declared
+    var out: Array<CallParam> = []
+    var i: I32 = 0
+    while i < len(declared):
+        var one: CallParam = declared[i]
+        one.typeId = entry.kids[i]
+        out = out.append(one)
+        i = i + 1
+    return out
+
+; 命名调用：形参来自声明，返回类型取绑定；签名已替换时形参类型与返回取替换后的函数类型。
 checkNamedCall|func(env: MemberEnv, out: CallResult, site: CallSite, ref: DeclRef,) -> (CallResult,):
-    let retId: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
-    if retId < 0:
+    let declaredRet: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
+    if declaredRet < 0:
         return deferCall(out)
-    return matchCall(env = env, out = out, site = site, params = declParams(env = env, ref = ref), variadic = false, tailStart = -1, retId = retId)
+    let params: Array<CallParam> = substitutedParams(env = env, ref = ref, signatureId = site.signature, pool = out.pool)
+    var retId: I32 = declaredRet
+    if site.signature >= 0 && site.signature < len(out.pool.entries):
+        let sig: TypeEntry = out.pool.entries[site.signature]
+        if isTypeClass(kind = sig.kind, expected = .typeClassFunction) && sig.ret >= 0:
+            retId = sig.ret
+    return matchCall(env = env, out = out, site = site, params = params, variadic = false, tailStart = -1, retId = retId)
 
 ; 内建形参：形状逐个定型，Any 答 -1 由比对处跳过。
 builtinParams|func(pool: TypePool, params: Array<BuiltinParam>,) -> (BuiltinArgs,):
