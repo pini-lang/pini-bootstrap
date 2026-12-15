@@ -1,0 +1,147 @@
+; 位置换算与换行归一：协议位置与源内字节偏移互查，按协商编码计列。
+; 文本按归一换行存放，行号与行内列在归一前后一致。
+[line_index|import]
+support = "../../../../packages/support"
+
+; 协议位置：行号与列号都从零起，列宽按协商编码的码元计。
+(TextPos)
+line: I32 = 0
+character: I32 = 0
+
+; UTF-8 标量：码点与字节宽；非法序列折成替换码点、宽一。
+(Utf8Scalar)
+code: I32 = 65533
+width: I32 = 1
+
+; 取标量：按首字节定宽，续字节合法性逐位核对，非法即退宽一。
+utf8ScalarAt|func(_bytes: Array<U8>, _offset: I32, _limit: I32,) -> (Utf8Scalar,):
+    var out: Utf8Scalar = Utf8Scalar()
+    if _offset < 0 || _offset >= _limit:
+        return out
+    let first: I32 = tempByteToInt(_bytes[_offset])
+    if first < 128:
+        out.code = first
+        out.width = 1
+        return out
+    var width: I32 = 0
+    var code: I32 = 0
+    if first >= 194 && first <= 223:
+        width = 2
+        code = first - 192
+    elif first >= 224 && first <= 239:
+        width = 3
+        code = first - 224
+    elif first >= 240 && first <= 244:
+        width = 4
+        code = first - 240
+    if width == 0 || _offset + width > _limit:
+        return out
+    var i: I32 = 1
+    while i < width:
+        let next: I32 = tempByteToInt(_bytes[_offset + i])
+        if next < 128 || next > 191:
+            return out
+        code = code * 64 + (next - 128)
+        i = i + 1
+    out.code = code
+    out.width = width
+    return out
+
+; 字节区间解码成文本：非法序列输出替换字符，其余按码点拼回。
+utf8Decode|func(_bytes: Array<U8>, _start: I32, _end: I32,) -> (String,):
+    var out: String = ""
+    var i: I32 = _start
+    let limit: I32 = _end
+    while i < limit:
+        let scalar: Utf8Scalar = utf8ScalarAt(_bytes, i, limit)
+        out = out + "\(chr(scalar.code))"
+        i = i + scalar.width
+    return out
+
+; 换行归一：CRLF 与孤立 CR 都折成 LF，其余字节原样保留。
+normalizeLineEndings|func(_text: String,) -> (String,):
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var i: I32 = 0
+    var out: String = ""
+    while i < len(bytes):
+        let value: I32 = tempByteToInt(bytes[i])
+        if value == 13:
+            if i + 1 < len(bytes) && tempByteToInt(bytes[i + 1]) == 10:
+                i = i + 1
+            out = out + "\n"
+            i = i + 1
+        elif value == 10:
+            out = out + "\n"
+            i = i + 1
+        else:
+            let scalar: Utf8Scalar = utf8ScalarAt(bytes, i, len(bytes))
+            out = out + "\(chr(scalar.code))"
+            i = i + scalar.width
+    return out
+
+; 行内容末端：下一行行首或文本末尾，再退掉作为行终止的 LF。
+lineContentEnd|func(_source: support.SourceText, _line: I32,) -> (I32,):
+    let count: I32 = _source.lineCount()
+    var end: I32 = _source.byteLength()
+    if _line + 1 < count:
+        end = _source.lineStart(_line + 1)
+    if end > 0 && tempByteToInt(_source.byteAt(end - 1)) == 10:
+        end = end - 1
+    return end
+
+; 列转字节偏移：UTF-8 列即字节数，UTF-16 列按码元累计后落到标量边界。
+positionOffset|func(_source: support.SourceText, _line: I32, _character: I32, _utf16: Bool,) -> (I32,):
+    let count: I32 = _source.lineCount()
+    var row: I32 = _line
+    if row < 0:
+        row = 0
+    if row >= count:
+        row = count - 1
+    let lineStart: I32 = _source.lineStart(row)
+    let lineEnd: I32 = lineContentEnd(_source, row)
+    var column: I32 = _character
+    if column < 0:
+        column = 0
+    if !_utf16:
+        let target: I32 = lineStart + column
+        if target > lineEnd:
+            return lineEnd
+        return target
+    var offset: I32 = lineStart
+    var units: I32 = 0
+    while offset < lineEnd && units < column:
+        let scalar: Utf8Scalar = utf8ScalarAt(_source.bytes, offset, lineEnd)
+        var add: I32 = 1
+        if scalar.code >= 65536:
+            add = 2
+        if units + add > column:
+            return offset
+        units = units + add
+        offset = offset + scalar.width
+    return offset
+
+; 字节偏移转位置：先定行，再按协商编码数行内列。
+positionOfOffset|func(_source: support.SourceText, _offset: I32, _utf16: Bool,) -> (TextPos,):
+    var target: I32 = _offset
+    if target < 0:
+        target = 0
+    if target > _source.byteLength():
+        target = _source.byteLength()
+    let row: I32 = _source.lineOf(target)
+    let lineStart: I32 = _source.lineStart(row)
+    var column: I32 = target - lineStart
+    if _utf16:
+        var units: I32 = 0
+        var at: I32 = lineStart
+        while at < target:
+            let scalar: Utf8Scalar = utf8ScalarAt(_source.bytes, at, target)
+            if scalar.code >= 65536:
+                units = units + 2
+            else:
+                units = units + 1
+            at = at + scalar.width
+        column = units
+    var out: TextPos = TextPos()
+    out.line = row
+    out.character = column
+    return out

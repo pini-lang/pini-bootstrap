@@ -19,6 +19,7 @@ MANIFEST = ROOT / "seed" / "bin.toml"
 PIN = ROOT / "seed" / "pin.toml"
 STAMP = ROOT / ".build" / "release" / "sources.sha256"
 BINARY = ROOT / ".build" / "release" / "bin" / "pini"
+LSP_BINARY = ROOT / ".build" / "release" / "bin" / "pini-lsp"
 
 
 def triple():
@@ -36,11 +37,11 @@ def digest_of(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify(manifest, pin_rev, sources, binary, triple_name):
+def verify(manifest, pin_rev, sources, binary, triple_name, section="bin"):
     """返回（问题列表, 跳过原因）：问题非空即红，跳过原因非空即本平台不适用。"""
-    row = manifest.get("bin", {}).get(triple_name)
+    row = manifest.get(section, {}).get(triple_name)
     if row is None:
-        return [], "未登记 " + triple_name
+        return [], "未登记 " + section + " " + triple_name
     if row.get("rev") != pin_rev:
         return ["rev 与 seed/pin.toml 不符：" + str(row.get("rev")) + " ≠ " + pin_rev], ""
     if row.get("sources") != sources:
@@ -101,13 +102,20 @@ def main():
         print(" 行不通  [种子清单] 缺 " + str(STAMP) + "；先 bash tools/build.sh", file=sys.stderr)
         return 2
     sources = STAMP.read_text(encoding="utf-8").strip()
-    problems, skipped = verify(manifest, pin_rev, sources, BINARY, triple())
+    problems = []
+    skipped = []
+    for section, binary in (("bin", BINARY), ("lsp", LSP_BINARY)):
+        found, skip = verify(manifest, pin_rev, sources, binary, triple(), section)
+        problems.extend(found)
+        if skip:
+            skipped.append(skip)
     if problems:
         for one in problems:
             print(" 行不通  [种子清单] " + one, file=sys.stderr)
         return 1
     if skipped:
-        print(" 跳过  [种子清单] " + skipped)
+        for one in skipped:
+            print(" 跳过  [种子清单] " + one)
         return 0
     print(" 完成  种子清单一致：" + triple())
     return 0

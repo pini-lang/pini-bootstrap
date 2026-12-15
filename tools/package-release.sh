@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/package-release.sh — 把产物打成发布包，并吐出可直接粘进 seed/bin.toml 的片段。
-# 包内布局 pini-<三元组>/{bin/pini,lib/libPiniRuntime.*,stdlib}；摘要是**二进制**的，与清单同口径。
+# 包内布局 pini-<三元组>/{bin/pini,bin/pini-lsp,lib/libPiniRuntime.*,stdlib}；摘要是**二进制**的，与清单同口径。
 # 相对 rpath 这里是硬要求：补不上就失败，不发一个换机即坏的包。
 set -uo pipefail
 
@@ -36,8 +36,13 @@ while [ $# -gt 0 ]; do
 done
 
 binary="$root/.build/release/bin/pini"
+lsp_binary="$root/.build/release/bin/pini-lsp"
 if [ ! -x "$binary" ]; then
     echo " 行不通  [发布] 缺产物 $binary；先跑 bash tools/build.sh" >&2
+    exit 1
+fi
+if [ ! -x "$lsp_binary" ]; then
+    echo " 行不通  [发布] 缺产物 $lsp_binary；先跑 bash tools/build.sh" >&2
     exit 1
 fi
 
@@ -53,10 +58,12 @@ if [ -z "$lib" ]; then
     exit 1
 fi
 
-if ! python3 "$root/tools/relocate-rpath.py" --quiet "$binary"; then
-    echo " 行不通  [发布] 补不上相对 rpath；这样的包换机即坏，不发" >&2
-    exit 1
-fi
+for product in "$binary" "$lsp_binary"; do
+    if ! python3 "$root/tools/relocate-rpath.py" --quiet "$product"; then
+        echo " 行不通  [发布] 补不上相对 rpath；这样的包换机即坏，不发" >&2
+        exit 1
+    fi
+done
 
 triple="$(python3 "$root/tools/seed-bin-check.py" --print-triple)" || exit 1
 if [ -z "$triple" ]; then
@@ -68,13 +75,22 @@ stage="$root/.build/release/pkg/pini-$triple"
 rm -rf "$stage" || exit 1
 mkdir -p "$stage/bin" "$stage/lib" || exit 1
 cp "$binary" "$stage/bin/pini" || exit 1
+cp "$lsp_binary" "$stage/bin/pini-lsp" || exit 1
 cp -L "$lib" "$stage/lib/$(basename "$lib")" || exit 1
 cp -R "$root/stdlib" "$stage/stdlib" || exit 1
-chmod 755 "$stage/bin/pini" || exit 1
+chmod 755 "$stage/bin/pini" "$stage/bin/pini-lsp" || exit 1
 
 # 打包前先起一次：包里的东西跑不起来，摘要记得再准也没意义。
 if ! ( cd "$stage" && env -u PINI_RUNTIME_LIB -u PINI_HOST_BIN -u PINI_SEED_ROOT ./bin/pini version ) >/dev/null; then
     echo " 行不通  [发布] 包内产物起不来；先查相对 rpath 与库是否成对" >&2
+    exit 1
+fi
+lsp_version="$( cd "$stage" && env -u PINI_RUNTIME_LIB -u PINI_HOST_BIN -u PINI_SEED_ROOT ./bin/pini-lsp --version 2>&1 )" || {
+    echo " 行不通  [发布] 包内语言服务起不来：$lsp_version" >&2
+    exit 1
+}
+if [ "$lsp_version" != "$( cd "$stage" && env -u PINI_RUNTIME_LIB -u PINI_HOST_BIN -u PINI_SEED_ROOT ./bin/pini version 2>&1 )" ]; then
+    echo " 行不通  [发布] 两件产物版本不一致：$lsp_version" >&2
     exit 1
 fi
 
@@ -105,6 +121,8 @@ if [ -z "$sources" ]; then
 fi
 sha="$(shasum -a 256 "$binary" | awk '{print $1}')"
 size="$(wc -c < "$binary" | tr -d ' ')"
+lsp_sha="$(shasum -a 256 "$lsp_binary" | awk '{print $1}')"
+lsp_size="$(wc -c < "$lsp_binary" | tr -d ' ')"
 
 fragment="$out/seed-fragment.toml"
 {
@@ -113,9 +131,15 @@ fragment="$out/seed-fragment.toml"
     printf 'sources = "%s"\n' "$sources"
     printf 'sha256 = "%s"\n' "$sha"
     printf 'size = %s\n' "$size"
+    printf '[lsp."%s"]\n' "$triple"
+    printf 'rev = "%s"\n' "$rev"
+    printf 'sources = "%s"\n' "$sources"
+    printf 'sha256 = "%s"\n' "$lsp_sha"
+    printf 'size = %s\n' "$lsp_size"
 } > "$fragment" || exit 1
 
 printf ' 完成  [发布] %s（%s 字节）\n' "$tarball" "$(wc -c < "$tarball" | tr -d ' ')"
 printf '       包内二进制 %s 字节 · %s\n' "$size" "$sha"
+printf '       语言服务 %s 字节 · %s\n' "$lsp_size" "$lsp_sha"
 printf '       清单片段 %s\n' "$fragment"
 cat "$fragment"

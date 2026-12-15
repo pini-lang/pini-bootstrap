@@ -64,6 +64,13 @@ if ! bash "$root/tools/install.sh" --prefix "$install_prefix" > /dev/null; then
     exit 1
 fi
 
+# 语言服务：用装到前缀的 pini-lsp 走一遍标准流协议，判的是随包可用的服务。
+if ! PINI_LSP_BIN="$install_prefix/bin/pini-lsp" PINI_BOOTSTRAP_BIN="$install_prefix/bin/pini" \
+    bash "$root/tools/lsp-smoke.sh" > /dev/null 2>&1; then
+    echo " 行不通  [测试自检] 语言服务标准流冒烟未过" >&2
+    exit 1
+fi
+
 fixture="$root/fixtures/test-basic"
 work="$root/.build/release/tests/gate"
 mkdir -p "$work" || exit 1

@@ -1,0 +1,152 @@
+; 消息分派：按 JSON-RPC 方法名改服务器状态或组响应。
+; 通知不回包；请求按协议回结果或错误体，未知通知静默忽略。
+[dispatch|import]
+support = "../../../../packages/support"
+package = "../../../../packages/package"
+
+; 协议入口：收一帧正文，回若干条待写出的响应或通知体。
+handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    let doc: support.JsonDocument = support.parseJson(_body)
+    if !doc.ok:
+        return out.append(parseErrorBody())
+    let root: I32 = 0
+    if support.jsonKindTagOf(doc, root) != 5:
+        return out.append(invalidRequestBody("null"))
+    let methodNode: I32 = support.jsonMemberValueOf(doc, root, "method")
+    if methodNode < 0 || support.jsonKindTagOf(doc, methodNode) != 3:
+        return out.append(invalidRequestBody("null"))
+    let methodName: String = support.jsonTextOf(doc, methodNode)
+    let idNode: I32 = support.jsonMemberValueOf(doc, root, "id")
+    let hasId: Bool = idNode >= 0
+    let idText: String = idRawText(doc, idNode)
+    let paramsNode: I32 = support.jsonMemberValueOf(doc, root, "params")
+    if methodName == "initialize":
+        if hasId:
+            let encoding: I32 = negotiateEncoding(doc, paramsNode)
+            _server.positionEncoding = encoding
+            _server.initialized = true
+            _server.locale = memberString(doc, paramsNode, "locale")
+            let result: String = initializeResultText(encoding, package.piniVersion())
+            out = out.append(rpcResultBody(idText, result))
+        return out
+    if methodName == "exit":
+        _server.exitRequested = true
+        if _server.shutdownRequested:
+            _server.exitCode = 0
+        else:
+            _server.exitCode = 1
+        return out
+    if !_server.initialized:
+        if hasId:
+            return out.append(serverNotInitializedBody(idText))
+        return out
+    if methodName == "initialized":
+        return out
+    if methodName == "shutdown":
+        if hasId:
+            _server.shutdownRequested = true
+            out = out.append(rpcResultBody(idText, "null"))
+        return out
+    if _server.shutdownRequested:
+        if hasId:
+            out = out.append(invalidRequestBody(idText))
+        return out
+    if methodName == "textDocument/didOpen":
+        handleDidOpen(_server, doc, paramsNode)
+        return out
+    if methodName == "textDocument/didChange":
+        handleDidChange(_server, doc, paramsNode)
+        return out
+    if methodName == "textDocument/didSave":
+        handleDidSave(_server, doc, paramsNode)
+        return out
+    if methodName == "textDocument/didClose":
+        handleDidClose(_server, doc, paramsNode)
+        return out
+    if hasId:
+        out = out.append(methodNotFoundBody(idText))
+    return out
+
+; 打开通知：登记文档正文与版本。
+handleDidOpen|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    if td < 0:
+        return
+    let uri: String = memberString(_doc, td, "uri")
+    if len(uri) == 0:
+        return
+    let version: I32 = memberInt(_doc, td, "version", 0)
+    let text: String = memberString(_doc, td, "text")
+    openDocument(_server, uri, version, text)
+    return
+
+; 变更通知：版本落后者忽略；变更逐条按序应用到正文。
+handleDidChange|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    if td < 0:
+        return
+    let uri: String = memberString(_doc, td, "uri")
+    let at: I32 = documentIndex(_server, uri)
+    if at < 0:
+        return
+    let version: I32 = memberInt(_doc, td, "version", -1)
+    if version >= 0 && version < _server.documents[at].version:
+        return
+    var text: String = _server.documents[at].text
+    let changes: I32 = memberNode(_doc, _params, "contentChanges")
+    if changes >= 0 && support.jsonKindTagOf(_doc, changes) == 4:
+        let count: I32 = support.jsonChildCount(_doc, changes)
+        var i: I32 = 0
+        while i < count:
+            let change: I32 = support.jsonChildAt(_doc, changes, i)
+            text = applyChangeNode(_doc, change, text, _server.positionEncoding == 1)
+            i = i + 1
+    _server.documents[at].text = text
+    if version >= 0:
+        _server.documents[at].version = version
+    return
+
+; 单条变更：带区间按位置换算替换区间，不带区间整篇替换。
+applyChangeNode|func(_doc: support.JsonDocument, _node: I32, _text: String, _utf16: Bool,) -> (String,):
+    let incoming: String = normalizeLineEndings(memberString(_doc, _node, "text"))
+    let rangeNode: I32 = memberNode(_doc, _node, "range")
+    if rangeNode < 0:
+        return incoming
+    let startNode: I32 = memberNode(_doc, rangeNode, "start")
+    let endNode: I32 = memberNode(_doc, rangeNode, "end")
+    let startLine: I32 = memberInt(_doc, startNode, "line", 0)
+    let startChar: I32 = memberInt(_doc, startNode, "character", 0)
+    let endLine: I32 = memberInt(_doc, endNode, "line", 0)
+    let endChar: I32 = memberInt(_doc, endNode, "character", 0)
+    let source: support.SourceText = support.makeSourceText(_text)
+    let startOffset: I32 = positionOffset(source, startLine, startChar, _utf16)
+    var endOffset: I32 = positionOffset(source, endLine, endChar, _utf16)
+    if endOffset < startOffset:
+        endOffset = startOffset
+    let before: String = utf8Decode(source.bytes, 0, startOffset)
+    let after: String = utf8Decode(source.bytes, endOffset, source.byteLength())
+    return before + incoming + after
+
+; 保存通知：带全文时刷新正文，不带则只表示已落盘。
+handleDidSave|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    if td < 0:
+        return
+    let uri: String = memberString(_doc, td, "uri")
+    let at: I32 = documentIndex(_server, uri)
+    if at < 0:
+        return
+    let textNode: I32 = memberNode(_doc, _params, "text")
+    if textNode >= 0 && support.jsonKindTagOf(_doc, textNode) == 3:
+        _server.documents[at].text = normalizeLineEndings(support.jsonTextOf(_doc, textNode))
+    return
+
+; 关闭通知：移除文档记录，之后按未打开处理。
+handleDidClose|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    if td < 0:
+        return
+    let uri: String = memberString(_doc, td, "uri")
+    closeDocument(_server, uri)
+    return

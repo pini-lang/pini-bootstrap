@@ -1,0 +1,84 @@
+; 服务器入口与标准流主循环：读头、取正文、分派、回帧。
+; 单线程事件循环保序，退出码由退出通知是否在关停之后给出。
+
+; 头读取结果：kind 零为正常、一为输入结束、二为头部畸形。
+(HeaderRead)
+kind: I32 = 0
+length: I32 = -1
+
+; 读一帧头部：逐行读到空行，只认 Content-Length，其余头忽略。
+readFrameHeader|func() -> (HeaderRead,):
+    var out: HeaderRead = HeaderRead()
+    var sawLine: Bool = false
+    var bad: Bool = false
+    var going: Bool = true
+    while going:
+        let raw: String = stdioReadLine(8192, -1)
+        if len(raw) == 0:
+            out.kind = 1
+            return out
+        let line: String = stripLineEnding(raw)
+        if len(line) == 0:
+            if sawLine:
+                going = false
+            else:
+                out.kind = 2
+                return out
+        else:
+            sawLine = true
+            let colon: I32 = line.indexOf(":")
+            if colon <= 0:
+                bad = true
+            else:
+                let key: String = trimSpaces(line.slice(0, colon))
+                let value: String = trimSpaces(line.slice(colon + 1, len(line)))
+                if asciiLower(key) == "content-length":
+                    let parsed: I32 = parseDecimal(value)
+                    if parsed < 0:
+                        bad = true
+                    else:
+                        out.length = parsed
+    if bad || out.length <= 0:
+        out.kind = 2
+    return out
+
+; 写出若干帧：每条正文各拼一帧原样写标准输出。
+writeFrames|func(_items: Array<String>,) -> ():
+    var i: I32 = 0
+    while i < len(_items):
+        let written: I32 = stdioWrite(encodeFrame(_items[i]))
+        if written != 0:
+            return
+        i = i + 1
+    return
+
+; 标准流主循环：返回进程退出码，输入结束按零退出。
+runStdioServer|func() -> (I32,):
+    let server: LspServer = LspServer()
+    var code: I32 = 0
+    var running: Bool = true
+    while running:
+        let header: HeaderRead = readFrameHeader()
+        if header.kind == 1:
+            code = 0
+            running = false
+        elif header.kind == 2:
+            writeFrames([parseErrorBody()])
+        elif header.length > 16777216:
+            writeFrames([parseErrorBody()])
+            code = 1
+            running = false
+        else:
+            let body: String = stdioReadBody(header.length, -1)
+            if len(body) == 0:
+                if !stdioAtEof():
+                    writeFrames([parseErrorBody()])
+                code = 0
+                running = false
+            else:
+                let outputs: Array<String> = handleIncomingBody(server, body)
+                writeFrames(outputs)
+                if server.exitRequested:
+                    code = server.exitCode
+                    running = false
+    return code

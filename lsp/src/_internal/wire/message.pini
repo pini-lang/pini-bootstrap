@@ -1,0 +1,83 @@
+; JSON-RPC 消息构造与字段取值：响应、通知与错误体的统一拼装点。
+; 读入消息经支持包 JSON 读取器解析，节点下标取值只在本文件收口。
+[message|import]
+support = "../../../../packages/support"
+
+; 结果响应：id 原样回显，结果文本已编码为 JSON。
+rpcResultBody|func(_idText: String, _resultText: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + _idText + ",\"result\":" + _resultText + "}"
+
+; 错误响应：id 原样回显，错误码与消息按 JSON-RPC 形状给出。
+rpcErrorBody|func(_idText: String, _code: I32, _message: String,) -> (String,):
+    var err: String = "{\"code\":" + support.intText(value = _code) + ",\"message\":" + support.jsonEscapeText(_message) + "}"
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + _idText + ",\"error\":" + err + "}"
+
+; 解析错误：无法辨认请求时 id 记空值，码固定负三二七零零。
+parseErrorBody|func() -> (String,):
+    return rpcErrorBody("null", -32700, "Parse error")
+
+; 非法请求：结构缺必填成员或字段类型不对，码固定负三二六零零。
+invalidRequestBody|func(_idText: String,) -> (String,):
+    return rpcErrorBody(_idText, -32600, "Invalid Request")
+
+; 方法不存在：未登记方法且带 id 的请求，码固定负三二六零一。
+methodNotFoundBody|func(_idText: String,) -> (String,):
+    return rpcErrorBody(_idText, -32601, "Method not found")
+
+; 服务器未初始化：初始化之前的请求，码固定负三二零零二。
+serverNotInitializedBody|func(_idText: String,) -> (String,):
+    return rpcErrorBody(_idText, -32002, "Server not initialized")
+
+; 取成员节点：缺席答 -1，与文本字段值区分开。
+memberNode|func(_doc: support.JsonDocument, _node: I32, _key: String,) -> (I32,):
+    if _node < 0:
+        return -1
+    if support.jsonKindTagOf(_doc, _node) != 5:
+        return -1
+    return support.jsonMemberValueOf(_doc, _node, _key)
+
+; 取字符串成员：成员缺席或不是字符串时答空串。
+memberString|func(_doc: support.JsonDocument, _node: I32, _key: String,) -> (String,):
+    let at: I32 = memberNode(_doc, _node, _key)
+    if at < 0:
+        return ""
+    if support.jsonKindTagOf(_doc, at) != 3:
+        return ""
+    return support.jsonTextOf(_doc, at)
+
+; 取整数成员：成员缺席或不是数字时用给入默认值。
+memberInt|func(_doc: support.JsonDocument, _node: I32, _key: String, _fallback: I32,) -> (I32,):
+    let at: I32 = memberNode(_doc, _node, _key)
+    if at < 0:
+        return _fallback
+    if support.jsonKindTagOf(_doc, at) != 2:
+        return _fallback
+    let text: String = support.jsonNumberTextOf(_doc, at)
+    return parseProtocolInt(text, _fallback)
+
+; 带符号十进制：协议整数只收可选负号与数字，畸形答默认值。
+parseProtocolInt|func(_text: String, _fallback: I32,) -> (I32,):
+    if len(_text) == 0:
+        return _fallback
+    if _text.slice(0, 1) == "-":
+        let value: I32 = parseDecimal(_text.slice(1, len(_text)))
+        if value < 0:
+            return _fallback
+        return 0 - value
+    return parseDecimal(_text)
+
+; id 原样文本：字符串重新转义，数字取原文，其余记空值。
+idRawText|func(_doc: support.JsonDocument, _node: I32,) -> (String,):
+    if _node < 0:
+        return "null"
+    let kind: I32 = support.jsonKindTagOf(_doc, _node)
+    if kind == 3:
+        return support.jsonEscapeText(support.jsonTextOf(_doc, _node))
+    if kind == 2:
+        return support.jsonNumberTextOf(_doc, _node)
+    return "null"
+
+; 编码整帧：按 UTF-8 字节数写头，正文原样跟在空行之后。
+encodeFrame|func(_body: String,) -> (String,):
+    let size: I32 = len(tempUtf8Bytes(_body))
+    return "Content-Length: " + support.intText(value = size) + "\r\n\r\n" + _body
