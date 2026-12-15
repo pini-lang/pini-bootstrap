@@ -1,0 +1,167 @@
+; 代码折叠：声明与语句跨行区间给区域折叠，连续注释行给注释折叠。
+; 折叠行号从零起，结束行含在区间内；重复区间只留一条。
+[folding|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+
+; 折叠条目：起止行号与协议折叠类别。
+(FoldItem)
+startLine: I32 = 0
+endLine: I32 = 0
+kind: String = "region"
+
+; 折叠收集器：引用语义承接，追加只改这一份。
+{FoldList}
+items: Array<FoldItem> = []
+
+; 追加折叠：跨行才收，完全相同的起止与类别只留一条。
+addFold|func(_list: FoldList, _startLine: I32, _endLine: I32, _kind: String,) -> ():
+    if _endLine <= _startLine:
+        return
+    var i: I32 = 0
+    while i < len(_list.items):
+        let one: FoldItem = _list.items[i]
+        if one.startLine == _startLine && one.endLine == _endLine && one.kind == _kind:
+            return
+        i = i + 1
+    var item: FoldItem = FoldItem()
+    item.startLine = _startLine
+    item.endLine = _endLine
+    item.kind = _kind
+    _list.items = _list.items.append(item)
+    return
+
+; 偏移换行号：把区间起点与末字节换成行号，空区间答 -1。
+lineSpanOf|func(_source: support.SourceText, _start: I32, _end: I32,) -> (FoldSpan,):
+    var out: FoldSpan = FoldSpan()
+    out.startLine = -1
+    out.endLine = -1
+    let total: I32 = _source.byteLength()
+    if total <= 0 || _end <= _start:
+        return out
+    var from: I32 = _start
+    var last: I32 = _end - 1
+    if from < 0:
+        from = 0
+    if from >= total:
+        from = total - 1
+    if last >= total:
+        last = total - 1
+    if last < from:
+        last = from
+    out.startLine = _source.lineOf(from)
+    out.endLine = _source.lineOf(last)
+    return out
+
+; 行区间两件套。
+(FoldSpan)
+startLine: I32 = -1
+endLine: I32 = -1
+
+; 声明可折叠类别：块级声明参与折叠，字段、形参与条目不算块。
+declFoldable|func(_code: I32,) -> (Bool,):
+    if syntax.isStructDeclCode(_code) || syntax.isObjectDeclCode(_code):
+        return true
+    if syntax.isEnumDeclCode(_code) || syntax.isTraitDeclCode(_code):
+        return true
+    if syntax.isGivenDeclCode(_code) || syntax.isImplDeclCode(_code):
+        return true
+    if syntax.isFunctionDeclCode(_code) || syntax.isTraitImplCode(_code):
+        return true
+    if syntax.isImportBlockCode(_code) || syntax.isExportBlockCode(_code):
+        return true
+    return syntax.isForeignDeclCode(_code)
+
+; 语句可折叠类别：块、条件、循环与匹配体给区域折叠。
+stmtFoldable|func(_code: I32,) -> (Bool,):
+    if _code == syntax.stmtKindTag(.stmtBlock):
+        return true
+    if _code == syntax.stmtKindTag(.stmtIf) || _code == syntax.stmtKindTag(.stmtMatch):
+        return true
+    if _code == syntax.stmtKindTag(.stmtWhile) || _code == syntax.stmtKindTag(.stmtFor):
+        return true
+    return false
+
+; 收集声明折叠：遍历声明池，块级且跨行的区间入表。
+collectDeclFolds|func(_list: FoldList, _ast: syntax.Ast, _tokens: Array<syntax.Token>, _source: support.SourceText,) -> ():
+    var i: I32 = 0
+    while i < len(_ast.decls):
+        let node: syntax.DeclNode = _ast.decls[i]
+        if declFoldable(node.kind):
+            let declSpan: AstSpan = declSpanOf(_ast, _tokens, i)
+            let span: FoldSpan = lineSpanOf(_source, declSpan.start, declSpan.end)
+            if span.startLine >= 0:
+                addFold(_list, span.startLine, span.endLine, "region")
+        i = i + 1
+    return
+
+; 收集语句折叠：条件、循环、匹配与块体跨行时入表。
+collectStmtFolds|func(_list: FoldList, _ast: syntax.Ast, _tokens: Array<syntax.Token>, _source: support.SourceText,) -> ():
+    var i: I32 = 0
+    while i < len(_ast.stmts):
+        let node: syntax.StmtNode = _ast.stmts[i]
+        if stmtFoldable(node.kind):
+            let endOffset: I32 = trimEndByTokens(_tokens, node.start, node.end)
+            let span: FoldSpan = lineSpanOf(_source, node.start, endOffset)
+            if span.startLine >= 0:
+                addFold(_list, span.startLine, span.endLine, "region")
+        i = i + 1
+    return
+
+; 收集注释折叠：连续注释行合成一段，单行不折叠。
+collectCommentFolds|func(_list: FoldList, _comments: Array<syntax.Comment>, _source: support.SourceText,) -> ():
+    var i: I32 = 0
+    var groupStart: I32 = -1
+    var groupEnd: I32 = -1
+    while i < len(_comments):
+        let comment: syntax.Comment = _comments[i]
+        let span: FoldSpan = lineSpanOf(_source, comment.start, comment.end)
+        if span.startLine >= 0:
+            if groupStart < 0:
+                groupStart = span.startLine
+                groupEnd = span.endLine
+            elif span.startLine <= groupEnd + 1:
+                if span.endLine > groupEnd:
+                    groupEnd = span.endLine
+            else:
+                addFold(_list, groupStart, groupEnd, "comment")
+                groupStart = span.startLine
+                groupEnd = span.endLine
+        i = i + 1
+    if groupStart >= 0:
+        addFold(_list, groupStart, groupEnd, "comment")
+    return
+
+; 折叠排序：按起始行升序，同起点按结束行升序。
+sortFolds|func(_items: Array<FoldItem>,) -> (Array<FoldItem>,):
+    var out: Array<FoldItem> = _items
+    var i: I32 = 1
+    while i < len(out):
+        let current: FoldItem = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && (out[j].startLine > current.startLine || out[j].startLine == current.startLine && out[j].endLine > current.endLine):
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = current
+        i = i + 1
+    return out
+
+; 折叠结果：按固定键序编码成协议数组。
+foldingRangesJson|func(_doc: DocumentState, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    let list: FoldList = FoldList()
+    collectDeclFolds(list, _doc.snapshot.ast, _doc.snapshot.tokens, source)
+    collectStmtFolds(list, _doc.snapshot.ast, _doc.snapshot.tokens, source)
+    collectCommentFolds(list, _doc.snapshot.comments, source)
+    let ordered: Array<FoldItem> = sortFolds(list.items)
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(ordered):
+        let one: FoldItem = ordered[i]
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("startLine", "\(one.startLine)"))
+        fields = fields.append(support.jsonMember("endLine", "\(one.endLine)"))
+        fields = fields.append(support.jsonMember("kind", support.jsonEscapeText(one.kind)))
+        encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)

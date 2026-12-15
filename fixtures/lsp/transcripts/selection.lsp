@@ -1,0 +1,4 @@
+C	{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/scene.pini","languageId":"pini","version":1,"text":"形|func() -> (I32,):\n    return 1\n"}}}
+S	{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///tmp/scene.pini","version":1,"diagnostics":[]}}
+C	{"method":"textDocument/selectionRange","params":{"textDocument":{"uri":"file:///tmp/scene.pini"},"positions":[{"line":1,"character":11}]},"jsonrpc":"2.0","id":10}
+S	{"jsonrpc":"2.0","id":10,"result":[{"range":{"start":{"line":1,"character":11},"end":{"line":1,"character":12}},"parent":{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":12}},"parent":{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":12}},"parent":{"range":{"start":{"line":0,"character":21},"end":{"line":2,"character":0}},"parent":{"range":{"start":{"line":0,"character":0},"end":{"line":2,"character":0}}}}}}}]}

@@ -1,0 +1,269 @@
+; 语义高亮：语法层分类把记号、声明名与注释编码成语义记号增量表。
+; 图例固定次序与索引号一一对应；跨行记号按行拆成多段，单段不跨行。
+[semantic_tokens|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+
+; 图例类型表：索引号即协议里的 tokenType 编号。
+semanticTokenTypes|func() -> (Array<String>,):
+    return ["namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method", "keyword", "comment", "string", "number", "operator", "macro", "decorator"]
+
+; 图例修饰表：零位为声明修饰，其余位预留标准名。
+semanticTokenModifiers|func() -> (Array<String>,):
+    return ["declaration", "definition", "readonly", "static", "deprecated", "documentation", "defaultLibrary"]
+
+; 语义记号行：行号、起始列、列宽、类型索引与修饰位。
+(SemanticRow)
+line: I32 = 0
+character: I32 = 0
+length: I32 = 0
+typeIndex: I32 = 0
+mods: I32 = 0
+
+; 记号收集器：引用语义承接，跨行拆分后的行记号都追加到这里。
+{RowList}
+rows: Array<SemanticRow> = []
+
+; 声明名跨度：记录名字字节区间与它对应的语义类型。
+(DeclTokenSpan)
+start: I32 = 0
+end: I32 = 0
+typeIndex: I32 = 0
+
+; 声明名跨度表：按声明池扫一遍，供标识符记号查类别。
+{DeclSpanList}
+spans: Array<DeclTokenSpan> = []
+
+; 声明语义类型：按声明类别映射图例索引，方法与非方法函数分开。
+declSemanticType|func(_code: I32, _isMethod: Bool,) -> (I32,):
+    if syntax.isStructDeclCode(_code):
+        return 5
+    if syntax.isObjectDeclCode(_code) || syntax.isGivenDeclCode(_code):
+        return 2
+    if syntax.isEnumDeclCode(_code):
+        return 3
+    if syntax.isTraitDeclCode(_code) || syntax.isTraitImplCode(_code):
+        return 4
+    if syntax.isFunctionDeclCode(_code):
+        if _isMethod:
+            return 12
+        return 11
+    if syntax.isFieldDeclCode(_code):
+        return 9
+    if syntax.isVariantDeclCode(_code):
+        return 10
+    if syntax.isParamDeclCode(_code):
+        return 7
+    if syntax.isImportEntryCode(_code):
+        return 0
+    if syntax.isForeignSymbolCode(_code):
+        return 11
+    if syntax.isImplDeclCode(_code):
+        return 1
+    if syntax.isImportBlockCode(_code) || syntax.isExportBlockCode(_code) || syntax.isForeignDeclCode(_code):
+        return 0
+    if syntax.isExportEntryCode(_code):
+        return 11
+    return 0
+
+; 收集声明名跨度：名字区间合法且类型非零的声明入表。
+collectDeclSpans|func(_list: DeclSpanList, _ast: syntax.Ast, _bytes: Array<U8>,) -> ():
+    var i: I32 = 0
+    while i < len(_ast.decls):
+        let node: syntax.DeclNode = _ast.decls[i]
+        let kindType: I32 = declSemanticType(node.kind, node.isSelf || node.isOwn)
+        if kindType != 0 || syntax.isImportBlockCode(node.kind) || syntax.isExportBlockCode(node.kind) || syntax.isForeignDeclCode(node.kind):
+            if node.nameStart >= 0 && node.nameEnd > node.nameStart && node.nameEnd <= len(_bytes):
+                var span: DeclTokenSpan = DeclTokenSpan()
+                span.start = node.nameStart
+                span.end = node.nameEnd
+                span.typeIndex = kindType
+                _list.spans = _list.spans.append(span)
+        i = i + 1
+    return
+
+; 查声明类型：名字区间完全一致即命中，未命中答 -1。
+declTypeAt|func(_list: DeclSpanList, _start: I32, _end: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(_list.spans):
+        if _list.spans[i].start == _start && _list.spans[i].end == _end:
+            return _list.spans[i].typeIndex
+        i = i + 1
+    return -1
+
+; 追加区间记号：按行切段，每段按协商编码算起列与列宽。
+appendRangeRows|func(_list: RowList, _source: support.SourceText, _start: I32, _end: I32, _typeIndex: I32, _mods: I32, _utf16: Bool,) -> ():
+    let total: I32 = _source.byteLength()
+    var pos: I32 = _start
+    var limit: I32 = _end
+    if pos < 0:
+        pos = 0
+    if limit > total:
+        limit = total
+    if limit <= pos:
+        return
+    while pos < limit:
+        let line: I32 = _source.lineOf(pos)
+        var lineEnd: I32 = total
+        if line + 1 < _source.lineCount():
+            lineEnd = _source.lineStart(line + 1)
+        if lineEnd > 0 && tempByteToInt(_source.byteAt(lineEnd - 1)) == 10:
+            lineEnd = lineEnd - 1
+        var takeEnd: I32 = limit
+        if takeEnd > lineEnd:
+            takeEnd = lineEnd
+        if takeEnd > pos:
+            let startPos: TextPos = positionOfOffset(_source, pos, _utf16)
+            let endPos: TextPos = positionOfOffset(_source, takeEnd, _utf16)
+            if endPos.line == startPos.line && endPos.character > startPos.character:
+                var row: SemanticRow = SemanticRow()
+                row.line = startPos.line
+                row.character = startPos.character
+                row.length = endPos.character - startPos.character
+                row.typeIndex = _typeIndex
+                row.mods = _mods
+                _list.rows = _list.rows.append(row)
+        if takeEnd >= limit:
+            return
+        pos = takeEnd
+        if pos < limit && tempByteToInt(_source.byteAt(pos)) == 10:
+            pos = pos + 1
+    return
+
+; 收集记号行：关键字、字面量、运算符与标识符逐类定色，声明名带声明修饰。
+collectTokenRows|func(_list: RowList, _doc: DocumentState, _source: support.SourceText, _decls: DeclSpanList, _utf16: Bool,) -> ():
+    var lastTag: I32 = 0
+    var i: I32 = 0
+    while i < len(_doc.snapshot.tokens):
+        let token: syntax.Token = _doc.snapshot.tokens[i]
+        let tag: I32 = syntax.kindTag(token.kind)
+        if tag == 0 || tag >= 88 && tag <= 91:
+            i = i + 1
+            continue
+        var start: I32 = token.start
+        var end: I32 = token.end
+        var typeIndex: I32 = -1
+        var mods: I32 = 0
+        if tag == 1:
+            if token.nameEnd > token.nameStart:
+                start = token.nameStart
+                end = token.nameEnd
+            let declared: I32 = declTypeAt(_decls, start, end)
+            if declared >= 0:
+                typeIndex = declared
+                mods = 1
+            elif lastTag == syntax.kindTag(.dot):
+                typeIndex = 9
+            else:
+                typeIndex = 8
+        elif tag == 2 || tag == 3:
+            typeIndex = 16
+        elif tag == 4 || tag == 5:
+            typeIndex = 15
+        elif tag >= 6 && tag <= 41 || tag >= 92 && tag <= 94:
+            typeIndex = 13
+        elif tag >= 42 && tag <= 74:
+            typeIndex = 17
+        if typeIndex >= 0:
+            appendRangeRows(_list, _source, start, end, typeIndex, mods, _utf16)
+        lastTag = tag
+        i = i + 1
+    return
+
+; 收集注释行：旁路注释表按区间入表，类型记注释。
+collectCommentRows|func(_list: RowList, _doc: DocumentState, _source: support.SourceText, _utf16: Bool,) -> ():
+    var i: I32 = 0
+    while i < len(_doc.snapshot.comments):
+        let comment: syntax.Comment = _doc.snapshot.comments[i]
+        appendRangeRows(_list, _source, comment.start, comment.end, 14, 0, _utf16)
+        i = i + 1
+    return
+
+; 收集全部行记号：声明跨度建表后接记号与注释。
+collectSemanticRows|func(_doc: DocumentState, _source: support.SourceText, _utf16: Bool,) -> (Array<SemanticRow>,):
+    let decls: DeclSpanList = DeclSpanList()
+    collectDeclSpans(decls, _doc.snapshot.ast, _source.bytes)
+    let rows: RowList = RowList()
+    collectTokenRows(rows, _doc, _source, decls, _utf16)
+    collectCommentRows(rows, _doc, _source, _utf16)
+    return sortSemanticRows(rows.rows)
+
+; 行记号排序：按行号与起始列升序，同位置保留收集序。
+sortSemanticRows|func(_items: Array<SemanticRow>,) -> (Array<SemanticRow>,):
+    var out: Array<SemanticRow> = _items
+    var i: I32 = 1
+    while i < len(out):
+        let current: SemanticRow = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && (out[j].line > current.line || out[j].line == current.line && out[j].character > current.character):
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = current
+        i = i + 1
+    return out
+
+; 增量编码：每项五个数，行与列按上一条做差，首条列从零起算。
+encodeSemanticRows|func(_rows: Array<SemanticRow>,) -> (String,):
+    var data: Array<String> = []
+    var prevLine: I32 = 0
+    var prevChar: I32 = 0
+    var i: I32 = 0
+    while i < len(_rows):
+        let row: SemanticRow = _rows[i]
+        let deltaLine: I32 = row.line - prevLine
+        var deltaStart: I32 = row.character
+        if deltaLine == 0:
+            deltaStart = row.character - prevChar
+        data = data.append("\(deltaLine)")
+        data = data.append("\(deltaStart)")
+        data = data.append("\(row.length)")
+        data = data.append("\(row.typeIndex)")
+        data = data.append("\(row.mods)")
+        prevLine = row.line
+        prevChar = row.character
+        i = i + 1
+    return support.jsonArrayText(data)
+
+; 全量语义高亮：全部行记号编成 data 数组对象。
+semanticTokensFullJson|func(_doc: DocumentState, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    let rows: Array<SemanticRow> = collectSemanticRows(_doc, source, _utf16)
+    return "{\"data\":" + encodeSemanticRows(rows) + "}"
+
+; 范围语义高亮：只留起止位置都落在请求范围内的完整行记号。
+semanticTokensRangeJson|func(_doc: DocumentState, _startLine: I32, _startChar: I32, _endLine: I32, _endChar: I32, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    let rows: Array<SemanticRow> = collectSemanticRows(_doc, source, _utf16)
+    var kept: Array<SemanticRow> = []
+    var i: I32 = 0
+    while i < len(rows):
+        let row: SemanticRow = rows[i]
+        let startsIn: Bool = positionAtOrBefore(_startLine, _startChar, row.line, row.character)
+        let endsIn: Bool = positionAtOrBefore(row.line, row.character + row.length, _endLine, _endChar)
+        if startsIn && endsIn:
+            kept = kept.append(row)
+        i = i + 1
+    return "{\"data\":" + encodeSemanticRows(kept) + "}"
+
+; 能力对象：图例两表加全量与范围开关，不声明增量。
+semanticTokensProviderJson|func() -> (String,):
+    let types: Array<String> = semanticTokenTypes()
+    let modifiers: Array<String> = semanticTokenModifiers()
+    var encodedTypes: Array<String> = []
+    var i: I32 = 0
+    while i < len(types):
+        encodedTypes = encodedTypes.append(support.jsonEscapeText(types[i]))
+        i = i + 1
+    var encodedMods: Array<String> = []
+    i = 0
+    while i < len(modifiers):
+        encodedMods = encodedMods.append(support.jsonEscapeText(modifiers[i]))
+        i = i + 1
+    var legend: Array<support.JsonMember> = []
+    legend = legend.append(support.jsonMember("tokenTypes", support.jsonArrayText(encodedTypes)))
+    legend = legend.append(support.jsonMember("tokenModifiers", support.jsonArrayText(encodedMods)))
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("legend", support.jsonObjectText(legend)))
+    fields = fields.append(support.jsonMember("full", "true"))
+    fields = fields.append(support.jsonMember("range", "true"))
+    return support.jsonObjectText(fields)

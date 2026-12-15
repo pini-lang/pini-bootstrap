@@ -1,0 +1,105 @@
+; 文档链接：在注释与字符串记号里扫描 http 与 https 地址。
+; 每个地址给源码区间与目标串，不解析相对路径，也不做可达性检查。
+[document_links|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+
+; 链接命中：字节起止与目标原文。
+(LinkHit)
+start: I32 = 0
+end: I32 = 0
+target: String = ""
+
+; 链接扫描器：引用语义承接命中表，按源码顺序追加。
+{LinkList}
+hits: Array<LinkHit> = []
+
+; 前缀匹配：先认八字节的 https，再认七字节的 http。
+linkPrefixAt|func(_bytes: Array<U8>, _at: I32, _limit: I32,) -> (I32,):
+    if _at + 8 <= _limit && tempByteToInt(_bytes[_at]) == 104 && tempByteToInt(_bytes[_at + 1]) == 116 && tempByteToInt(_bytes[_at + 2]) == 116 && tempByteToInt(_bytes[_at + 3]) == 112 && tempByteToInt(_bytes[_at + 4]) == 115 && tempByteToInt(_bytes[_at + 5]) == 58 && tempByteToInt(_bytes[_at + 6]) == 47 && tempByteToInt(_bytes[_at + 7]) == 47:
+        return 8
+    if _at + 7 <= _limit && tempByteToInt(_bytes[_at]) == 104 && tempByteToInt(_bytes[_at + 1]) == 116 && tempByteToInt(_bytes[_at + 2]) == 116 && tempByteToInt(_bytes[_at + 3]) == 112 && tempByteToInt(_bytes[_at + 4]) == 58 && tempByteToInt(_bytes[_at + 5]) == 47 && tempByteToInt(_bytes[_at + 6]) == 47:
+        return 7
+    return 0
+
+; 链接终止字节：空白、引号、成对括号与常见句中分隔符都截断地址。
+isLinkStop|func(_value: I32,) -> (Bool,):
+    if _value <= 32 || _value >= 128:
+        return true
+    if _value == 34 || _value == 39 || _value == 96:
+        return true
+    if _value == 41 || _value == 93 || _value == 125:
+        return true
+    if _value == 60 || _value == 62 || _value == 44 || _value == 59:
+        return true
+    return false
+
+; 扫描区间：在给定字节范围内找全部链接，命中后从地址末尾继续扫。
+scanLinksIn|func(_list: LinkList, _bytes: Array<U8>, _start: I32, _end: I32,) -> ():
+    var i: I32 = _start
+    while i < _end:
+        let prefix: I32 = linkPrefixAt(_bytes, i, _end)
+        if prefix > 0:
+            var j: I32 = i + prefix
+            while j < _end && !isLinkStop(tempByteToInt(_bytes[j])):
+                j = j + 1
+            var stop: I32 = j
+            while stop > i + prefix && (tempByteToInt(_bytes[stop - 1]) == 46 || tempByteToInt(_bytes[stop - 1]) == 58):
+                stop = stop - 1
+            if stop > i + prefix:
+                var hit: LinkHit = LinkHit()
+                hit.start = i
+                hit.end = stop
+                hit.target = syntax.nodeText(bytes = _bytes, start = i, end = stop)
+                _list.hits = _list.hits.append(hit)
+            i = j
+        else:
+            i = i + 1
+    return
+
+; 收集全部链接：注释表与字符串记号各扫一遍，注释在前。
+collectLinkHits|func(_list: LinkList, _doc: DocumentState, _bytes: Array<U8>,) -> ():
+    var i: I32 = 0
+    while i < len(_doc.snapshot.comments):
+        let comment: syntax.Comment = _doc.snapshot.comments[i]
+        scanLinksIn(_list, _bytes, comment.start, comment.end)
+        i = i + 1
+    i = 0
+    while i < len(_doc.snapshot.tokens):
+        let token: syntax.Token = _doc.snapshot.tokens[i]
+        let tag: I32 = syntax.kindTag(token.kind)
+        if tag == 4 || tag == 5:
+            scanLinksIn(_list, _bytes, token.start, token.end)
+        i = i + 1
+    return
+
+; 链接排序：按起点升序，同起点按终点升序。
+sortLinkHits|func(_items: Array<LinkHit>,) -> (Array<LinkHit>,):
+    var out: Array<LinkHit> = _items
+    var i: I32 = 1
+    while i < len(out):
+        let current: LinkHit = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && out[j].start > current.start:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = current
+        i = i + 1
+    return out
+
+; 文档链接结果：每条带源码区间与目标地址。
+documentLinksJson|func(_doc: DocumentState, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    let list: LinkList = LinkList()
+    collectLinkHits(list, _doc, source.bytes)
+    let ordered: Array<LinkHit> = sortLinkHits(list.hits)
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(ordered):
+        let hit: LinkHit = ordered[i]
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("range", rangeJsonOf(source, hit.start, hit.end, _utf16)))
+        fields = fields.append(support.jsonMember("target", support.jsonEscapeText(hit.target)))
+        encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)

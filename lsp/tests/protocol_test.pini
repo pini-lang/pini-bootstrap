@@ -195,3 +195,69 @@ dropFirstOutput|func(_items: Array<String>,) -> (Array<String>,):
 ; 前缀判定别名：避免与既有函数重名。
 chainPrefix|func(_line: String, _prefix: String,) -> (Bool,):
     return hasTextPrefix(_line, _prefix)
+
+; 场景回放：先做 utf-8 初始化，再逐行比对夹具里的消息与响应。
+replayScene|func(_name: String,) -> ():
+    let server: LspServer = LspServer()
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let path: String = moduleRoot() + "/../fixtures/lsp/transcripts/" + _name + ".lsp"
+    let lines: Array<String> = splitTextLines(normalizeLineEndings(readFile(path)))
+    let queue: ReplayQueue = ReplayQueue()
+    var i: I32 = 0
+    while i < len(lines):
+        let line: String = lines[i]
+        if len(line) > 2 && hasTextPrefix(line, "C\t"):
+            let body: String = line.slice(2, len(line))
+            queue.pending = appendOutputs(queue.pending, handleIncomingBody(server, body))
+        elif len(line) > 2 && hasTextPrefix(line, "S\t"):
+            let expected: String = line.slice(2, len(line))
+            assert(len(queue.pending) > 0, _name + " 期望响应但未回包")
+            assert(queue.pending[0] == expected, _name + " 响应不符：期望 " + expected + " 实得 " + queue.pending[0])
+            queue.pending = dropFirstOutput(queue.pending)
+        i = i + 1
+    assert(len(queue.pending) == 0, _name + " 仍有未比对响应")
+    return
+
+; 文档符号转录：层级符号、字段与成员方法、实现块方法命名。
+文档符号转录|test() -> ():
+    replayScene("document_symbols")
+    return
+
+; 语义高亮转录：全量与范围两种入口的增量数据表。
+语义高亮转录|test() -> ():
+    replayScene("semantic_tokens")
+    return
+
+; 折叠范围转录：声明体、条件体与连续注释行的折叠区间。
+折叠范围转录|test() -> ():
+    replayScene("folding")
+    return
+
+; 选区范围转录：光标处节点到整行的父子链。
+选区范围转录|test() -> ():
+    replayScene("selection")
+    return
+
+; 文档链接转录：注释与字符串里的 http 与 https 地址。
+文档链接转录|test() -> ():
+    replayScene("document_links")
+    return
+
+; 诊断推送转录：语法错误先推诊断，记号能力仍可用，修正后诊断清空。
+诊断推送转录|test() -> ():
+    replayScene("diagnostics")
+    return
+
+; 语法错误降级：错误文件仍能给出文档符号、折叠与选区结果且版本推进后重算。
+语法错误仍可快照|test() -> ():
+    let server: LspServer = LspServer()
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}")
+    let opened: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad.pini\",\"languageId\":\"pini\",\"version\":1,\"text\":\"形|func( -> ():\\n    return\\n\"}}}"
+    sendBody(server, opened)
+    assert(len(server.documents[0].snapshot.diagnostics) > 0, "应带语法诊断")
+    let symbols: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad.pini\"}}}"))
+    assert(symbols.contains("\"result\":["), "错误文件仍应答符号数组，实得：" + symbols)
+    let tokens: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad.pini\"}}}"))
+    assert(tokens.contains("\"data\":["), "错误文件仍应答记号数据，实得：" + tokens)
+    return

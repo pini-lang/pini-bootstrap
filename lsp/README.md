@@ -10,6 +10,12 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | --- | --- |
 | 生命周期 | `initialize`、`initialized`、`shutdown`、`exit` |
 | 文档同步 | `textDocument/didOpen`、`textDocument/didChange`（增量与全量）、`textDocument/didSave`、`textDocument/didClose` |
+| 符号 | `textDocument/documentSymbol` |
+| 语义高亮 | `textDocument/semanticTokens/full`、`textDocument/semanticTokens/range` |
+| 代码折叠 | `textDocument/foldingRange` |
+| 选区范围 | `textDocument/selectionRange` |
+| 文档链接 | `textDocument/documentLink` |
+| 诊断（推送） | `textDocument/publishDiagnostics`（打开、变更、保存时推；关闭时清空） |
 
 其余语言特性与工作区特性按批上线，能力协商只声明已经实现的方法。
 

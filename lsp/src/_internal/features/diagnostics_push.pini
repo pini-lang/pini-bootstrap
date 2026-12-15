@@ -1,0 +1,177 @@
+; 诊断推送：把语法诊断、词法问题与词法警告转成协议诊断并拼出通知体。
+; 主标签缺失时取首个标签，仍缺则落在文件首字节的零宽区间。
+[diagnostics_push|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+diagnosticsModule = "../../../../packages/diagnostics"
+
+; 协议诊断条目：偏移跨度、严重度、稳定码与消息，编码前统一排序。
+(LspDiagnostic)
+start: I32 = 0
+end: I32 = 0
+severity: I32 = 1
+code: String = ""
+message: String = ""
+
+; 严重度号：协议取值一错误、二警告、三信息。
+severityCodeOf|func(_severity: diagnosticsModule.Severity,) -> (I32,):
+    let tag: String = diagnosticsModule.severityTag(_severity)
+    if tag == "error":
+        return 1
+    if tag == "warning":
+        return 2
+    return 3
+
+; 跨度两件套：字节起止。
+(DiagnosticSpan)
+start: I32 = 0
+end: I32 = 0
+
+; 主标签跨度：优先主标签，没有主标签取首个，一个标签都没有退零宽。
+labelSpanOf|func(_d: diagnosticsModule.Diagnostic,) -> (DiagnosticSpan,):
+    var out: DiagnosticSpan = DiagnosticSpan()
+    var have: Bool = false
+    var primaryFound: Bool = false
+    var i: I32 = 0
+    while i < len(_d.labels) && !primaryFound:
+        let label: diagnosticsModule.Label = _d.labels[i]
+        if label.primary:
+            out.start = label.start
+            out.end = label.end
+            have = true
+            primaryFound = true
+        elif !have:
+            out.start = label.start
+            out.end = label.end
+            have = true
+        i = i + 1
+    return out
+
+; 词法问题码：组合附标与混写各有专码，其余归词法通用码。
+lexicalIssueCode|func(_issue: syntax.LexIssue,) -> (String,):
+    if syntax.isIssue(issue = _issue, kind = .issueMisplacedCombiningMark):
+        return "E1-005"
+    if syntax.isIssue(issue = _issue, kind = .issueMixedScripts):
+        return "E1-006"
+    return "E1-004"
+
+; 收集诊断：语法诊断、词法问题与词法警告并入同一表，按起点与码排序。
+collectLspDiagnostics|func(_doc: DocumentState,) -> (Array<LspDiagnostic>,):
+    var items: Array<LspDiagnostic> = []
+    let bytesLength: I32 = len(tempUtf8Bytes(_doc.text))
+    var i: I32 = 0
+    while i < len(_doc.snapshot.diagnostics):
+        let d: diagnosticsModule.Diagnostic = _doc.snapshot.diagnostics[i]
+        let span: DiagnosticSpan = labelSpanOf(d)
+        var item: LspDiagnostic = LspDiagnostic()
+        item.start = span.start
+        item.end = span.end
+        item.severity = severityCodeOf(d.severity)
+        item.code = d.code
+        item.message = d.message
+        items = items.append(clampedDiagnostic(item, bytesLength))
+        i = i + 1
+    var j: I32 = 0
+    while j < len(_doc.snapshot.issues):
+        let issue: syntax.LexIssue = _doc.snapshot.issues[j]
+        var item: LspDiagnostic = LspDiagnostic()
+        item.start = issue.start
+        item.end = issue.end
+        item.severity = 1
+        item.code = lexicalIssueCode(issue)
+        item.message = "词法问题：" + syntax.issueName(issue.kind)
+        items = items.append(clampedDiagnostic(item, bytesLength))
+        j = j + 1
+    var k: I32 = 0
+    while k < len(_doc.snapshot.warnings):
+        let warning: syntax.LexWarning = _doc.snapshot.warnings[k]
+        var where: String = "注释"
+        if syntax.isTextRole(warning = warning, role = .textString):
+            where = "字符串"
+        var item: LspDiagnostic = LspDiagnostic()
+        item.start = warning.start
+        item.end = warning.end
+        item.severity = 2
+        item.code = "E7-009"
+        item.message = where + "里出现" + syntax.warningName(warning.kind)
+        items = items.append(clampedDiagnostic(item, bytesLength))
+        k = k + 1
+    return sortLspDiagnostics(items)
+
+; 夹紧单条跨度：负值归零，右端越过文本长按文本长截断。
+clampedDiagnostic|func(_one: LspDiagnostic, _limit: I32,) -> (LspDiagnostic,):
+    var out: LspDiagnostic = _one
+    if out.start < 0:
+        out.start = 0
+    if out.start > _limit:
+        out.start = _limit
+    if out.end < out.start:
+        out.end = out.start
+    if out.end > _limit:
+        out.end = _limit
+    return out
+
+; 诊断排序：按起点升序，起点同则按码升序，码同再按消息升序。
+sortLspDiagnostics|func(_items: Array<LspDiagnostic>,) -> (Array<LspDiagnostic>,):
+    var out: Array<LspDiagnostic> = _items
+    var i: I32 = 1
+    while i < len(out):
+        let current: LspDiagnostic = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && diagnosticBefore(current, out[j]):
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = current
+        i = i + 1
+    return out
+
+; 先后判定：起点小者在前；起点同按码与消息定序。
+diagnosticBefore|func(_left: LspDiagnostic, _right: LspDiagnostic,) -> (Bool,):
+    if _left.start != _right.start:
+        return _left.start < _right.start
+    let byCode: I32 = support.compareText(left = _left.code, right = _right.code)
+    if byCode != 0:
+        return byCode < 0
+    return support.compareText(left = _left.message, right = _right.message) < 0
+
+; 诊断数组文本：每条带区间、严重度、码、来源与消息。
+diagnosticsJsonOf|func(_doc: DocumentState, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    let items: Array<LspDiagnostic> = collectLspDiagnostics(_doc)
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(items):
+        let one: LspDiagnostic = items[i]
+        let range: String = rangeJsonOf(source, one.start, one.end, _utf16)
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("range", range))
+        fields = fields.append(support.jsonMember("severity", "\(one.severity)"))
+        fields = fields.append(support.jsonMember("code", support.jsonEscapeText(one.code)))
+        fields = fields.append(support.jsonMember("source", support.jsonEscapeText("pini")))
+        fields = fields.append(support.jsonMember("message", support.jsonEscapeText(one.message)))
+        encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)
+
+; 推送通知体：文档存在时退诊断数组，版本随文档给。
+publishDiagnosticsBody|func(_doc: DocumentState, _utf16: Bool,) -> (String,):
+    var params: Array<support.JsonMember> = []
+    params = params.append(support.jsonMember("uri", support.jsonEscapeText(_doc.uri)))
+    params = params.append(support.jsonMember("version", "\(_doc.version)"))
+    params = params.append(support.jsonMember("diagnostics", diagnosticsJsonOf(_doc, _utf16)))
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("jsonrpc", support.jsonEscapeText("2.0")))
+    fields = fields.append(support.jsonMember("method", support.jsonEscapeText("textDocument/publishDiagnostics")))
+    fields = fields.append(support.jsonMember("params", support.jsonObjectText(params)))
+    return support.jsonObjectText(fields)
+
+; 清空通知体：文档关闭时发空数组，版本字段不带。
+emptyDiagnosticsBody|func(_uri: String,) -> (String,):
+    var params: Array<support.JsonMember> = []
+    params = params.append(support.jsonMember("uri", support.jsonEscapeText(_uri)))
+    params = params.append(support.jsonMember("diagnostics", "[]"))
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("jsonrpc", support.jsonEscapeText("2.0")))
+    fields = fields.append(support.jsonMember("method", support.jsonEscapeText("textDocument/publishDiagnostics")))
+    fields = fields.append(support.jsonMember("params", support.jsonObjectText(params)))
+    return support.jsonObjectText(fields)

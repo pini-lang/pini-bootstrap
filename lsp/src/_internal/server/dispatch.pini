@@ -54,19 +54,122 @@ handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
         return out
     if methodName == "textDocument/didOpen":
         handleDidOpen(_server, doc, paramsNode)
+        out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
         return out
     if methodName == "textDocument/didChange":
         handleDidChange(_server, doc, paramsNode)
+        out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
         return out
     if methodName == "textDocument/didSave":
         handleDidSave(_server, doc, paramsNode)
+        out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
         return out
     if methodName == "textDocument/didClose":
         handleDidClose(_server, doc, paramsNode)
+        let closedUri: String = uriFromParams(doc, paramsNode)
+        if len(closedUri) > 0:
+            out = out.append(emptyDiagnosticsBody(closedUri))
+        return out
+    if methodName == "textDocument/documentSymbol":
+        if hasId:
+            out = out.append(rpcResultBody(idText, documentSymbolsResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/semanticTokens/full":
+        if hasId:
+            out = out.append(rpcResultBody(idText, semanticTokensFullResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/semanticTokens/range":
+        if hasId:
+            out = out.append(rpcResultBody(idText, semanticTokensRangeResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/foldingRange":
+        if hasId:
+            out = out.append(rpcResultBody(idText, foldingRangeResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/documentLink":
+        if hasId:
+            out = out.append(rpcResultBody(idText, documentLinkResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/selectionRange":
+        if hasId:
+            out = out.append(rpcResultBody(idText, selectionRangeResponse(_server, doc, paramsNode)))
         return out
     if hasId:
         out = out.append(methodNotFoundBody(idText))
     return out
+
+; 取请求文档 URI：从 textDocument 成员取 uri，缺省答空串。
+uriFromParams|func(_doc: support.JsonDocument, _params: I32,) -> (String,):
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    return memberString(_doc, td, "uri")
+
+; 追加文档诊断推送：文档存在才发，关闭后不再补发。
+appendDocumentDiagnostics|func(_base: Array<String>, _server: LspServer, _uri: String,) -> (Array<String>,):
+    let at: I32 = documentIndex(_server, _uri)
+    if at < 0:
+        return _base
+    return _base.append(publishDiagnosticsBody(_server.documents[at], _server.positionEncoding == 1))
+
+; 文档符号响应：未打开文档答空数组。
+documentSymbolsResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let at: I32 = documentIndex(_server, uriFromParams(_doc, _params))
+    if at < 0:
+        return "[]"
+    return documentSymbolsJson(_server.documents[at], _server.positionEncoding == 1)
+
+; 全量语义高亮响应：未打开文档答空数据表。
+semanticTokensFullResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let at: I32 = documentIndex(_server, uriFromParams(_doc, _params))
+    if at < 0:
+        return "{\"data\":[]}"
+    return semanticTokensFullJson(_server.documents[at], _server.positionEncoding == 1)
+
+; 范围语义高亮响应：取 range 起止行列，未打开文档答空数据表。
+semanticTokensRangeResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let at: I32 = documentIndex(_server, uriFromParams(_doc, _params))
+    if at < 0:
+        return "{\"data\":[]}"
+    let rangeNode: I32 = memberNode(_doc, _params, "range")
+    let startNode: I32 = memberNode(_doc, rangeNode, "start")
+    let endNode: I32 = memberNode(_doc, rangeNode, "end")
+    let startLine: I32 = memberInt(_doc, startNode, "line", 0)
+    let startChar: I32 = memberInt(_doc, startNode, "character", 0)
+    let endLine: I32 = memberInt(_doc, endNode, "line", 0)
+    let endChar: I32 = memberInt(_doc, endNode, "character", 0)
+    return semanticTokensRangeJson(_server.documents[at], startLine, startChar, endLine, endChar, _server.positionEncoding == 1)
+
+; 折叠范围响应：未打开文档答空数组。
+foldingRangeResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let at: I32 = documentIndex(_server, uriFromParams(_doc, _params))
+    if at < 0:
+        return "[]"
+    return foldingRangesJson(_server.documents[at], _server.positionEncoding == 1)
+
+; 文档链接响应：未打开文档答空数组。
+documentLinkResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let at: I32 = documentIndex(_server, uriFromParams(_doc, _params))
+    if at < 0:
+        return "[]"
+    return documentLinksJson(_server.documents[at], _server.positionEncoding == 1)
+
+; 选区响应：逐位置取行列并转选区链。
+selectionRangeResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let at: I32 = documentIndex(_server, uriFromParams(_doc, _params))
+    if at < 0:
+        return "[]"
+    var positions: Array<TextPos> = []
+    let listNode: I32 = memberNode(_doc, _params, "positions")
+    if listNode >= 0 && support.jsonKindTagOf(_doc, listNode) == 4:
+        let count: I32 = support.jsonChildCount(_doc, listNode)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, listNode, i)
+            var pos: TextPos = TextPos()
+            pos.line = memberInt(_doc, item, "line", 0)
+            pos.character = memberInt(_doc, item, "character", 0)
+            positions = positions.append(pos)
+            i = i + 1
+    return selectionRangesJson(_server.documents[at], positions, _server.positionEncoding == 1)
 
 ; 打开通知：登记文档正文与版本。
 handleDidOpen|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
@@ -105,6 +208,7 @@ handleDidChange|func(_server: LspServer, _doc: support.JsonDocument, _params: I3
     _server.documents[at].text = text
     if version >= 0:
         _server.documents[at].version = version
+    refreshSnapshot(_server.documents[at])
     return
 
 ; 单条变更：带区间按位置换算替换区间，不带区间整篇替换。
@@ -140,6 +244,7 @@ handleDidSave|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,
     let textNode: I32 = memberNode(_doc, _params, "text")
     if textNode >= 0 && support.jsonKindTagOf(_doc, textNode) == 3:
         _server.documents[at].text = normalizeLineEndings(support.jsonTextOf(_doc, textNode))
+        refreshSnapshot(_server.documents[at])
     return
 
 ; 关闭通知：移除文档记录，之后按未打开处理。

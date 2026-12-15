@@ -74,6 +74,8 @@ send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {
     "textDocument": {"uri": "file:///tmp/a.pini"}}})
 send({"jsonrpc": "2.0", "id": 2, "method": "shutdown"})
 shutdown = read_message()
+while shutdown.get("method") == "textDocument/publishDiagnostics":
+    shutdown = read_message()
 if shutdown.get("id") != 2 or "result" not in shutdown or shutdown["result"] is not None:
     raise SystemExit("关停响应不符：%r" % shutdown)
 send({"jsonrpc": "2.0", "method": "exit"})
