@@ -37,8 +37,10 @@ ln -sfn "$PINI_RUNTIME_LIB" "$root/.build/release/$(basename "$PINI_RUNTIME_LIB"
 
 # 产物要能搬走：首代由种子宿主链接，那条 rpath 指向种子目录，换成本产物的相对 rpath。
 # 工具缺失只告警 —— 构建树内照旧能跑，发布脚本会硬性要求补上。
-python3 "$root/tools/relocate-rpath.py" --quiet "$root/.build/release/bin/pini" || \
-    echo " 注意  [构建] 产物仍带绝对 rpath，只在构建树内可用" >&2
+for product in "$root/.build/release/bin/pini" "$root/.build/release/bin/pini-lsp"; do
+    python3 "$root/tools/relocate-rpath.py" --quiet "$product" || \
+        echo " 注意  [构建] 产物仍带绝对 rpath，只在构建树内可用" >&2
+done
 
 # 编译器产物一旦并进标准库，自举链就多一道回边；驱动包出现扩展方法符号即说明没带 --no-stdlib。
 guard_ir="$root/.build/release/packages/driver/pini.ll"
@@ -60,6 +62,10 @@ started = int(sys.argv[2])
 binary = root / ".build" / "release" / "bin" / "pini"
 if not binary.is_file():
     print(f" 行不通  [构建] 缺产物 {binary}", file=sys.stderr)
+    raise SystemExit(1)
+lsp_binary = root / ".build" / "release" / "bin" / "pini-lsp"
+if not lsp_binary.is_file():
+    print(f" 行不通  [构建] 缺产物 {lsp_binary}", file=sys.stderr)
     raise SystemExit(1)
 
 packages = root / ".build" / "release" / "packages"
@@ -83,8 +89,8 @@ import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-files = sorted(path for path in (root / "packages").rglob("*.pini")
-               if "src" in path.parts)
+files = sorted(path for base in (root / "packages", root / "lsp")
+               for path in base.rglob("*.pini") if "src" in path.parts)
 digest = hashlib.sha256()
 for path in files:
     digest.update(path.relative_to(root).as_posix().encode())

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # tools/check-comment-lint.py — 注释门禁：预提交与 CI 共用，退出码 1 表示有违规。
 # 判据 C1 块 ≤3 行 · C2 行 ≤120 字（豁免仅 Swift 参数行）· C3–C7 禁行号/文档名/版本/日期/裸待办 · C8 禁批号与改动史。
-# 扫描 packages stdlib fixtures tests tools hooks seed；.pini/.toml 各用其注释符，.py/.sh 与钩子用 `#`。
+# 扫描 packages stdlib lsp fixtures tests tools hooks seed；.pini/.toml 各用其注释符，.py/.sh 与钩子用 `#`。
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 EXTS = {".swift": "swift", ".pini": "pini", ".toml": "toml", ".py": "hash", ".sh": "hash"}
-DEFAULT_ROOTS = ["packages", "stdlib", "fixtures", "tests", "tools", "hooks", "seed"]
+DEFAULT_ROOTS = ["packages", "stdlib", "lsp", "fixtures", "tests", "tools", "hooks", "seed"]
 EXTENSIONLESS = {"pre-commit", "commit-msg"}
 
 MAX_LINES = 3

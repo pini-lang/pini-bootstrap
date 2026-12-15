@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/install.sh — 把自产产物装到一个前缀：<prefix>/bin/pini、<prefix>/lib/libPiniRuntime 与 <prefix>/stdlib。
+# tools/install.sh — 把自产产物装到一个前缀：<prefix>/bin/{pini,pini-lsp}、<prefix>/lib/libPiniRuntime 与 <prefix>/stdlib。
 # 装的是构建树里的现成产物，不重新构建；要重新构建先跑 tools/build.sh。
 # 装完当场冒烟，并在清空环境变量、离开仓库目录的条件下验证它不靠构建树。
 set -uo pipefail
@@ -34,8 +34,13 @@ while [ $# -gt 0 ]; do
 done
 
 binary="${PINI_BOOTSTRAP_BIN:-$root/.build/release/bin/pini}"
+lsp_binary="${PINI_BOOTSTRAP_LSP_BIN:-$root/.build/release/bin/pini-lsp}"
 if [ ! -x "$binary" ]; then
     echo " 行不通  [安装] 缺产物 $binary；先跑 bash tools/build.sh" >&2
+    exit 1
+fi
+if [ ! -x "$lsp_binary" ]; then
+    echo " 行不通  [安装] 缺产物 $lsp_binary；先跑 bash tools/build.sh" >&2
     exit 1
 fi
 
@@ -56,8 +61,9 @@ fi
 mkdir -p "$prefix/bin" "$prefix/lib" || exit 1
 # 复制而非链接：装到别处的东西不能靠构建树活着；-L 解掉构建树里那份软链。
 cp "$binary" "$prefix/bin/pini" || exit 1
+cp "$lsp_binary" "$prefix/bin/pini-lsp" || exit 1
 cp -L "$lib" "$prefix/lib/$(basename "$lib")" || exit 1
-chmod 755 "$prefix/bin/pini" || exit 1
+chmod 755 "$prefix/bin/pini" "$prefix/bin/pini-lsp" || exit 1
 
 # 标准库随编译器落位：装好的 pini 从自己的目录上溯找它，不依赖调用方的工作目录。
 stdlib="$root/stdlib"
@@ -68,9 +74,11 @@ fi
 mkdir -p "$prefix/stdlib" || exit 1
 cp -R "$stdlib/." "$prefix/stdlib/" || exit 1
 
-if ! python3 "$root/tools/relocate-rpath.py" --quiet "$prefix/bin/pini"; then
-    echo " 注意  [安装] 没补上相对 rpath；换机后可能加载不到库" >&2
-fi
+for product in "$prefix/bin/pini" "$prefix/bin/pini-lsp"; do
+    if ! python3 "$root/tools/relocate-rpath.py" --quiet "$product"; then
+        echo " 注意  [安装] 没补上相对 rpath；换机后可能加载不到库" >&2
+    fi
+done
 
 # 冒烟一律在临时目录、清空三个种子变量：产物一旦依赖构建树，这里就会露。
 work="$(mktemp -d)" || exit 1
@@ -85,6 +93,14 @@ version="$(run_clean "$prefix/bin/pini" version 2>&1)" || {
     echo " 行不通  [安装] 装好的 pini 起不来：$version" >&2
     exit 1
 }
+lsp_version="$(run_clean "$prefix/bin/pini-lsp" --version 2>&1)" || {
+    echo " 行不通  [安装] 装好的 pini-lsp 起不来：$lsp_version" >&2
+    exit 1
+}
+if [ "$lsp_version" != "$version" ]; then
+    echo " 行不通  [安装] 两件产物版本不一致：$lsp_version ≠ $version" >&2
+    exit 1
+fi
 greeted="$(run_clean "$prefix/bin/pini" compile "$work/hello.pini" 2>&1)" || {
     echo " 行不通  [安装] 装好的 pini 编不了程序：$greeted" >&2
     exit 1
@@ -96,6 +112,7 @@ fi
 
 digest="$(shasum -a 256 "$prefix/bin/pini" | awk '{print $1}')"
 printf ' 完成  [安装] %s\n' "$prefix/bin/pini"
+printf '       语言服务 %s\n' "$prefix/bin/pini-lsp"
 printf '       运行时 %s\n' "$prefix/lib/$(basename "$lib")"
 printf '       标准库 %s\n' "$prefix/stdlib"
 printf '       %s · %s 字节 · %s\n' "$version" "$(wc -c < "$prefix/bin/pini" | tr -d ' ')" "$digest"

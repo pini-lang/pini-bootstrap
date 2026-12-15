@@ -1,0 +1,126 @@
+; 帧读取器：字节缓冲跨块累积，按头部长度切出完整帧正文。
+; 解析失败只丢一帧并记错误体，余下字节仍按下一帧继续解析。
+[frame|import]
+support = "../../../../packages/support"
+
+; 帧读取状态：待解析字节与正文上限，单线程事件循环独占写。
+{FrameReader}
+pending: Array<U8> = []
+maxBody: I32 = 16777216
+
+; 帧头区间：start 指头部结束分隔符起点，end 指正文起点。
+(HeaderSpan)
+start: I32 = -1
+end: I32 = -1
+
+; 喂入结果：完整帧正文、错误响应体与是否还有未完成帧。
+(FrameFeedResult)
+frames: Array<String> = []
+errors: Array<String> = []
+waiting: Bool = false
+
+; 追加字节：逐字节并进待解析缓冲，保持字节序。
+appendBytes|func(_target: Array<U8>, _chunk: Array<U8>,) -> (Array<U8>,):
+    var out: Array<U8> = _target
+    var i: I32 = 0
+    while i < len(_chunk):
+        out = out.append(_chunk[i])
+        i = i + 1
+    return out
+
+; 丢前缀：移除前 count 个字节，余下保持原序。
+dropPrefix|func(_bytes: Array<U8>, _count: I32,) -> (Array<U8>,):
+    if _count <= 0:
+        return _bytes
+    if _count >= len(_bytes):
+        let empty: Array<U8> = []
+        return empty
+    return _bytes.slice(_count, len(_bytes)).toArray()
+
+; 找头部分隔：认 CRLFCRLF 与 LFLF 两种，答最先出现的一处。
+findHeaderSpan|func(_bytes: Array<U8>,) -> (HeaderSpan,):
+    var out: HeaderSpan = HeaderSpan()
+    var i: I32 = 0
+    while i < len(_bytes):
+        if i + 3 < len(_bytes) && tempByteToInt(_bytes[i]) == 13 && tempByteToInt(_bytes[i + 1]) == 10 && tempByteToInt(_bytes[i + 2]) == 13 && tempByteToInt(_bytes[i + 3]) == 10:
+            out.start = i
+            out.end = i + 4
+            return out
+        if i + 1 < len(_bytes) && tempByteToInt(_bytes[i]) == 10 && tempByteToInt(_bytes[i + 1]) == 10:
+            out.start = i
+            out.end = i + 2
+            return out
+        i = i + 1
+    return out
+
+; 按换行切头文本：末尾无换行也算一行，空行不产出。
+headerLines|func(_text: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var current: String = ""
+    let pieces: Array<Char> = chars(_text)
+    var i: I32 = 0
+    while i < len(pieces):
+        let piece: String = "\(pieces[i])"
+        if piece == "\n" || piece == "\r" || piece == "\r\n":
+            if len(current) > 0:
+                out = out.append(current)
+            current = ""
+        else:
+            current = current + piece
+        i = i + 1
+    if len(current) > 0:
+        out = out.append(current)
+    return out
+
+; 头文本取正文长度：无头、非数字或长度为负都答 -1。
+contentLengthOfHeader|func(_text: String,) -> (I32,):
+    let lines: Array<String> = headerLines(_text)
+    var found: I32 = -1
+    var i: I32 = 0
+    while i < len(lines):
+        let line: String = lines[i]
+        let colon: I32 = line.indexOf(":")
+        if colon > 0:
+            let key: String = trimSpaces(line.slice(0, colon))
+            let value: String = trimSpaces(line.slice(colon + 1, len(line)))
+            if asciiLower(key) == "content-length":
+                let parsed: I32 = parseDecimal(value)
+                if parsed < 0:
+                    return -1
+                found = parsed
+        i = i + 1
+    return found
+
+; 喂入一块字节：切出完整帧，未齐的留给下次；解析失败的帧记错误体后跳过。
+feedFrames|func(_reader: FrameReader, _chunk: Array<U8>,) -> (FrameFeedResult,):
+    var out: FrameFeedResult = FrameFeedResult()
+    _reader.pending = appendBytes(_reader.pending, _chunk)
+    var going: Bool = true
+    while going:
+        if len(_reader.pending) == 0:
+            out.waiting = false
+            return out
+        let span: HeaderSpan = findHeaderSpan(_reader.pending)
+        if span.end < 0:
+            out.waiting = true
+            return out
+        let headerText: String = utf8Decode(_reader.pending, 0, span.start)
+        let length: I32 = contentLengthOfHeader(headerText)
+        if length <= 0:
+            out.errors = out.errors.append(parseErrorBody())
+            _reader.pending = dropPrefix(_reader.pending, span.end)
+            going = true
+        elif length > _reader.maxBody:
+            out.errors = out.errors.append(parseErrorBody())
+            _reader.pending = dropPrefix(_reader.pending, span.end)
+            going = true
+        elif len(_reader.pending) - span.end < length:
+            out.waiting = true
+            return out
+        else:
+            let body: String = utf8Decode(_reader.pending, span.end, span.end + length)
+            _reader.pending = dropPrefix(_reader.pending, span.end + length)
+            out.frames = out.frames.append(body)
+            going = len(_reader.pending) > 0
+    out.waiting = len(_reader.pending) > 0
+    return out

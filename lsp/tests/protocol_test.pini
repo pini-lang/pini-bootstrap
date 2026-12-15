@@ -1,0 +1,197 @@
+; 协议骨架判据：分帧、初始化协商、文档同步、生命周期与转录夹具。
+; 入口走内存调用，不碰标准流；标准流由脚本冒烟单独验证。
+
+; 文本转字节：测试构造帧输入用。
+bytesOf|func(_text: String,) -> (Array<U8>,):
+    return tempUtf8Bytes(_text)
+
+; 取字节区间：夹紧到缓冲范围，空区间答空数组。
+bytesBetween|func(_bytes: Array<U8>, _start: I32, _end: I32,) -> (Array<U8>,):
+    var lo: I32 = _start
+    var hi: I32 = _end
+    if lo < 0:
+        lo = 0
+    if hi > len(_bytes):
+        hi = len(_bytes)
+    if hi <= lo:
+        let empty: Array<U8> = []
+        return empty
+    return _bytes.slice(lo, hi).toArray()
+
+; 发送丢弃回执：只关心状态变化的通知场景走这里。
+sendBody|func(_server: LspServer, _body: String,) -> ():
+    let ignored: Array<String> = handleIncomingBody(_server, _body)
+    return
+
+; 单条响应：取返回表的首项，空表答空串。
+firstOutput|func(_outputs: Array<String>,) -> (String,):
+    if len(_outputs) == 0:
+        return ""
+    return _outputs[0]
+
+; 跨块重组：一帧拆成三段喂入，最后才齐；正文含多字节字符也原样还原。
+帧分块重组|test() -> ():
+    let body: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"note\":\"中文\"}"
+    let frame: String = encodeFrame(body)
+    let bytes: Array<U8> = bytesOf(frame)
+    var reader: FrameReader = FrameReader()
+    let part1: FrameFeedResult = feedFrames(reader, bytesBetween(bytes, 0, 7))
+    assert(len(part1.frames) == 0 && part1.waiting, "头未齐时等待")
+    let part2: FrameFeedResult = feedFrames(reader, bytesBetween(bytes, 7, 20))
+    assert(len(part2.frames) == 0, "正文未齐时不出帧")
+    let part3: FrameFeedResult = feedFrames(reader, bytesBetween(bytes, 20, len(bytes)))
+    assert(len(part3.frames) == 1, "一批喂齐应出一帧")
+    assert(part3.frames[0] == body, "正文应逐字还原，实得：" + part3.frames[0])
+    return
+
+; 长度字节口径：正文长度按 UTF-8 字节计，中文与四字节字符不按字素算。
+帧长度按字节计|test() -> ():
+    let body: String = "{\"值\":\"中\"}"
+    let frame: String = encodeFrame(body)
+    let prefix: String = "Content-Length: " + "\(len(tempUtf8Bytes(body)))" + "\r\n\r\n"
+    assert(frame.slice(0, len(prefix)) == prefix, "头部长度应为字节数")
+    return
+
+; 畸形帧恢复：缺长度的头部记一条解析错误，其后合法帧照常切出。
+畸形帧可恢复|test() -> ():
+    let input: String = "Bad-Header\r\n\r\n" + encodeFrame("{\"ok\":true}")
+    var reader: FrameReader = FrameReader()
+    let result: FrameFeedResult = feedFrames(reader, bytesOf(input))
+    assert(len(result.errors) == 1, "畸形头应记一条错误")
+    assert(len(result.frames) == 1, "后续合法帧仍应切出")
+    assert(result.frames[0] == "{\"ok\":true}", "合法帧正文不变")
+    return
+
+; 初始化编码协商：客户端列出 utf-8 就取 utf-8，缺省回退 utf-16。
+初始化协商编码|test() -> ():
+    let server: LspServer = LspServer()
+    let request: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-16\"]}}}}"
+    let outputs: Array<String> = handleIncomingBody(server, request)
+    let response: String = firstOutput(outputs)
+    assert(server.initialized, "初始化后置已初始化标记")
+    assert(server.positionEncoding == 0, "应协商到 utf-8")
+    assert(response.contains("\"positionEncoding\":\"utf-8\""), "响应应带 utf-8，实得：" + response)
+    assert(response.contains("\"change\":2"), "应声明增量同步")
+    let other: LspServer = LspServer()
+    let fallback: String = firstOutput(handleIncomingBody(other, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"))
+    assert(other.positionEncoding == 1, "缺省应回退 utf-16")
+    assert(fallback.contains("\"positionEncoding\":\"utf-16\""), "响应应带 utf-16")
+    return
+
+; 增量变更：按字节列替换多字节字符；版本落后者忽略。
+增量变更按字节列|test() -> ():
+    let server: LspServer = LspServer()
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}")
+    let opened: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.pini\",\"languageId\":\"pini\",\"version\":1,\"text\":\"甲|func() -> ():\\n    return\\n\"}}}"
+    sendBody(server, opened)
+    assert(server.documents[0].text.contains("甲|func"), "打开后存入正文")
+    let changed: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.pini\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"text\":\"乙\"}]}}"
+    sendBody(server, changed)
+    assert(server.documents[0].text.contains("乙|func"), "多字节字符按字节列替换，实得：" + server.documents[0].text)
+    assert(server.documents[0].version == 2, "版本应推进")
+    let stale: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.pini\",\"version\":1},\"contentChanges\":[{\"text\":\"坏\"}]}}"
+    sendBody(server, stale)
+    assert(server.documents[0].version == 2 && server.documents[0].text.contains("乙|func"), "版本落后应忽略")
+    let closed: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.pini\"}}}"
+    sendBody(server, closed)
+    assert(len(server.documents) == 0, "关闭后移除文档")
+    return
+
+; UTF-16 编码：四字节字符占两码元，按列替换落在下一字符边界。
+增量变更按码元列|test() -> ():
+    let server: LspServer = LspServer()
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]}}}}")
+    assert(server.positionEncoding == 1, "应协商到 utf-16")
+    let opened: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.pini\",\"languageId\":\"pini\",\"version\":1,\"text\":\"𝄞a\"}}}"
+    sendBody(server, opened)
+    let changed: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.pini\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":3}},\"text\":\"b\"}]}}"
+    sendBody(server, changed)
+    assert(server.documents[0].text == "𝄞b", "四字节字符后一列应落在 a，实得：" + server.documents[0].text)
+    return
+
+; 生命周期：未初始化拒绝请求，关停回空结果，关停后退出码零、未关停退出码一。
+生命周期顺序|test() -> ():
+    let server: LspServer = LspServer()
+    let early: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{}}"))
+    assert(early.contains("-32002"), "未初始化应回负三二零零二，实得：" + early)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    let unknown: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{}}"))
+    assert(unknown.contains("-32601"), "未知请求应回负三二六零一，实得：" + unknown)
+    let ignored: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":3}}")
+    assert(len(ignored) == 0, "未知通知不回包")
+    let shut: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"))
+    assert(shut.contains("\"result\":null"), "关停应回空结果，实得：" + shut)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    assert(server.exitRequested && server.exitCode == 0, "关停后退出码为零")
+    let abrupt: LspServer = LspServer()
+    sendBody(abrupt, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    assert(abrupt.exitRequested && abrupt.exitCode == 1, "未关停退出码为一")
+    return
+
+; 畸形消息：非 JSON 回解析错误，缺方法名回非法请求。
+畸形消息|test() -> ():
+    let server: LspServer = LspServer()
+    let bad: String = firstOutput(handleIncomingBody(server, "{bad"))
+    assert(bad.contains("-32700"), "应回解析错误，实得：" + bad)
+    let missing: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":9}"))
+    assert(missing.contains("-32600"), "应回非法请求，实得：" + missing)
+    return
+
+; 转录队列：待比对响应放在引用对象里，跨循环改字段不靠外层局部变量。
+{ReplayQueue}
+pending: Array<String> = []
+
+; 按行切文本：空行也保留，供转录夹具逐行读取。
+splitTextLines|func(_text: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var rest: String = _text
+    while true:
+        let at: I32 = rest.indexOf("\n")
+        if at < 0:
+            return out.append(rest)
+        out = out.append(rest.slice(0, at))
+        rest = rest.slice(at + 1, len(rest))
+
+; 转录夹具：按 C 行发消息、S 行比对响应，顺序与内容逐字一致。
+转录夹具回放|test() -> ():
+    let path: String = moduleRoot() + "/../fixtures/lsp/transcripts/initialize.lsp"
+    let text: String = normalizeLineEndings(readFile(path))
+    let lines: Array<String> = splitTextLines(text)
+    let server: LspServer = LspServer()
+    let queue: ReplayQueue = ReplayQueue()
+    var i: I32 = 0
+    while i < len(lines):
+        let line: String = lines[i]
+        if len(line) > 2 && chainPrefix(line, "C\t"):
+            let body: String = line.slice(2, len(line))
+            let outputs: Array<String> = handleIncomingBody(server, body)
+            queue.pending = appendOutputs(queue.pending, outputs)
+        elif len(line) > 2 && chainPrefix(line, "S\t"):
+            let expected: String = line.slice(2, len(line))
+            assert(len(queue.pending) > 0, "夹具期望响应但服务器未回包：第 " + "\(i)")
+            assert(queue.pending[0] == expected, "响应不符：期望 " + expected + " 实得 " + queue.pending[0])
+            queue.pending = dropFirstOutput(queue.pending)
+        i = i + 1
+    assert(len(queue.pending) == 0, "仍有未比对的响应")
+    assert(server.shutdownRequested && server.exitRequested, "夹具应走到关停与退出")
+    return
+
+; 追加输出表：把新响应接到待比对尾部。
+appendOutputs|func(_base: Array<String>, _items: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = _base
+    var k: I32 = 0
+    while k < len(_items):
+        out = out.append(_items[k])
+        k = k + 1
+    return out
+
+; 弹出首项：空表原样返回，非空去掉第一项。
+dropFirstOutput|func(_items: Array<String>,) -> (Array<String>,):
+    if len(_items) <= 1:
+        let empty: Array<String> = []
+        return empty
+    return _items.slice(1, len(_items)).toArray()
+
+; 前缀判定别名：避免与既有函数重名。
+chainPrefix|func(_line: String, _prefix: String,) -> (Bool,):
+    return hasTextPrefix(_line, _prefix)
