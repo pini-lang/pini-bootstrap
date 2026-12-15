@@ -113,9 +113,11 @@ isOwnerDeclCode|func(_code: I32,) -> (Bool,):
         return true
     return syntax.isTraitImplCode(_code)
 
-; 所属类型：按父声明的 kids 找方法所在块，再按名字查名义类型；找不到答 -1。
-; 字节视图由调用方传：逐方法调用时复用已转好的视图，免得整单元文本重复复制。
-ownerTypeOf|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array<U8>,) -> (I32,):
+; 所属类型：按父声明的 kids 找方法所在块，再按名字查名义类型或内建占位；字节视图由调用方传。
+ownerTypeOf|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array<U8>, pool: TypePool,) -> (TypeInsert,):
+    var out: TypeInsert = TypeInsert()
+    out.pool = pool
+    out.id = -1
     let unit: CompilationUnit = env.units[unitIndex]
     var view: Array<U8> = bytes
     if len(view) == 0:
@@ -126,11 +128,12 @@ ownerTypeOf|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array<U8>,)
         if isOwnerDeclCode(decl.kind) && containsDeclKid(kids = decl.kids, id = declId):
             let over: I32 = env.types.overrideOf(unit = unitIndex, decl = i)
             if over >= 0:
-                return over
+                out.id = over
+                return out
             let owner: String = decodeRange(bytes = view, start = decl.nameStart, end = decl.nameEnd)
-            return ownerTypeId(env = env, name = owner)
+            return ownerTypeIn(env = env, pool = pool, name = owner)
         i = i + 1
-    return -1
+    return out
 
 ; 值文本：类型未定时答占位，诊断不因未定而空着。
 ; 右值类型文本：取不到类型答空串，调用方据此省掉「实得」半句。
@@ -371,7 +374,9 @@ seedFunctionScope|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array
     if decl.isSelf:
         var ownerId: I32 = selfType
         if ownerId < 0:
-            ownerId = ownerTypeOf(env = env, unitIndex = unitIndex, declId = declId, bytes = view)
+            let resolved: TypeInsert = ownerTypeOf(env = env, unitIndex = unitIndex, declId = declId, bytes = view, pool = out.pool)
+            out.pool = resolved.pool
+            ownerId = resolved.id
         if ownerId >= 0:
             let selfDecl: ScopeDeclare = declareSelf(stack = stack, spelling = "self", typeId = ownerId, file = unit.path, offset = decl.start)
             if selfDecl.failed:

@@ -11,8 +11,8 @@ unit: I32 = -1
 block: I32 = -1
 method: I32 = -1
 
-; 默认方法查找：`<<Collection<T>>>` 特征实现块内同名且带体的方法。
-findCollectionDefault|func(env: MemberEnv, name: String,) -> (TraitImplRef,):
+; 默认方法查找：指定特征的实现块内同名且带体的方法；块形收 `<<特征>>` 与通用形。
+findTraitDefault|func(env: MemberEnv, traitName: String, name: String,) -> (TraitImplRef,):
     var out: TraitImplRef = TraitImplRef()
     var u: I32 = 0
     while u < len(env.units):
@@ -23,7 +23,7 @@ findCollectionDefault|func(env: MemberEnv, name: String,) -> (TraitImplRef,):
             let decl: DeclNode = unit.ast.declAt(unit.ast.itemAt(d))
             if syntax.isImplDeclCode(decl.kind) || syntax.isTraitImplCode(decl.kind):
                 let target: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
-                if target == "Collection":
+                if target == traitName:
                     var k: I32 = 0
                     while k < len(decl.kids):
                         let method: DeclNode = unit.ast.declAt(decl.kids[k])
@@ -38,6 +38,44 @@ findCollectionDefault|func(env: MemberEnv, name: String,) -> (TraitImplRef,):
             d = d + 1
         u = u + 1
     return out
+
+; Collection 默认方法查找：内建特征走同一张特征实现块表。
+findCollectionDefault|func(env: MemberEnv, name: String,) -> (TraitImplRef,):
+    return findTraitDefault(env = env, traitName = "Collection", name = name)
+
+; 接收者遵循的特征名：内建集合归 Collection，名义类型读 `实现:` 行。
+implementedTraitsOf|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (Array<String>,):
+    var out: Array<String> = []
+    if typeId < 0 || typeId >= len(pool.entries):
+        return out
+    let entry: TypeEntry = pool.entries[typeId]
+    if isStringType(pool = pool, id = typeId):
+        out = out.append("Collection")
+        return out
+    if isCollectionClass(entry.kind):
+        if entry.name == "Array" || entry.name == "Slice" || entry.name == "Set" || entry.name == "Dictionary":
+            out = out.append("Collection")
+        return out
+    if !isNominalClass(entry.kind):
+        return out
+    let ref: DeclRef = findNominalDecl(env = env, name = entry.name)
+    if ref.unit < 0:
+        return out
+    let unit: CompilationUnit = env.units[ref.unit]
+    let decl: DeclNode = unit.ast.decls[ref.decl]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    return implementsOf(unit = unit, decl = decl, bytes = bytes)
+
+; 接收者默认方法：按遵循的特征逐个找带体默认方法，命中第一个即返回。
+findReceiverDefault|func(env: MemberEnv, pool: TypePool, typeId: I32, name: String,) -> (TraitImplRef,):
+    let traits: Array<String> = implementedTraitsOf(env = env, pool = pool, typeId = typeId)
+    var i: I32 = 0
+    while i < len(traits):
+        let found: TraitImplRef = findTraitDefault(env = env, traitName = traits[i], name = name)
+        if found.unit >= 0:
+            return found
+        i = i + 1
+    return TraitImplRef()
 
 ; 声明行是否写 `实现: Collection`。
 declaresCollection|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode, bytes: Array<U8>,) -> (Bool,):
@@ -118,19 +156,22 @@ isCollectionSized|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (Bool,):
     return conformsToCollection(env = env, pool = pool, typeId = typeId)
 
 ; 默认方法签名：成员声明定型后按特征泛型实参替换，返回函数类型下标。
+; 无泛型形参的特征块不建绑定，原样返回方法签名。
 collectionDefaultSignature|func(env: MemberEnv, pool: TypePool, ref: TraitImplRef, element: I32,) -> (TypeInsert,):
     var out: TypeInsert = TypeInsert()
     out.pool = pool
     out.id = -1
     if ref.unit < 0:
         return out
-    var bind: GenericBinding = GenericBinding()
     let unit: CompilationUnit = env.units[ref.unit]
+    let block: syntax.DeclNode = unit.ast.decls[ref.block]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
-    bind.name = traitParamName(unit = unit, block = unit.ast.decls[ref.block], bytes = bytes)
-    bind.typeId = element
     var binds: Array<GenericBinding> = []
-    binds = binds.append(bind)
+    if len(block.generic) > 0 && element >= 0:
+        var bind: GenericBinding = GenericBinding()
+        bind.name = traitParamName(unit = unit, block = block, bytes = bytes)
+        bind.typeId = element
+        binds = binds.append(bind)
     var mref: DeclRef = DeclRef()
     mref.unit = ref.unit
     mref.decl = ref.method
@@ -142,6 +183,8 @@ collectionDefaultSignature|func(env: MemberEnv, pool: TypePool, ref: TraitImplRe
     let sig: TypeInsert = methodType(env = sigEnv, ref = mref)
     if sig.id < 0:
         return out
+    if len(binds) == 0:
+        return sig
     let swapped: TypeInsert = substituteType(pool = sig.pool, id = sig.id, binds = binds)
     return swapped
 
@@ -154,7 +197,11 @@ collectionDefaultMember|func(env: MemberEnv, out: MemberResult, access: MemberAc
     done.pool = typed.pool
     done.kind = .memberMethod
     done.typeId = typed.id
-    let symbol: I32 = lookupMemberByName(index = env.symbols, owner = "Collection", name = access.spelling)
+    let unit: CompilationUnit = env.units[ref.unit]
+    let block: syntax.DeclNode = unit.ast.decls[ref.block]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let traitName: String = decodeRange(bytes = bytes, start = block.nameStart, end = block.nameEnd)
+    let symbol: I32 = lookupMemberByName(index = env.symbols, owner = traitName, name = access.spelling)
     if symbol >= 0:
         done.symbol = symbol
     return done

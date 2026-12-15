@@ -208,17 +208,45 @@ nominalTypeId|func(env: MemberEnv, name: String,) -> (I32,):
         i = i + 1
     return -1
 
-; 属主类型：名义类型先查；内建标量与容器按名字兜底，实现块挂在内建类型上时 `self` 也要有型。
-ownerTypeId|func(env: MemberEnv, name: String,) -> (I32,):
+; 内建属主占位类型：容器的元素取 I32（与宿主实现块同口径），缺该实例时就地驻留。
+builtinOwnerType|func(pool: TypePool, name: String,) -> (TypeInsert,):
+    var out: TypeInsert = TypeInsert()
+    out.pool = pool
+    out.id = -1
+    if name == "String":
+        return scalarType(pool = pool, name = "String")
+    if name == "Array" || name == "Slice" || name == "Set":
+        let number: TypeInsert = scalarType(pool = pool, name = "I32")
+        var kids: Array<I32> = [number.id]
+        return intern(pool = number.pool, kind = .typeClassCollection, name = name, kids = kids, ret = -1)
+    if name == "Dictionary":
+        let first: TypeInsert = scalarType(pool = pool, name = "String")
+        let second: TypeInsert = scalarType(pool = first.pool, name = "I32")
+        var kids: Array<I32> = [first.id, second.id]
+        return intern(pool = second.pool, kind = .typeClassCollection, name = name, kids = kids, ret = -1)
+    return out
+
+; 属主类型：名义类型先查；内建属主按占位类型驻留，其余按名兜底。
+ownerTypeIn|func(env: MemberEnv, pool: TypePool, name: String,) -> (TypeInsert,):
     let nominal: I32 = nominalTypeId(env = env, name = name)
     if nominal >= 0:
-        return nominal
+        var out: TypeInsert = TypeInsert()
+        out.pool = pool
+        out.id = nominal
+        return out
+    let builtin: TypeInsert = builtinOwnerType(pool = pool, name = name)
+    if builtin.id >= 0:
+        return builtin
+    var out: TypeInsert = TypeInsert()
+    out.pool = pool
+    out.id = -1
     var i: I32 = 0
-    while i < len(env.types.pool.entries):
-        if env.types.pool.entries[i].name == name:
-            return i
+    while i < len(pool.entries):
+        if pool.entries[i].name == name:
+            out.id = i
+            return out
         i = i + 1
-    return -1
+    return out
 
 ; 标签序号：元组条目名存标签串，逐段按 NFC 键比；未命中答 -1。
 tupleLabelIndex|func(entry: TypeEntry, key: Array<U8>,) -> (I32,):
@@ -475,17 +503,15 @@ isUnknownMember|func(result: MemberResult,) -> (Bool,):
         return false
     return isMemberError(error = result.error, kind = .memberUnknown)
 
-; 特征默认方法回落：遵循 Collection 的名义类型缺成员时，到 `<<Collection<T>>>` 实现块找默认体。
+; 特征默认方法回落：接收者遵循的特征有同名带体默认方法时，按其签名与元素绑定接入。
 collectionFallbackMember|func(env: MemberEnv, out: MemberResult, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
     var failedBox: MemberResult = MemberResult()
     failedBox.pool = out.pool
     failedBox = failMember(out = failedBox, access = access, kind = .memberUnknown, typeName = entry.name)
-    let elem: TypeInsert = collectionElementType(env = env, pool = out.pool, typeId = access.receiver)
-    if elem.id < 0:
-        return failedBox
-    let found: TraitImplRef = findCollectionDefault(env = env, name = access.spelling)
+    let found: TraitImplRef = findReceiverDefault(env = env, pool = out.pool, typeId = access.receiver, name = access.spelling)
     if found.unit < 0:
         return failedBox
+    let elem: TypeInsert = collectionElementType(env = env, pool = out.pool, typeId = access.receiver)
     var working: MemberResult = out
     working.pool = elem.pool
     return collectionDefaultMember(env = env, out = working, access = access, ref = found, element = elem.id)

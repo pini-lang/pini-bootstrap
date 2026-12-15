@@ -12,6 +12,7 @@ exprMemberFailed
 exprCallFailed
 exprTypeNameAsValue
 exprNotTypeName
+exprOperandMismatch
 
 ; 表达式错误：类别、文件、位置、名字、细节与诊断码；码在造错时定死。
 (ExprError)
@@ -42,6 +43,8 @@ exprErrorName|func(_kind: ExprErrorKind,) -> (String,):
             return "类型名进了值位"
         case .exprNotTypeName:
             return "名字不是类型"
+        case .exprOperandMismatch:
+            return "类型不匹配"
     return "表达式错误"
 
 ; 同一类别判定：枚举相等比较不可用，按名称比。
@@ -760,6 +763,44 @@ walkTryStmt|func(unit: module_loader.CompilationUnit, stmtId: I32, roots: Array<
         return out
     return roots
 
+; 运算符位置：在左右操作数区间之间按字节找运算符拼写；缺席回落运算节点起点。
+operatorOffsetOf|func(bytes: Array<U8>, from: I32, to: I32, op: String,) -> (I32,):
+    let target: Array<U8> = tempUtf8Bytes(op)
+    if len(target) == 0:
+        return from
+    var i: I32 = from
+    while i + len(target) <= to && i + len(target) <= len(bytes):
+        var same: Bool = true
+        var k: I32 = 0
+        while k < len(target):
+            if bytes[i + k] != target[k]:
+                same = false
+            k = k + 1
+        if same:
+            return i
+        i = i + 1
+    return from
+
+; 二元运算：两侧推导出类型时按运算规则复核；不合即报类型不匹配，主标签落在运算符。
+checkBinaryNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, node: I32, out: ExprCheck,) -> (ExprCheck,):
+    let expr: ExprNode = unit.ast.exprAt(node)
+    if len(expr.kids) < 2:
+        return out
+    let left: I32 = exprTypeAt(table = types, unit = unitIndex, node = expr.kids[0])
+    let right: I32 = exprTypeAt(table = types, unit = unitIndex, node = expr.kids[1])
+    if left < 0 || right < 0 || left >= len(env.types.pool.entries) || right >= len(env.types.pool.entries):
+        return out
+    let op: String = syntax.opSymbol(expr.op)
+    let result: OpResult = checkBinary(pool = env.types.pool, op = op, left = left, right = right, file = unit.path, offset = expr.start)
+    if !result.failed:
+        return out
+    let leftNode: ExprNode = unit.ast.exprAt(expr.kids[0])
+    let rightNode: ExprNode = unit.ast.exprAt(expr.kids[1])
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let at: I32 = operatorOffsetOf(bytes = bytes, from = leftNode.end, to = rightNode.start, op = op)
+    let detail: String = "运算符 " + op + " 期望 " + result.error.expected + "，实得 " + result.error.got
+    return appendExprError(out = out, unit = unit, offset = at, kind = .exprOperandMismatch, name = "", detail = detail, code = "E4-001")
+
 ; 单元检查：逐个表达式节点分派；同一节点只走一条分支。
 ; 被调名字由调用节点报（未定义函数是 E3-002），标识符扫描跳过它，免得同一名字报两条。
 checkUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (ExprCheck,):
@@ -809,6 +850,8 @@ checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips
         elif unit.ast.isSubscriptExpr(i) || unit.ast.isSliceExpr(i):
             if strict:
                 out = noteIndexGaps(unit = unit, unitIndex = unitIndex, node = i, types = types, out = out)
+        elif unit.ast.isBinaryExpr(i):
+            out = checkBinaryNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         elif unit.ast.isGenericExpr(i):
             out = checkGenericNode(env = env, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
         elif unit.ast.isJoinExpr(i):
