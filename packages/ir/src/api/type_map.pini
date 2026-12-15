@@ -15,6 +15,7 @@ charId: I32 = -1
 stringId: I32 = -1
 i64Id: I32 = -1
 i32Id: I32 = -1
+optionalI32Id: I32 = -1
 errors: Array<LowerError> = []
 
 ; 取像：越界或未映射答 -1，调用方据此报能力缺口。
@@ -97,7 +98,7 @@ mapScalar|func(map: TypeMap, name: String, semanticId: I32,) -> (TypeMap,):
         return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
     return addMapError(map = out, kind = .lowerUnsupportedType, detail = name)
 
-; 容器映射：按语义名分三类；实参先递归映射，任一缺席即放弃父类型。
+; 容器映射：按语义名分四类；实参先递归映射，任一缺席即放弃父类型。
 mapCollection|func(map: TypeMap, pool: semantics.TypePool, name: String, kids: Array<I32>, semanticId: I32,) -> (TypeMap,):
     var out: TypeMap = map
     var i: I32 = 0
@@ -109,6 +110,16 @@ mapCollection|func(map: TypeMap, pool: semantics.TypePool, name: String, kids: A
         if inner < 0:
             return out
         let inserted: IrTypeInsert = irWrapType(pool = out.pool, kind = .irTypeArray, name = "", inner = inner)
+        out.pool = inserted.pool
+        return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
+    if name == "Slice" && len(kids) == 1:
+        let inner: I32 = irIdOf(map = out, semanticId = kids[0])
+        if inner < 0:
+            return out
+        ; 空切片构造以空数组取空段实现：同池顺带驻留 array<T>。
+        let backing: IrTypeInsert = irWrapType(pool = out.pool, kind = .irTypeArray, name = "", inner = inner)
+        out.pool = backing.pool
+        let inserted: IrTypeInsert = irWrapType(pool = out.pool, kind = .irTypeSlice, name = "", inner = inner)
         out.pool = inserted.pool
         return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
     if name == "Set" && len(kids) == 1:
@@ -314,6 +325,10 @@ buildTypeMap|func(env: semantics.MemberEnv,) -> (TypeMap,):
     let narrowed: IrTypeInsert = irScalarType(pool = out.pool, kind = .irTypeI32, name = "i32")
     out.pool = narrowed.pool
     out.i32Id = narrowed.id
+    ; 切片缺省边界落 Optional.none：该类型不依赖语义池里是否出现过 Optional<I32>。
+    let optInsert: IrTypeInsert = irWrapType(pool = out.pool, kind = .irTypeOptional, name = "", inner = narrowed.id)
+    out.pool = optInsert.pool
+    out.optionalI32Id = optInsert.id
     return out
 
 ; 同形元组：按成员类型在池里找回已驻留的条目；没有答 -1。
@@ -331,6 +346,16 @@ findTupleType|func(pool: IrTypePool, kids: Array<I32>,) -> (I32,):
                 k = k + 1
             if same:
                 return i
+        i = i + 1
+    return -1
+
+; 同形数组：按元素类型在池里找已驻留的数组条目；没有答 -1。
+findIrArrayType|func(pool: IrTypePool, elem: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < irTypeCount(pool):
+        let entry: IrTypeEntry = irTypeAt(pool = pool, id = i)
+        if irTypeTag(entry.kind) == irTypeTag(.irTypeArray) && len(entry.kids) == 1 && entry.kids[0] == elem:
+            return i
         i = i + 1
     return -1
 

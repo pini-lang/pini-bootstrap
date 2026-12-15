@@ -1,12 +1,20 @@
-; 集合盒：种类、份额、条目表与字典索引。值里只存下标，写入因此不必复制整盒。
+; 共享条目表：数组与切片视图共用的一列条目；holders 是引用它的盒数。
+; 最后一个盒退场才归还条目，视图因此能延长区间外元素的生命周期。
+{EvalStorage}
+items: Array<EvalValue> = []
+holders: I32 = 0
+
+; 集合盒：种类、份额、存储下标、偏移、长度与字典索引。值里只存下标，写入因此不必复制整盒。
 ; 份额归盒：复制值只加一份，独占时才就地改，共享时按份额分裂一次。
-; 字典另带键哈希与槽表：槽里存条目序，容量为零表示不建索引、按线性扫。
+; length 为负表示整段存储；视图记偏移与活跃长度，pairs 对视图返回活跃对数。
 {EvalBox}
 kind: I32 = 1
 refs: I32 = 1
 counted: Bool = false
 pairs: I32 = 0
-items: Array<EvalValue> = []
+storage: I32 = -1
+offset: I32 = 0
+length: I32 = -1
 keyHashes: Array<I32> = []
 slots: Array<I32> = []
 slotCapacity: I32 = 0
@@ -43,9 +51,15 @@ kindTuple: I32 = 4
 ; 造盒：份额从一起算，条目按种类定对数；字典顺手建索引。值里只回一个下标。
 ; 全标量的集合在分裂、归还时逐元素走账没有意义，标志为假即可整段跳过。
 evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>, using vk: KindCodes,) -> (EvalValue,):
+    var storage: EvalStorage = EvalStorage()
+    storage.items = items
+    storage.holders = 1
+    machine.shared.storages = machine.shared.storages.append(storage)
     var box: EvalBox = EvalBox()
     box.kind = kind
-    box.items = items
+    box.storage = len(machine.shared.storages) - 1
+    box.offset = 0
+    box.length = -1
     if kind == vk.kindDict:
         box.pairs = len(items) / 2
     else:
@@ -62,6 +76,58 @@ evalCollection|func(machine: EvalMachine, kind: I32, items: Array<EvalValue>, us
     if kind == vk.kindDict:
         evalDictIndexBuild(machine = machine, id = id)
     return collection(id)
+
+; 存储条目：盒指向的整段条目表；越界或未建存储答空表。
+evalStorageItemsOf|func(machine: EvalMachine, box: EvalBox,) -> (Array<EvalValue>,):
+    if box.storage < 0 || box.storage >= len(machine.shared.storages):
+        let blank: Array<EvalValue> = []
+        return blank
+    return machine.shared.storages[box.storage].items
+
+; 活跃条目：整段盒直接借出条目表，视图复制活跃区间；打印、相等与遍历读它。
+evalVisibleItems|func(machine: EvalMachine, id: I32,) -> (Array<EvalValue>,):
+    let box: EvalBox = evalBoxOf(machine = machine, id = id)
+    let stored: Array<EvalValue> = evalStorageItemsOf(machine = machine, box = box)
+    if box.offset == 0 && box.length < 0:
+        return stored
+    var span: I32 = box.length
+    if span < 0:
+        span = len(stored) - box.offset
+    var out: Array<EvalValue> = []
+    var i: I32 = 0
+    while i < span && box.offset + i < len(stored):
+        out = out.append(stored[box.offset + i])
+        i = i + 1
+    return out
+
+; 活跃元素：按活跃下标取；越界由调用方先判。
+evalVisibleAt|func(machine: EvalMachine, id: I32, at: I32,) -> (EvalValue,):
+    let box: EvalBox = evalBoxOf(machine = machine, id = id)
+    let stored: Array<EvalValue> = evalStorageItemsOf(machine = machine, box = box)
+    let slot: I32 = box.offset + at
+    if slot < 0 || slot >= len(stored):
+        return EvalValue.none
+    return stored[slot]
+
+; 视图造盒：共享条目表并记区间，O(1)，counted 继承源盒，不扫整表。
+; `hi <= lo` 得独立空盒，不引用源存储。
+evalSliceBox|func(machine: EvalMachine, id: I32, lo: I32, hi: I32, using vk: KindCodes,) -> (EvalValue,):
+    let box: EvalBox = evalBoxOf(machine = machine, id = id)
+    if hi <= lo:
+        let blank: Array<EvalValue> = []
+        return evalCollection(machine = machine, kind = vk.kindList, items = blank)
+    var view: EvalBox = EvalBox()
+    view.kind = box.kind
+    view.storage = box.storage
+    view.offset = box.offset + lo
+    view.length = hi - lo
+    view.pairs = hi - lo
+    view.counted = box.counted
+    view.refs = 1
+    machine.shared.storages[box.storage].holders = machine.shared.storages[box.storage].holders + 1
+    let next: I32 = len(machine.shared.boxes)
+    machine.shared.boxes = machine.shared.boxes.append(view)
+    return collection(next)
 
 ; 元素是否需要记份额：记录、容器与带标签载荷要，标量不要。
 evalNeedsCount|func(value: EvalValue,) -> (Bool,):
@@ -157,11 +223,12 @@ evalTextOf|func(machine: EvalMachine, value: EvalValue, using vk: KindCodes,) ->
             return "tagged"
         case .collection(id,):
             let box: EvalBox = evalBoxOf(machine = machine, id = id)
+            let visible: Array<EvalValue> = evalVisibleItems(machine = machine, id = id)
             if box.kind == vk.kindDict:
-                return evalTextOfDict(machine = machine, items = box.items)
+                return evalTextOfDict(machine = machine, items = visible)
             if box.kind == vk.kindSet:
-                return evalTextOfSeq(machine = machine, items = box.items, open = "{", close = "}")
-            return evalTextOfSeq(machine = machine, items = box.items, open = "[", close = "]")
+                return evalTextOfSeq(machine = machine, items = visible, open = "{", close = "}")
+            return evalTextOfSeq(machine = machine, items = visible, open = "[", close = "]")
         case .record(_,):
             ; 名义实例没有值拼写：发射通道把箱当 C 串打，首位为零即空行，这里照同一读数。
             return ""
@@ -265,7 +332,9 @@ evalSameValue|func(machine: EvalMachine, left: EvalValue, right: EvalValue,) -> 
                     let peer: EvalBox = evalBoxOf(machine = machine, id = other)
                     if box.kind != peer.kind:
                         return false
-                    return evalSameItems(machine = machine, left = box.items, right = peer.items)
+                    let leftVisible: Array<EvalValue> = evalVisibleItems(machine = machine, id = id)
+                    let rightVisible: Array<EvalValue> = evalVisibleItems(machine = machine, id = other)
+                    return evalSameItems(machine = machine, left = leftVisible, right = rightVisible)
                 case _:
                     return false
         case .record(id,):
@@ -396,40 +465,65 @@ evalBoxOf|func(machine: EvalMachine, id: I32,) -> (EvalBox,):
         return EvalBox()
     return machine.shared.boxes[id]
 
-; 写前分裂：盒被多处持有时复制一份（条目各补一份份额），独占则原样交回。
-; 判据只此一处 —— 语言级数组自带的那份份额不再参与何时复制。
+; 写前分裂：盒被多处持有、视图或共享存储时按活跃区间分出独立盒，独占整段原样交回。
+; 旧盒退场且旧存储归零时按整表归还条目，区间外元素随之退场。
 evalBoxMutable|func(machine: EvalMachine, id: I32,) -> (I32,):
     if id < 0 || id >= len(machine.shared.boxes):
         return id
-    if machine.shared.boxes[id].refs <= 1:
-        return id
     let one: EvalBox = machine.shared.boxes[id]
+    let boxesStorage: Bool = one.storage >= 0 && one.storage < len(machine.shared.storages) && machine.shared.storages[one.storage].holders > 1
+    let isView: Bool = one.offset != 0 || one.length >= 0
+    let detachStorage: Bool = isView || boxesStorage
+    if one.refs <= 1 && !detachStorage:
+        return id
     var fresh: EvalBox = EvalBox()
     fresh.kind = one.kind
     fresh.counted = one.counted
     fresh.pairs = one.pairs
-    fresh.items = one.items
     fresh.keyHashes = one.keyHashes
     fresh.slots = one.slots
     fresh.slotCapacity = one.slotCapacity
+    var storage: EvalStorage = EvalStorage()
+    if isView:
+        storage.items = evalVisibleItems(machine = machine, id = id)
+    else:
+        storage.items = evalStorageItemsOf(machine = machine, box = one)
+    storage.holders = 1
+    machine.shared.storages = machine.shared.storages.append(storage)
+    fresh.storage = len(machine.shared.storages) - 1
+    fresh.offset = 0
+    fresh.length = -1
     let next: I32 = len(machine.shared.boxes)
     machine.shared.boxes = machine.shared.boxes.append(fresh)
     if one.counted:
+        let active: Array<EvalValue> = evalStorageItemsOf(machine = machine, box = fresh)
         var i: I32 = 0
-        while i < len(one.items):
-            evalRetainValue(machine = machine, value = one.items[i])
+        while i < len(active):
+            evalRetainValue(machine = machine, value = active[i])
             i = i + 1
+    let oldBoxDies: Bool = one.refs <= 1
     machine.shared.boxes[id].refs = machine.shared.boxes[id].refs - 1
+    if oldBoxDies && detachStorage:
+        machine.shared.storages[one.storage].holders = machine.shared.storages[one.storage].holders - 1
+        if machine.shared.storages[one.storage].holders <= 0:
+            let oldItems: Array<EvalValue> = machine.shared.storages[one.storage].items
+            if one.counted:
+                var k: I32 = len(oldItems) - 1
+                while k >= 0:
+                    evalReleaseValue(machine = machine, value = oldItems[k])
+                    k = k - 1
     return next
 
 ; 条目附加：盒独占时就是就地增长 —— 不取副本，故不触发整表复制；对数由调用方按种类加。
 evalBoxAppend|func(machine: EvalMachine, id: I32, value: EvalValue,) -> ():
-    machine.shared.boxes[id].items = machine.shared.boxes[id].items.append(value)
+    let box: EvalBox = machine.shared.boxes[id]
+    machine.shared.storages[box.storage].items = machine.shared.storages[box.storage].items.append(value)
     return
 
-; 条目改写：按格就地写，同样不取副本。
+; 条目改写：按活跃偏移就地写，同样不取副本。
 evalBoxSetItem|func(machine: EvalMachine, id: I32, at: I32, value: EvalValue,) -> ():
-    machine.shared.boxes[id].items[at] = value
+    let box: EvalBox = machine.shared.boxes[id]
+    machine.shared.storages[box.storage].items[box.offset + at] = value
     return
 
 ; 探测结论：命中的条目序、将来的落位与是否命中；落位只在未命中时给出。
@@ -452,7 +546,7 @@ evalDictPlace|func(machine: EvalMachine, id: I32, pair: I32,) -> ():
 
 ; 建索引：条目少于八、或键里出现不可哈希的项时不建 —— 小字典线性扫更快，也更省一次分配。
 evalDictIndexBuild|func(machine: EvalMachine, id: I32,) -> ():
-    let items: Array<EvalValue> = machine.shared.boxes[id].items
+    let items: Array<EvalValue> = evalStorageItemsOf(machine = machine, box = evalBoxOf(machine = machine, id = id))
     var hashes: Array<I32> = []
     var hashable: Bool = true
     var i: I32 = 0
@@ -484,7 +578,7 @@ evalDictIndexBuild|func(machine: EvalMachine, id: I32,) -> ():
 
 ; 线性扫：没有索引时的路；答条目序，缺键答 -1。
 evalDictScan|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (I32,):
-    let items: Array<EvalValue> = machine.shared.boxes[id].items
+    let items: Array<EvalValue> = evalStorageItemsOf(machine = machine, box = evalBoxOf(machine = machine, id = id))
     var i: I32 = 0
     while i + 1 < len(items):
         if evalSameValue(machine = machine, left = items[i], right = key):
@@ -510,7 +604,7 @@ evalDictFind|func(machine: EvalMachine, id: I32, key: EvalValue,) -> (EvalProbe,
             out.hole = at
             return out
         if machine.shared.boxes[id].keyHashes[pair] == hash:
-            let items: Array<EvalValue> = machine.shared.boxes[id].items
+            let items: Array<EvalValue> = evalStorageItemsOf(machine = machine, box = evalBoxOf(machine = machine, id = id))
             if evalSameValue(machine = machine, left = items[pair * 2], right = key):
                 out.pair = pair
                 out.hole = at
@@ -555,34 +649,40 @@ evalSameSeqOf|func(left: EvalValue, right: EvalValue,) -> (Bool,):
             return false
     return false
 
-; 函数式追加：造一只新盒接管条目再加一格，原盒不动 —— 值语义靠这一步，就地写会写穿。
-evalBoxCopyAppend|func(machine: EvalMachine, id: I32, value: EvalValue,) -> (I32,):
+; 函数式追加：造一只新盒接管活跃条目再加一格，原盒不动 —— 值语义靠这一步，就地写会写穿。
+evalBoxCopyAppend|func(machine: EvalMachine, id: I32, value: EvalValue, using vk: KindCodes,) -> (I32,):
     let one: EvalBox = evalBoxOf(machine = machine, id = id)
+    let active: Array<EvalValue> = evalVisibleItems(machine = machine, id = id)
+    var storage: EvalStorage = EvalStorage()
+    storage.items = active
+    storage.holders = 1
+    machine.shared.storages = machine.shared.storages.append(storage)
     var box: EvalBox = EvalBox()
     box.kind = one.kind
     box.counted = one.counted
     box.pairs = one.pairs
-    box.items = one.items
-    box.keyHashes = one.keyHashes
-    box.slots = one.slots
-    box.slotCapacity = one.slotCapacity
+    box.storage = len(machine.shared.storages) - 1
+    box.offset = 0
+    box.length = -1
     if one.counted:
         var i: I32 = 0
-        while i < len(one.items):
-            evalRetainValue(machine = machine, value = one.items[i])
+        while i < len(active):
+            evalRetainValue(machine = machine, value = active[i])
             i = i + 1
-    box.items = box.items.append(value)
-    box.pairs = box.pairs + 1
-    if evalNeedsCount(value = value):
-        box.counted = true
-        evalRetainValue(machine = machine, value = value)
     let next: I32 = len(machine.shared.boxes)
     machine.shared.boxes = machine.shared.boxes.append(box)
+    evalBoxAppend(machine = machine, id = next, value = value)
+    machine.shared.boxes[next].pairs = machine.shared.boxes[next].pairs + 1
+    if evalNeedsCount(value = value):
+        machine.shared.boxes[next].counted = true
+        evalRetainValue(machine = machine, value = value)
     return next
 
 ; 盒自检：对数与条目表必须相符（字典两格一对）；给调试入口用，热路径不挂它。
 evalBoxCheck|func(machine: EvalMachine, id: I32, using vk: KindCodes,) -> (Bool,):
     let box: EvalBox = evalBoxOf(machine = machine, id = id)
     if box.kind == vk.kindDict:
-        return len(box.items) == box.pairs * 2
-    return len(box.items) == box.pairs
+        return len(evalStorageItemsOf(machine = machine, box = box)) == box.pairs * 2
+    if box.length >= 0:
+        return box.pairs == box.length && box.offset + box.length <= len(evalStorageItemsOf(machine = machine, box = box))
+    return len(evalStorageItemsOf(machine = machine, box = box)) == box.pairs
