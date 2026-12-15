@@ -34,6 +34,40 @@ loopComponents|func(pool: TypePool, id: I32,) -> (Array<I32>,):
         return out
     return out
 
+; 遍历绑定：池与循环变量类型表；字串给 Char，字典单字段给键值元组。
+(ForBindings)
+pool: TypePool = TypePool()
+ids: Array<I32> = []
+
+; 遍历绑定：按模式字段数与遍历目标类型给出循环变量的类型。
+forBindings|func(pool: TypePool, typeId: I32, fieldCount: I32,) -> (ForBindings,):
+    var out: ForBindings = ForBindings()
+    out.pool = pool
+    if typeId < 0 || typeId >= len(pool.entries):
+        return out
+    if isStringType(pool = pool, id = typeId):
+        let letter: I32 = findScalarTypeId(pool = pool, name = "Char")
+        if letter >= 0:
+            out.ids = out.ids.append(letter)
+        return out
+    let name: String = containerNameOf(pool = pool, id = typeId)
+    if name == "Dictionary" && fieldCount == 1:
+        let keyId: I32 = keyTypeOf(pool = pool, id = typeId)
+        let valueId: I32 = valueTypeOf(pool = pool, id = typeId)
+        let pair: I32 = findPairType(pool = pool, first = keyId, second = valueId)
+        if pair >= 0:
+            out.ids = out.ids.append(pair)
+            return out
+        var kids: Array<I32> = []
+        kids = kids.append(keyId)
+        kids = kids.append(valueId)
+        let inserted: TypeInsert = intern(pool = pool, kind = .typeClassTuple, name = "", kids = kids, ret = -1)
+        out.pool = inserted.pool
+        out.ids = out.ids.append(inserted.id)
+        return out
+    out.ids = loopComponents(pool = pool, id = typeId)
+    return out
+
 ; 模式字段：元组模式逐位取子节点，单名模式自成一位；越界答空表。
 loopPatternFields|func(unit: module_loader.CompilationUnit, pattern: I32,) -> (Array<I32>,):
     var out: Array<I32> = []
@@ -98,14 +132,16 @@ walkForStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex:
     var done: StoreCheck = out
     let typed: TypedValue = checkInitializer(unit = unit, unitIndex = unitIndex, node = iter, expected = -1, name = "", out = done)
     done = typed.check
+    let fields: Array<I32> = loopPatternFields(unit = unit, pattern = pattern)
     var components: Array<I32> = []
     if typed.typeId >= 0 && typed.typeId < len(done.pool.entries):
-        components = loopComponents(pool = done.pool, id = typed.typeId)
+        let bound: ForBindings = forBindings(pool = done.pool, typeId = typed.typeId, fieldCount = len(fields))
+        done.pool = bound.pool
+        components = bound.ids
         if len(components) == 0:
             let got: String = storeTypeText(pool = done.pool, id = typed.typeId)
             let offset: I32 = unit.ast.exprAt(iter).start
-            done = appendStoreError(out = done, unit = unit, offset = offset, kind = .storeNotIterable, name = "", op = "", expected = "数组、字典或集合", got = got)
-    let fields: Array<I32> = loopPatternFields(unit = unit, pattern = pattern)
+            done = appendStoreError(out = done, unit = unit, offset = offset, kind = .storeNotIterable, name = "", op = "", expected = "数组、字典、集合、字符串或字典单字段", got = got)
     if len(components) > 0 && len(fields) != len(components):
         let expected: String = countText(len(components))
         let got: String = countText(len(fields))

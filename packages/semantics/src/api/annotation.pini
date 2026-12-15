@@ -403,6 +403,9 @@ resolveNamed|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, nam
     if base == "ErrorValue":
         ; 无标准库的构建仍要能写 `Result<T, ErrorValue>`：按名义枚举驻留，用例由标准库补。
         return internNamed(pool = pool, kind = .typeClassEnum, name = base)
+    if base == "Collection":
+        ; 内建特征只有约束位用法，按泛型类别驻留以便 `Collection<T>` 有型可查。
+        return internNamed(pool = pool, kind = .typeClassGeneric, name = base)
     if isBuiltinType(base):
         let inserted: TypeInsert = intern(pool = pool, kind = .typeClassScalar, name = base, kids = [], ret = -1)
         out.pool = inserted.pool
@@ -452,6 +455,15 @@ resolveGeneric|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, n
     out.pool = working
     if failed:
         return out
+    if name == "Collection":
+        ; 内建特征泛型：只收一个元素类型实参，约束体里按具名实参驻留。
+        if len(ids) != 1:
+            out.pool = addTypeError(pool = working, error = makeTypeError(kind = .typeErrorArityMismatch, file = cursor.file, offset = node.start, name = name))
+            return out
+        let inserted: TypeInsert = intern(pool = working, kind = .typeClassGeneric, name = "Collection", kids = ids, ret = -1)
+        out.pool = inserted.pool
+        out.root = inserted.id
+        return out
     if containerMinArity(name) < 0:
         if isBuiltinType(name):
             out.pool = addTypeError(pool = working, error = makeTypeError(kind = .typeErrorArityMismatch, file = cursor.file, offset = node.start, name = name))
@@ -496,7 +508,7 @@ resolveUnit|func(stage: TypePass, env: TypeEnv, unitIndex: I32,) -> (TypePass,):
         i = i + 1
     return out
 
-; 顶层声明分派：类型连带成员，函数连带签名，外部块与扩展块各走一面。
+; 顶层声明分派：类型连带成员，函数连带签名，外部块与实现块各走一面。
 resolveDecl|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, declId: I32,) -> (TypePass,):
     let decl: DeclNode = cursor.ast.decls[declId]
     var out: TypePass = stage
@@ -511,7 +523,7 @@ resolveDecl|func(stage: TypePass, cursor: TypeCursor, unitIndex: I32, declId: I3
         return resolveSignature(stage = out, cursor = cursor, unitIndex = unitIndex, decl = decl)
     if syntax.isForeignDeclCode(decl.kind):
         return resolveForeignBlock(stage = out, cursor = cursor, unitIndex = unitIndex, decl = decl)
-    if syntax.isExtensionDeclCode(decl.kind):
+    if syntax.isImplDeclCode(decl.kind) || syntax.isTraitImplCode(decl.kind):
         var i: I32 = 0
         while i < len(decl.kids):
             let member: DeclNode = cursor.ast.decls[decl.kids[i]]

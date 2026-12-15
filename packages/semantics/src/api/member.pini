@@ -187,7 +187,7 @@ makeMemberEnv|func(units: Array<module_loader.CompilationUnit>, table: SymbolTab
     out = attachTypeParams(env = out)
     out = preinternTypeInstances(env = out)
     out = attachTypeInstances(env = out)
-    return out
+    return ensureCollectionScalars(env = out)
 
 ; 类型形参绑定：泛型声明的每个形参名驻留成不透明类型，模板体因此有型可解。
 ; 与签名解析共用同一张收集表：同名形参解析到同一条条目，签名与体不会各认一型。
@@ -208,7 +208,7 @@ nominalTypeId|func(env: MemberEnv, name: String,) -> (I32,):
         i = i + 1
     return -1
 
-; 属主类型：名义类型先查；内建标量与容器按名字兜底，扩展块挂在内建类型上时 `self` 也要有型。
+; 属主类型：名义类型先查；内建标量与容器按名字兜底，实现块挂在内建类型上时 `self` 也要有型。
 ownerTypeId|func(env: MemberEnv, name: String,) -> (I32,):
     let nominal: I32 = nominalTypeId(env = env, name = name)
     if nominal >= 0:
@@ -397,6 +397,9 @@ checkNominalMember|func(env: MemberEnv, out: MemberResult, entry: TypeEntry, acc
     let owner: String = entry.name
     let at: I32 = lookupMember(index = env.symbols, owner = owner, key = access.key)
     if at < 0:
+        let fallback: MemberResult = collectionFallbackMember(env = env, out = out, entry = entry, access = access)
+        if !fallback.failed || !isUnknownMember(result = fallback):
+            return fallback
         return checkPromotedMember(env = env, out = out, entry = entry, access = access, origin = owner, depth = 0)
     var ownerEnv: MemberEnv = env
     if len(entry.kids) > 0:
@@ -472,6 +475,21 @@ isUnknownMember|func(result: MemberResult,) -> (Bool,):
         return false
     return isMemberError(error = result.error, kind = .memberUnknown)
 
+; 特征默认方法回落：遵循 Collection 的名义类型缺成员时，到 `<<Collection<T>>>` 实现块找默认体。
+collectionFallbackMember|func(env: MemberEnv, out: MemberResult, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
+    var failedBox: MemberResult = MemberResult()
+    failedBox.pool = out.pool
+    failedBox = failMember(out = failedBox, access = access, kind = .memberUnknown, typeName = entry.name)
+    let elem: TypeInsert = collectionElementType(env = env, pool = out.pool, typeId = access.receiver)
+    if elem.id < 0:
+        return failedBox
+    let found: TraitImplRef = findCollectionDefault(env = env, name = access.spelling)
+    if found.unit < 0:
+        return failedBox
+    var working: MemberResult = out
+    working.pool = elem.pool
+    return collectionDefaultMember(env = env, out = working, access = access, ref = found, element = elem.id)
+
 ; 声明探测：在独立的结果盒里查一次，未命中不污染调用方的那份。
 ; 参数按引用传入，探测失败会写进同一个盒；内建回落因此必须先拿到干净结果。
 probeDeclared|func(env: MemberEnv, pool: TypePool, entry: TypeEntry, access: MemberAccess,) -> (MemberResult,):
@@ -480,7 +498,7 @@ probeDeclared|func(env: MemberEnv, pool: TypePool, entry: TypeEntry, access: Mem
     return checkNominalMember(env = env, out = box, entry = entry, access = access)
 
 ; 判定入口：接收者非法即待定；元组、字符串、容器与名义类型各走一条。
-; 字符串与容器先查声明：扩展块挂在内建类型上时声明压过原生，与宿主 body-first 同序。
+; 字符串与容器先查声明：实现块挂在内建类型上时声明压过原生，与宿主 body-first 同序。
 checkMember|func(env: MemberEnv, access: MemberAccess,) -> (MemberResult,):
     var out: MemberResult = MemberResult()
     out.pool = env.types.pool
@@ -493,15 +511,37 @@ checkMember|func(env: MemberEnv, access: MemberAccess,) -> (MemberResult,):
         let declared: MemberResult = probeDeclared(env = env, pool = out.pool, entry = entry, access = access)
         if !isUnknownMember(result = declared):
             return declared
-        return checkBuiltinMember(env = env, out = out, owner = entry.name, kids = [], access = access)
+        let builtin: MemberResult = checkBuiltinMember(env = env, out = out, owner = entry.name, kids = [], access = access)
+        if !isUnknownMember(result = builtin):
+            return builtin
+        return collectionFallbackMember(env = env, out = out, entry = entry, access = access)
     if isTypeClass(kind = entry.kind, expected = .typeClassCollection):
         let declared: MemberResult = probeDeclared(env = env, pool = out.pool, entry = entry, access = access)
         if !isUnknownMember(result = declared):
             return declared
-        return checkBuiltinMember(env = env, out = out, owner = entry.name, kids = entry.kids, access = access)
+        let builtin: MemberResult = checkBuiltinMember(env = env, out = out, owner = entry.name, kids = entry.kids, access = access)
+        if !isUnknownMember(result = builtin):
+            return builtin
+        return collectionFallbackMember(env = env, out = out, entry = entry, access = access)
     ; 任务句柄：泛型实例没有名义成员表，成员只取内建那一份。
     if isFutureType(pool = out.pool, id = access.receiver):
         return checkBuiltinMember(env = env, out = out, owner = entry.name, kids = entry.kids, access = access)
+    if isTypeClass(kind = entry.kind, expected = .typeClassOpaque):
+        if opaqueIsCollectionConstrained(env = env, typeName = entry.name):
+            let elem: TypeInsert = opaqueCollectionElement(env = env, pool = out.pool, typeName = entry.name, receiverId = access.receiver)
+            var working: MemberResult = out
+            working.pool = elem.pool
+            if access.spelling == "len" || access.spelling == "toArray":
+                let required: TypeInsert = collectionRequiredSignature(pool = working.pool, memberName = access.spelling, element = elem.id)
+                if required.id >= 0:
+                    working.pool = required.pool
+                    working.kind = .memberMethod
+                    working.typeId = required.id
+                    return working
+            let found: TraitImplRef = findCollectionDefault(env = env, name = access.spelling)
+            if found.unit >= 0:
+                return collectionDefaultMember(env = env, out = working, access = access, ref = found, element = elem.id)
+        return failMember(out = out, access = access, kind = .memberUnknown, typeName = entry.name)
     if isNominalClass(entry.kind):
         return checkNominalMember(env = env, out = out, entry = entry, access = access)
     return failMember(out = out, access = access, kind = .memberUnknown, typeName = typeText(pool = out.pool, id = access.receiver))

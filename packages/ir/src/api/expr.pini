@@ -1368,9 +1368,38 @@ lowerPlainCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: 
         done.id = inserted.id
         return done
     if name == "len" && len(actuals) == 1 && leading < 0:
-        ; 长度是容器分派：结果恒为 I32，具体符号由后端按实参类型查表。
+        ; 长度是容器分派：结果恒为 I32，具体符号由后端按实参类型查表；名义遵循走其 len 方法。
         if map.i32Id < 0:
             return missType(out = done, unit = unit, id = id, bytes = bytes)
+        let callNode: ExprNode = unit.ast.exprAt(id)
+        var argNode: I32 = -1
+        if len(callNode.kids) > 1:
+            argNode = callNode.kids[1]
+            if unit.ast.isLabeledArgument(argNode):
+                argNode = unit.ast.childOf(id = argNode, index = 0)
+        var lenOwner: String = ""
+        if argNode >= 0:
+            let argSem: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = argNode)
+            if argSem >= 0 && argSem < len(done.frame.env.types.pool.entries):
+                let argEntry: TypeEntry = done.frame.env.types.pool.entries[argSem]
+                if semantics.isNominalClass(argEntry.kind):
+                    lenOwner = argEntry.name
+        if len(lenOwner) == 0:
+            let argIrType: I32 = irNodeAt(pool = done.pool, id = actuals[0].id).typeId
+            if argIrType >= 0 && argIrType < irTypeCount(map.pool):
+                let argIr: IrTypeEntry = irTypeAt(pool = map.pool, id = argIrType)
+                if irTypeTag(argIr.kind) == irTypeTag(.irTypeNominal):
+                    lenOwner = argIr.name
+        if len(lenOwner) > 0:
+            let placed: TextInsert = internText(texts = done.texts, value = instanceMethodName(method = "len", owner = lenOwner))
+            var call: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = map.i32Id)
+            call.text = placed.id
+            call.kids = [actuals[0].id]
+            let called: IrNodeInsert = irAppendNode(pool = done.pool, node = call)
+            done.texts = placed.texts
+            done.pool = called.pool
+            done.id = called.id
+            return done
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irLenCall), typeId = map.i32Id, op = 0, kids = [actuals[0].id])
         done.pool = inserted.pool
         done.id = inserted.id
@@ -1649,6 +1678,8 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
     var maybeCase: String = ""
     var caseOwner: String = ""
     var qualifiedCase: Bool = false
+    var traitDefaultName: String = ""
+    var traitDefaultReceiver: I32 = -1
     if unit.ast.isGenericExpr(callee):
         let empty: LowerExpr = lowerEmptyContainer(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = callee)
         if empty.failed || empty.id >= 0:
@@ -1708,34 +1739,74 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
                 let unwrapped: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irUnownedRefValue), typeId = unownedRecv, op = 0, kids = [receiver])
                 done.pool = unwrapped.pool
                 receiver = unwrapped.id
-            resolved = calleeOfMethod(frame = done.frame, map = map, pool = done.pool, receiver = receiver, memberName = memberName)
-            if !resolved.found:
-                let lazyElement: I32 = irLazyRefElement(pool = map.pool, id = recvType)
-                if memberName == "value" && lazyElement >= 0 && len(expr.kids) == 1:
-                    let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irLazyRefValue), typeId = lazyElement, op = 0, kids = [receiver])
+            ; `toArray` 内建：字串走 chars，数组共享句柄，字典与集合交发射层物化。
+            if memberName == "toArray" && len(expr.kids) == 1 && recvType >= 0 && recvType < irTypeCount(map.pool):
+                let recvTag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = recvType).kind)
+                if recvTag == irTypeTag(.irTypeArray):
+                    var direct: LowerExpr = done
+                    direct.id = receiver
+                    return direct
+                if recvTag == irTypeTag(.irTypeString) || recvTag == irTypeTag(.irTypeDict) || recvTag == irTypeTag(.irTypeSet):
+                    let outType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+                    if outType < 0:
+                        return missType(out = done, unit = unit, id = id, bytes = bytes)
+                    var callName: String = "chars"
+                    if recvTag == irTypeTag(.irTypeDict):
+                        callName = "Dictionary.toArray"
+                    elif recvTag == irTypeTag(.irTypeSet):
+                        callName = "Set.toArray"
+                    let placed: TextInsert = internText(texts = done.texts, value = callName)
+                    var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = outType)
+                    node.text = placed.id
+                    node.kids = [receiver]
+                    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+                    done.texts = placed.texts
                     done.pool = inserted.pool
                     done.id = inserted.id
                     return done
-                if memberName == "cancel" && isFutureHandle(map = map, receiverType = recvType):
-                    ; 取消是句柄上的内建动作：按名字直呼，接收者随首个实参交给运行时。
-                    resolved.name = "cancel"
-                    resolved.found = true
-                    resolved.takesReceiver = true
-                elif isArrayMember(memberName = memberName, receiverType = recvType, map = map):
-                    builtinMember = memberName
-                    builtinType = recvType
-                elif isStringMember(memberName = memberName, receiverType = recvType, map = map):
-                    builtinMember = memberName
-                    builtinType = recvType
-                    if builtinType < 0:
-                        builtinType = map.stringId
-                elif isSyncMember(memberName = memberName, receiverType = recvType, map = map):
-                    builtinMember = memberName
-                    builtinType = recvType
-                else:
-                    return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + memberName)
-            if resolved.found && !resolved.takesReceiver:
-                receiver = -1
+            ; 集合默认方法：接收者遵循 Collection 且无自有成员时按默认体实例名直呼。
+            let recvSem: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = recvNode)
+            if recvSem >= 0 && recvSem < len(done.frame.env.types.pool.entries):
+                let recvEntry: TypeEntry = done.frame.env.types.pool.entries[recvSem]
+                let elem: TypeInsert = semantics.collectionElementType(env = done.frame.env, pool = done.frame.env.types.pool, typeId = recvSem)
+                if elem.id >= 0:
+                    let directMethod: I32 = semantics.lookupMemberByName(index = done.frame.env.symbols, owner = recvEntry.name, name = memberName)
+                    if directMethod < 0:
+                        let dref: TraitImplRef = semantics.findCollectionDefault(env = done.frame.env, name = memberName)
+                        if dref.unit >= 0:
+                            traitDefaultName = memberName
+                            traitDefaultReceiver = recvSem
+            if len(traitDefaultName) > 0:
+                resolved.found = false
+            else:
+                resolved = calleeOfMethod(frame = done.frame, map = map, pool = done.pool, receiver = receiver, memberName = memberName)
+                if !resolved.found:
+                    let lazyElement: I32 = irLazyRefElement(pool = map.pool, id = recvType)
+                    if memberName == "value" && lazyElement >= 0 && len(expr.kids) == 1:
+                        let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irLazyRefValue), typeId = lazyElement, op = 0, kids = [receiver])
+                        done.pool = inserted.pool
+                        done.id = inserted.id
+                        return done
+                    if memberName == "cancel" && isFutureHandle(map = map, receiverType = recvType):
+                        ; 取消是句柄上的内建动作：按名字直呼，接收者随首个实参交给运行时。
+                        resolved.name = "cancel"
+                        resolved.found = true
+                        resolved.takesReceiver = true
+                    elif isArrayMember(memberName = memberName, receiverType = recvType, map = map):
+                        builtinMember = memberName
+                        builtinType = recvType
+                    elif isStringMember(memberName = memberName, receiverType = recvType, map = map):
+                        builtinMember = memberName
+                        builtinType = recvType
+                        if builtinType < 0:
+                            builtinType = map.stringId
+                    elif isSyncMember(memberName = memberName, receiverType = recvType, map = map):
+                        builtinMember = memberName
+                        builtinType = recvType
+                    else:
+                        return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + memberName)
+                if resolved.found && !resolved.takesReceiver:
+                    receiver = -1
     elif unit.ast.isIdentifierExpr(callee):
         let calleeExpr: ExprNode = unit.ast.exprAt(callee)
         let name: String = semantics.decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
@@ -1800,6 +1871,8 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
         actual.id = one.id
         actuals = actuals.append(actual)
         i = i + 1
+    if len(traitDefaultName) > 0:
+        return lowerTraitDefaultCallIr(out = done, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, id = id, receiver = receiver, method = traitDefaultName, receiverType = traitDefaultReceiver, actuals = actuals)
     if len(maybeCase) > 0:
         let constructed: LowerExpr = lowerCaseConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = maybeCase, owner = caseOwner, actuals = actuals)
         if constructed.id >= 0:
@@ -1820,6 +1893,38 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
         return lowerNamedCall(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = resolved.name, actuals = actuals, params = resolved.params, leading = receiver, ret = resolved.ret)
     return lowerPlainCall(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = resolved.name, actuals = actuals, leading = receiver)
 
+; 集合默认方法调用：形参表取特征实现块成员，接收者作首实参，目标名按接收者类型键拼出。
+lowerTraitDefaultCallIr|func(out: LowerExpr, map: TypeMap, types: semantics.ExprTypes, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, id: I32, receiver: I32, method: String, receiverType: I32, actuals: Array<IrActual>,) -> (LowerExpr,):
+    var done: LowerExpr = out
+    let ref: TraitImplRef = semantics.findCollectionDefault(env = done.frame.env, name = method)
+    if ref.unit < 0:
+        return missExpr(out = done, unit = unit, id = id, what = "默认方法 " + method + " 缺实现块")
+    var mref: DeclRef = semantics.DeclRef()
+    mref.unit = ref.unit
+    mref.decl = ref.method
+    let params: Array<semantics.CallParam> = semantics.declParams(env = done.frame.env, ref = mref)
+    let order: IrOrder = orderActuals(actuals = actuals, params = params, requireLabel = false)
+    if order.failed:
+        return missExpr(out = done, unit = unit, id = id, what = order.detail)
+    let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+    if typeId < 0:
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    let instName: String = semantics.collectionDefaultName(memberName = method, pool = done.frame.env.types.pool, receiverId = receiverType)
+    let placed: TextInsert = internText(texts = done.texts, value = instName)
+    var kids: Array<I32> = [receiver]
+    var k: I32 = 0
+    while k < len(order.ids):
+        kids = kids.append(order.ids[k])
+        k = k + 1
+    var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = typeId)
+    node.text = placed.id
+    node.kids = kids
+    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+    done.texts = placed.texts
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
+
 ; 任务句柄判定：类型类别为 Future；句柄上的内建动作按名字直呼，发射面查表落运行时段符号。
 isFutureHandle|func(map: TypeMap, receiverType: I32,) -> (Bool,):
     if receiverType < 0 || receiverType >= irTypeCount(map.pool):
@@ -1829,7 +1934,7 @@ isFutureHandle|func(map: TypeMap, receiverType: I32,) -> (Bool,):
 ; 数组成员判定：名字在四类之内且接收者类型是数组 —— 字串的同名成员归字串批。
 isArrayMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bool,):
     if memberName != "append" && memberName != "slice" && memberName != "join" && memberName != "get":
-        if memberName != "last" && memberName != "pop":
+        if memberName != "last" && memberName != "pop" && memberName != "getUnchecked":
             return false
     if receiverType < 0 || receiverType >= irTypeCount(map.pool):
         return false
@@ -1844,6 +1949,14 @@ lowerArrayMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes
         if typeId < 0:
             return missType(out = done, unit = unit, id = id, bytes = bytes)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irOptionalGet), typeId = typeId, op = 0, kids = [receiver, actuals[0].id])
+        done.pool = inserted.pool
+        done.id = inserted.id
+        return done
+    if member == "getUnchecked" && len(actuals) == 1:
+        let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+        if typeId < 0:
+            return missType(out = done, unit = unit, id = id, bytes = bytes)
+        let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irSubscriptGet), typeId = typeId, op = 0, kids = [receiver, actuals[0].id])
         done.pool = inserted.pool
         done.id = inserted.id
         return done
@@ -1954,7 +2067,7 @@ lowerSyncMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes:
 ; 字符串成员判定：名字在十类之内；upper/lower/trimLeft/trimRight 只属字串，接收者未定时也认。
 isStringMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bool,):
     if memberName != "contains" && memberName != "split" && memberName != "substring" && memberName != "indexOf":
-        if memberName != "slice" && memberName != "get":
+        if memberName != "slice" && memberName != "get" && memberName != "getUnchecked":
             if memberName != "upper" && memberName != "lower" && memberName != "trimLeft" && memberName != "trimRight":
                 return false
     let unary: Bool = memberName == "upper" || memberName == "lower" || memberName == "trimLeft" || memberName == "trimRight"
@@ -1983,6 +2096,11 @@ lowerStringMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, byte
         return missType(out = done, unit = unit, id = id, bytes = bytes)
     if member == "get" && len(actuals) == 1:
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irOptionalGet), typeId = typeId, op = 0, kids = [receiver, actuals[0].id])
+        done.pool = inserted.pool
+        done.id = inserted.id
+        return done
+    if member == "getUnchecked" && len(actuals) == 1:
+        let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irSubscriptGet), typeId = typeId, op = 0, kids = [receiver, actuals[0].id])
         done.pool = inserted.pool
         done.id = inserted.id
         return done

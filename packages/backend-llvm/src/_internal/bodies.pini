@@ -943,6 +943,10 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
         return out
     if node.kind == 8:
         let callee: String = ir.textAt(module = module, id = node.text)
+        if callee == "Dictionary.toArray":
+            return emitDictToArray(out = out, module = module, node = node)
+        if callee == "Set.toArray":
+            return emitSetToArray(out = out, module = module, node = node)
         let row: BuiltinEntry = builtinLookup(table = out.ctx.builtins, name = callee, receiver = receiverTagOf(module = module, node = node))
         if len(row.symbol) > 0:
             return emitBuiltinCall(out = out, module = module, node = node, row = row)
@@ -2730,6 +2734,213 @@ emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valu
     appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_set_add(" + args + ")")
     out.text = name
     return out
+
+; 字典转数组：按条目序把键值装成元组存进新数组；元组成员按聚合值搬字节，元素标签记零。
+emitDictToArray|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 1:
+        done.ctx = addGap(ctx = done.ctx, gap = "字典转数组缺接收者")
+        return done
+    let arrayEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    if len(arrayEntry.kids) != 1:
+        done.ctx = addGap(ctx = done.ctx, gap = "字典转数组结果缺元素类型")
+        return done
+    let elemType: I32 = arrayEntry.kids[0]
+    let pairEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = elemType)
+    if len(pairEntry.kids) != 2:
+        done.ctx = addGap(ctx = done.ctx, gap = "字典转数组元素不是二元组")
+        return done
+    let keyType: I32 = pairEntry.kids[0]
+    let valueType: I32 = pairEntry.kids[1]
+    let source: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = source.ctx
+    let keyName: String = llvmTypeName(pool = module.types, typeId = keyType)
+    let valueName: String = llvmTypeName(pool = module.types, typeId = valueType)
+    let tupleName: String = llvmTypeName(pool = module.types, typeId = elemType)
+    useExtern(use = done.ctx.externs, name = "pini_dict_len")
+    useExtern(use = done.ctx.externs, name = "pini_dict_key_at")
+    useExtern(use = done.ctx.externs, name = "pini_dict_val_at")
+    useExtern(use = done.ctx.externs, name = "pini_array_create")
+    useExtern(use = done.ctx.externs, name = "pini_array_set")
+    let lenId: I32 = done.ctx.temp
+    done.ctx.temp = lenId + 1
+    let lenName: String = tempName(index = lenId)
+    appendLine(sink = done.ctx.lines, text = "  " + lenName + " = call i32 @pini_dict_len(ptr " + source.text + ")")
+    let headId: I32 = done.ctx.temp
+    done.ctx.temp = headId + 1
+    let head: String = tempName(index = headId)
+    appendLine(sink = done.ctx.lines, text = "  " + head + " = call ptr @pini_array_create(i32 " + lenName + ")")
+    let arrSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "ptr")
+    done.ctx = arrSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store ptr " + head + ", ptr " + arrSlot.text)
+    let sizeStrideId: I32 = done.ctx.temp
+    done.ctx.temp = sizeStrideId + 1
+    let sizeStride: String = tempName(index = sizeStrideId)
+    appendLine(sink = done.ctx.lines, text = "  " + sizeStride + " = getelementptr " + tupleName + ", ptr null, i32 1")
+    let sizeWideId: I32 = done.ctx.temp
+    done.ctx.temp = sizeWideId + 1
+    let sizeWide: String = tempName(index = sizeWideId)
+    appendLine(sink = done.ctx.lines, text = "  " + sizeWide + " = ptrtoint ptr " + sizeStride + " to i64")
+    let sizeId: I32 = done.ctx.temp
+    done.ctx.temp = sizeId + 1
+    let sizeName: String = tempName(index = sizeId)
+    appendLine(sink = done.ctx.lines, text = "  " + sizeName + " = trunc i64 " + sizeWide + " to i32")
+    let boxSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = tupleName)
+    done.ctx = boxSlot.ctx
+    let idxSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i32")
+    done.ctx = idxSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i32 0, ptr " + idxSlot.text)
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let condLabel: String = labelName(prefix = "dtoa.cond.", index = at)
+    let bodyLabel: String = labelName(prefix = "dtoa.body.", index = at)
+    let incLabel: String = labelName(prefix = "dtoa.inc.", index = at)
+    let endLabel: String = labelName(prefix = "dtoa.end.", index = at)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = done.ctx.lines, text = condLabel + ":")
+    let idxId: I32 = done.ctx.temp
+    done.ctx.temp = idxId + 1
+    let idx: String = tempName(index = idxId)
+    appendLine(sink = done.ctx.lines, text = "  " + idx + " = load i32, ptr " + idxSlot.text)
+    let moreId: I32 = done.ctx.temp
+    done.ctx.temp = moreId + 1
+    let more: String = tempName(index = moreId)
+    appendLine(sink = done.ctx.lines, text = "  " + more + " = icmp slt i32 " + idx + ", " + lenName)
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + more + ", label %" + bodyLabel + ", label %" + endLabel)
+    appendLine(sink = done.ctx.lines, text = bodyLabel + ":")
+    let keyBoxId: I32 = done.ctx.temp
+    done.ctx.temp = keyBoxId + 1
+    let keyBox: String = tempName(index = keyBoxId)
+    appendLine(sink = done.ctx.lines, text = "  " + keyBox + " = call ptr @pini_dict_key_at(ptr " + source.text + ", i32 " + idx + ")")
+    let keyValId: I32 = done.ctx.temp
+    done.ctx.temp = keyValId + 1
+    let keyVal: String = tempName(index = keyValId)
+    appendLine(sink = done.ctx.lines, text = "  " + keyVal + " = load " + keyName + ", ptr " + keyBox)
+    let valBoxId: I32 = done.ctx.temp
+    done.ctx.temp = valBoxId + 1
+    let valBox: String = tempName(index = valBoxId)
+    appendLine(sink = done.ctx.lines, text = "  " + valBox + " = call ptr @pini_dict_val_at(ptr " + source.text + ", i32 " + idx + ")")
+    let valValId: I32 = done.ctx.temp
+    done.ctx.temp = valValId + 1
+    let valVal: String = tempName(index = valValId)
+    appendLine(sink = done.ctx.lines, text = "  " + valVal + " = load " + valueName + ", ptr " + valBox)
+    let tup0Id: I32 = done.ctx.temp
+    done.ctx.temp = tup0Id + 1
+    let tup0: String = tempName(index = tup0Id)
+    appendLine(sink = done.ctx.lines, text = "  " + tup0 + " = insertvalue " + tupleName + " zeroinitializer, " + keyName + " " + keyVal + ", 0")
+    let tup1Id: I32 = done.ctx.temp
+    done.ctx.temp = tup1Id + 1
+    let tup1: String = tempName(index = tup1Id)
+    appendLine(sink = done.ctx.lines, text = "  " + tup1 + " = insertvalue " + tupleName + " " + tup0 + ", " + valueName + " " + valVal + ", 1")
+    appendLine(sink = done.ctx.lines, text = "  store " + tupleName + " " + tup1 + ", ptr " + boxSlot.text)
+    let curId: I32 = done.ctx.temp
+    done.ctx.temp = curId + 1
+    let cur: String = tempName(index = curId)
+    appendLine(sink = done.ctx.lines, text = "  " + cur + " = load ptr, ptr " + arrSlot.text)
+    let nextArrId: I32 = done.ctx.temp
+    done.ctx.temp = nextArrId + 1
+    let nextArr: String = tempName(index = nextArrId)
+    appendLine(sink = done.ctx.lines, text = "  " + nextArr + " = call ptr @pini_array_set(ptr " + cur + ", i32 " + idx + ", ptr " + boxSlot.text + ", i32 " + sizeName + ", i32 0)")
+    appendLine(sink = done.ctx.lines, text = "  store ptr " + nextArr + ", ptr " + arrSlot.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + incLabel)
+    appendLine(sink = done.ctx.lines, text = incLabel + ":")
+    let nextIdxId: I32 = done.ctx.temp
+    done.ctx.temp = nextIdxId + 1
+    let nextIdx: String = tempName(index = nextIdxId)
+    appendLine(sink = done.ctx.lines, text = "  " + nextIdx + " = add i32 " + idx + ", 1")
+    appendLine(sink = done.ctx.lines, text = "  store i32 " + nextIdx + ", ptr " + idxSlot.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = done.ctx.lines, text = endLabel + ":")
+    let resultId: I32 = done.ctx.temp
+    done.ctx.temp = resultId + 1
+    let result: String = tempName(index = resultId)
+    appendLine(sink = done.ctx.lines, text = "  " + result + " = load ptr, ptr " + arrSlot.text)
+    done.text = result
+    return done
+
+; 集合转数组：按迭代序直接搬元素进新数组；宽度与标签取元素自身装箱口径。
+emitSetToArray|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 1:
+        done.ctx = addGap(ctx = done.ctx, gap = "集合转数组缺接收者")
+        return done
+    let arrayEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    if len(arrayEntry.kids) != 1:
+        done.ctx = addGap(ctx = done.ctx, gap = "集合转数组结果缺元素类型")
+        return done
+    let elemType: I32 = arrayEntry.kids[0]
+    let width: I32 = elementWidth(pool = module.types, typeId = elemType, pointerBytes = done.ctx.pointerBytes)
+    let tag: I32 = arrayElementTag(pool = module.types, typeId = elemType)
+    if width == 0 || tag < 0:
+        done.ctx = addGap(ctx = done.ctx, gap = "集合转数组元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = elemType)))
+        return done
+    let source: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = source.ctx
+    useExtern(use = done.ctx.externs, name = "pini_set_len")
+    useExtern(use = done.ctx.externs, name = "pini_set_at")
+    useExtern(use = done.ctx.externs, name = "pini_array_create")
+    useExtern(use = done.ctx.externs, name = "pini_array_set")
+    let lenId: I32 = done.ctx.temp
+    done.ctx.temp = lenId + 1
+    let lenName: String = tempName(index = lenId)
+    appendLine(sink = done.ctx.lines, text = "  " + lenName + " = call i32 @pini_set_len(ptr " + source.text + ")")
+    let headId: I32 = done.ctx.temp
+    done.ctx.temp = headId + 1
+    let head: String = tempName(index = headId)
+    appendLine(sink = done.ctx.lines, text = "  " + head + " = call ptr @pini_array_create(i32 " + lenName + ")")
+    let arrSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "ptr")
+    done.ctx = arrSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store ptr " + head + ", ptr " + arrSlot.text)
+    let idxSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i32")
+    done.ctx = idxSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i32 0, ptr " + idxSlot.text)
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let condLabel: String = labelName(prefix = "stoa.cond.", index = at)
+    let bodyLabel: String = labelName(prefix = "stoa.body.", index = at)
+    let incLabel: String = labelName(prefix = "stoa.inc.", index = at)
+    let endLabel: String = labelName(prefix = "stoa.end.", index = at)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = done.ctx.lines, text = condLabel + ":")
+    let idxId: I32 = done.ctx.temp
+    done.ctx.temp = idxId + 1
+    let idx: String = tempName(index = idxId)
+    appendLine(sink = done.ctx.lines, text = "  " + idx + " = load i32, ptr " + idxSlot.text)
+    let moreId: I32 = done.ctx.temp
+    done.ctx.temp = moreId + 1
+    let more: String = tempName(index = moreId)
+    appendLine(sink = done.ctx.lines, text = "  " + more + " = icmp slt i32 " + idx + ", " + lenName)
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + more + ", label %" + bodyLabel + ", label %" + endLabel)
+    appendLine(sink = done.ctx.lines, text = bodyLabel + ":")
+    let boxId: I32 = done.ctx.temp
+    done.ctx.temp = boxId + 1
+    let box: String = tempName(index = boxId)
+    appendLine(sink = done.ctx.lines, text = "  " + box + " = call ptr @pini_set_at(ptr " + source.text + ", i32 " + idx + ")")
+    let curId: I32 = done.ctx.temp
+    done.ctx.temp = curId + 1
+    let cur: String = tempName(index = curId)
+    appendLine(sink = done.ctx.lines, text = "  " + cur + " = load ptr, ptr " + arrSlot.text)
+    let nextArrId: I32 = done.ctx.temp
+    done.ctx.temp = nextArrId + 1
+    let nextArr: String = tempName(index = nextArrId)
+    let args: String = "ptr " + cur + ", i32 " + idx + ", ptr " + box + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
+    appendLine(sink = done.ctx.lines, text = "  " + nextArr + " = call ptr @pini_array_set(" + args + ")")
+    appendLine(sink = done.ctx.lines, text = "  store ptr " + nextArr + ", ptr " + arrSlot.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + incLabel)
+    appendLine(sink = done.ctx.lines, text = incLabel + ":")
+    let nextIdxId: I32 = done.ctx.temp
+    done.ctx.temp = nextIdxId + 1
+    let nextIdx: String = tempName(index = nextIdxId)
+    appendLine(sink = done.ctx.lines, text = "  " + nextIdx + " = add i32 " + idx + ", 1")
+    appendLine(sink = done.ctx.lines, text = "  store i32 " + nextIdx + ", ptr " + idxSlot.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = done.ctx.lines, text = endLabel + ":")
+    let resultId: I32 = done.ctx.temp
+    done.ctx.temp = resultId + 1
+    let result: String = tempName(index = resultId)
+    appendLine(sink = done.ctx.lines, text = "  " + result + " = load ptr, ptr " + arrSlot.text)
+    done.text = result
+    return done
 
 ; 打印一组实参：整行由锁连成一段，逐参展示后补行终止符；多参之间一个空格。
 ; 锁与格式串的开销只在这一处登记，调用点不再各记一遍。

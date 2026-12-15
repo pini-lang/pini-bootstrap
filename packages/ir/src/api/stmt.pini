@@ -749,11 +749,58 @@ lowerForStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
     done.frame = iter.frame
     if iter.failed:
         return takeStmtFailure(out = done, detail = iter.detail, offset = iter.offset)
-    let iterType: I32 = irNodeAt(pool = done.pool, id = iter.id).typeId
+    var iterNodeId: I32 = iter.id
+    var iterType: I32 = irNodeAt(pool = done.pool, id = iterNodeId).typeId
     if iterType < 0 || iterType >= irTypeCount(map.pool):
         return missStmt(out = done, unit = unit, stmtId = stmtId, what = "遍历目标类型未定")
-    let entry: IrTypeEntry = irTypeAt(pool = map.pool, id = iterType)
-    let tag: I32 = irTypeTag(entry.kind)
+    var entry: IrTypeEntry = irTypeAt(pool = map.pool, id = iterType)
+    var tag: I32 = irTypeTag(entry.kind)
+    var names: Array<I32> = []
+    if unit.ast.isTupleExpr(pattern):
+        names = unit.ast.exprAt(pattern).kids
+    else:
+        names = [pattern]
+    let singlePattern: Bool = len(names) == 1
+    let semIter: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = stmt.kids[1])
+    ; 字串遍历按字素数组走，字典单字段遍历先物化成键值元组数组。
+    if tag == irTypeTag(.irTypeString):
+        let semPool: semantics.TypePool = done.frame.env.types.pool
+        let charSem: I32 = semantics.findScalarTypeId(pool = semPool, name = "Char")
+        let arraySem: I32 = semantics.findArrayTypeFor(pool = semPool, elem = charSem)
+        let arrayIr: I32 = irIdOf(map = map, semanticId = arraySem)
+        if arrayIr < 0:
+            return missStmt(out = done, unit = unit, stmtId = stmtId, what = "字串遍历缺字符数组类型")
+        let placed: TextInsert = internText(texts = done.texts, value = "chars")
+        var call: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = arrayIr)
+        call.text = placed.id
+        call.kids = [iterNodeId]
+        let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = call)
+        done.pool = inserted.pool
+        done.texts = placed.texts
+        iterNodeId = inserted.id
+        iterType = arrayIr
+        entry = irTypeAt(pool = map.pool, id = iterType)
+        tag = irTypeTag(entry.kind)
+    elif tag == irTypeTag(.irTypeDict) && singlePattern && semIter >= 0 && semIter < len(done.frame.env.types.pool.entries):
+        let semPool: semantics.TypePool = done.frame.env.types.pool
+        let dictEntry: semantics.TypeEntry = semPool.entries[semIter]
+        if len(dictEntry.kids) == 2:
+            let pairSem: I32 = semantics.findPairType(pool = semPool, first = dictEntry.kids[0], second = dictEntry.kids[1])
+            let arraySem: I32 = semantics.findArrayTypeFor(pool = semPool, elem = pairSem)
+            let arrayIr: I32 = irIdOf(map = map, semanticId = arraySem)
+            if pairSem < 0 || arrayIr < 0:
+                return missStmt(out = done, unit = unit, stmtId = stmtId, what = "字典遍历缺键值数组类型")
+            let placed: TextInsert = internText(texts = done.texts, value = "Dictionary.toArray")
+            var call: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = arrayIr)
+            call.text = placed.id
+            call.kids = [iterNodeId]
+            let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = call)
+            done.pool = inserted.pool
+            done.texts = placed.texts
+            iterNodeId = inserted.id
+            iterType = arrayIr
+            entry = irTypeAt(pool = map.pool, id = iterType)
+            tag = irTypeTag(entry.kind)
     var kind: I32 = 0
     var firstType: I32 = -1
     var secondType: I32 = -1
@@ -773,11 +820,6 @@ lowerForStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
         return missStmt(out = done, unit = unit, stmtId = stmtId, what = "遍历目标不是容器")
     if firstType < 0 || kind == 2 && secondType < 0:
         return missStmt(out = done, unit = unit, stmtId = stmtId, what = "遍历元素类型未定")
-    var names: Array<I32> = []
-    if unit.ast.isTupleExpr(pattern):
-        names = unit.ast.exprAt(pattern).kids
-    else:
-        names = [pattern]
     if kind == 2 && len(names) != 2:
         return missStmt(out = done, unit = unit, stmtId = stmtId, what = "字典遍历模式须两字段")
     if kind != 2 && len(names) != 1:
@@ -811,7 +853,7 @@ lowerForStmt|func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Ar
             return done
         stepIds = stepPart.ids
     done.loops = outerLoops
-    var nodes: Array<I32> = [iter.id]
+    var nodes: Array<I32> = [iterNodeId]
     var i: I32 = 0
     while i < len(bodyPart.ids):
         nodes = nodes.append(bodyPart.ids[i])

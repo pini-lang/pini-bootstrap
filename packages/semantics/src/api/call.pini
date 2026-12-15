@@ -206,14 +206,14 @@ deferCall|func(_out: CallResult, using et: TypeIds,) -> (CallResult,):
     done.typeId = et.unsetTypeId
     return done
 
-; 单实参比对：实参未定即跳过；有长度约束时只认可取长的类型；其余按可赋值。
-checkArg|func(out: CallResult, site: CallSite, arg: CallArg, param: CallParam,) -> (CallResult,):
+; 单实参比对：实参未定即跳过；有长度约束时收四类容器与遵循 Collection 的名义类型；其余按可赋值。
+checkArg|func(env: MemberEnv, out: CallResult, site: CallSite, arg: CallArg, param: CallParam,) -> (CallResult,):
     if arg.typeId < 0:
         return out
     if param.sized:
-        if isSizedType(pool = out.pool, id = arg.typeId):
+        if isCollectionSized(env = env, pool = out.pool, typeId = arg.typeId):
             return out
-        return failCall(out = out, site = site, offset = arg.offset, kind = .callArgType, expected = "数组、字典、集合或字符串", got = typeText(pool = out.pool, id = arg.typeId))
+        return failCall(out = out, site = site, offset = arg.offset, kind = .callArgType, expected = "数组、字典、集合、字符串或 Collection 遵循者", got = typeText(pool = out.pool, id = arg.typeId))
     if param.typeId < 0:
         return out
     if isAssignable(pool = out.pool, from = arg.typeId, to = param.typeId):
@@ -223,7 +223,7 @@ checkArg|func(out: CallResult, site: CallSite, arg: CallArg, param: CallParam,) 
 ; 实参匹配：标签按名字、位置按次序；缺失位若有默认值或取用则放过。
 ; 要标签的形参只收标签实参，退出标签面的只收位置实参。
 ; tailStart 之后的实参交给调用方（外部变参尾），这里的匹配不碰它们。
-matchCall|func(out: CallResult, site: CallSite, params: Array<CallParam>, variadic: Bool, tailStart: I32, retId: I32,) -> (CallResult,):
+matchCall|func(env: MemberEnv, out: CallResult, site: CallSite, params: Array<CallParam>, variadic: Bool, tailStart: I32, retId: I32,) -> (CallResult,):
     var filled: Array<Bool> = []
     var i: I32 = 0
     while i < len(params):
@@ -245,7 +245,7 @@ matchCall|func(out: CallResult, site: CallSite, params: Array<CallParam>, variad
             if !params[at].takesLabel:
                 return failCall(out = out, site = site, offset = arg.offset, kind = .callUnexpectedLabel, expected = "位置实参", got = "标签 " + arg.label + " = 值")
             filled[at] = true
-            let checked: CallResult = checkArg(out = out, site = site, arg = arg, param = params[at])
+            let checked: CallResult = checkArg(env = env, out = out, site = site, arg = arg, param = params[at])
             if checked.failed:
                 return checked
             out = checked
@@ -259,7 +259,7 @@ matchCall|func(out: CallResult, site: CallSite, params: Array<CallParam>, variad
                 if params[nextPos].takesLabel:
                     return failCall(out = out, site = site, offset = arg.offset, kind = .callMissingLabel, expected = "标签 " + params[nextPos].name + " = 值", got = "位置实参")
                 filled[nextPos] = true
-                let checked: CallResult = checkArg(out = out, site = site, arg = arg, param = params[nextPos])
+                let checked: CallResult = checkArg(env = env, out = out, site = site, arg = arg, param = params[nextPos])
                 if checked.failed:
                     return checked
                 out = checked
@@ -326,7 +326,7 @@ checkNamedCall|func(env: MemberEnv, out: CallResult, site: CallSite, ref: DeclRe
     let retId: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
     if retId < 0:
         return deferCall(out)
-    return matchCall(out = out, site = site, params = declParams(env = env, ref = ref), variadic = false, tailStart = -1, retId = retId)
+    return matchCall(env = env, out = out, site = site, params = declParams(env = env, ref = ref), variadic = false, tailStart = -1, retId = retId)
 
 ; 内建形参：形状逐个定型，Any 答 -1 由比对处跳过。
 builtinParams|func(pool: TypePool, params: Array<BuiltinParam>,) -> (BuiltinArgs,):
@@ -359,7 +359,7 @@ checkBuiltinCall|func(env: MemberEnv, out: CallResult, site: CallSite,) -> (Call
     let ret: TypeInsert = builtinShapeType(pool = typed.pool, shape = function.ret, kids = [])
     var ready: CallResult = out
     ready.pool = ret.pool
-    let matched: CallResult = matchCall(out = ready, site = site, params = typed.params, variadic = function.variadic, tailStart = -1, retId = ret.id)
+    let matched: CallResult = matchCall(env = env, out = ready, site = site, params = typed.params, variadic = function.variadic, tailStart = -1, retId = ret.id)
     if matched.failed:
         return matched
     if ret.id < 0:
@@ -444,7 +444,7 @@ checkPointerCall|func(out: CallResult, site: CallSite, name: String,) -> (CallRe
     return stored
 
 ; 函数值调用：形参只从函数类型读，没有名字与默认值，个数必须相等。
-checkValueCall|func(out: CallResult, site: CallSite,) -> (CallResult,):
+checkValueCall|func(env: MemberEnv, out: CallResult, site: CallSite,) -> (CallResult,):
     if site.calleeType < 0 || site.calleeType >= len(out.pool.entries):
         return deferCall(out)
     let entry: TypeEntry = out.pool.entries[site.calleeType]
@@ -458,7 +458,7 @@ checkValueCall|func(out: CallResult, site: CallSite,) -> (CallResult,):
         param.takesLabel = false
         params = params.append(param)
         i = i + 1
-    return matchCall(out = out, site = site, params = params, variadic = false, tailStart = -1, retId = entry.ret)
+    return matchCall(env = env, out = out, site = site, params = params, variadic = false, tailStart = -1, retId = entry.ret)
 
 ; 判定入口：外部符号先走外部面，其余符号指向函数声明才走命名路径，最后按内建或函数值分流。
 checkCall|func(env: MemberEnv, site: CallSite,) -> (CallResult,):
@@ -474,4 +474,4 @@ checkCall|func(env: MemberEnv, site: CallSite,) -> (CallResult,):
                 return checkNamedCall(env = env, out = out, site = site, ref = ref)
     if site.builtin >= 0:
         return checkBuiltinCall(env = env, out = out, site = site)
-    return checkValueCall(out = out, site = site)
+    return checkValueCall(env = env, out = out, site = site)
