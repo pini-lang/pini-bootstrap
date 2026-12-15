@@ -198,6 +198,7 @@ buildInstance|func(env: MemberEnv, name: String, ref: DeclRef, decl: syntax.Decl
             inst.paramTypes = inst.paramTypes.append(iw.types.typeOf(unit = ref.unit, decl = decl.kids[k]))
         k = k + 1
     out.instances = out.instances.append(inst)
+    out = scanDefaultCalls(env = iw, unit = template, unitIndex = ref.unit, types = inferred.types, work = out)
     return out
 
 ; 调用点绑定：泛型应用节点按名找到泛型函数，解析显式类型实参、建或复用实例，写回结果类型。
@@ -244,11 +245,12 @@ bindGenericCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
     if at < 0:
         out = buildInstance(env = env, name = name, ref = ref, decl = decl, argIds = argIds, argTexts = argTexts, key = key, work = out)
         at = len(out.instances) - 1
-    let inst: GenericInstance = out.instances[at]
+    let resolvedAt: I32 = findInstanceIndex(instances = out.instances, key = key)
+    let inst: GenericInstance = out.instances[resolvedAt]
     var row: GenericCall = GenericCall()
     row.unit = unitIndex
     row.node = callId
-    row.instance = at
+    row.instance = resolvedAt
     out.calls = out.calls.append(row)
     out.types = writeExprType(table = out.types, unit = unitIndex, node = callId, typeId = inst.returnType)
     return out
@@ -293,7 +295,94 @@ instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationU
     withInstances = attachTypeInstances(env = withInstances)
     out.pool = withInstances.types.pool
     out = repinGenerics(env = withInstances, work = out)
+    var u2: I32 = 0
+    while u2 < len(units):
+        out = scanDefaultCalls(env = withInstances, unit = units[u2], unitIndex = u2, types = out.types, work = out)
+        u2 = u2 + 1
     out = buildMethodInstances(env = withInstances, fill = out)
+    return out
+
+; 默认方法实例：按接收者类型与特征实现块成员建一条 GenericInstance，同名同型只建一次。
+buildDefaultInstance|func(env: MemberEnv, ref: TraitImplRef, memberName: String, receiverId: I32, elementId: I32, work: GenericFill,) -> (GenericFill, I32,):
+    var out: GenericFill = work
+    let key: String = "traitDefault#" + memberName + "#" + traitReceiverKey(pool = out.pool, typeId = receiverId)
+    let existing: I32 = findInstanceIndex(instances = out.instances, key = key)
+    if existing >= 0:
+        return (out, existing,)
+    let unit: CompilationUnit = env.units[ref.unit]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var binds: Array<GenericBinding> = []
+    var bind: GenericBinding = GenericBinding()
+    bind.name = traitParamName(unit = unit, block = unit.ast.decls[ref.block], bytes = bytes)
+    bind.typeId = elementId
+    binds = binds.append(bind)
+    var table: TypeTable = env.types
+    table.pool = out.pool
+    var stage: TypeOverridePass = TypeOverridePass()
+    stage.pool = out.pool
+    var blockBind: TypeBinding = TypeBinding()
+    blockBind.unit = ref.unit
+    blockBind.decl = ref.block
+    blockBind.typeId = receiverId
+    stage.overrides = stage.overrides.append(blockBind)
+    var surface: TypeTable = table
+    surface.pool = out.pool
+    stage = addDeclOverrides(stage = stage, table = surface, units = env.units, unitIndex = ref.unit, declId = ref.method, binds = binds)
+    out.pool = stage.pool
+    table.pool = out.pool
+    table.overrides = stage.overrides
+    var iw: MemberEnv = instanceEnv(env = env, table = table, binds = binds)
+    let instTypes: ExprTypes = makeInstanceExprTypes(units = env.units, only = ref.unit)
+    let inferred: InferUnit = inferUnitExprs(env = iw, unitIndex = ref.unit, types = instTypes)
+    out.pool = inferred.pool
+    var settled: TypeTable = table
+    settled.pool = inferred.pool
+    settled.overrides = stage.overrides
+    iw = instanceEnv(env = env, table = settled, binds = binds)
+    var row: GenericInstance = GenericInstance()
+    row.name = collectionDefaultName(memberName = memberName, pool = out.pool, receiverId = receiverId)
+    row.key = key
+    row.unit = ref.unit
+    row.decl = ref.method
+    row.argTexts = [traitReceiverKey(pool = out.pool, typeId = receiverId)]
+    row.overrides = stage.overrides
+    row.selfType = receiverId
+    row.env = iw
+    row.types = inferred.types
+    row.returnType = iw.types.typeOf(unit = ref.unit, decl = ref.method)
+    out.instances = out.instances.append(row)
+    out = scanDefaultCalls(env = iw, unit = unit, unitIndex = ref.unit, types = inferred.types, work = out)
+    return (out, findInstanceIndex(instances = out.instances, key = key),)
+
+; 默认方法调用扫描：接收者遵循 Collection 且自身无同名成员时，为特征实现块默认体建实例。
+scanDefaultCalls|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, types: ExprTypes, work: GenericFill,) -> (GenericFill,):
+    var out: GenericFill = work
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var i: I32 = 0
+    while i < unit.ast.exprCount():
+        if unit.ast.isCallExpr(i):
+            let kids: Array<I32> = unit.ast.exprAt(i).kids
+            if len(kids) > 0 && unit.ast.isMemberExpr(kids[0]):
+                let member: ExprNode = unit.ast.exprAt(kids[0])
+                if len(member.kids) > 0:
+                    let memberName: String = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+                    let recvNode: I32 = member.kids[0]
+                    let recvType: I32 = exprTypeAt(table = types, unit = unitIndex, node = recvNode)
+                    if recvType >= 0 && recvType < len(out.pool.entries):
+                        let elem: TypeInsert = collectionElementType(env = env, pool = out.pool, typeId = recvType)
+                        out.pool = elem.pool
+                        if elem.id >= 0:
+                            let owner: String = env.types.pool.entries[recvType].name
+                            let direct: I32 = lookupMemberByName(index = env.symbols, owner = owner, name = memberName)
+                            if direct < 0:
+                                let ref: TraitImplRef = findCollectionDefault(env = env, name = memberName)
+                                if ref.unit >= 0:
+                                    let made = buildDefaultInstance(env = env, ref = ref, memberName = memberName, receiverId = recvType, elementId = elem.id, work = out)
+                                    out = made.0
+                                    let at: I32 = made.1
+                                    if at >= 0 && at < len(out.instances):
+                                        out.types = writeExprType(table = out.types, unit = unitIndex, node = i, typeId = out.instances[at].returnType)
+        i = i + 1
     return out
 
 ; 声明拼写：从源内区间解码，保留原始拼写。

@@ -404,7 +404,78 @@ checkGenericNode|func(env: MemberEnv, unit: module_loader.CompilationUnit, bytes
     let written: I32 = len(target.kids)
     if expected != written:
         return appendExprError(out = out, unit = unit, offset = target.start, kind = .exprCallFailed, name = name, detail = "类型实参 " + countText(written) + " 个，声明要 " + countText(expected) + " 个", code = "E4-006")
-    return checkGenericTypeArgs(env = env, unit = unit, bytes = bytes, target = target, out = out)
+    var checked: ExprCheck = checkGenericTypeArgs(env = env, unit = unit, bytes = bytes, target = target, out = out)
+    if syntax.isFunctionDeclCode(decl.kind):
+        checked = checkGenericConstraints(env = env, unit = unit, bytes = bytes, target = target, decl = decl, sourceUnit = ref.unit, out = checked)
+    return checked
+
+; 约束求解：类型实参须满足声明形参上的 `Collection<T>` 约束，元素须与绑定实参一致。
+; 实参含模板占位（模板体内调用）时放过，具体调用点才判。
+checkGenericConstraints|func(env: MemberEnv, unit: module_loader.CompilationUnit, bytes: Array<U8>, target: syntax.TypeNode, decl: syntax.DeclNode, sourceUnit: I32, out: ExprCheck,) -> (ExprCheck,):
+    var out: ExprCheck = out
+    var argIds: Array<I32> = []
+    var resolved: Bool = true
+    var cursor: TypeCursor = TypeCursor()
+    var typeEnv: TypeEnv = TypeEnv()
+    typeEnv.units = env.units
+    typeEnv.table = env.table
+    typeEnv.genericBindings = env.genericBindings
+    cursor.env = typeEnv
+    cursor.file = unit.path
+    cursor.ast = unit.ast
+    cursor.bytes = bytes
+    var pool: TypePool = env.types.pool
+    var a: I32 = 0
+    while a < len(target.kids):
+        let one: TypeInsert = resolveAnnotationIn(cursor = cursor, pool = pool, node = target.kids[a])
+        pool = one.pool
+        argIds = argIds.append(one.id)
+        if one.id < 0 || one.id >= len(pool.entries):
+            resolved = false
+        elif isTypeClass(kind = pool.entries[one.id].kind, expected = .typeClassOpaque):
+            resolved = false
+        a = a + 1
+    if !resolved:
+        return out
+    if sourceUnit < 0 || sourceUnit >= len(env.units):
+        return out
+    let declUnit: CompilationUnit = env.units[sourceUnit]
+    let cbytes: Array<U8> = module_loader.unitBytes(declUnit)
+    var g: I32 = 0
+    while g < len(decl.generic) && g < len(argIds):
+        let param: DeclNode = declUnit.ast.decls[decl.generic[g]]
+        if param.typeId >= 0:
+            let constraint: syntax.TypeNode = declUnit.ast.typeAt(param.typeId)
+            let cname: String = decodeRange(bytes = cbytes, start = constraint.nameStart, end = constraint.nameEnd)
+            if cname == "Collection":
+                let actualId: I32 = argIds[g]
+                let elem: TypeInsert = collectionElementType(env = env, pool = pool, typeId = actualId)
+                pool = elem.pool
+                if elem.id < 0:
+                    let paramName: String = decodeRange(bytes = cbytes, start = param.nameStart, end = param.nameEnd)
+                    return appendExprError(out = out, unit = unit, offset = unit.ast.typeAt(target.kids[g]).start, kind = .exprCallFailed, name = paramName, detail = "期望 Collection 的遵循者，实得 " + typeText(pool = pool, id = actualId), code = "E4-001")
+                if syntax.isGenericTypeCode(constraint.kind) && len(constraint.kids) == 1:
+                    let wantedNode: TypeNode = declUnit.ast.typeAt(constraint.kids[0])
+                    var wanted: I32 = -1
+                    if syntax.isNamedTypeCode(wantedNode.kind):
+                        let tname: String = decodeRange(bytes = cbytes, start = wantedNode.nameStart, end = wantedNode.nameEnd)
+                        var k: I32 = 0
+                        while k < len(decl.generic):
+                            let other: DeclNode = declUnit.ast.decls[decl.generic[k]]
+                            let oname: String = decodeRange(bytes = cbytes, start = other.nameStart, end = other.nameEnd)
+                            if oname == tname && k < len(argIds):
+                                wanted = argIds[k]
+                            k = k + 1
+                    if wanted < 0:
+                        let resolvedWanted: TypeInsert = resolveAnnotationIn(cursor = cursor, pool = pool, node = constraint.kids[0])
+                        pool = resolvedWanted.pool
+                        wanted = resolvedWanted.id
+                    if wanted >= 0 && wanted < len(pool.entries) && elem.id != wanted:
+                        let paramName: String = decodeRange(bytes = cbytes, start = param.nameStart, end = param.nameEnd)
+                        let detail: String = "期望 Collection<" + typeText(pool = pool, id = wanted) + "> 的元素，实得 " + typeText(pool = pool, id = elem.id)
+                        return appendExprError(out = out, unit = unit, offset = unit.ast.typeAt(target.kids[g]).start, kind = .exprCallFailed, name = paramName, detail = detail, code = "E4-001")
+        g = g + 1
+    return out
 
 ; 内建构造名：这些名字不在符号表里，`名<...>(...)` 是类型构造，不按未定义函数判。
 ; 名单与注释面的类型解析同集：容器、容器式包装、标量与外部句柄。

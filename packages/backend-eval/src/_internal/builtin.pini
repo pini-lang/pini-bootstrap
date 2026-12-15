@@ -23,8 +23,11 @@ intToByte: I32 = 12
 moduleRoot: I32 = 13
 ; 就地追加：只由 `x = x.append(y)` 这一形态使用，接收者可以就地改。
 appendInPlace: I32 = 14
-; 表长：十四条，与上面十四个码一一对应。
-count: I32 = 14
+; 集合转数组：字典物化成键值元组数组，集合展开成元素数组。
+dictToArray: I32 = 15
+setToArray: I32 = 16
+; 表长：十六条，与上面十六个码一一对应。
+count: I32 = 16
 ; 任务族码段：接在外来面之后，三个名字各一码；首个码是分派的分界。
 taskFirst: I32 = 25
 cancel: I32 = 25
@@ -59,6 +62,10 @@ evalBuiltinOf|func(name: String, using codes: BuiltinCodes,) -> (I32,):
         return codes.append
     if name == "Array.appendInPlace":
         return codes.appendInPlace
+    if name == "Dictionary.toArray":
+        return codes.dictToArray
+    if name == "Set.toArray":
+        return codes.setToArray
     if name == "ord":
         return codes.ord
     if name == "chr":
@@ -292,6 +299,44 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using codes: BuiltinCodes,
     if code == codes.moduleRoot:
         ; 模块根：取机器上的程序基准，空串原样交出，不在此编造路径。
         return evalSetSlot(machine = out, address = target, value = text(out.shared.rootPath))
+    if code == codes.dictToArray:
+        ; 字典转数组：按条目序逐对装箱成元组，再收成数组；成员各留一份。
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "Dictionary.toArray")
+        match args[0]:
+            case .collection(id,):
+                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
+                var pairs: Array<EvalValue> = []
+                var k: I32 = 0
+                while k + 1 < len(items):
+                    var members: Array<EvalValue> = [items[k], items[k + 1]]
+                    out = evalRetainValue(machine = out, value = items[k])
+                    out = evalRetainValue(machine = out, value = items[k + 1])
+                    pairs = pairs.append(evalCollection(machine = out, kind = vk.kindTuple, items = members))
+                    k = k + 2
+                let made: EvalValue = evalCollection(machine = out, kind = vk.kindList, items = pairs)
+                out = evalSetSlot(machine = out, address = target, value = made)
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+            case _:
+                return evalBuiltinBad(machine = out, name = "Dictionary.toArray")
+    if code == codes.setToArray:
+        ; 集合转数组：按迭代序展开成元素数组；元素各留一份。
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "Set.toArray")
+        match args[0]:
+            case .collection(id,):
+                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
+                var copy: Array<EvalValue> = []
+                var k: I32 = 0
+                while k < len(items):
+                    out = evalRetainValue(machine = out, value = items[k])
+                    copy = copy.append(items[k])
+                    k = k + 1
+                let made: EvalValue = evalCollection(machine = out, kind = vk.kindList, items = copy)
+                out = evalSetSlot(machine = out, address = target, value = made)
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+            case _:
+                return evalBuiltinBad(machine = out, name = "Set.toArray")
     ; 同步族：码段在任务族之后，故先于任务族认领；判段一律按降序，段与段之间不留重叠。
     if code >= codes.syncFirst:
         return evalSyncBuiltin(machine = out, code = code, args = args, target = target)

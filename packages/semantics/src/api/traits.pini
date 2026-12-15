@@ -1,0 +1,338 @@
+; 内建特征 Collection 的语义辅助：元素映射、遵循判定与特征实现块默认方法查找。
+; 元素映射按类型类别分派：字串给 Char，数组与集合取唯一实参，字典给键值二元组。
+; 用户名义类型按 `实现: Collection` 声明行与其 toArray 返回的数组元素定型。
+[traits|import]
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 特征实现块成员定位：单元、块声明与成员声明三个下标。
+(TraitImplRef)
+unit: I32 = -1
+block: I32 = -1
+method: I32 = -1
+
+; 默认方法查找：`<<Collection<T>>>` 特征实现块内同名且带体的方法。
+findCollectionDefault|func(env: MemberEnv, name: String,) -> (TraitImplRef,):
+    var out: TraitImplRef = TraitImplRef()
+    var u: I32 = 0
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < unit.ast.itemCount():
+            let decl: DeclNode = unit.ast.declAt(unit.ast.itemAt(d))
+            if syntax.isImplDeclCode(decl.kind) || syntax.isTraitImplCode(decl.kind):
+                let target: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                if target == "Collection":
+                    var k: I32 = 0
+                    while k < len(decl.kids):
+                        let method: DeclNode = unit.ast.declAt(decl.kids[k])
+                        if syntax.isFunctionDeclCode(method.kind):
+                            let mname: String = decodeRange(bytes = bytes, start = method.nameStart, end = method.nameEnd)
+                            if mname == name && method.body >= 0:
+                                out.unit = u
+                                out.block = unit.ast.itemAt(d)
+                                out.method = decl.kids[k]
+                                return out
+                        k = k + 1
+            d = d + 1
+        u = u + 1
+    return out
+
+; 声明行是否写 `实现: Collection`。
+declaresCollection|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode, bytes: Array<U8>,) -> (Bool,):
+    let traits: Array<String> = implementsOf(unit = unit, decl = decl, bytes = bytes)
+    return hasTextIn(items = traits, value = "Collection")
+
+; 特征泛型形参名：`<<Collection<T>>>` 块声明上收集的唯一形参名，缺省为 T。
+traitParamName|func(unit: module_loader.CompilationUnit, block: syntax.DeclNode, bytes: Array<U8>,) -> (String,):
+    if len(block.generic) > 0:
+        let param: DeclNode = unit.ast.decls[block.generic[0]]
+        return decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
+    return "T"
+
+; 元素类型：String → Char；Array/Set 取实参；Dictionary 取键值元组；名义遵循取 toArray 元素。
+collectionElementType|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (TypeInsert,):
+    var out: TypeInsert = TypeInsert()
+    out.pool = pool
+    out.id = -1
+    if typeId < 0 || typeId >= len(pool.entries):
+        return out
+    let entry: TypeEntry = pool.entries[typeId]
+    if isStringType(pool = pool, id = typeId):
+        let letter: TypeInsert = scalarType(pool = pool, name = "Char")
+        return letter
+    if isCollectionClass(entry.kind):
+        if entry.name == "Array" || entry.name == "Set":
+            if len(entry.kids) >= 1:
+                out.id = entry.kids[0]
+            return out
+        if entry.name == "Dictionary":
+            if len(entry.kids) >= 2:
+                var kids: Array<I32> = []
+                kids = kids.append(entry.kids[0])
+                kids = kids.append(entry.kids[1])
+                let pair: TypeInsert = intern(pool = pool, kind = .typeClassTuple, name = "", kids = kids, ret = -1)
+                return pair
+            return out
+        return out
+    if isNominalClass(entry.kind):
+        let ref: DeclRef = findNominalDecl(env = env, name = entry.name)
+        if ref.unit < 0:
+            return out
+        let unit: CompilationUnit = env.units[ref.unit]
+        let decl: DeclNode = unit.ast.decls[ref.decl]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        if !declaresCollection(unit = unit, decl = decl, bytes = bytes):
+            return out
+        let symbol: I32 = lookupMemberByName(index = env.symbols, owner = entry.name, name = "toArray")
+        if symbol < 0:
+            return out
+        let mref: DeclRef = symbolDecl(env = env, symbol = symbol)
+        if mref.unit < 0:
+            return out
+        let retId: I32 = env.types.typeOf(unit = mref.unit, decl = mref.decl)
+        if retId < 0 || retId >= len(pool.entries):
+            return out
+        let ret: TypeEntry = pool.entries[retId]
+        if isCollectionClass(ret.kind) && ret.name == "Array" && len(ret.kids) == 1:
+            out.id = ret.kids[0]
+    return out
+
+; 遵循判定：元素可定型即认为满足 Collection 的取值面。
+conformsToCollection|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (Bool,):
+    let elem: TypeInsert = collectionElementType(env = env, pool = pool, typeId = typeId)
+    return elem.id >= 0
+
+; 可取值长：字串与四类容器可长；名义类型须遵循 Collection。
+isCollectionSized|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (Bool,):
+    if isSizedType(pool = pool, id = typeId):
+        return true
+    if typeId < 0 || typeId >= len(pool.entries):
+        return false
+    let entry: TypeEntry = pool.entries[typeId]
+    if isTypeClass(kind = entry.kind, expected = .typeClassOpaque):
+        return opaqueIsCollectionConstrained(env = env, typeName = entry.name)
+    if !isNominalClass(entry.kind):
+        return false
+    return conformsToCollection(env = env, pool = pool, typeId = typeId)
+
+; 默认方法签名：成员声明定型后按特征泛型实参替换，返回函数类型下标。
+collectionDefaultSignature|func(env: MemberEnv, pool: TypePool, ref: TraitImplRef, element: I32,) -> (TypeInsert,):
+    var out: TypeInsert = TypeInsert()
+    out.pool = pool
+    out.id = -1
+    if ref.unit < 0:
+        return out
+    var bind: GenericBinding = GenericBinding()
+    let unit: CompilationUnit = env.units[ref.unit]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    bind.name = traitParamName(unit = unit, block = unit.ast.decls[ref.block], bytes = bytes)
+    bind.typeId = element
+    var binds: Array<GenericBinding> = []
+    binds = binds.append(bind)
+    var mref: DeclRef = DeclRef()
+    mref.unit = ref.unit
+    mref.decl = ref.method
+    let sig: TypeInsert = methodType(env = env, ref = mref)
+    if sig.id < 0:
+        return out
+    let swapped: TypeInsert = substituteType(pool = pool, id = sig.id, binds = binds)
+    return swapped
+
+; 成员结果的默认方法分支：符号指向特征实现块成员，类型取替换后的函数签名。
+collectionDefaultMember|func(env: MemberEnv, out: MemberResult, access: MemberAccess, ref: TraitImplRef, element: I32,) -> (MemberResult,):
+    let typed: TypeInsert = collectionDefaultSignature(env = env, pool = out.pool, ref = ref, element = element)
+    if typed.id < 0:
+        return deferMember(out = out, receiver = access.receiver)
+    var done: MemberResult = out
+    done.pool = typed.pool
+    done.kind = .memberMethod
+    done.typeId = typed.id
+    let symbol: I32 = lookupMemberByName(index = env.symbols, owner = "Collection", name = access.spelling)
+    if symbol >= 0:
+        done.symbol = symbol
+    return done
+
+; 十六进制数字字符：值 0 到 15 取一个字节，调用方保证入参在界内。
+traitHexDigit|func(_value: I32,) -> (U8,):
+    if _value < 10:
+        return tempIntToByte(48 + _value)
+    return tempIntToByte(55 + _value)
+
+; 安全符号名：ASCII 字母数字原样，其余字节写成下划线加两位十六进制。
+traitSafeKey|func(_text: String,) -> (String,):
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var out: Array<U8> = []
+    var i: I32 = 0
+    while i < len(bytes):
+        let value: I32 = tempByteToInt(bytes[i])
+        let alpha: Bool = value >= 48 && value <= 57 || value >= 65 && value <= 90 || value >= 97 && value <= 122
+        if alpha:
+            out = out.append(bytes[i])
+        else:
+            out = out.append(tempIntToByte(95))
+            out = out.append(traitHexDigit(value / 16))
+            out = out.append(traitHexDigit(value % 16))
+        i = i + 1
+    return decodeRange(bytes = out, start = 0, end = len(out))
+
+; 接收者类型键：容器按元素递归展开，名义类型带实参，缺实参只留类型名。
+traitReceiverKey|func(pool: TypePool, typeId: I32,) -> (String,):
+    if typeId < 0 || typeId >= len(pool.entries):
+        return "Invalid"
+    let entry: TypeEntry = pool.entries[typeId]
+    if isStringType(pool = pool, id = typeId):
+        return "String"
+    if isCollectionClass(entry.kind):
+        if entry.name == "Array" && len(entry.kids) == 1:
+            return "Array_" + traitReceiverKey(pool = pool, typeId = entry.kids[0])
+        if entry.name == "Set" && len(entry.kids) == 1:
+            return "Set_" + traitReceiverKey(pool = pool, typeId = entry.kids[0])
+        if entry.name == "Dictionary" && len(entry.kids) == 2:
+            let first: String = traitReceiverKey(pool = pool, typeId = entry.kids[0])
+            let second: String = traitReceiverKey(pool = pool, typeId = entry.kids[1])
+            return "Dictionary_" + first + "_" + second
+    if len(entry.kids) == 0:
+        return traitSafeKey(entry.name)
+    var out: String = traitSafeKey(entry.name)
+    var i: I32 = 0
+    while i < len(entry.kids):
+        out = out + "_" + traitReceiverKey(pool = pool, typeId = entry.kids[i])
+        i = i + 1
+    return out
+
+; 默认方法实例名：方法名加接收者键，同名方法不同接收者不撞名。
+collectionDefaultName|func(memberName: String, pool: TypePool, receiverId: I32,) -> (String,):
+    return traitSafeKey(memberName) + "__" + traitReceiverKey(pool = pool, typeId = receiverId)
+
+; 标量类型下标：池里已有同名标量答其下标，缺席答 -1。
+findScalarTypeId|func(pool: TypePool, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(pool.entries):
+        let entry: TypeEntry = pool.entries[i]
+        if isTypeClass(kind = entry.kind, expected = .typeClassScalar) && entry.name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 数组类型下标：元素类型相同的集合类 Array 条目，缺席答 -1。
+findArrayTypeFor|func(pool: TypePool, elem: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(pool.entries):
+        let entry: TypeEntry = pool.entries[i]
+        if isCollectionClass(entry.kind) && entry.name == "Array" && len(entry.kids) == 1 && entry.kids[0] == elem:
+            return i
+        i = i + 1
+    return -1
+
+; 键值元组类型下标：按分量次序匹配，缺席答 -1。
+findPairType|func(pool: TypePool, first: I32, second: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(pool.entries):
+        let entry: TypeEntry = pool.entries[i]
+        if isTypeClass(kind = entry.kind, expected = .typeClassTuple) && len(entry.kids) == 2:
+            if entry.kids[0] == first && entry.kids[1] == second:
+                return i
+        i = i + 1
+    return -1
+
+; 预驻留遍历与 toArray 要用的类型：Char 数组与字典键值元组及其数组。
+ensureCollectionTypes|func(env: MemberEnv,) -> (MemberEnv,):
+    var pool: TypePool = env.types.pool
+    let letter: TypeInsert = scalarType(pool = pool, name = "Char")
+    pool = letter.pool
+    let charsArray: TypeInsert = arrayType(pool = pool, elem = letter.id)
+    pool = charsArray.pool
+    var i: I32 = 0
+    while i < len(pool.entries):
+        let entry: TypeEntry = pool.entries[i]
+        if isCollectionClass(entry.kind) && entry.name == "Dictionary" && len(entry.kids) == 2:
+            var kids: Array<I32> = []
+            kids = kids.append(entry.kids[0])
+            kids = kids.append(entry.kids[1])
+            let pair: TypeInsert = intern(pool = pool, kind = .typeClassTuple, name = "", kids = kids, ret = -1)
+            pool = pair.pool
+            let pairArray: TypeInsert = arrayType(pool = pool, elem = pair.id)
+            pool = pairArray.pool
+        i = i + 1
+    var out: MemberEnv = env
+    var table: TypeTable = out.types
+    table.pool = pool
+    out.types = table
+    return out
+
+; 约束形态判定：泛型形参名在任一声明上带 `Collection` 约束即答真。
+opaqueIsCollectionConstrained|func(env: MemberEnv, typeName: String,) -> (Bool,):
+    var u: I32 = 0
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < len(unit.ast.decls):
+            let decl: DeclNode = unit.ast.decls[d]
+            var g: I32 = 0
+            while g < len(decl.generic):
+                let param: DeclNode = unit.ast.decls[decl.generic[g]]
+                let pname: String = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
+                if pname == typeName && param.typeId >= 0:
+                    let node: syntax.TypeNode = unit.ast.typeAt(param.typeId)
+                    let cname: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+                    if cname == "Collection":
+                        return true
+                g = g + 1
+            d = d + 1
+        u = u + 1
+    return false
+
+; 约束元素：`Collection<T>` 约束里 T 是不透明形参时取其池下标，缺席回落接收者自身。
+opaqueCollectionElement|func(env: MemberEnv, pool: TypePool, typeName: String, receiverId: I32,) -> (TypeInsert,):
+    var out: TypeInsert = TypeInsert()
+    out.pool = pool
+    out.id = receiverId
+    var u: I32 = 0
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < len(unit.ast.decls):
+            let decl: DeclNode = unit.ast.decls[d]
+            var g: I32 = 0
+            while g < len(decl.generic):
+                let param: DeclNode = unit.ast.decls[decl.generic[g]]
+                let pname: String = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
+                if pname == typeName && param.typeId >= 0:
+                    let node: syntax.TypeNode = unit.ast.typeAt(param.typeId)
+                    let cname: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+                    if cname == "Collection" && syntax.isGenericTypeCode(node.kind) && len(node.kids) == 1:
+                        let arg: syntax.TypeNode = unit.ast.typeAt(node.kids[0])
+                        if syntax.isNamedTypeCode(arg.kind):
+                            let aname: String = decodeRange(bytes = bytes, start = arg.nameStart, end = arg.nameEnd)
+                            var e: I32 = 0
+                            while e < len(pool.entries):
+                                let entry: TypeEntry = pool.entries[e]
+                                if isTypeClass(kind = entry.kind, expected = .typeClassOpaque) && entry.name == aname:
+                                    out.id = e
+                                    return out
+                                e = e + 1
+                    return out
+                g = g + 1
+            d = d + 1
+        u = u + 1
+    return out
+
+; 特征要求签名：约束形参上的 len 与 toArray 各给一条函数类型，供模板体成员判定。
+collectionRequiredSignature|func(pool: TypePool, memberName: String, element: I32,) -> (TypeInsert,):
+    var out: TypeInsert = TypeInsert()
+    out.pool = pool
+    out.id = -1
+    let noKids: Array<I32> = []
+    if memberName == "len":
+        let number: TypeInsert = scalarType(pool = pool, name = "I32")
+        let sig: TypeInsert = intern(pool = number.pool, kind = .typeClassFunction, name = "", kids = noKids, ret = number.id)
+        return sig
+    if memberName == "toArray":
+        let arrayed: TypeInsert = arrayType(pool = pool, elem = element)
+        let sig: TypeInsert = intern(pool = arrayed.pool, kind = .typeClassFunction, name = "", kids = noKids, ret = arrayed.id)
+        return sig
+    return out
