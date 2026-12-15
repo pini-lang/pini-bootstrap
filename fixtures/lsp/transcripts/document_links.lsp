@@ -1,0 +1,4 @@
+C	{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/scene.pini","languageId":"pini","version":1,"text":"; 文档见 https://example.com/a 与 http://example.org/b\n形|func() -> ():\n    print(\"https://pini.example/x\")\n    return\n"}}}
+S	{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///tmp/scene.pini","version":1,"diagnostics":[]}}
+C	{"method":"textDocument/documentLink","params":{"textDocument":{"uri":"file:///tmp/scene.pini"}},"jsonrpc":"2.0","id":10}
+S	{"jsonrpc":"2.0","id":10,"result":[{"range":{"start":{"line":0,"character":12},"end":{"line":0,"character":33}},"target":"https://example.com/a"},{"range":{"start":{"line":0,"character":38},"end":{"line":0,"character":58}},"target":"http://example.org/b"},{"range":{"start":{"line":2,"character":11},"end":{"line":2,"character":33}},"target":"https://pini.example/x"}]}

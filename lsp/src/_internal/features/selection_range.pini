@@ -1,0 +1,140 @@
+; 选区范围：按光标字节偏移收集包含它的节点跨度，由内向外串成父链。
+; 候选取自记号、类型、表达式、语句与声明池，再加整行与整文件兜底。
+[selection_range|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+
+; 候选跨度：字节起止。
+(SelectionSpan)
+start: I32 = 0
+end: I32 = 0
+
+; 跨度收集器：引用语义承接，过滤与去重都在追加时完成。
+{SpanCollector}
+spans: Array<SelectionSpan> = []
+
+; 追加跨度：只收包含光标的合法区间，完全相同的跨度只留一条。
+pushSpan|func(_collector: SpanCollector, _start: I32, _end: I32, _offset: I32,) -> ():
+    var from: I32 = _start
+    var to: I32 = _end
+    if to < from:
+        to = from
+    if _offset < from || _offset > to:
+        return
+    var i: I32 = 0
+    while i < len(_collector.spans):
+        if _collector.spans[i].start == from && _collector.spans[i].end == to:
+            return
+        i = i + 1
+    var span: SelectionSpan = SelectionSpan()
+    span.start = from
+    span.end = to
+    _collector.spans = _collector.spans.append(span)
+    return
+
+; 收集记号跨度：非布局记号包含光标才收，标识符按名字区间收窄。
+collectTokenSpans|func(_collector: SpanCollector, _tokens: Array<syntax.Token>, _offset: I32,) -> ():
+    var i: I32 = 0
+    while i < len(_tokens):
+        let token: syntax.Token = _tokens[i]
+        let tag: I32 = syntax.kindTag(token.kind)
+        if tag != 0 && (tag < 88 || tag > 91):
+            var start: I32 = token.start
+            var end: I32 = token.end
+            if tag == 1 && token.nameEnd > token.nameStart:
+                start = token.nameStart
+                end = token.nameEnd
+            pushSpan(_collector, start, end, _offset)
+        i = i + 1
+    return
+
+; 收集语法树跨度：四类节点池逐项过，含光标的区间都进候选。
+collectAstSpans|func(_collector: SpanCollector, _ast: syntax.Ast, _offset: I32,) -> ():
+    var i: I32 = 0
+    while i < len(_ast.types):
+        let node: syntax.TypeNode = _ast.types[i]
+        pushSpan(_collector, node.start, node.end, _offset)
+        i = i + 1
+    i = 0
+    while i < len(_ast.exprs):
+        let node: syntax.ExprNode = _ast.exprs[i]
+        pushSpan(_collector, node.start, node.end, _offset)
+        i = i + 1
+    i = 0
+    while i < len(_ast.stmts):
+        let node: syntax.StmtNode = _ast.stmts[i]
+        pushSpan(_collector, node.start, node.end, _offset)
+        i = i + 1
+    i = 0
+    while i < len(_ast.decls):
+        let node: syntax.DeclNode = _ast.decls[i]
+        pushSpan(_collector, node.start, node.end, _offset)
+        i = i + 1
+    return
+
+; 跨度链构造：按长度升序排列后只保留逐层包含的区间。
+chainSpans|func(_spans: Array<SelectionSpan>,) -> (Array<SelectionSpan>,):
+    var sorted: Array<SelectionSpan> = _spans
+    var i: I32 = 1
+    while i < len(sorted):
+        let current: SelectionSpan = sorted[i]
+        var j: I32 = i - 1
+        while j >= 0 && spanSize(sorted[j]) > spanSize(current):
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    var out: Array<SelectionSpan> = []
+    i = 0
+    while i < len(sorted):
+        let span: SelectionSpan = sorted[i]
+        if len(out) == 0:
+            out = out.append(span)
+        else:
+            let last: SelectionSpan = out[len(out) - 1]
+            if span.start <= last.start && span.end >= last.end && (span.start != last.start || span.end != last.end):
+                out = out.append(span)
+        i = i + 1
+    return out
+
+; 跨度长度：字节宽作排序键。
+spanSize|func(_span: SelectionSpan,) -> (I32,):
+    return _span.end - _span.start
+
+; 单光标选区：组候选、拉链、由外向内套父链。
+selectionRangeAt|func(_doc: DocumentState, _source: support.SourceText, _offset: I32, _utf16: Bool,) -> (String,):
+    let total: I32 = _source.byteLength()
+    var at: I32 = _offset
+    if at < 0:
+        at = 0
+    if at > total:
+        at = total
+    let collector: SpanCollector = SpanCollector()
+    collectTokenSpans(collector, _doc.snapshot.tokens, at)
+    collectAstSpans(collector, _doc.snapshot.ast, at)
+    let line: I32 = _source.lineOf(at)
+    let lineStart: I32 = _source.lineStart(line)
+    let lineEnd: I32 = lineContentEnd(_source, line)
+    pushSpan(collector, lineStart, lineEnd, at)
+    pushSpan(collector, 0, total, at)
+    let chain: Array<SelectionSpan> = chainSpans(collector.spans)
+    if len(chain) == 0:
+        return "{\"range\":" + rangeJsonOf(_source, at, at, _utf16) + "}"
+    var encoded: String = "{\"range\":" + rangeJsonOf(_source, chain[len(chain) - 1].start, chain[len(chain) - 1].end, _utf16) + "}"
+    var i: I32 = len(chain) - 2
+    while i >= 0:
+        let one: SelectionSpan = chain[i]
+        encoded = "{\"range\":" + rangeJsonOf(_source, one.start, one.end, _utf16) + ",\"parent\":" + encoded + "}"
+        i = i - 1
+    return encoded
+
+; 多光标选区：逐个位置算偏移并编码，返回数组文本。
+selectionRangesJson|func(_doc: DocumentState, _positions: Array<TextPos>, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(_positions):
+        let offset: I32 = positionOffset(source, _positions[i].line, _positions[i].character, _utf16)
+        encoded = encoded.append(selectionRangeAt(_doc, source, offset, _utf16))
+        i = i + 1
+    return support.jsonArrayText(encoded)

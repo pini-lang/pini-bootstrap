@@ -1,0 +1,150 @@
+; 文档符号：按顶层声明树输出层级式大纲，方法带子成员。
+; 只用语法树与字节区间，不依赖语义层；实现块与外部块以容器节点承载成员。
+[document_symbols|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+
+; 符号类别号：按声明类别映射协议符号种类，类型内函数记方法。
+symbolKindNumber|func(_code: I32, _insideType: Bool,) -> (I32,):
+    if syntax.isStructDeclCode(_code):
+        return 23
+    if syntax.isObjectDeclCode(_code):
+        return 2
+    if syntax.isEnumDeclCode(_code):
+        return 3
+    if syntax.isTraitDeclCode(_code) || syntax.isTraitImplCode(_code):
+        return 4
+    if syntax.isGivenDeclCode(_code):
+        return 2
+    if syntax.isFunctionDeclCode(_code):
+        if _insideType:
+            return 6
+        return 12
+    if syntax.isFieldDeclCode(_code):
+        return 8
+    if syntax.isVariantDeclCode(_code):
+        return 22
+    if syntax.isParamDeclCode(_code):
+        return 26
+    if syntax.isForeignSymbolCode(_code):
+        return 12
+    if syntax.isImportBlockCode(_code):
+        return 3
+    if syntax.isImportEntryCode(_code):
+        return 2
+    if syntax.isExportBlockCode(_code):
+        return 3
+    if syntax.isExportEntryCode(_code):
+        return 5
+    if syntax.isForeignDeclCode(_code):
+        return 3
+    if syntax.isImplDeclCode(_code):
+        return 3
+    return 0
+
+; 容器判定：这些声明带子成员，子项是否展开由子节点类别再筛。
+isContainerDecl|func(_code: I32,) -> (Bool,):
+    if syntax.isStructDeclCode(_code) || syntax.isObjectDeclCode(_code):
+        return true
+    if syntax.isEnumDeclCode(_code) || syntax.isTraitDeclCode(_code):
+        return true
+    if syntax.isGivenDeclCode(_code) || syntax.isImplDeclCode(_code):
+        return true
+    if syntax.isImportBlockCode(_code) || syntax.isExportBlockCode(_code):
+        return true
+    return syntax.isForeignDeclCode(_code)
+
+; 成员筛选：子声明只收有名字的成员类别，实现行与导出目标不作符号。
+includeChildDecl|func(_code: I32,) -> (Bool,):
+    if syntax.isFunctionDeclCode(_code):
+        return true
+    if syntax.isFieldDeclCode(_code) || syntax.isVariantDeclCode(_code):
+        return true
+    if syntax.isImportEntryCode(_code) || syntax.isExportEntryCode(_code):
+        return true
+    return syntax.isForeignSymbolCode(_code)
+
+; 取声明名：名字区间合法即按原文取，越界答空串。
+declNameText|func(_bytes: Array<U8>, _node: syntax.DeclNode,) -> (String,):
+    if _node.nameStart < 0 || _node.nameEnd <= _node.nameStart:
+        return ""
+    if _node.nameEnd > len(_bytes):
+        return ""
+    return syntax.nodeText(bytes = _bytes, start = _node.nameStart, end = _node.nameEnd)
+
+; 兜底名：无名声明按类别给中文短名，保证大纲项名字非空。
+fallbackNameOf|func(_code: I32,) -> (String,):
+    if syntax.isImplDeclCode(_code):
+        return "实现块"
+    if syntax.isImportBlockCode(_code):
+        return "导入块"
+    if syntax.isExportBlockCode(_code):
+        return "导出块"
+    if syntax.isForeignDeclCode(_code):
+        return "外部块"
+    return ""
+
+; 单条符号对象：名字、类别、整段区间、名字选区与可选子表。
+symbolObjectText|func(_ast: syntax.Ast, _tokens: Array<syntax.Token>, _bytes: Array<U8>, _source: support.SourceText, _id: I32, _utf16: Bool, _insideType: Bool,) -> (String,):
+    let node: syntax.DeclNode = _ast.decls[_id]
+    var name: String = declNameText(_bytes, node)
+    if len(name) == 0:
+        name = fallbackNameOf(node.kind)
+    if len(name) == 0:
+        return ""
+    let kind: I32 = symbolKindNumber(node.kind, _insideType)
+    if kind == 0:
+        return ""
+    if syntax.isImplDeclCode(node.kind) && len(name) > 0:
+        name = name + " 实现"
+    let span: AstSpan = declSpanOf(_ast, _tokens, _id)
+    let wholeRange: String = rangeJsonOf(_source, span.start, span.end, _utf16)
+    var selStart: I32 = span.start
+    var selEnd: I32 = span.start
+    if node.nameStart >= 0 && node.nameEnd > node.nameStart && node.nameEnd <= len(_bytes):
+        selStart = node.nameStart
+        selEnd = node.nameEnd
+    if selStart < span.start || selEnd > span.end:
+        selStart = span.start
+        selEnd = span.start
+    let selRange: String = rangeJsonOf(_source, selStart, selEnd, _utf16)
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("name", support.jsonEscapeText(name)))
+    fields = fields.append(support.jsonMember("kind", "\(kind)"))
+    fields = fields.append(support.jsonMember("range", wholeRange))
+    fields = fields.append(support.jsonMember("selectionRange", selRange))
+    if isContainerDecl(node.kind):
+        let children: Array<String> = childSymbolsText(_ast, _tokens, _bytes, _source, node.kids, _utf16, true)
+        if len(children) > 0:
+            fields = fields.append(support.jsonMember("children", support.jsonArrayText(children)))
+    return support.jsonObjectText(fields)
+
+; 子符号表：逐子节点编码，空名字与不收录类别直接跳过。
+childSymbolsText|func(_ast: syntax.Ast, _tokens: Array<syntax.Token>, _bytes: Array<U8>, _source: support.SourceText, _kids: Array<I32>, _utf16: Bool, _insideType: Bool,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(_kids):
+        let child: I32 = _kids[i]
+        if child >= 0 && child < len(_ast.decls):
+            let node: syntax.DeclNode = _ast.decls[child]
+            if includeChildDecl(node.kind):
+                let encoded: String = symbolObjectText(_ast, _tokens, _bytes, _source, child, _utf16, _insideType)
+                if len(encoded) > 0:
+                    out = out.append(encoded)
+        i = i + 1
+    return out
+
+; 文档符号结果：遍历顶层声明池按源序编码成数组文本。
+documentSymbolsJson|func(_doc: DocumentState, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    let bytes: Array<U8> = source.bytes
+    var items: Array<String> = []
+    var i: I32 = 0
+    while i < len(_doc.snapshot.ast.items):
+        let declId: I32 = _doc.snapshot.ast.items[i]
+        if declId >= 0 && declId < len(_doc.snapshot.ast.decls):
+            let encoded: String = symbolObjectText(_doc.snapshot.ast, _doc.snapshot.tokens, bytes, source, declId, _utf16, false)
+            if len(encoded) > 0:
+                items = items.append(encoded)
+        i = i + 1
+    return support.jsonArrayText(items)

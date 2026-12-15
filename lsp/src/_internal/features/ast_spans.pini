@@ -1,0 +1,67 @@
+; 声明完整区间：块声明体在子节点里，函数体在语句池里，段尾再按实记号裁掉空行与注释。
+; 只读语法树与记号表，供大纲、折叠与其它需要整段声明的特性共用。
+[ast_spans|import]
+syntax = "../../../../packages/syntax"
+
+; 字节区间：起点与裁尾后的终点。
+(AstSpan)
+start: I32 = 0
+end: I32 = 0
+
+; 按实记号裁尾：区间内最后一个非布局记号结束处作终点，无记号时保持原终点。
+trimEndByTokens|func(_tokens: Array<syntax.Token>, _start: I32, _end: I32,) -> (I32,):
+    var best: I32 = _start
+    var found: Bool = false
+    var i: I32 = 0
+    while i < len(_tokens):
+        let token: syntax.Token = _tokens[i]
+        let tag: I32 = syntax.kindTag(token.kind)
+        if tag != 0 && (tag < 88 || tag > 91) && token.start >= _start && token.end <= _end:
+            if token.end > best || !found:
+                best = token.end
+                found = true
+        i = i + 1
+    if !found:
+        return _end
+    return best
+
+; 子项归属：只有容器与函数把子下标当声明用，字段与参数的子项是表达式。
+hasDeclChildren|func(_code: I32,) -> (Bool,):
+    if syntax.isStructDeclCode(_code) || syntax.isObjectDeclCode(_code):
+        return true
+    if syntax.isEnumDeclCode(_code) || syntax.isTraitDeclCode(_code):
+        return true
+    if syntax.isGivenDeclCode(_code) || syntax.isImplDeclCode(_code):
+        return true
+    if syntax.isTraitImplCode(_code) || syntax.isImportBlockCode(_code):
+        return true
+    return syntax.isExportBlockCode(_code) || syntax.isForeignDeclCode(_code)
+
+; 声明区间：自身跨度与函数体、子声明取最大，再按实记号裁尾。
+declSpanOf|func(_ast: syntax.Ast, _tokens: Array<syntax.Token>, _id: I32,) -> (AstSpan,):
+    var out: AstSpan = AstSpan()
+    if _id < 0 || _id >= len(_ast.decls):
+        return out
+    let node: syntax.DeclNode = _ast.decls[_id]
+    out.start = node.start
+    var rawEnd: I32 = node.end
+    if node.body >= 0 && node.body < len(_ast.stmts):
+        let bodyEnd: I32 = _ast.stmts[node.body].end
+        if bodyEnd > rawEnd:
+            rawEnd = bodyEnd
+    if hasDeclChildren(node.kind):
+        var i: I32 = 0
+        while i < len(node.kids):
+            let child: I32 = node.kids[i]
+            if child >= 0 && child < len(_ast.decls):
+                let childSpan: AstSpan = declSpanOf(_ast, _tokens, child)
+                if childSpan.end > rawEnd:
+                    rawEnd = childSpan.end
+            i = i + 1
+    if rawEnd < node.start:
+        rawEnd = node.start
+    var trimmed: I32 = trimEndByTokens(_tokens, node.start, rawEnd)
+    if trimmed < node.start:
+        trimmed = node.start
+    out.end = trimmed
+    return out
