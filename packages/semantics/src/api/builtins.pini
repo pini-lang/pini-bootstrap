@@ -1,4 +1,4 @@
-; 内建签名表：`String`、`Array`、`Dictionary` 的成员面与全部内建函数，全语言唯一来源。
+; 内建签名表：`String`、`Array`、`Slice`、`Dictionary`、`Set` 的成员面与全部内建函数，全语言唯一来源。
 ; 形状描述形参与返回落在哪类类型上；占位按接收者实参回填，Any 表示不限（调用侧跳过比对）。
 ; 指针、`ok`/`err` 与 `LazyRef`/`UnownedRef` 构造走专属路径，不在本表；并发自由函数只在此登记签名。
 
@@ -17,6 +17,8 @@ builtinOptionalI32
 builtinSameElem
 builtinOptionalElem
 builtinArrayElem
+builtinSliceElem
+builtinSlicePopTuple
 builtinArrayChar
 builtinArrayString
 builtinArrayU8
@@ -84,6 +86,10 @@ builtinShapeName|func(_shape: BuiltinShape,) -> (String,):
             return "元素可选"
         case .builtinArrayElem:
             return "元素数组"
+        case .builtinSliceElem:
+            return "元素切片"
+        case .builtinSlicePopTuple:
+            return "切片弹出元组"
         case .builtinArrayChar:
             return "字符数组"
         case .builtinArrayString:
@@ -198,13 +204,22 @@ builtinMemberTable|func() -> (Array<BuiltinMember>,):
     out = out.append(makeBuiltin(owner = "String", name = "toArray", params = noParams(), ret = .builtinArrayChar))
     out = out.append(makeBuiltin(owner = "Array", name = "join", params = oneParam(name = "sep", shape = .builtinString), ret = .builtinString))
     out = out.append(makeBuiltin(owner = "Array", name = "append", params = oneParam(name = "value", shape = .builtinSameElem), ret = .builtinArrayElem))
-    out = out.append(makeBuiltin(owner = "Array", name = "slice", params = twoParams(first = "start", firstShape = .builtinOptionalI32, second = "end", secondShape = .builtinOptionalI32), ret = .builtinArrayElem))
+    out = out.append(makeBuiltin(owner = "Array", name = "slice", params = twoParams(first = "start", firstShape = .builtinOptionalI32, second = "end", secondShape = .builtinOptionalI32), ret = .builtinSliceElem))
     out = out.append(makeBuiltin(owner = "Array", name = "last", params = noParams(), ret = .builtinSameElem))
     out = out.append(makeBuiltin(owner = "Array", name = "pop", params = noParams(), ret = .builtinPopTuple))
     out = out.append(makeBuiltin(owner = "Array", name = "get", params = oneParam(name = "index", shape = .builtinI32), ret = .builtinOptionalElem))
     out = out.append(makeBuiltin(owner = "Array", name = "getUnchecked", params = oneParam(name = "index", shape = .builtinI32), ret = .builtinSameElem))
     out = out.append(makeBuiltin(owner = "Array", name = "isEmpty", params = noParams(), ret = .builtinBool))
     out = out.append(makeBuiltin(owner = "Array", name = "toArray", params = noParams(), ret = .builtinArrayElem))
+    out = out.append(makeBuiltin(owner = "Slice", name = "join", params = oneParam(name = "sep", shape = .builtinString), ret = .builtinString))
+    out = out.append(makeBuiltin(owner = "Slice", name = "append", params = oneParam(name = "value", shape = .builtinSameElem), ret = .builtinSliceElem))
+    out = out.append(makeBuiltin(owner = "Slice", name = "slice", params = twoParams(first = "start", firstShape = .builtinOptionalI32, second = "end", secondShape = .builtinOptionalI32), ret = .builtinSliceElem))
+    out = out.append(makeBuiltin(owner = "Slice", name = "last", params = noParams(), ret = .builtinSameElem))
+    out = out.append(makeBuiltin(owner = "Slice", name = "pop", params = noParams(), ret = .builtinSlicePopTuple))
+    out = out.append(makeBuiltin(owner = "Slice", name = "get", params = oneParam(name = "index", shape = .builtinI32), ret = .builtinOptionalElem))
+    out = out.append(makeBuiltin(owner = "Slice", name = "getUnchecked", params = oneParam(name = "index", shape = .builtinI32), ret = .builtinSameElem))
+    out = out.append(makeBuiltin(owner = "Slice", name = "isEmpty", params = noParams(), ret = .builtinBool))
+    out = out.append(makeBuiltin(owner = "Slice", name = "toArray", params = noParams(), ret = .builtinArrayElem))
     out = out.append(makeBuiltin(owner = "Set", name = "isEmpty", params = noParams(), ret = .builtinBool))
     out = out.append(makeBuiltin(owner = "Set", name = "toArray", params = noParams(), ret = .builtinArrayElem))
     out = out.append(makeBuiltin(owner = "Dictionary", name = "get", params = oneParam(name = "key", shape = .builtinDictKey), ret = .builtinOptionalValue))
@@ -418,6 +433,24 @@ builtinShapeType|func(pool: TypePool, shape: BuiltinShape, kids: Array<I32>,) ->
         return wrapArg(pool = pool, kind = .typeClassOptional, name = "", child = firstArg(kids))
     if isBuiltinShape(shape = shape, expected = .builtinArrayElem):
         return arrayType(pool = pool, elem = firstArg(kids))
+    if isBuiltinShape(shape = shape, expected = .builtinSliceElem):
+        let elem: I32 = firstArg(kids)
+        if elem < 0:
+            return hitType(pool = pool, id = -1)
+        var sliceKids: Array<I32> = []
+        sliceKids = sliceKids.append(elem)
+        return intern(pool = pool, kind = .typeClassCollection, name = "Slice", kids = sliceKids, ret = -1)
+    if isBuiltinShape(shape = shape, expected = .builtinSlicePopTuple):
+        let elem: I32 = firstArg(kids)
+        if elem < 0:
+            return hitType(pool = pool, id = -1)
+        var sliceKids: Array<I32> = []
+        sliceKids = sliceKids.append(elem)
+        let sliced: TypeInsert = intern(pool = pool, kind = .typeClassCollection, name = "Slice", kids = sliceKids, ret = -1)
+        var pairKids: Array<I32> = []
+        pairKids = pairKids.append(sliced.id)
+        pairKids = pairKids.append(elem)
+        return intern(pool = sliced.pool, kind = .typeClassTuple, name = "", kids = pairKids, ret = -1)
     if isBuiltinShape(shape = shape, expected = .builtinArrayChar):
         return arrayOf(pool = pool, name = "Char")
     if isBuiltinShape(shape = shape, expected = .builtinArrayString):

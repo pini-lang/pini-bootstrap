@@ -1489,8 +1489,8 @@ lowerPlainCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: 
     done.id = inserted.id
     return done
 
-; 空容器构造：`Array<T>()`、`Dictionary<K, V>()`、`Set<T>()` 零条目，等价于同类型的空字面量。
-; 按语法里的类型名认（容器名只在语义层有唯一拼写），不是容器则原样交回 id = -1。
+; 空容器构造：`Array<T>()`、`Dictionary<K, V>()`、`Set<T>()` 零条目，等价于同类型的空字面量；
+; `Slice<T>()` 等价于空数组取空段，不新增构造符号。按语法类型名认，不是容器则交回 id = -1。
 lowerEmptyContainer|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32, callee: I32,) -> (LowerExpr,):
     var done: LowerExpr = out
     let expr: ExprNode = unit.ast.exprAt(id)
@@ -1498,6 +1498,24 @@ lowerEmptyContainer|func(out: LowerExpr, unit: module_loader.CompilationUnit, by
         return done
     let typeNode: TypeNode = unit.ast.typeAt(expr.typeId)
     let name: String = semantics.decodeSpelling(bytes = bytes, start = typeNode.nameStart, end = typeNode.nameEnd)
+    if name == "Slice":
+        let sliceTypeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+        if sliceTypeId < 0 || sliceTypeId >= irTypeCount(map.pool):
+            return missType(out = done, unit = unit, id = id, bytes = bytes)
+        let sliceEntry: IrTypeEntry = irTypeAt(pool = map.pool, id = sliceTypeId)
+        if irTypeTag(sliceEntry.kind) != irTypeTag(.irTypeSlice) || len(sliceEntry.kids) != 1:
+            return missType(out = done, unit = unit, id = id, bytes = bytes)
+        let arrType: I32 = findIrArrayType(pool = map.pool, elem = sliceEntry.kids[0])
+        if arrType < 0:
+            return missType(out = done, unit = unit, id = id, bytes = bytes)
+        let emptyArray: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irArrayLiteral), typeId = arrType, op = 0, kids = [])
+        var noneNode: IrNode = irMakeNode(kind = irExprTag(.irOptionalConstruct), typeId = map.optionalI32Id)
+        noneNode.op = 1
+        let noneIns: IrNodeInsert = irAppendNode(pool = emptyArray.pool, node = noneNode)
+        let sliced: IrNodeInsert = addIrNode(pool = noneIns.pool, kind = irExprTag(.irSliceCall), typeId = sliceTypeId, op = 0, kids = [emptyArray.id, noneIns.id, noneIns.id])
+        done.pool = sliced.pool
+        done.id = sliced.id
+        return done
     var nodeKind: I32 = irExprTag(.irArrayLiteral)
     if name == "Dictionary":
         nodeKind = irExprTag(.irDictLiteral)
@@ -1746,7 +1764,7 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
                     var direct: LowerExpr = done
                     direct.id = receiver
                     return direct
-                if recvTag == irTypeTag(.irTypeString) || recvTag == irTypeTag(.irTypeDict) || recvTag == irTypeTag(.irTypeSet):
+                if recvTag == irTypeTag(.irTypeString) || recvTag == irTypeTag(.irTypeDict) || recvTag == irTypeTag(.irTypeSet) || recvTag == irTypeTag(.irTypeSlice):
                     let outType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
                     if outType < 0:
                         return missType(out = done, unit = unit, id = id, bytes = bytes)
@@ -1755,6 +1773,8 @@ lowerCall|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array
                         callName = "Dictionary.toArray"
                     elif recvTag == irTypeTag(.irTypeSet):
                         callName = "Set.toArray"
+                    elif recvTag == irTypeTag(.irTypeSlice):
+                        callName = "Slice.toArray"
                     let placed: TextInsert = internText(texts = done.texts, value = callName)
                     var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = outType)
                     node.text = placed.id
@@ -1931,14 +1951,15 @@ isFutureHandle|func(map: TypeMap, receiverType: I32,) -> (Bool,):
         return false
     return irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind) == irFutureTypeTag()
 
-; 数组成员判定：名字在四类之内且接收者类型是数组 —— 字串的同名成员归字串批。
+; 数组成员判定：名字在内且接收者类型是数组或切片 —— 字串的同名成员归字串批。
 isArrayMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bool,):
     if memberName != "append" && memberName != "slice" && memberName != "join" && memberName != "get":
         if memberName != "last" && memberName != "pop" && memberName != "getUnchecked":
             return false
     if receiverType < 0 || receiverType >= irTypeCount(map.pool):
         return false
-    return irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind) == irTypeTag(.irTypeArray)
+    let tag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind)
+    return tag == irTypeTag(.irTypeArray) || tag == irTypeTag(.irTypeSlice)
 
 ; 数组成员：append 发「Array.append」命名调用（与宿主同形），slice 发切片节点，get 发宽容读节点。
 ; 结果类型取接收者；数目不符或名字不认识时照旧报「成员被调」，不猜。
@@ -1979,7 +2000,10 @@ lowerArrayMember|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes
         done.id = inserted.id
         return done
     if member == "slice" && len(actuals) == 2:
-        let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irSliceCall), typeId = receiverType, op = 0, kids = [receiver, actuals[0].id, actuals[1].id])
+        let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+        if typeId < 0:
+            return missType(out = done, unit = unit, id = id, bytes = bytes)
+        let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irSliceCall), typeId = typeId, op = 0, kids = [receiver, actuals[0].id, actuals[1].id])
         done.pool = inserted.pool
         done.id = inserted.id
         return done
@@ -2687,6 +2711,44 @@ lowerInterp|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Arr
     done.id = inserted.id
     return done
 
+; 切片语法：`a[i:j]` 与 `a.slice(i, j)` 同落切片节点；省略的边界补 Optional.none 等价节点。
+lowerSliceExpr|func(out: LowerExpr, unit: module_loader.CompilationUnit, bytes: Array<U8>, map: TypeMap, types: semantics.ExprTypes, unitIndex: I32, id: I32,) -> (LowerExpr,):
+    let expr: ExprNode = unit.ast.exprAt(id)
+    if len(expr.kids) < 1:
+        return missExpr(out = out, unit = unit, id = id, what = "切片缺接收者")
+    var done: LowerExpr = out
+    let target: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = expr.kids[0])
+    done.pool = target.pool
+    done.texts = target.texts
+    done.frame = target.frame
+    if target.failed:
+        return takeFailure(out = done, one = target)
+    let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+    if typeId < 0:
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    var kids: Array<I32> = [target.id]
+    var i: I32 = 1
+    while i < 3:
+        if i < len(expr.kids) && expr.kids[i] >= 0:
+            let one: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = expr.kids[i])
+            done.pool = one.pool
+            done.texts = one.texts
+            done.frame = one.frame
+            if one.failed:
+                return takeFailure(out = done, one = one)
+            kids = kids.append(one.id)
+        else:
+            var noneNode: IrNode = irMakeNode(kind = irExprTag(.irOptionalConstruct), typeId = map.optionalI32Id)
+            noneNode.op = 1
+            let noneIns: IrNodeInsert = irAppendNode(pool = done.pool, node = noneNode)
+            done.pool = noneIns.pool
+            kids = kids.append(noneIns.id)
+        i = i + 1
+    let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irSliceCall), typeId = typeId, op = 0, kids = kids)
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
+
 ; 表达式入口：按类别分派；未知类别报缺口。
 lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: semantics.ExprTypes, unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, frame: LowerFrame, id: I32,) -> (LowerExpr,):
     var out: LowerExpr = LowerExpr()
@@ -2818,6 +2880,8 @@ lowerExpr|func(pool: IrNodePool, texts: IrTextPool, map: TypeMap, types: semanti
         return lowerMember(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     if unit.ast.isSubscriptExpr(id):
         return lowerSubscript(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
+    if unit.ast.isSliceExpr(id):
+        return lowerSliceExpr(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     let node: ExprNode = unit.ast.exprAt(id)
     return missExpr(out = out, unit = unit, id = id, what = syntax.exprKindName(node.kind))
 

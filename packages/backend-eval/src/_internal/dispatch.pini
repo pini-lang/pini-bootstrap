@@ -99,6 +99,8 @@ program: EvalProgram = EvalProgram()
 records: Array<EvalRecord> = []
 ; 集合盒表：数组、字典、集合各占一行，值里只存下标；份额归这一行。
 boxes: Array<EvalBox> = []
+; 共享条目表：数组与切片视图共用；holders 归零时按整表归还条目。
+storages: Array<EvalStorage> = []
 givens: Array<EvalGiven> = []
 weaks: Array<EvalWeak> = []
 closures: Array<EvalClosure> = []
@@ -271,13 +273,19 @@ evalReleaseValue|func(machine: EvalMachine, value: EvalValue, using dk: Dispatch
             out.shared.boxes[id].refs = out.shared.boxes[id].refs - 1
             if out.shared.boxes[id].refs > 0:
                 return out
+            let storage: I32 = out.shared.boxes[id].storage
+            if storage < 0 || storage >= len(out.shared.storages):
+                return out
+            out.shared.storages[storage].holders = out.shared.storages[storage].holders - 1
+            if out.shared.storages[storage].holders > 0:
+                return out
             if out.shared.boxes[id].counted:
-                let items: Array<EvalValue> = out.shared.boxes[id].items
+                let items: Array<EvalValue> = out.shared.storages[storage].items
                 var i: I32 = len(items) - 1
                 while i >= 0:
                     out = evalReleaseValue(machine = out, value = items[i])
                     i = i - 1
-            ; 盒不清空：借出方（如遍历源）还握着这份下标，清空会让它读到长度零。
+            ; 存储不清空：借出方（如遍历源）还握着这份下标，清空会让它读到长度零。
             return out
         case .tagged(_, payload,):
             var i: I32 = len(payload) - 1
@@ -1979,7 +1987,7 @@ evalDoText|func(machine: EvalMachine, word: I64, using codes: EvalCodes, using v
     if sub == codes.textSubJoin:
         match ops[0]:
             case .collection(id,):
-                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
+                let items: Array<EvalValue> = evalVisibleItems(machine = out, id = id)
                 var parts: Array<String> = []
                 var k: I32 = 0
                 while k < len(items):
@@ -1990,7 +1998,7 @@ evalDoText|func(machine: EvalMachine, word: I64, using codes: EvalCodes, using v
                 out.failed = true
                 out.error = evalError(code = "E5-006", message = "无效操作：连接的目标不是数组")
                 return out
-    if sub == codes.textSubSubstring || sub == codes.textSubSlice:
+    if sub == codes.textSubSubstring:
         if len(ops) < 3:
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：切片缺边界")
@@ -1999,31 +2007,39 @@ evalDoText|func(machine: EvalMachine, word: I64, using codes: EvalCodes, using v
         let hi: I32 = evalIntOf(value = ops[2]) as I32
         match ops[0]:
             case .text(body,):
-                if sub == codes.textSubSlice:
-                    return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.slice(lo, hi)))
                 return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.substring(lo, hi)))
+            case _:
+                out.failed = true
+                out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
+                return out
+    if sub == codes.textSubSlice:
+        if len(ops) < 3:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：切片缺边界")
+            return out
+        let startWanted: I32 = evalSliceBound(value = ops[1], fallback = 0)
+        match ops[0]:
+            case .text(body,):
+                let endWanted: I32 = evalSliceBound(value = ops[2], fallback = len(body))
+                return evalSetSlot(machine = out, address = target, value = EvalValue.text(body.slice(startWanted, endWanted)))
             case .collection(id,):
-                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
-                var from: I32 = lo
-                var to: I32 = hi
+                let total: I32 = evalBoxOf(machine = out, id = id).pairs
+                let endWanted: I32 = evalSliceBound(value = ops[2], fallback = total)
+                var from: I32 = startWanted
+                var to: I32 = endWanted
                 if from < 0:
-                    from = len(items) + from
+                    from = total + from
                 if to < 0:
-                    to = len(items) + to
+                    to = total + to
                 if from < 0:
                     from = 0
-                if from > len(items):
-                    from = len(items)
+                if from > total:
+                    from = total
                 if to < 0:
                     to = 0
-                if to > len(items):
-                    to = len(items)
-                var kept: Array<EvalValue> = []
-                var k: I32 = from
-                while k < to:
-                    kept = kept.append(items[k])
-                    k = k + 1
-                return evalSetSlot(machine = out, address = target, value = evalCollection(machine = out, kind = vk.kindList, items = kept))
+                if to > total:
+                    to = total
+                return evalSetSlot(machine = out, address = target, value = evalSliceBox(machine = out, id = id, lo = from, hi = to))
             case _:
                 out.failed = true
                 out.error = evalError(code = "E5-006", message = "无效操作：切片的目标既不是文本也不是数组")
@@ -2031,6 +2047,19 @@ evalDoText|func(machine: EvalMachine, word: I64, using codes: EvalCodes, using v
     out.failed = true
     out.error = evalGapOperator(opCode = sub, offset = -1)
     return out
+
+; 切片边界：整数直接收；可选值 some 取载荷、none 取兜底。边界缺省即开放。
+evalSliceBound|func(value: EvalValue, fallback: I32,) -> (I32,):
+    match value:
+        case .int64(number,):
+            return number as I32
+        case .tagged(tag, kids,):
+            if tag == 0 && len(kids) > 0:
+                return evalIntOf(value = kids[0]) as I32
+            return fallback
+        case _:
+            return fallback
+    return fallback
 
 ; 取长：字典条目占两格，故长度折半；文本按字素计，交给同名内建。
 evalDoLen|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMachine,):
@@ -2061,16 +2090,17 @@ evalDoItem|func(machine: EvalMachine, word: I64, using vk: KindCodes, using dk: 
     match container:
         case .collection(id,):
             let kind: I32 = evalBoxOf(machine = out, id = id).kind
-            let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
+            let items: Array<EvalValue> = evalStorageItemsOf(machine = out, box = evalBoxOf(machine = out, id = id))
             if kind == vk.kindList:
+                let total: I32 = evalBoxOf(machine = out, id = id).pairs
                 let index: I32 = evalIntOf(value = key) as I32
-                if index < 0 || index >= len(items):
+                if index < 0 || index >= total:
                     out.failed = true
                     let spot: String = "数组下标越界：" + evalTextOfInt(value = index)
-                    let pair: String = spot + "/" + evalTextOfInt(value = len(items))
+                    let pair: String = spot + "/" + evalTextOfInt(value = total)
                     out.error = evalError(code = "E5-005", message = pair)
                     return out
-                return evalSetSlotOwned(machine = out, address = target, value = items[index])
+                return evalSetSlotOwned(machine = out, address = target, value = evalVisibleAt(machine = out, id = id, at = index))
             if kind == vk.kindDict:
                 let probe: EvalProbe = evalDictFind(machine = out, id = id, key = key)
                 if probe.found:
@@ -2113,7 +2143,7 @@ evalDoTupleItem|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (
         case .collection(id,):
             let box: EvalBox = evalBoxOf(machine = out, id = id)
             if box.kind == vk.kindTuple:
-                items = box.items
+                items = evalStorageItemsOf(machine = out, box = box)
                 arity = len(items)
         case _:
             let notTuple: I32 = -1
@@ -2146,7 +2176,7 @@ evalDoOptionalGet|func(machine: EvalMachine, word: I64, using dk: DispatchCodes,
         case .collection(id,):
             let box: EvalBox = evalBoxOf(machine = out, id = id)
             if box.kind == vk.kindList:
-                items = box.items
+                items = evalVisibleItems(machine = out, id = id)
                 isList = true
         case .text(one,):
             body = one
@@ -2181,16 +2211,21 @@ evalDoPos|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (EvalMa
     let position: I32 = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
     match container:
         case .collection(id,):
-            let kind: I32 = evalBoxOf(machine = out, id = id).kind
-            let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
-            var at: I32 = position
+            let box: EvalBox = evalBoxOf(machine = out, id = id)
+            let kind: I32 = box.kind
+            let items: Array<EvalValue> = evalStorageItemsOf(machine = out, box = box)
             if kind == vk.kindDict:
-                at = position * 2 + evalDOf(word = word)
-            if at < 0 || at >= len(items):
+                let at: I32 = position * 2 + evalDOf(word = word)
+                if at < 0 || at >= len(items):
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = "遍历位置越界")
+                    return out
+                return evalSetSlot(machine = out, address = target, value = items[at])
+            if position < 0 || position >= box.pairs:
                 out.failed = true
                 out.error = evalError(code = "E5-005", message = "遍历位置越界")
                 return out
-            return evalSetSlot(machine = out, address = target, value = items[at])
+            return evalSetSlot(machine = out, address = target, value = evalVisibleAt(machine = out, id = id, at = position))
         case _:
             out.failed = true
             out.error = evalError(code = "E5-006", message = "无效操作：遍历目标不是容器")
@@ -2255,7 +2290,7 @@ evalDoItemSet|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (Ev
                     let pairText: String = spot + "/" + evalTextOfInt(value = total)
                     out.error = evalError(code = "E5-005", message = pairText)
                     return out
-                let old: EvalValue = out.shared.boxes[one].items[index]
+                let old: EvalValue = evalVisibleAt(machine = out, id = one, at = index)
                 evalBoxSetItem(machine = out, id = one, at = index, value = value)
                 out = evalReleaseValue(machine = out, value = old)
                 if evalNeedsCount(value = value):
@@ -2266,7 +2301,7 @@ evalDoItemSet|func(machine: EvalMachine, word: I64, using vk: KindCodes,) -> (Ev
                 ; 查键时顺带拿到落位：命中就改写，缺键就用同一个槽落位，不再探第二遍。
                 let probe: EvalProbe = evalDictFind(machine = out, id = one, key = key)
                 if probe.found:
-                    let old: EvalValue = out.shared.boxes[one].items[probe.pair * 2 + 1]
+                    let old: EvalValue = evalVisibleAt(machine = out, id = one, at = probe.pair * 2 + 1)
                     evalBoxSetItem(machine = out, id = one, at = probe.pair * 2 + 1, value = value)
                     out = evalReleaseValue(machine = out, value = old)
                     out = evalRetainValue(machine = out, value = value)
@@ -3033,7 +3068,7 @@ evalDoNormalizeBytes|func(machine: EvalMachine, word: I64, using vk: KindCodes,)
                 return out
             var i: I32 = 0
             while i < out.shared.boxes[one].pairs:
-                match out.shared.boxes[one].items[i]:
+                match evalVisibleAt(machine = out, id = one, at = i):
                     case .int64(raw,):
                         evalBoxSetItem(machine = out, id = one, at = i, value = int64(evalSignedByteOf(raw = raw)))
                     case _:

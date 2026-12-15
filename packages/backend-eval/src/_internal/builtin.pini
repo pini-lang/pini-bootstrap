@@ -26,8 +26,11 @@ appendInPlace: I32 = 14
 ; 集合转数组：字典物化成键值元组数组，集合展开成元素数组。
 dictToArray: I32 = 15
 setToArray: I32 = 16
-; 表长：十六条，与上面十六个码一一对应。
-count: I32 = 16
+sliceToArray: I32 = 17
+last: I32 = 18
+pop: I32 = 19
+; 表长：十九条，与上面十九个码一一对应。
+count: I32 = 19
 ; 任务族码段：接在外来面之后，三个名字各一码；首个码是分派的分界。
 taskFirst: I32 = 25
 cancel: I32 = 25
@@ -66,6 +69,12 @@ evalBuiltinOf|func(name: String, using codes: BuiltinCodes,) -> (I32,):
         return codes.dictToArray
     if name == "Set.toArray":
         return codes.setToArray
+    if name == "Slice.toArray":
+        return codes.sliceToArray
+    if name == "Array.last":
+        return codes.last
+    if name == "Array.pop":
+        return codes.pop
     if name == "ord":
         return codes.ord
     if name == "chr":
@@ -156,7 +165,7 @@ evalListOf|func(machine: EvalMachine, value: EvalValue, using vk: KindCodes,) ->
         case .collection(id,):
             let box: EvalBox = evalBoxOf(machine = machine, id = id)
             if box.kind == vk.kindList:
-                return box.items
+                return evalVisibleItems(machine = machine, id = id)
             let blank: Array<EvalValue> = []
             return blank
         case _:
@@ -305,7 +314,7 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using codes: BuiltinCodes,
             return evalBuiltinBad(machine = out, name = "Dictionary.toArray")
         match args[0]:
             case .collection(id,):
-                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
+                let items: Array<EvalValue> = evalStorageItemsOf(machine = out, box = evalBoxOf(machine = out, id = id))
                 var pairs: Array<EvalValue> = []
                 var k: I32 = 0
                 while k + 1 < len(items):
@@ -325,7 +334,7 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using codes: BuiltinCodes,
             return evalBuiltinBad(machine = out, name = "Set.toArray")
         match args[0]:
             case .collection(id,):
-                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
+                let items: Array<EvalValue> = evalVisibleItems(machine = out, id = id)
                 var copy: Array<EvalValue> = []
                 var k: I32 = 0
                 while k < len(items):
@@ -337,6 +346,68 @@ evalBuiltinCall|func(machine: EvalMachine, word: I64, using codes: BuiltinCodes,
                 return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
             case _:
                 return evalBuiltinBad(machine = out, name = "Set.toArray")
+    if code == codes.last:
+        ; 末元素：按活跃长度取末位，越界与运行时同码；计数元素留一份交给结果槽。
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "Array.last")
+        match args[0]:
+            case .collection(id,):
+                let total: I32 = evalBoxOf(machine = out, id = id).pairs
+                if total <= 0:
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = "数组下标越界：-1/0")
+                    return out
+                let lastValue: EvalValue = evalVisibleAt(machine = out, id = id, at = total - 1)
+                return evalSetSlotOwned(machine = out, address = target, value = lastValue)
+            case _:
+                return evalBuiltinBad(machine = out, name = "Array.last")
+    if code == codes.pop:
+        ; 出栈：余下部分复制成独立数组，与末元素拼成二元组；两成员各持一份份额。
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "Array.pop")
+        match args[0]:
+            case .collection(id,):
+                let total: I32 = evalBoxOf(machine = out, id = id).pairs
+                if total <= 0:
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = "数组下标越界：-1/0")
+                    return out
+                let active: Array<EvalValue> = evalVisibleItems(machine = out, id = id)
+                let countedSource: Bool = evalBoxOf(machine = out, id = id).counted
+                var kept: Array<EvalValue> = []
+                var k: I32 = 0
+                while k < total - 1:
+                    kept = kept.append(active[k])
+                    if countedSource:
+                        out = evalRetainValue(machine = out, value = active[k])
+                    k = k + 1
+                let restValue: EvalValue = evalCollection(machine = out, kind = vk.kindList, items = kept)
+                let lastValue: EvalValue = active[total - 1]
+                out = evalRetainValue(machine = out, value = lastValue)
+                var members: Array<EvalValue> = [restValue, lastValue]
+                let pairValue: EvalValue = evalCollection(machine = out, kind = vk.kindTuple, items = members)
+                out = evalSetSlot(machine = out, address = target, value = pairValue)
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+            case _:
+                return evalBuiltinBad(machine = out, name = "Array.pop")
+    if code == codes.sliceToArray:
+        ; 切片转数组：复制活跃区间到新数组，元素按计数各留一份。
+        if argc < 1:
+            return evalBuiltinBad(machine = out, name = "Slice.toArray")
+        match args[0]:
+            case .collection(id,):
+                let items: Array<EvalValue> = evalVisibleItems(machine = out, id = id)
+                var copy: Array<EvalValue> = []
+                var k: I32 = 0
+                while k < len(items):
+                    out = evalRetainValue(machine = out, value = items[k])
+                    copy = copy.append(items[k])
+                    k = k + 1
+                let made: EvalValue = evalCollection(machine = out, kind = vk.kindList, items = copy)
+                out = evalSetSlot(machine = out, address = target, value = made)
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+            case _:
+                return evalBuiltinBad(machine = out, name = "Slice.toArray")
     ; 同步族：码段在任务族之后，故先于任务族认领；判段一律按降序，段与段之间不留重叠。
     if code >= codes.syncFirst:
         return evalSyncBuiltin(machine = out, code = code, args = args, target = target)
@@ -371,7 +442,7 @@ evalTaskBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
             return evalBuiltinBad(machine = out, name = "joinAll")
         match args[0]:
             case .collection(id,):
-                let items: Array<EvalValue> = evalBoxOf(machine = out, id = id).items
+                let items: Array<EvalValue> = evalVisibleItems(machine = out, id = id)
                 var pending: I32 = -1
                 var firstError: EvalValue = EvalValue.none
                 var hasError: Bool = false
