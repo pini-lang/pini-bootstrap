@@ -1200,6 +1200,15 @@ binaryOperandType|func(module: ir.IrModule, node: ir.IrNode,) -> (I32,):
 emitEnumCompare|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, left: String, right: String,) -> (ExprOut,):
     var done: ExprOut = out
     let typeId: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let result: ExprOut = emitEnumCompareTyped(ctx = done.ctx, module = module, typeId = typeId, op = node.op, left = left, right = right)
+    done.ctx = result.ctx
+    done.text = result.text
+    return done
+
+; 枚举比较内核：类型下标与操作码显式给，供元组分量比较复用。
+emitEnumCompareTyped|func(ctx: BodyCtx, module: ir.IrModule, typeId: I32, op: I32, left: String, right: String,) -> (ExprOut,):
+    var done: ExprOut = ExprOut()
+    done.ctx = ctx
     let agg: String = llvmAggregateName(pool = module.types, typeId = typeId)
     if len(agg) == 0:
         done.ctx = addGap(ctx = done.ctx, gap = "枚举比较的操作数没有聚合名")
@@ -1253,7 +1262,7 @@ emitEnumCompare|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, left: S
     let loaded: String = tempName(index = loadId)
     appendLine(sink = done.ctx.lines, text = "  " + loaded + " = load i1, ptr " + result.text)
     done.text = loaded
-    if node.op == 7:
+    if op == 7:
         let negId: I32 = done.ctx.temp
         done.ctx.temp = negId + 1
         let negated: String = tempName(index = negId)
@@ -1335,6 +1344,210 @@ loadPayloadSlot|func(ctx: BodyCtx, module: ir.IrModule, agg: String, base: Strin
     out.text = name
     return out
 
+; 元组成员比较：标量与文本直出 i1，嵌套元组递归，字符大小先落堆串走字节序。
+tupleComponentCompare|func(ctx: BodyCtx, module: ir.IrModule, typeId: I32, op: I32, left: String, right: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let tag: I32 = typeTagAt(module = module, typeId = typeId)
+    if tag == 19:
+        return tupleCompareValues(ctx = ctx, module = module, typeId = typeId, op = op, left = left, right = right)
+    let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
+    if tag == 8:
+        useExtern(use = out.ctx.externs, name = "strcmp")
+        let cmpId: I32 = out.ctx.temp
+        out.ctx.temp = cmpId + 1
+        let compared: String = tempName(index = cmpId)
+        appendLine(sink = out.ctx.lines, text = "  " + compared + " = call i32 @strcmp(ptr " + left + ", ptr " + right + ")")
+        let pred: String = stringComparePredicate(op = op)
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i32 " + compared + ", 0")
+        out.text = name
+        return out
+    if tag == 9:
+        if op == 6 || op == 7:
+            let id: I32 = out.ctx.temp
+            out.ctx.temp = id + 1
+            let name: String = tempName(index = id)
+            var pred: String = "icmp eq"
+            if op == 7:
+                pred = "icmp ne"
+            appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i64 " + left + ", " + right)
+            out.text = name
+            return out
+        let leftPtrOut: ExprOut = stringFacePointer(ctx = out.ctx, text = left, tag = 9)
+        out.ctx = leftPtrOut.ctx
+        let rightPtrOut: ExprOut = stringFacePointer(ctx = out.ctx, text = right, tag = 9)
+        out.ctx = rightPtrOut.ctx
+        useExtern(use = out.ctx.externs, name = "strcmp")
+        let cmpId: I32 = out.ctx.temp
+        out.ctx.temp = cmpId + 1
+        let compared: String = tempName(index = cmpId)
+        appendLine(sink = out.ctx.lines, text = "  " + compared + " = call i32 @strcmp(ptr " + leftPtrOut.text + ", ptr " + rightPtrOut.text + ")")
+        let pred: String = stringComparePredicate(op = op)
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i32 " + compared + ", 0")
+        useExtern(use = out.ctx.externs, name = "pini_str_release")
+        appendLine(sink = out.ctx.lines, text = "  call void @pini_str_release(ptr " + leftPtrOut.text + ")")
+        appendLine(sink = out.ctx.lines, text = "  call void @pini_str_release(ptr " + rightPtrOut.text + ")")
+        out.text = name
+        return out
+    if tag == 6:
+        var fpred: String = "fcmp oeq"
+        if op == 8:
+            fpred = "fcmp olt"
+        if op == 9:
+            fpred = "fcmp ole"
+        if op == 10:
+            fpred = "fcmp ogt"
+        if op == 11:
+            fpred = "fcmp oge"
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + fpred + " double " + left + ", " + right)
+        out.text = name
+        return out
+    if tag == 7:
+        if op != 6 && op != 7:
+            out.ctx = addGap(ctx = out.ctx, gap = "布尔分量只支持相等比较")
+            return out
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        var pred: String = "icmp eq"
+        if op == 7:
+            pred = "icmp ne"
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i1 " + left + ", " + right)
+        out.text = name
+        return out
+    if tag == 15:
+        if op != 6 && op != 7:
+            out.ctx = addGap(ctx = out.ctx, gap = "枚举分量只支持相等比较")
+            return out
+        return emitEnumCompareTyped(ctx = out.ctx, module = module, typeId = typeId, op = op, left = left, right = right)
+    if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 5:
+        let signed: Bool = tag == 1 || tag == 2 || tag == 5
+        var pred: String = "icmp eq"
+        if op == 7:
+            pred = "icmp ne"
+        if op == 8:
+            if signed:
+                pred = "icmp slt"
+            else:
+                pred = "icmp ult"
+        if op == 9:
+            if signed:
+                pred = "icmp sle"
+            else:
+                pred = "icmp ule"
+        if op == 10:
+            if signed:
+                pred = "icmp sgt"
+            else:
+                pred = "icmp ugt"
+        if op == 11:
+            if signed:
+                pred = "icmp sge"
+            else:
+                pred = "icmp uge"
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " " + spelling + " " + left + ", " + right)
+        out.text = name
+        return out
+    out.ctx = addGap(ctx = out.ctx, gap = "元组分量不支持比较 类别码 " + semantics.countText(tag))
+    return out
+
+; 元组比较：逐成员提取后递归；相等逐位与，大小按首个不等分量定，空元组按全等收口。
+tupleCompareValues|func(ctx: BodyCtx, module: ir.IrModule, typeId: I32, op: I32, left: String, right: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
+    let entry: ir.IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
+    let kids: Array<I32> = entry.kids
+    let isEquality: Bool = op == 6 || op == 7
+    var orderOp: I32 = 8
+    if op == 10 || op == 11:
+        orderOp = 10
+    var equalityTerms: Array<String> = []
+    var orderTerms: Array<String> = []
+    var i: I32 = 0
+    while i < len(kids):
+        let leftId: I32 = out.ctx.temp
+        out.ctx.temp = leftId + 1
+        let leftName: String = tempName(index = leftId)
+        appendLine(sink = out.ctx.lines, text = "  " + leftName + " = extractvalue " + spelling + " " + left + ", " + semantics.countText(i))
+        let rightId: I32 = out.ctx.temp
+        out.ctx.temp = rightId + 1
+        let rightName: String = tempName(index = rightId)
+        appendLine(sink = out.ctx.lines, text = "  " + rightName + " = extractvalue " + spelling + " " + right + ", " + semantics.countText(i))
+        let equalOut: ExprOut = tupleComponentCompare(ctx = out.ctx, module = module, typeId = kids[i], op = 6, left = leftName, right = rightName)
+        out.ctx = equalOut.ctx
+        if len(equalOut.text) == 0:
+            return out
+        equalityTerms = equalityTerms.append(equalOut.text)
+        if !isEquality:
+            let orderOut: ExprOut = tupleComponentCompare(ctx = out.ctx, module = module, typeId = kids[i], op = orderOp, left = leftName, right = rightName)
+            out.ctx = orderOut.ctx
+            if len(orderOut.text) == 0:
+                return out
+            orderTerms = orderTerms.append(orderOut.text)
+        i = i + 1
+    if isEquality:
+        var allEqual: String = "true"
+        var k: I32 = 0
+        while k < len(equalityTerms):
+            let nextId: I32 = out.ctx.temp
+            out.ctx.temp = nextId + 1
+            let next: String = tempName(index = nextId)
+            appendLine(sink = out.ctx.lines, text = "  " + next + " = and i1 " + allEqual + ", " + equalityTerms[k])
+            allEqual = next
+            k = k + 1
+        if op == 7:
+            let invId: I32 = out.ctx.temp
+            out.ctx.temp = invId + 1
+            let inverted: String = tempName(index = invId)
+            appendLine(sink = out.ctx.lines, text = "  " + inverted + " = xor i1 " + allEqual + ", true")
+            out.text = inverted
+            return out
+        if allEqual == "true" || allEqual == "false":
+            let matId: I32 = out.ctx.temp
+            out.ctx.temp = matId + 1
+            let materialized: String = tempName(index = matId)
+            appendLine(sink = out.ctx.lines, text = "  " + materialized + " = and i1 " + allEqual + ", true")
+            allEqual = materialized
+        out.text = allEqual
+        return out
+    var decided: String = "false"
+    var allEqual: String = "true"
+    var k: I32 = len(equalityTerms) - 1
+    while k >= 0:
+        let selId: I32 = out.ctx.temp
+        out.ctx.temp = selId + 1
+        let selected: String = tempName(index = selId)
+        appendLine(sink = out.ctx.lines, text = "  " + selected + " = select i1 " + equalityTerms[k] + ", i1 " + decided + ", i1 " + orderTerms[k])
+        decided = selected
+        let nextId: I32 = out.ctx.temp
+        out.ctx.temp = nextId + 1
+        let next: String = tempName(index = nextId)
+        appendLine(sink = out.ctx.lines, text = "  " + next + " = and i1 " + allEqual + ", " + equalityTerms[k])
+        allEqual = next
+        k = k - 1
+    let resId: I32 = out.ctx.temp
+    out.ctx.temp = resId + 1
+    let result: String = tempName(index = resId)
+    if op == 8 || op == 10:
+        appendLine(sink = out.ctx.lines, text = "  " + result + " = and i1 " + decided + ", true")
+    else:
+        appendLine(sink = out.ctx.lines, text = "  " + result + " = or i1 " + decided + ", " + allEqual)
+    out.text = result
+    return out
+
 ; 二元运算：整数一套、浮点一套；min/max 用比较加选择，其余按码出指令。
 ; 两侧先按操作数类型成形，混合宽度的操作数不会把不同宽度的值塞进同一条指令。
 emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
@@ -1348,6 +1561,11 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     let rightType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
     let lhsTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
     let rhsTag: I32 = typeTagOf(module = module, nodeId = node.kids[1])
+    if lhsTag == 19 || rhsTag == 19:
+        if lhsTag != 19 || rhsTag != 19 || node.op < 6 || node.op > 11:
+            done.ctx = addGap(ctx = done.ctx, gap = "元组二元只支持两侧同型比较 码 " + semantics.countText(node.op))
+            return done
+        return tupleCompareValues(ctx = done.ctx, module = module, typeId = leftType, op = node.op, left = left.text, right = right.text)
     if lhsTag == 9 || rhsTag == 9 || lhsTag == 8 || rhsTag == 8:
         return emitStringFaceBinary(out = done, module = module, node = node, left = left.text, right = right.text, lhsTag = lhsTag, rhsTag = rhsTag)
     if lhsTag == 15 || rhsTag == 15:
@@ -1402,6 +1620,22 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     done.text = name
     return done
 
+; 字符串比较谓词：六码到 icmp 谓词；未登记答空串。
+stringComparePredicate|func(op: I32,) -> (String,):
+    if op == 6:
+        return "icmp eq"
+    if op == 7:
+        return "icmp ne"
+    if op == 8:
+        return "icmp slt"
+    if op == 9:
+        return "icmp sle"
+    if op == 10:
+        return "icmp sgt"
+    if op == 11:
+        return "icmp sge"
+    return ""
+
 ; 字符串面二元：拼接走运行时拼接内核，比较走 strcmp 或字符相等通道。
 ; 字符是八字节内联值，与串比较时必须交给运行时按内容判，不能把它当指针传。
 emitStringFaceBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, left: String, right: String, lhsTag: I32, rhsTag: I32,) -> (ExprOut,):
@@ -1434,7 +1668,7 @@ emitStringFaceBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, le
     if node.op < 6 || node.op > 11:
         done.ctx = addGap(ctx = done.ctx, gap = "字符串面二元运算码 " + semantics.countText(node.op))
         return done
-    if lhsTag == 9 && rhsTag == 9:
+    if lhsTag == 9 && rhsTag == 9 && (node.op == 6 || node.op == 7):
         var cmp: String = "icmp ne"
         if node.op == 6:
             cmp = "icmp eq"
@@ -1445,26 +1679,37 @@ emitStringFaceBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, le
         done.text = name
         return done
     if lhsTag == 9 || rhsTag == 9:
-        if node.op != 6 && node.op != 7:
-            done.ctx = addGap(ctx = done.ctx, gap = "字符与其他串比大小")
-            return done
-        var charText: String = left
-        var stringText: String = right
+        ; 单字符先落成堆串再按字节序比较，用完归还；字符与字符串、字符与字符同规。
+        var leftPtr: String = left
+        var rightPtr: String = right
+        var leftOwned: Bool = false
+        var rightOwned: Bool = false
+        if lhsTag == 9:
+            let converted: ExprOut = stringFacePointer(ctx = done.ctx, text = left, tag = 9)
+            done.ctx = converted.ctx
+            leftPtr = converted.text
+            leftOwned = true
         if rhsTag == 9:
-            charText = right
-            stringText = left
-        useExtern(use = done.ctx.externs, name = "pini_char_equal_string")
+            let converted: ExprOut = stringFacePointer(ctx = done.ctx, text = right, tag = 9)
+            done.ctx = converted.ctx
+            rightPtr = converted.text
+            rightOwned = true
+        useExtern(use = done.ctx.externs, name = "strcmp")
         let hitId: I32 = done.ctx.temp
         done.ctx.temp = hitId + 1
         let hit: String = tempName(index = hitId)
-        appendLine(sink = done.ctx.lines, text = "  " + hit + " = call i32 @pini_char_equal_string(i64 " + charText + ", ptr " + stringText + ")")
-        var cmp: String = "icmp eq"
-        if node.op == 6:
-            cmp = "icmp ne"
+        appendLine(sink = done.ctx.lines, text = "  " + hit + " = call i32 @strcmp(ptr " + leftPtr + ", ptr " + rightPtr + ")")
+        let cmp: String = stringComparePredicate(op = node.op)
         let id: I32 = done.ctx.temp
         done.ctx.temp = id + 1
         let name: String = tempName(index = id)
         appendLine(sink = done.ctx.lines, text = "  " + name + " = " + cmp + " i32 " + hit + ", 0")
+        if leftOwned || rightOwned:
+            useExtern(use = done.ctx.externs, name = "pini_str_release")
+            if leftOwned:
+                appendLine(sink = done.ctx.lines, text = "  call void @pini_str_release(ptr " + leftPtr + ")")
+            if rightOwned:
+                appendLine(sink = done.ctx.lines, text = "  call void @pini_str_release(ptr " + rightPtr + ")")
         done.text = name
         return done
     useExtern(use = done.ctx.externs, name = "strcmp")

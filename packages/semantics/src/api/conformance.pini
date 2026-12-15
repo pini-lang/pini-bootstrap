@@ -86,3 +86,284 @@ implementsErrorTrait|func(unit: module_loader.CompilationUnit, decl: syntax.Decl
     if !declaresTrait(unit = unit, decl = decl, traitName = errorTraitName()):
         return false
     return hasMessageMethod(unit = unit, decl = decl)
+
+; 遵循问题类别：缺方法与签名不符。
+[TraitConformanceKind]
+traitMissingMember
+traitSignatureMismatch
+
+; 遵循问题：类别、文件、位置、类型名、特征名、方法名与细节。
+(TraitConformanceIssue)
+kind: TraitConformanceKind = .traitMissingMember
+file: String = ""
+offset: I32 = 0
+typeName: String = ""
+traitName: String = ""
+memberName: String = ""
+detail: String = ""
+
+; 特征要求：来源单元与声明下标、名字。
+(TraitRequirement)
+unit: I32 = -1
+decl: I32 = -1
+name: String = ""
+
+; 特征条目：特征名与要求方法表。
+(TraitInfo)
+name: String = ""
+required: Array<TraitRequirement> = []
+
+; 通用实现块条目：目标类型名与候选方法表。
+(UniversalBlock)
+owner: String = ""
+methods: Array<TraitRequirement> = []
+
+; 类别名：诊断渲染与测试共用同一拼写。
+traitConformanceKindName|func(_kind: TraitConformanceKind,) -> (String,):
+    match _kind:
+        case .traitMissingMember:
+            return "缺少特征要求的方法"
+        case .traitSignatureMismatch:
+            return "特征方法签名不符"
+    return "遵循错误"
+
+; 类别判定：按名称比，跨包枚举相等不可用。
+isTraitConformanceKind|func(kind: TraitConformanceKind, expected: TraitConformanceKind,) -> (Bool,):
+    return traitConformanceKindName(kind) == traitConformanceKindName(expected)
+
+; 声明名：取 ast 里的名字区间。
+conformanceName|func(unit: module_loader.CompilationUnit, decl: DeclNode,) -> (String,):
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    return decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+
+; 参数量：只数形参声明，接收者不计。
+conformanceParamCount|func(unit: module_loader.CompilationUnit, decl: DeclNode,) -> (I32,):
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var total: I32 = 0
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let param: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isParamDeclCode(param.kind) && !param.isSelf:
+            let name: String = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
+            if name != "self":
+                total = total + 1
+        i = i + 1
+    return total
+
+; 单返回类型名：命名或泛型头；元组只解一层；其余答空串。
+conformanceReturnName|func(unit: module_loader.CompilationUnit, decl: DeclNode,) -> (String,):
+    if decl.typeId < 0 || decl.typeId >= len(unit.ast.types):
+        return ""
+    var node: TypeNode = unit.ast.types[decl.typeId]
+    if syntax.isTupleTypeCode(node.kind):
+        if len(node.kids) != 1:
+            return ""
+        node = unit.ast.types[node.kids[0]]
+    if !syntax.isNamedTypeCode(node.kind) && !syntax.isGenericTypeCode(node.kind):
+        return ""
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    return decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+
+; 特征表查找：按名匹配，缺席答 -1。
+findTraitInfo|func(infos: Array<TraitInfo>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(infos):
+        if infos[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 通用实现块查方法：owner 与名字同时命中才答，缺席给空要求。
+findUniversalMethod|func(blocks: Array<UniversalBlock>, owner: String, name: String,) -> (TraitRequirement,):
+    var out: TraitRequirement = TraitRequirement()
+    var b: I32 = 0
+    while b < len(blocks):
+        if blocks[b].owner == owner:
+            var i: I32 = 0
+            while i < len(blocks[b].methods):
+                if blocks[b].methods[i].name == name:
+                    return blocks[b].methods[i]
+                i = i + 1
+        b = b + 1
+    return out
+
+; 特征要求收集：特征声明的抽象签名与特征实现块的无体签名；带体的是默认方法。
+collectTraitInfos|func(units: Array<module_loader.CompilationUnit>,) -> (Array<TraitInfo>,):
+    var infos: Array<TraitInfo> = []
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        var d: I32 = 0
+        while d < len(unit.ast.items):
+            let decl: DeclNode = unit.ast.decls[unit.ast.items[d]]
+            if syntax.isTraitDeclCode(decl.kind):
+                var info: TraitInfo = TraitInfo()
+                info.name = conformanceName(unit = unit, decl = decl)
+                var k: I32 = 0
+                while k < len(decl.kids):
+                    let kid: DeclNode = unit.ast.decls[decl.kids[k]]
+                    if syntax.isFunctionDeclCode(kid.kind):
+                        var req: TraitRequirement = TraitRequirement()
+                        req.unit = u
+                        req.decl = decl.kids[k]
+                        req.name = conformanceName(unit = unit, decl = kid)
+                        info.required = info.required.append(req)
+                    k = k + 1
+                infos = infos.append(info)
+            elif syntax.isTraitImplCode(decl.kind):
+                let traitName: String = conformanceName(unit = unit, decl = decl)
+                let at: I32 = findTraitInfo(infos = infos, name = traitName)
+                if at >= 0:
+                    var info: TraitInfo = infos[at]
+                    var k: I32 = 0
+                    while k < len(decl.kids):
+                        let kid: DeclNode = unit.ast.decls[decl.kids[k]]
+                        if syntax.isFunctionDeclCode(kid.kind) && kid.body < 0:
+                            var req: TraitRequirement = TraitRequirement()
+                            req.unit = u
+                            req.decl = decl.kids[k]
+                            req.name = conformanceName(unit = unit, decl = kid)
+                            info.required = info.required.append(req)
+                        k = k + 1
+                    infos[at] = info
+            d = d + 1
+        u = u + 1
+    return infos
+
+; 通用实现块收集：只收 `[[类型]]` 块的带体方法，其余块形不承载特征遵循。
+collectUniversalBlocks|func(units: Array<module_loader.CompilationUnit>,) -> (Array<UniversalBlock>,):
+    var blocks: Array<UniversalBlock> = []
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        var d: I32 = 0
+        while d < len(unit.ast.items):
+            let decl: DeclNode = unit.ast.decls[unit.ast.items[d]]
+            if syntax.isImplDeclCode(decl.kind) && syntax.isImplFormUniversal(decl.blockForm):
+                var block: UniversalBlock = UniversalBlock()
+                block.owner = conformanceName(unit = unit, decl = decl)
+                var k: I32 = 0
+                while k < len(decl.kids):
+                    let kid: DeclNode = unit.ast.decls[decl.kids[k]]
+                    if syntax.isFunctionDeclCode(kid.kind):
+                        var method: TraitRequirement = TraitRequirement()
+                        method.unit = u
+                        method.decl = decl.kids[k]
+                        method.name = conformanceName(unit = unit, decl = kid)
+                        block.methods = block.methods.append(method)
+                    k = k + 1
+                blocks = blocks.append(block)
+            d = d + 1
+        u = u + 1
+    return blocks
+
+; 方法签名粗比：参数量相同，返回类型名都为非空时须相同。
+conformanceSignaturesMatch|func(units: Array<module_loader.CompilationUnit>, required: TraitRequirement, candidate: TraitRequirement,) -> (Bool,):
+    let reqUnit: CompilationUnit = units[required.unit]
+    let candUnit: CompilationUnit = units[candidate.unit]
+    let reqDecl: DeclNode = reqUnit.ast.decls[required.decl]
+    let candDecl: DeclNode = candUnit.ast.decls[candidate.decl]
+    if conformanceParamCount(unit = reqUnit, decl = reqDecl) != conformanceParamCount(unit = candUnit, decl = candDecl):
+        return false
+    let reqReturn: String = conformanceReturnName(unit = reqUnit, decl = reqDecl)
+    let candReturn: String = conformanceReturnName(unit = candUnit, decl = candDecl)
+    if len(reqReturn) > 0 && len(candReturn) > 0 && reqReturn != candReturn:
+        return false
+    return true
+
+; 遵循检查：逐个用户类型核对 `实现:` 行的特征要求，方法只认 [[类型]] 通用实现块。
+; `Collection` 必选 len/toArray；其余特征读特征声明与特征实现块的无体签名。
+checkTraitConformances|func(units: Array<module_loader.CompilationUnit>,) -> (Array<TraitConformanceIssue>,):
+    var issues: Array<TraitConformanceIssue> = []
+    let infos: Array<TraitInfo> = collectTraitInfos(units = units)
+    let blocks: Array<UniversalBlock> = collectUniversalBlocks(units = units)
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < len(unit.ast.items):
+            let decl: DeclNode = unit.ast.decls[unit.ast.items[d]]
+            let isTypeDecl: Bool = syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isEnumDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind)
+            if isTypeDecl:
+                let typeName: String = conformanceName(unit = unit, decl = decl)
+                let traits: Array<String> = implementsOf(unit = unit, decl = decl, bytes = bytes)
+                var t: I32 = 0
+                while t < len(traits):
+                    let traitName: String = traits[t]
+                    if traitName != "Error" && traitName != "稳定码":
+                        if traitName == "Collection":
+                            let lenFound: TraitRequirement = findUniversalMethod(blocks = blocks, owner = typeName, name = "len")
+                            if lenFound.decl < 0:
+                                var issue: TraitConformanceIssue = TraitConformanceIssue()
+                                issue.file = unit.path
+                                issue.offset = decl.start
+                                issue.typeName = typeName
+                                issue.traitName = traitName
+                                issue.memberName = "len"
+                                issues = issues.append(issue)
+                            else:
+                                let lenDecl: DeclNode = units[lenFound.unit].ast.decls[lenFound.decl]
+                                if conformanceParamCount(unit = units[lenFound.unit], decl = lenDecl) != 0 || conformanceReturnName(unit = units[lenFound.unit], decl = lenDecl) != "I32":
+                                    var issue: TraitConformanceIssue = TraitConformanceIssue()
+                                    issue.kind = .traitSignatureMismatch
+                                    issue.file = units[lenFound.unit].path
+                                    issue.offset = lenDecl.start
+                                    issue.typeName = typeName
+                                    issue.traitName = traitName
+                                    issue.memberName = "len"
+                                    issue.detail = "期望 () -> (I32,)"
+                                    issues = issues.append(issue)
+                            let arrFound: TraitRequirement = findUniversalMethod(blocks = blocks, owner = typeName, name = "toArray")
+                            if arrFound.decl < 0:
+                                var issue: TraitConformanceIssue = TraitConformanceIssue()
+                                issue.file = unit.path
+                                issue.offset = decl.start
+                                issue.typeName = typeName
+                                issue.traitName = traitName
+                                issue.memberName = "toArray"
+                                issues = issues.append(issue)
+                            else:
+                                let arrDecl: DeclNode = units[arrFound.unit].ast.decls[arrFound.decl]
+                                if conformanceParamCount(unit = units[arrFound.unit], decl = arrDecl) != 0 || conformanceReturnName(unit = units[arrFound.unit], decl = arrDecl) != "Array":
+                                    var issue: TraitConformanceIssue = TraitConformanceIssue()
+                                    issue.kind = .traitSignatureMismatch
+                                    issue.file = units[arrFound.unit].path
+                                    issue.offset = arrDecl.start
+                                    issue.typeName = typeName
+                                    issue.traitName = traitName
+                                    issue.memberName = "toArray"
+                                    issue.detail = "期望 () -> (Array<T>,)"
+                                    issues = issues.append(issue)
+                        else:
+                            let at: I32 = findTraitInfo(infos = infos, name = traitName)
+                            if at >= 0:
+                                let info: TraitInfo = infos[at]
+                                var k: I32 = 0
+                                while k < len(info.required):
+                                    let req: TraitRequirement = info.required[k]
+                                    let cand: TraitRequirement = findUniversalMethod(blocks = blocks, owner = typeName, name = req.name)
+                                    if cand.decl < 0:
+                                        var issue: TraitConformanceIssue = TraitConformanceIssue()
+                                        issue.file = unit.path
+                                        issue.offset = decl.start
+                                        issue.typeName = typeName
+                                        issue.traitName = traitName
+                                        issue.memberName = req.name
+                                        issues = issues.append(issue)
+                                    elif !conformanceSignaturesMatch(units = units, required = req, candidate = cand):
+                                        let candDecl: DeclNode = units[cand.unit].ast.decls[cand.decl]
+                                        var issue: TraitConformanceIssue = TraitConformanceIssue()
+                                        issue.kind = .traitSignatureMismatch
+                                        issue.file = units[cand.unit].path
+                                        issue.offset = candDecl.start
+                                        issue.typeName = typeName
+                                        issue.traitName = traitName
+                                        issue.memberName = req.name
+                                        issue.detail = "签名与特征要求不一致"
+                                        issues = issues.append(issue)
+                                    k = k + 1
+                    t = t + 1
+            d = d + 1
+        u = u + 1
+    return issues
