@@ -2827,7 +2827,7 @@ evalIntOperandOk|func(value: EvalValue,) -> (Bool,):
             return false
 
 ; 二元求值：文本先走串面（拼接与比较），其余按算术与比较两族；未登记即缺口。
-evalCompute|func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+evalCompute|func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue, using vk: KindCodes,) -> (EvalComputed,):
     if evalHeldTextOf(value = left) >= 0 || evalHeldTextOf(value = right) >= 0:
         return evalTextBinary(op = op, left = left, right = right)
     if evalIsFloatValue(value = left) || evalIsFloatValue(value = right):
@@ -2988,11 +2988,22 @@ evalArithmetic|func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalCompute
     out.value = int64(lhs % rhs)
     return out
 
-; 比较：整数按有符号比，结果恒为布尔；字符串面随字符串族补。
-; 比较：带标签值（枚举、可选、结果）按用例与载荷比，其余按整数比。
-; 结构比较与宿主同向；发射通道改用例标签以外的口径另有缺口，本包不照抄它的实现。
-evalCompare|func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+; 比较：带标签值按用例与载荷比，元组逐分量递归，其余按整数比；结果恒为布尔。
+; 字符串面已由 evalCompute 路由到文本通道；元组相等走全等，大小按首个不等分量定。
+evalCompare|func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue, using vk: KindCodes,) -> (EvalComputed,):
     var out: EvalComputed = EvalComputed()
+    match left:
+        case .collection(id,):
+            match right:
+                case .collection(other,):
+                    let leftBox: EvalBox = evalBoxOf(machine = machine, id = id)
+                    let rightBox: EvalBox = evalBoxOf(machine = machine, id = other)
+                    if leftBox.kind == vk.kindTuple && rightBox.kind == vk.kindTuple:
+                        return evalTupleCompare(machine = machine, op = op, leftId = id, rightId = other)
+                case _:
+                    pass
+        case _:
+            pass
     let leftTag: I32 = evalTagOf(value = left)
     let rightTag: I32 = evalTagOf(value = right)
     if leftTag >= 0 || rightTag >= 0:
@@ -3018,6 +3029,56 @@ evalCompare|func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValu
         flag = lhs > rhs
     if op == 11:
         flag = lhs >= rhs
+    out.value = boolean(flag)
+    return out
+
+; 元组比较：逐分量递归；相等全等，大小按首个不等分量定，空元组按全等收口。
+evalTupleCompare|func(machine: EvalMachine, op: I32, leftId: I32, rightId: I32, using vk: KindCodes,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    let leftItems: Array<EvalValue> = evalVisibleItems(machine = machine, id = leftId)
+    let rightItems: Array<EvalValue> = evalVisibleItems(machine = machine, id = rightId)
+    if len(leftItems) != len(rightItems):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = "无效操作：元组比较长度不同")
+        return out
+    if op == 6 || op == 7:
+        let same: Bool = evalSameItems(machine = machine, left = leftItems, right = rightItems)
+        var flag: Bool = same
+        if op == 7:
+            flag = !same
+        out.value = boolean(flag)
+        return out
+    var less: Bool = false
+    var greater: Bool = false
+    var allEqual: Bool = true
+    var i: I32 = 0
+    while i < len(leftItems):
+        let equal: EvalComputed = evalCompute(machine = machine, op = 6, left = leftItems[i], right = rightItems[i])
+        if equal.failed:
+            return equal
+        let same: Bool = evalTruthOf(value = equal.value)
+        if !same:
+            allEqual = false
+            let lower: EvalComputed = evalCompute(machine = machine, op = 8, left = leftItems[i], right = rightItems[i])
+            if lower.failed:
+                return lower
+            let higher: EvalComputed = evalCompute(machine = machine, op = 10, left = leftItems[i], right = rightItems[i])
+            if higher.failed:
+                return higher
+            less = evalTruthOf(value = lower.value)
+            greater = evalTruthOf(value = higher.value)
+            i = len(leftItems)
+        else:
+            i = i + 1
+    var flag: Bool = false
+    if op == 8:
+        flag = less
+    if op == 9:
+        flag = less || allEqual
+    if op == 10:
+        flag = greater
+    if op == 11:
+        flag = greater || allEqual
     out.value = boolean(flag)
     return out
 
