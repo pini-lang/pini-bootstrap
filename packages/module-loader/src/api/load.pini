@@ -1,6 +1,13 @@
 [load|import]
 package = "../../../package"
 
+[clock|foreign]
+pini_monotonic_millis: () -> (I64,)
+
+; 毫秒时钟：装载阶段画像用单调时钟，单位毫秒。
+loadClockMillis|func() -> (I64,):
+    return unsafe pini_monotonic_millis()
+
 ; 待读单元：绝对路径用于读取，工作区相对路径用于排序与诊断。
 (PendingUnit)
 absPath: String = ""
@@ -183,6 +190,7 @@ loadPackageCached|func(packageAbs: String, plan: PackagePlan, cache: UnitCache, 
             out.errors = out.errors.append(loaded.error)
         else:
             out.units = out.units.append(loaded.unit)
+            out.parseMs = out.parseMs + loaded.parseMs
             if loaded.cached:
                 out.cachedUnits = out.cachedUnits + 1
         i = i + 1
@@ -198,7 +206,10 @@ loadUnitFileCached|func(absPath: String, unitPath: String, cache: UnitCache,) ->
     let read = tryReadFile(absPath)
     match read:
         case .ok(text,):
-            return loadUnitCached(path = unitPath, text = text, cache = cache)
+            let parseStart: I64 = loadClockMillis()
+            var loaded: UnitLoad = loadUnitCached(path = unitPath, text = text, cache = cache)
+            loaded.parseMs = (loadClockMillis() - parseStart) as I32
+            return loaded
         case .err(_reason,):
             out.failed = true
             out.error = makeLoadError(kind = .errorFileUnreadable, path = unitPath, detail = "读取内建拒绝该文件")
@@ -256,6 +267,7 @@ loadWorkspace|func(_plan: BuildPlan,) -> (LoadResult,):
     while i < len(_plan.packages):
         let loaded: LoadResult = loadPackageCached(packageAbs = _plan.rootPath + "/" + _plan.packages[i].rootPath, plan = _plan.packages[i], cache = cache, includeTests = _plan.includeTests)
         out.cachedUnits = out.cachedUnits + loaded.cachedUnits
+        out.parseMs = out.parseMs + loaded.parseMs
         var u: I32 = 0
         while u < len(loaded.units):
             out.units = out.units.append(loaded.units[u])
@@ -287,7 +299,9 @@ errors: Array<LoadError> = []
 macros: Array<PlanMacro> = []
 skips: Array<PlanSkip> = []
 ; 从单元缓存取回的单元数：解析面读它；语义、产物与诊断不受缓存影响。
+; parseMs 记词法语法阶段耗时：解析与缓存反序列化都计入，只作画像读数。
 cachedUnits: I32 = 0
+parseMs: I32 = 0
 
 ; 单文件装载：一个入口文件自成一组，单元路径按调用方给的写法记，诊断里与输入一致。
 ; 没有包图，import 别的包因此不成立——「单文件即独立程序」正是这个意思。
@@ -323,6 +337,7 @@ loadWorkspaceGrouped|func(_plan: BuildPlan, stdlib: StdlibOption,) -> (Workspace
         let planned: PackagePlan = _plan.packages[i]
         let loaded: LoadResult = loadPackageCached(packageAbs = _plan.rootPath + "/" + planned.rootPath, plan = planned, cache = cache, includeTests = _plan.includeTests)
         out.cachedUnits = out.cachedUnits + loaded.cachedUnits
+        out.parseMs = out.parseMs + loaded.parseMs
         var group: PackageUnits = PackageUnits()
         group.name = planned.name
         group.rootPath = planned.rootPath

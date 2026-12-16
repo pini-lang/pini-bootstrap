@@ -298,8 +298,9 @@ wsExprChecks|func(_state: WorkspaceState,) -> (Array<diagnosticsModule.Diagnosti
     return out
 
 ; 工作区诊断：词法语法先跑，有错即短路；其余按注册、类型、边界、体与表达式串起。
-workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan,) -> (Array<diagnosticsModule.Diagnostic>,):
+workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan, _profile: WorkspaceProfile,) -> (Array<diagnosticsModule.Diagnostic>,):
     var out: Array<diagnosticsModule.Diagnostic> = []
+    let diagStart: I64 = nowMillis()
     let units: Array<module_loader.CompilationUnit> = _state.units
     var pre: Array<diagnosticsModule.Diagnostic> = wsLexicalDiagnostics(units)
     var i: I32 = 0
@@ -323,6 +324,7 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
             hasError = true
         i = i + 1
     if hasError:
+        profileAddPhase(_profile, "诊断", profileElapsed(diagStart))
         return diagnosticsModule.sortDiagnostics(out)
     let symbols: Array<diagnosticsModule.Diagnostic> = wsSymbolDiagnostics(_state.env.table)
     i = 0
@@ -349,6 +351,8 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
     while i < len(cross):
         out = out.append(cross[i])
         i = i + 1
+    profileAddPhase(_profile, "诊断", profileElapsed(diagStart))
+    let bodyStart: I64 = nowMillis()
     var u: I32 = 0
     while u < len(units):
         let bytes: Array<U8> = module_loader.unitBytes(units[u])
@@ -362,6 +366,7 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
     while i < len(exprs):
         out = out.append(exprs[i])
         i = i + 1
+    profileAddPhase(_profile, "体检查", profileElapsed(bodyStart))
     return diagnosticsModule.sortDiagnostics(out)
 
 ; 文本命中：整串相等即真，线性扫描小表。
@@ -394,10 +399,10 @@ workspaceLspDiagnostics|func(_state: WorkspaceState, _unit: I32, _limit: I32,) -
         i = i + 1
     return sortLspDiagnostics(items)
 
-; 工作区诊断数组：把条目编码成协议诊断数组文本；快照未就绪答空串。
+; 工作区诊断数组：把条目编码成协议诊断数组文本；快照不可用答空串。
 workspaceDiagnosticsArrayJson|func(_server: LspServer, _doc: DocumentState,) -> (String,):
     let state: WorkspaceState = _server.workspace
-    if !state.ready:
+    if !workspaceAvailable(_server):
         return ""
     let unitAt: I32 = documentUnitIndex(_server, state, _doc.uri)
     if unitAt < 0:
@@ -434,18 +439,29 @@ workspaceDiagnosticsBody|func(_server: LspServer, _doc: DocumentState,) -> (Stri
     fields = fields.append(support.jsonMember("params", support.jsonObjectText(params)))
     return support.jsonObjectText(fields)
 
-; 去抖维护：脏标记满二百五十毫秒才重建快照，并重推所有打开文档的诊断。
-serviceWorkspaceAt|func(_server: LspServer, _nowMs: I64,) -> (Array<String>,):
+; 打开文档诊断推送：快照重建后按工作区全量诊断逐份推送。
+workspaceDiagnosticPushes|func(_server: LspServer,) -> (Array<String>,):
     var out: Array<String> = []
-    if !_server.workspaceDirty:
-        return out
-    if _nowMs - _server.dirtySinceMs < 250:
-        return out
-    refreshWorkspace(_server)
-    _server.workspaceDirty = false
-    _server.dirtyCount = 0
     var i: I32 = 0
     while i < len(_server.documents):
         out = out.append(workspaceDiagnosticsBody(_server, _server.documents[i]))
         i = i + 1
     return out
+
+; 显式索引任务：整份重建、清脏并返回打开文档诊断推送；命令与自动索引共用。
+runIndexTask|func(_server: LspServer,) -> (Array<String>,):
+    refreshWorkspace(_server)
+    _server.workspaceDirty = false
+    _server.dirtyCount = 0
+    return workspaceDiagnosticPushes(_server)
+
+; 空闲维护：仅自动索引开启且脏标记到时时运行索引任务，缺省不自动重建。
+serviceWorkspaceAt|func(_server: LspServer, _nowMs: I64,) -> (Array<String>,):
+    var out: Array<String> = []
+    if !_server.autoIndex:
+        return out
+    if !_server.workspaceDirty:
+        return out
+    if _nowMs - _server.dirtySinceMs < 250:
+        return out
+    return runIndexTask(_server)
