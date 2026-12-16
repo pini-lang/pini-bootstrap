@@ -33,8 +33,17 @@ typed: I32 = 0
 
 ; 前半段入口：规划失败或装载失败即 ok=假，调用方据此收场，不往下发半份环境。
 frontHalf|func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool,) -> (FrontHalf,):
-    var out: FrontHalf = FrontHalf()
     let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib, includeTests = includeTests)
+    return frontHalfOf(entry = entry)
+
+; 前半段定向：只装给定成员包的依赖闭包，照同一份链建环境。
+frontHalfClosure|func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool, closureName: String,) -> (FrontHalf,):
+    let entry: EntryUnits = loadEntryTargeted(root = root, target = closureName, stdlib = stdlib, includeTests = includeTests)
+    return frontHalfOf(entry = entry)
+
+; 前半段主体：入参是已装好的入口载荷，目录整树与包闭包两路在这里合流。
+frontHalfOf|func(entry: EntryUnits,) -> (FrontHalf,):
+    var out: FrontHalf = FrontHalf()
     if len(entry.plan.errors) > 0 || !entry.ok:
         print("workspace-plan-failed", len(entry.plan.errors) + len(entry.units.errors))
         return out
@@ -79,6 +88,23 @@ lowerEnvOf|func(fh: FrontHalf,) -> (ir.LowerEnv,):
 assembleWorkspace|func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool,) -> (LowerOutcome,):
     var out: LowerOutcome = LowerOutcome()
     let fh: FrontHalf = frontHalf(root = root, stdlib = stdlib, includeTests = includeTests)
+    if !fh.ok:
+        return out
+    out.units = fh.units
+    out.packages = fh.packages
+    out.plan = fh.plan
+    out.module = ir.lowerWorkspace(input = lowerEnvOf(fh = fh))
+    out.check = ir.validateModule(module = out.module)
+    out.typed = fh.typed
+    return out
+
+; 闭包装配：按成员包名只装依赖闭包再降载；空包名退回整工作区装配。
+; 多可执行入口的工作区整树发射会撞同名 main，单独发射某个产物走这一路。
+assembleWorkspaceClosure|func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool, closureName: String,) -> (LowerOutcome,):
+    if len(closureName) == 0:
+        return assembleWorkspace(root = root, stdlib = stdlib, includeTests = includeTests)
+    var out: LowerOutcome = LowerOutcome()
+    let fh: FrontHalf = frontHalfClosure(root = root, stdlib = stdlib, includeTests = includeTests, closureName = closureName)
     if !fh.ok:
         return out
     out.units = fh.units

@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SEED = Path(os.environ.get("PINI_SEED_ROOT") or ROOT / ".seed" / "pini-swift")
 CASES = ROOT / "tests" / "conformance" / "cases"
 BASELINE = ROOT / "tests" / "conformance" / "divergence-baseline.tsv"
-WORK = ROOT / ".build" / "tests" / "conformance"
+# 工作目录可由环境变量改道：自洽链给两代各开一份空目录，避免二跑时清理旧产物撞删除审计。
+WORK = Path(os.environ.get("PINI_CONFORMANCE_WORK") or ROOT / ".build" / "tests" / "conformance")
 
 CATEGORIES = {
     "legal", "illegal", "unicode", "path", "diagnostics",
