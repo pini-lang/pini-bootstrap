@@ -1,0 +1,70 @@
+; 进程内文件缓存：按内容键保存已装载单元（含记号、旁路注释与语法树），供同一进程重复刷新复用。
+; 容量到顶时淘汰最久未用的槽；键含缓存身份，编译器自述或格式版本变化即整体换键。
+[memcache|import]
+package = "../../../package"
+
+; 进程内文件缓存：键、单元与最近使用序号三条并行表，容量零表示关闭。
+{FileUnitCache}
+capacity: I32 = 0
+identity: String = ""
+keys: Array<String> = []
+units: Array<CompilationUnit> = []
+stamps: Array<I64> = []
+clock: I64 = 0
+hits: I32 = 0
+misses: I32 = 0
+
+; 建缓存：容量为槽数上限，身份取单元缓存同一份自述串。
+newFileUnitCache|func(_capacity: I32,) -> (FileUnitCache,):
+    var out: FileUnitCache = FileUnitCache()
+    out.capacity = _capacity
+    out.identity = unitCacheIdentity()
+    return out
+
+; 查槽：命中即刷新最近使用序号并记一次命中，未命中记一次未命中。
+memCacheLookup|func(_cache: FileUnitCache, _key: String,) -> (I32,):
+    if _cache.capacity <= 0:
+        return -1
+    var i: I32 = 0
+    while i < len(_cache.keys):
+        if _cache.keys[i] == _key:
+            _cache.clock = _cache.clock + 1
+            _cache.stamps[i] = _cache.clock
+            _cache.hits = _cache.hits + 1
+            return i
+        i = i + 1
+    _cache.misses = _cache.misses + 1
+    return -1
+
+; 存槽：已有同键就原位替换，否则补槽或淘汰最旧槽；容量零时不写。
+memCacheStore|func(_cache: FileUnitCache, _key: String, _unit: CompilationUnit,) -> ():
+    if _cache.capacity <= 0:
+        return
+    var i: I32 = 0
+    while i < len(_cache.keys):
+        if _cache.keys[i] == _key:
+            _cache.clock = _cache.clock + 1
+            _cache.units[i] = _unit
+            _cache.stamps[i] = _cache.clock
+            return
+        i = i + 1
+    _cache.clock = _cache.clock + 1
+    if len(_cache.keys) < _cache.capacity:
+        _cache.keys = _cache.keys.append(_key)
+        _cache.units = _cache.units.append(_unit)
+        _cache.stamps = _cache.stamps.append(_cache.clock)
+        return
+    var oldest: I32 = 0
+    var j: I32 = 1
+    while j < len(_cache.keys):
+        if _cache.stamps[j] < _cache.stamps[oldest]:
+            oldest = j
+        j = j + 1
+    _cache.keys[oldest] = _key
+    _cache.units[oldest] = _unit
+    _cache.stamps[oldest] = _cache.clock
+    return
+
+; 内容键：身份与归一文一起取摘要，与磁盘单元缓存的键口径一致。
+memCacheKey|func(_cache: FileUnitCache, _text: String,) -> (String,):
+    return package.sha256Hex(_cache.identity + "\n" + _text)

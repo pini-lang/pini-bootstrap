@@ -180,12 +180,17 @@ collectPackage|func(packageAbs: String, plan: PackagePlan, includeTests: Bool,) 
 ; 装载一个包：先按全部 target 收集去重，再逐个解析；同一文件不因多 target 解析两遍。
 ; 带缓存的包装载：逐文件过户缓存，命中即反序列化，未命中才解析。
 loadPackageCached|func(packageAbs: String, plan: PackagePlan, cache: UnitCache, includeTests: Bool,) -> (LoadResult,):
+    var memory: FileUnitCache = FileUnitCache()
+    return loadPackageCachedWith(packageAbs = packageAbs, plan = plan, cache = cache, includeTests = includeTests, memory = memory)
+
+; 带两层缓存的包装载：内存槽在前、磁盘单元缓存在后，两者都未命中才解析。
+loadPackageCachedWith|func(packageAbs: String, plan: PackagePlan, cache: UnitCache, includeTests: Bool, memory: FileUnitCache,) -> (LoadResult,):
     var out: LoadResult = LoadResult()
     let set: SourceSet = collectPackage(packageAbs = packageAbs, plan = plan, includeTests = includeTests)
     out.errors = set.errors
     var i: I32 = 0
     while i < len(set.files):
-        let loaded: UnitLoad = loadUnitFileCached(absPath = set.files[i].absPath, unitPath = set.files[i].unitPath, cache = cache)
+        let loaded: UnitLoad = loadUnitFileWithMemory(absPath = set.files[i].absPath, unitPath = set.files[i].unitPath, diskCache = cache, memory = memory)
         if loaded.failed:
             out.errors = out.errors.append(loaded.error)
         else:
@@ -195,6 +200,25 @@ loadPackageCached|func(packageAbs: String, plan: PackagePlan, cache: UnitCache, 
                 out.cachedUnits = out.cachedUnits + 1
         i = i + 1
     return out
+
+; 读单个源文件（带两层缓存）：存在性与可读性判法同无缓存那条，解析委托给内存缓存装载。
+loadUnitFileWithMemory|func(absPath: String, unitPath: String, diskCache: UnitCache, memory: FileUnitCache,) -> (UnitLoad,):
+    var out: UnitLoad = UnitLoad()
+    if !exists(absPath):
+        out.failed = true
+        out.error = makeLoadError(kind = .errorFileMissing, path = unitPath, detail = "")
+        return out
+    let read = tryReadFile(absPath)
+    match read:
+        case .ok(text,):
+            let parseStart: I64 = loadClockMillis()
+            var loaded: UnitLoad = loadUnitWithMemory(path = unitPath, text = text, diskCache = diskCache, memory = memory)
+            loaded.parseMs = (loadClockMillis() - parseStart) as I32
+            return loaded
+        case .err(_reason,):
+            out.failed = true
+            out.error = makeLoadError(kind = .errorFileUnreadable, path = unitPath, detail = "读取内建拒绝该文件")
+            return out
 
 ; 读单个源文件（带缓存）：存在性与可读性判法同无缓存那条。
 loadUnitFileCached|func(absPath: String, unitPath: String, cache: UnitCache,) -> (UnitLoad,):
@@ -306,8 +330,17 @@ parseMs: I32 = 0
 ; 单文件装载：一个入口文件自成一组，单元路径按调用方给的写法记，诊断里与输入一致。
 ; 没有包图，import 别的包因此不成立——「单文件即独立程序」正是这个意思。
 loadFileGrouped|func(path: String, stdlib: StdlibOption,) -> (WorkspaceUnits,):
+    var memory: FileUnitCache = FileUnitCache()
+    return loadFileGroupedWith(path = path, stdlib = stdlib, memory = memory)
+
+; 带内存缓存的单文件装载：入口文件走内存槽，标准库装配不变。
+loadFileGroupedCached|func(path: String, stdlib: StdlibOption, memory: FileUnitCache,) -> (WorkspaceUnits,):
+    return loadFileGroupedWith(path = path, stdlib = stdlib, memory = memory)
+
+loadFileGroupedWith|func(path: String, stdlib: StdlibOption, memory: FileUnitCache,) -> (WorkspaceUnits,):
     var out: WorkspaceUnits = WorkspaceUnits()
-    let loaded: UnitLoad = loadUnitFile(absPath = path, unitPath = path)
+    var diskCache: UnitCache = UnitCache()
+    let loaded: UnitLoad = loadUnitFileWithMemory(absPath = path, unitPath = path, diskCache = diskCache, memory = memory)
     if loaded.failed:
         out.errors = out.errors.append(loaded.error)
         return out
@@ -325,6 +358,14 @@ loadFileGrouped|func(path: String, stdlib: StdlibOption,) -> (WorkspaceUnits,):
 ; 计划文件读一次，逐包按脚本步骤并入生成模块；未声明构建面的包不受影响。
 ; 装载完成后按选项装配标准库：整个工作区只装一份，装不上记一条装载错误。
 loadWorkspaceGrouped|func(_plan: BuildPlan, stdlib: StdlibOption,) -> (WorkspaceUnits,):
+    var memory: FileUnitCache = FileUnitCache()
+    return loadWorkspaceGroupedWith(_plan, stdlib = stdlib, memory = memory)
+
+; 带进程内文件缓存的工作区装载：逐单元先查内存槽，未命中再走磁盘单元缓存。
+loadWorkspaceGroupedCached|func(_plan: BuildPlan, stdlib: StdlibOption, memory: FileUnitCache,) -> (WorkspaceUnits,):
+    return loadWorkspaceGroupedWith(_plan, stdlib = stdlib, memory = memory)
+
+loadWorkspaceGroupedWith|func(_plan: BuildPlan, stdlib: StdlibOption, memory: FileUnitCache,) -> (WorkspaceUnits,):
     var out: WorkspaceUnits = WorkspaceUnits()
     if !_plan.isOK():
         return out
@@ -335,7 +376,7 @@ loadWorkspaceGrouped|func(_plan: BuildPlan, stdlib: StdlibOption,) -> (Workspace
     var i: I32 = 0
     while i < len(_plan.packages):
         let planned: PackagePlan = _plan.packages[i]
-        let loaded: LoadResult = loadPackageCached(packageAbs = _plan.rootPath + "/" + planned.rootPath, plan = planned, cache = cache, includeTests = _plan.includeTests)
+        let loaded: LoadResult = loadPackageCachedWith(packageAbs = _plan.rootPath + "/" + planned.rootPath, plan = planned, cache = cache, includeTests = _plan.includeTests, memory = memory)
         out.cachedUnits = out.cachedUnits + loaded.cachedUnits
         out.parseMs = out.parseMs + loaded.parseMs
         var group: PackageUnits = PackageUnits()
@@ -366,7 +407,7 @@ loadWorkspaceGrouped|func(_plan: BuildPlan, stdlib: StdlibOption,) -> (Workspace
         i = i + 1
     if stdlib.enabled:
         let paths: Array<String> = stdlibSourcePaths(option = stdlib, workspaceRoot = _plan.rootPath)
-        out = assembleStdlib(ws = out, paths = paths)
+        out = assembleStdlibCached(ws = out, paths = paths, memory = memory)
     return out
 
 ; 单元包名表：与单元数组同序，逐项按归属取包名；降载与诊断按这个下标查本包宏表。

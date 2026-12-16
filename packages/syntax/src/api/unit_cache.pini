@@ -8,19 +8,21 @@ diagnosticsModule = "../../../diagnostics"
 ok: Bool = false
 ast: Ast = Ast()
 segments: Array<Segment> = []
+tokens: Array<Token> = []
+comments: Array<Comment> = []
 issues: Array<LexIssue> = []
 warnings: Array<LexWarning> = []
 diagnostics: Array<diagnosticsModule.Diagnostic> = []
 
 ; 格式版本：字段序、行记号或枚举短码一改就要升；旧文件随即读不成载荷，按未命中处理。
 unitCacheVersion|func() -> (I32,):
-    return 2
+    return 3
 
 ; 编码：头段给版本与四池容量，随后逐池逐节点一行，末尾接词法三表与诊断。
 ; 容量写进头段是为了让截断的文件能被认出来：节点数对不上即整份作废。
-encodeUnitPayload|func(ast: Ast, segments: Array<Segment>, issues: Array<LexIssue>, warnings: Array<LexWarning>, diagnostics: Array<diagnosticsModule.Diagnostic>,) -> (String,):
+encodeUnitPayload|func(ast: Ast, segments: Array<Segment>, tokens: Array<Token>, comments: Array<Comment>, issues: Array<LexIssue>, warnings: Array<LexWarning>, diagnostics: Array<diagnosticsModule.Diagnostic>,) -> (String,):
     var text: String = "v\t" + support.intText(value = unitCacheVersion()) + "\n"
-    text = text + "ast\t" + support.intText(value = len(ast.types)) + "\t" + support.intText(value = len(ast.exprs)) + "\t" + support.intText(value = len(ast.stmts)) + "\t" + support.intText(value = len(ast.decls)) + "\t" + support.intText(value = len(ast.items)) + "\n"
+    text = text + "ast\t" + support.intText(value = len(ast.types)) + "\t" + support.intText(value = len(ast.exprs)) + "\t" + support.intText(value = len(ast.stmts)) + "\t" + support.intText(value = len(ast.decls)) + "\t" + support.intText(value = len(ast.items)) + "\t" + support.intText(value = len(tokens)) + "\t" + support.intText(value = len(comments)) + "\n"
     var i: I32 = 0
     while i < len(ast.types):
         let one: TypeNode = ast.types[i]
@@ -51,6 +53,16 @@ encodeUnitPayload|func(ast: Ast, segments: Array<Segment>, issues: Array<LexIssu
         text = text + "g\t" + support.intText(value = ucSegmentKindCode(value = one.kind)) + "\t" + support.intText(value = one.code) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\n"
         i = i + 1
     i = 0
+    while i < len(tokens):
+        let one: Token = tokens[i]
+        text = text + "k\t" + support.intText(value = kindTag(one.kind)) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\t" + support.intText(value = one.nameStart) + "\t" + support.intText(value = one.nameEnd) + "\t" + support.intText(value = one.segmentBase) + "\t" + support.intText(value = one.segmentLength) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(comments):
+        let one: Comment = comments[i]
+        text = text + "c\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\t" + ucFlagText(value = one.ownLine) + "\n"
+        i = i + 1
+    i = 0
     while i < len(issues):
         let one: LexIssue = issues[i]
         text = text + "q\t" + support.intText(value = ucIssueKindCode(value = one.kind)) + "\t" + support.intText(value = one.start) + "\t" + support.intText(value = one.end) + "\n"
@@ -71,6 +83,8 @@ decodeUnitPayload|func(text: String,) -> (UnitPayload,):
     var wantStmts: I32 = -1
     var wantDecls: I32 = -1
     var wantItems: I32 = -1
+    var wantTokens: I32 = -1
+    var wantComments: I32 = -1
     let lines: Array<String> = text.split("\n")
     var i: I32 = 0
     while i < len(lines):
@@ -86,6 +100,8 @@ decodeUnitPayload|func(text: String,) -> (UnitPayload,):
             wantStmts = support.intField(text = ucFieldAt(fields = fields, at = 3))
             wantDecls = support.intField(text = ucFieldAt(fields = fields, at = 4))
             wantItems = support.intField(text = ucFieldAt(fields = fields, at = 5))
+            wantTokens = support.intField(text = ucFieldAt(fields = fields, at = 6))
+            wantComments = support.intField(text = ucFieldAt(fields = fields, at = 7))
         elif tag == "t":
             out.ast.types = out.ast.types.append(ucTypeNodeOf(fields = fields))
         elif tag == "e":
@@ -98,6 +114,10 @@ decodeUnitPayload|func(text: String,) -> (UnitPayload,):
             out.ast.items = out.ast.items.append(support.intField(text = ucFieldAt(fields = fields, at = 1)))
         elif tag == "g":
             out.segments = out.segments.append(ucSegmentOf(fields = fields))
+        elif tag == "k":
+            out.tokens = out.tokens.append(ucTokenOf(fields = fields))
+        elif tag == "c":
+            out.comments = out.comments.append(ucCommentOf(fields = fields))
         elif tag == "q":
             out.issues = out.issues.append(ucIssueOf(fields = fields))
         elif tag == "w":
@@ -107,7 +127,7 @@ decodeUnitPayload|func(text: String,) -> (UnitPayload,):
         i = i + 1
     if !out.ok:
         return out
-    if wantTypes != len(out.ast.types) || wantExprs != len(out.ast.exprs) || wantStmts != len(out.ast.stmts) || wantDecls != len(out.ast.decls) || wantItems != len(out.ast.items):
+    if wantTypes != len(out.ast.types) || wantExprs != len(out.ast.exprs) || wantStmts != len(out.ast.stmts) || wantDecls != len(out.ast.decls) || wantItems != len(out.ast.items) || wantTokens != len(out.tokens) || wantComments != len(out.comments):
         out.ok = false
         return out
     out.diagnostics = diagnosticsModule.replayDecode(text = diagText)
@@ -225,6 +245,25 @@ ucDeclNodeOf|func(fields: Array<String>,) -> (DeclNode,):
     one.generic = ucKidsOf(text = ucFieldAt(fields = fields, at = 19))
     one.composed = ucFieldAt(fields = fields, at = 20) == "1"
     one.blockForm = support.intField(text = ucFieldAt(fields = fields, at = 21))
+    return one
+
+ucTokenOf|func(fields: Array<String>,) -> (Token,):
+    var one: Token = Token()
+    one.kind = kindFromTag(support.intField(text = ucFieldAt(fields = fields, at = 1)))
+    one.tag = kindTag(one.kind)
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 3))
+    one.nameStart = support.intField(text = ucFieldAt(fields = fields, at = 4))
+    one.nameEnd = support.intField(text = ucFieldAt(fields = fields, at = 5))
+    one.segmentBase = support.intField(text = ucFieldAt(fields = fields, at = 6))
+    one.segmentLength = support.intField(text = ucFieldAt(fields = fields, at = 7))
+    return one
+
+ucCommentOf|func(fields: Array<String>,) -> (Comment,):
+    var one: Comment = Comment()
+    one.start = support.intField(text = ucFieldAt(fields = fields, at = 1))
+    one.end = support.intField(text = ucFieldAt(fields = fields, at = 2))
+    one.ownLine = ucFieldAt(fields = fields, at = 3) == "1"
     return one
 
 ucSegmentOf|func(fields: Array<String>,) -> (Segment,):
