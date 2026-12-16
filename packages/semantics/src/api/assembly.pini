@@ -1,0 +1,887 @@
+; 分段装配：按包切段装配语义状态，段按源摘要与依赖接口摘要复用，改动包重算。
+; 全局符号表、类型表与成员环境由各段切片与摘要回灌合并，检查口径与整工作区装配一致。
+[assembly|import]
+module_loader = "../../../module-loader"
+package = "../../../package"
+
+; 包计划：注册切片、源摘要与排序后的依赖名，供本轮到各阶段读。
+(GroupPlan)
+name: String = ""
+rootPath: String = ""
+requires: Array<String> = []
+sourceDigest: String = ""
+table: SymbolTable = SymbolTable()
+
+; 包段：一个包的摘要、注册切片与解析切片；解析切片按本状态的单元下标与池下标记账。
+(PackageSegment)
+name: String = ""
+rootPath: String = ""
+requires: Array<String> = []
+unitPaths: Array<String> = []
+sourceDigest: String = ""
+stdlibDigest: String = ""
+dependencyDigests: Array<DependencyDigest> = []
+summary: PackageSummary = PackageSummary()
+interfaceDigest: String = ""
+symbolsTable: SymbolTable = SymbolTable()
+bindings: Array<TypeBinding> = []
+members: Array<TypeMember> = []
+resolveErrors: Array<TypeError> = []
+recomputed: Bool = false
+
+; 装配状态：合并后的表与环境、各包段、本次重算与复用的包名表。
+(AssemblyState)
+revision: I32 = 0
+unitPaths: Array<String> = []
+unitPackages: Array<String> = []
+segments: Array<PackageSegment> = []
+recomputed: Array<String> = []
+reused: Array<String> = []
+table: SymbolTable = SymbolTable()
+types: TypeTable = TypeTable()
+env: MemberEnv = MemberEnv()
+exprTypes: ExprTypes = ExprTypes()
+generics: GenericFill = GenericFill()
+
+; 声明局部类型补齐结果：填过局部标注后的表达式类型表与池。
+(DeclaredPatch)
+types: ExprTypes = ExprTypes()
+pool: TypePool = TypePool()
+
+; 分段实例化结果：回写后的成员环境与实例表。
+(GenericOutcome)
+env: MemberEnv = MemberEnv()
+generics: GenericFill = GenericFill()
+
+; 路径查下标：在按序路径表中找完全相等项，未命中答 -1。
+unitIndexInPaths|func(paths: Array<String>, path: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(paths):
+        if paths[i] == path:
+            return i
+        i = i + 1
+    return -1
+
+; 前缀判定：前缀长于文本即假。
+startsWithText|func(text: String, prefix: String,) -> (Bool,):
+    if len(prefix) > len(text):
+        return false
+    return text.substring(0, len(prefix)) == prefix
+
+; 文本命中：整串相等即真；空串也可命中，专给实例名与键查用。
+containsExactText|func(items: Array<String>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 段查下标：按包名线性查，未命中答 -1。
+segmentIndexByName|func(segments: Array<PackageSegment>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(segments):
+        if segments[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 段查找：未命中答空段。
+segmentOf|func(state: AssemblyState, name: String,) -> (PackageSegment,):
+    let at: I32 = segmentIndexByName(segments = state.segments, name = name)
+    if at < 0:
+        return PackageSegment()
+    return state.segments[at]
+
+; 包单元路径表：按路径序排好后收集。
+unitPathsOf|func(units: Array<module_loader.CompilationUnit>,) -> (Array<String>,):
+    let ordered: Array<CompilationUnit> = sortedUnits(units)
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(ordered):
+        out = out.append(ordered[i].path)
+        i = i + 1
+    return out
+
+; 有序插入整数：升序且去重，单元下标表用。
+insertSortedIndex|func(items: Array<I32>, value: I32,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var placed: Bool = false
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return items
+        if !placed && value < items[i]:
+            out = out.append(value)
+            placed = true
+        out = out.append(items[i])
+        i = i + 1
+    if !placed:
+        out = out.append(value)
+    return out
+
+; 包内单元下标：按全局路径序收拢本包单元下标。
+groupUnitIndices|func(units: Array<module_loader.CompilationUnit>, paths: Array<String>, path: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(units):
+        if units[i].path == path:
+            let at: I32 = unitIndexInPaths(paths = paths, path = path)
+            if at >= 0:
+                out = insertSortedIndex(items = out, value = at)
+        i = i + 1
+    return out
+
+; 错误切片：取 [from, to) 区间，越界夹紧。
+errorSlice|func(items: Array<TypeError>, from: I32, to: I32,) -> (Array<TypeError>,):
+    var out: Array<TypeError> = []
+    var i: I32 = from
+    while i < to && i < len(items):
+        if i >= 0:
+            out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 并表：只追加符号、导入与注册错，索引留到整表合并后一次建。
+appendSymbolTableRows|func(base: SymbolTable, one: SymbolTable,) -> (SymbolTable,):
+    var out: SymbolTable = base
+    var i: I32 = 0
+    while i < len(one.symbols):
+        out.symbols = out.symbols.append(one.symbols[i])
+        i = i + 1
+    i = 0
+    while i < len(one.imports):
+        out.imports = out.imports.append(one.imports[i])
+        i = i + 1
+    i = 0
+    while i < len(one.errors):
+        out.errors = out.errors.append(one.errors[i])
+        i = i + 1
+    return out
+
+; 全池映射：把闭包局部下标写回来源池下标；未覆盖的来源下标留 -1。
+fullPoolMap|func(size: I32, origins: Array<I32>, mapped: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var n: I32 = 0
+    while n < size:
+        out = out.append(-1)
+        n = n + 1
+    var i: I32 = 0
+    while i < len(origins) && i < len(mapped):
+        let at: I32 = origins[i]
+        if at >= 0 && at < len(out):
+            out[at] = mapped[i]
+        i = i + 1
+    return out
+
+; 绑定根：把绑定的类型下标收进根表，负哨兵不进。
+appendBindingRoots|func(roots: Array<I32>, bindings: Array<TypeBinding>,) -> (Array<I32>,):
+    var out: Array<I32> = roots
+    var i: I32 = 0
+    while i < len(bindings):
+        if bindings[i].typeId >= 0:
+            out = out.append(bindings[i].typeId)
+        i = i + 1
+    return out
+
+; 成员根：把成员的类型下标收进根表。
+appendMemberRoots|func(roots: Array<I32>, members: Array<TypeMember>,) -> (Array<I32>,):
+    var out: Array<I32> = roots
+    var i: I32 = 0
+    while i < len(members):
+        var t: I32 = 0
+        while t < len(members[i].types):
+            if members[i].types[t] >= 0:
+                out = out.append(members[i].types[t])
+            t = t + 1
+        i = i + 1
+    return out
+
+; 行根：把表达式类型行里的有效下标收进根表。
+appendRowRoots|func(roots: Array<I32>, row: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = roots
+    var i: I32 = 0
+    while i < len(row):
+        if row[i] >= 0:
+            out = out.append(row[i])
+        i = i + 1
+    return out
+
+; 实例根：收实例引用到的全部类型下标与模板单元的表达式类型行。
+appendInstanceRoots|func(roots: Array<I32>, inst: GenericInstance,) -> (Array<I32>,):
+    var out: Array<I32> = roots
+    if inst.returnType >= 0:
+        out = out.append(inst.returnType)
+    if inst.selfType >= 0:
+        out = out.append(inst.selfType)
+    var i: I32 = 0
+    while i < len(inst.paramTypes):
+        if inst.paramTypes[i] >= 0:
+            out = out.append(inst.paramTypes[i])
+        i = i + 1
+    i = 0
+    while i < len(inst.overrides):
+        if inst.overrides[i].typeId >= 0:
+            out = out.append(inst.overrides[i].typeId)
+        i = i + 1
+    i = 0
+    while i < len(inst.env.genericBindings):
+        if inst.env.genericBindings[i].typeId >= 0:
+            out = out.append(inst.env.genericBindings[i].typeId)
+        i = i + 1
+    i = 0
+    while i < len(inst.env.types.overrides):
+        if inst.env.types.overrides[i].typeId >= 0:
+            out = out.append(inst.env.types.overrides[i].typeId)
+        i = i + 1
+    if inst.unit >= 0 && inst.unit < len(inst.types.units):
+        out = appendRowRoots(roots = out, row = inst.types.units[inst.unit].types)
+    return out
+
+; 段重写：把复用段的单元下标与类型池下标译到本快照的坐标。
+remapSegment|func(seg: PackageSegment, previous: AssemblyState, oldToNew: Array<I32>, unitPaths: Array<String>,) -> (PackageSegment,):
+    var out: PackageSegment = seg
+    var bindings: Array<TypeBinding> = []
+    var i: I32 = 0
+    while i < len(seg.bindings):
+        let b: TypeBinding = seg.bindings[i]
+        var nb: TypeBinding = TypeBinding()
+        if b.unit >= 0 && b.unit < len(previous.unitPaths):
+            nb.unit = unitIndexInPaths(paths = unitPaths, path = previous.unitPaths[b.unit])
+        else:
+            nb.unit = b.unit
+        nb.decl = b.decl
+        nb.typeId = remapTypeId(map = oldToNew, id = b.typeId)
+        bindings = bindings.append(nb)
+        i = i + 1
+    out.bindings = bindings
+    var members: Array<TypeMember> = []
+    i = 0
+    while i < len(seg.members):
+        let m: TypeMember = seg.members[i]
+        var nm: TypeMember = TypeMember()
+        nm.owner = m.owner
+        nm.ownerKey = m.ownerKey
+        nm.form = m.form
+        nm.file = m.file
+        nm.offset = m.offset
+        nm.types = remapTypeIds(map = oldToNew, ids = m.types)
+        members = members.append(nm)
+        i = i + 1
+    out.members = members
+    return out
+
+; 绑定合并：按单元路径序逐单元取本包段的绑定，保持段内原序。
+mergeBindings|func(units: Array<module_loader.CompilationUnit>, unitPackages: Array<String>, segments: Array<PackageSegment>,) -> (Array<TypeBinding>,):
+    var out: Array<TypeBinding> = []
+    var u: I32 = 0
+    while u < len(units):
+        let segAt: I32 = segmentIndexByName(segments = segments, name = unitPackages[u])
+        if segAt >= 0:
+            let rows: Array<TypeBinding> = segments[segAt].bindings
+            var i: I32 = 0
+            while i < len(rows):
+                if rows[i].unit == u:
+                    out = out.append(rows[i])
+                i = i + 1
+        u = u + 1
+    return out
+
+; 成员合并：按单元路径序收本包段的成员行，保持段内原序。
+mergeMembers|func(units: Array<module_loader.CompilationUnit>, unitPackages: Array<String>, segments: Array<PackageSegment>,) -> (Array<TypeMember>,):
+    var out: Array<TypeMember> = []
+    var u: I32 = 0
+    while u < len(units):
+        let segAt: I32 = segmentIndexByName(segments = segments, name = unitPackages[u])
+        if segAt >= 0:
+            let path: String = units[u].path
+            let rows: Array<TypeMember> = segments[segAt].members
+            var i: I32 = 0
+            while i < len(rows):
+                if rows[i].file == path:
+                    out = out.append(rows[i])
+                i = i + 1
+        u = u + 1
+    return out
+
+; 成员同主合并：同名所有者只留首行收容全部成员类型，与全局解析的追加口径一致。
+mergeDuplicateOwners|func(members: Array<TypeMember>,) -> (Array<TypeMember>,):
+    var out: Array<TypeMember> = members
+    var i: I32 = 1
+    while i < len(out):
+        var j: I32 = 0
+        var merged: Bool = false
+        while j < i && !merged:
+            if sameKey(first = out[j].ownerKey, second = out[i].ownerKey):
+                var t: I32 = 0
+                while t < len(out[i].types):
+                    out[j].types = out[j].types.append(out[i].types[t])
+                    t = t + 1
+                out[i].types = []
+                merged = true
+            j = j + 1
+        i = i + 1
+    return out
+
+; 解析错合并：先按单元路径序取对应文件，再补收文件名不落单元表的条目。
+mergeResolutionErrors|func(units: Array<module_loader.CompilationUnit>, unitPackages: Array<String>, unitPaths: Array<String>, segments: Array<PackageSegment>,) -> (Array<TypeError>,):
+    var out: Array<TypeError> = []
+    var u: I32 = 0
+    while u < len(units):
+        let path: String = units[u].path
+        let segAt: I32 = segmentIndexByName(segments = segments, name = unitPackages[u])
+        if segAt >= 0:
+            let rows: Array<TypeError> = segments[segAt].resolveErrors
+            var i: I32 = 0
+            while i < len(rows):
+                if rows[i].file == path:
+                    out = out.append(rows[i])
+                i = i + 1
+        u = u + 1
+    var s: I32 = 0
+    while s < len(segments):
+        let rows: Array<TypeError> = segments[s].resolveErrors
+        var i: I32 = 0
+        while i < len(rows):
+            if unitIndexInPaths(paths = unitPaths, path = rows[i].file) < 0:
+                out = out.append(rows[i])
+            i = i + 1
+        s = s + 1
+    return out
+
+; 类型实例名：按池条目取名义实例拼写，越界答空串。
+typeInstanceNameWithPool|func(typeInst: TypeInstance, pool: TypePool,) -> (String,):
+    if typeInst.typeId < 0 || typeInst.typeId >= len(pool.entries):
+        return ""
+    return nominalSymbolText(pool = pool, entry = pool.entries[typeInst.typeId])
+
+; 类型实例名表：逐个实例取名字，次序即实例表次序。
+typeInstanceNamesWithPool|func(instances: Array<TypeInstance>, pool: TypePool,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(instances):
+        let name: String = typeInstanceNameWithPool(typeInst = instances[i], pool = pool)
+        if len(name) > 0:
+            out = out.append(name)
+        i = i + 1
+    return out
+
+; 方法实例键的类型实例名：取首两个 # 之间的段，解析失败答空串。
+methodInstanceTypeName|func(key: String,) -> (String,):
+    let first: I32 = key.indexOf("#")
+    if first < 0:
+        return ""
+    var i: I32 = first + 1
+    while i < len(key):
+        if key[i] == "#":
+            return key.substring(first + 1, i)
+        i = i + 1
+    return ""
+
+; 实例归属包：调用点实例取键前缀单元路径的包，默认与方法实例取块所在单元的包。
+instanceOwnerPackage|func(inst: GenericInstance, state: AssemblyState,) -> (String,):
+    if startsWithText(text = inst.key, prefix = "traitDefault#") || startsWithText(text = inst.key, prefix = "method#"):
+        if inst.unit >= 0 && inst.unit < len(state.unitPackages):
+            return state.unitPackages[inst.unit]
+        return ""
+    let hashAt: I32 = inst.key.indexOf("#")
+    if hashAt > 0:
+        let path: String = inst.key.substring(0, hashAt)
+        let oldAt: I32 = unitIndexInPaths(paths = state.unitPaths, path = path)
+        if oldAt >= 0 && oldAt < len(state.unitPackages):
+            return state.unitPackages[oldAt]
+    if inst.unit >= 0 && inst.unit < len(state.unitPackages):
+        return state.unitPackages[inst.unit]
+    return ""
+
+; 实例属改动包判定：归属包在重算名单内即真。
+instanceOwnedByDirty|func(inst: GenericInstance, state: AssemblyState, dirty: Array<String>,) -> (Bool,):
+    return isNameIn(items = dirty, value = instanceOwnerPackage(inst = inst, state = state))
+
+; 实例池对齐：把每个实例环境的池换成给定池，实例体内查类型仍走同一份下标。
+rebindInstanceEnvPools|func(generics: GenericFill, pool: TypePool,) -> (GenericFill,):
+    var out: GenericFill = generics
+    var i: I32 = 0
+    while i < len(out.instances):
+        var inst: GenericInstance = out.instances[i]
+        var table: TypeTable = inst.env.types
+        table.pool = pool
+        inst.env.types = table
+        out.instances[i] = inst
+        i = i + 1
+    return out
+
+; 实例重基：单元下标按路径译、类型下标按池映射译，实例环境按当前环境重建。
+rebaseGenericInstance|func(inst: GenericInstance, env: MemberEnv, state: AssemblyState, units: Array<module_loader.CompilationUnit>, pool: TypePool, oldToNew: Array<I32>, unitPaths: Array<String>,) -> (GenericInstance,):
+    var out: GenericInstance = GenericInstance()
+    out.name = inst.name
+    out.key = inst.key
+    out.decl = inst.decl
+    out.argTexts = inst.argTexts
+    var newUnit: I32 = -1
+    if inst.unit >= 0 && inst.unit < len(state.unitPaths):
+        newUnit = unitIndexInPaths(paths = unitPaths, path = state.unitPaths[inst.unit])
+    out.unit = newUnit
+    out.returnType = remapTypeId(map = oldToNew, id = inst.returnType)
+    out.selfType = remapTypeId(map = oldToNew, id = inst.selfType)
+    out.paramTypes = remapTypeIds(map = oldToNew, ids = inst.paramTypes)
+    var overrides: Array<TypeBinding> = []
+    var i: I32 = 0
+    while i < len(inst.overrides):
+        let b: TypeBinding = inst.overrides[i]
+        var nb: TypeBinding = TypeBinding()
+        if b.unit >= 0 && b.unit < len(state.unitPaths):
+            nb.unit = unitIndexInPaths(paths = unitPaths, path = state.unitPaths[b.unit])
+        else:
+            nb.unit = b.unit
+        nb.decl = b.decl
+        nb.typeId = remapTypeId(map = oldToNew, id = b.typeId)
+        overrides = overrides.append(nb)
+        i = i + 1
+    out.overrides = overrides
+    var binds: Array<GenericBinding> = []
+    i = 0
+    while i < len(inst.env.genericBindings):
+        let gb: GenericBinding = inst.env.genericBindings[i]
+        var nb: GenericBinding = GenericBinding()
+        nb.name = gb.name
+        nb.typeId = remapTypeId(map = oldToNew, id = gb.typeId)
+        binds = binds.append(nb)
+        i = i + 1
+    var table: TypeTable = env.types
+    table.pool = pool
+    table.overrides = overrides
+    out.env = instanceEnv(env = env, table = table, binds = binds)
+    var newTypes: ExprTypes = makeInstanceExprTypes(units = units, only = newUnit)
+    if inst.unit >= 0 && inst.unit < len(inst.types.units):
+        let oldRow: Array<I32> = inst.types.units[inst.unit].types
+        var k: I32 = 0
+        while k < len(oldRow):
+            newTypes = writeExprType(table = newTypes, unit = newUnit, node = k, typeId = remapTypeId(map = oldToNew, id = oldRow[k]))
+            k = k + 1
+    out.types = newTypes
+    return out
+
+; 改动包局部标注补齐：只对重算包的变量声明标注写类型，口径同整工作区补齐。
+fillDeclaredTypesForDirty|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, unitPackages: Array<String>, dirty: Array<String>, types: ExprTypes, pool: TypePool,) -> (DeclaredPatch,):
+    var out: DeclaredPatch = DeclaredPatch()
+    out.types = types
+    out.pool = pool
+    var typeEnv: TypeEnv = TypeEnv()
+    typeEnv.units = env.units
+    typeEnv.table = env.table
+    var cursor: TypeCursor = TypeCursor()
+    cursor.env = typeEnv
+    var u: I32 = 0
+    while u < len(units):
+        if isNameIn(items = dirty, value = unitPackages[u]):
+            let unit: CompilationUnit = units[u]
+            cursor.file = unit.path
+            cursor.ast = unit.ast
+            cursor.bytes = module_loader.unitBytes(unit)
+            var s: I32 = 0
+            while s < unit.ast.stmtCount():
+                if unit.ast.isVariableStmt(s):
+                    let stmt: StmtNode = unit.ast.stmtAt(s)
+                    let pattern: I32 = unit.ast.stmtChild(id = s, index = 0)
+                    var needed: Bool = stmt.typeId >= 0 && pattern >= 0 && unit.ast.isIdentifierExpr(pattern)
+                    if needed && exprTypeAt(table = out.types, unit = u, node = pattern) >= 0:
+                        needed = false
+                    if needed:
+                        let resolved: TypeInsert = resolveAnnotationIn(cursor = cursor, pool = out.pool, node = stmt.typeId)
+                        out.pool = resolved.pool
+                        if resolved.id >= 0:
+                            out.types = writeExprType(table = out.types, unit = u, node = pattern, typeId = resolved.id)
+                s = s + 1
+        u = u + 1
+    return out
+
+; 分段实例化：复用包的实参与实例按映射重基，改动包只重扫、重推与补默认方法实例。
+instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, exprTypes: ExprTypes, pool: TypePool, previous: AssemblyState, dirty: Array<String>, reused: Array<String>, unitPackages: Array<String>, oldToNew: Array<I32>, unitPaths: Array<String>,) -> (GenericOutcome,):
+    var out: GenericFill = GenericFill()
+    out.types = exprTypes
+    out.pool = pool
+    var preview: MemberEnv = attachTypeInstances(env = probeEnv(env = env, pool = out.pool))
+    out.pool = preview.types.pool
+    let previewNames: Array<String> = typeInstanceNamesWithPool(instances = preview.types.instances, pool = out.pool)
+    var oldToNewInst: Array<I32> = []
+    var kept: Array<GenericInstance> = []
+    var i: I32 = 0
+    while i < len(previous.generics.instances):
+        let inst: GenericInstance = previous.generics.instances[i]
+        var keep: Bool = !instanceOwnedByDirty(inst = inst, state = previous, dirty = dirty)
+        if keep && startsWithText(text = inst.key, prefix = "method#"):
+            let instName: String = methodInstanceTypeName(key = inst.key)
+            keep = containsExactText(items = previewNames, value = instName)
+        if keep:
+            let rebased: GenericInstance = rebaseGenericInstance(inst = inst, env = preview, state = previous, units = units, pool = out.pool, oldToNew = oldToNew, unitPaths = unitPaths)
+            oldToNewInst = oldToNewInst.append(len(kept))
+            kept = kept.append(rebased)
+        else:
+            oldToNewInst = oldToNewInst.append(-1)
+        i = i + 1
+    out.instances = kept
+    var calls: Array<GenericCall> = []
+    i = 0
+    while i < len(previous.generics.calls):
+        let row: GenericCall = previous.generics.calls[i]
+        if row.unit >= 0 && row.unit < len(previous.unitPaths):
+            let newAt: I32 = unitIndexInPaths(paths = unitPaths, path = previous.unitPaths[row.unit])
+            if newAt >= 0 && isNameIn(items = reused, value = unitPackages[newAt]):
+                if row.instance >= 0 && row.instance < len(oldToNewInst):
+                    if oldToNewInst[row.instance] >= 0:
+                        var nc: GenericCall = GenericCall()
+                        nc.unit = newAt
+                        nc.node = row.node
+                        nc.instance = oldToNewInst[row.instance]
+                        calls = calls.append(nc)
+        i = i + 1
+    out.calls = calls
+    var u: I32 = 0
+    while u < len(units):
+        if !isNameIn(items = reused, value = unitPackages[u]):
+            out = scanGenericCalls(env = probeEnv(env = preview, pool = out.pool), unit = units[u], unitIndex = u, work = out)
+        u = u + 1
+    var withInstances: MemberEnv = probeEnv(env = preview, pool = out.pool)
+    withInstances = attachTypeInstances(env = withInstances)
+    out.pool = withInstances.types.pool
+    u = 0
+    while u < len(units):
+        if !isNameIn(items = reused, value = unitPackages[u]):
+            let one: InferUnit = inferUnitExprs(env = probeEnv(env = withInstances, pool = out.pool), unitIndex = u, types = out.types)
+            out.pool = one.pool
+            out.types = one.types
+        u = u + 1
+    u = 0
+    while u < len(units):
+        if !isNameIn(items = reused, value = unitPackages[u]):
+            out = scanDefaultCalls(env = probeEnv(env = withInstances, pool = out.pool), unit = units[u], unitIndex = u, types = out.types, work = out)
+        u = u + 1
+    out = buildMethodInstancesSegmented(env = withInstances, units = units, work = out, reused = reused, unitPackages = unitPackages, baseline = previewNames)
+    out = rebindInstanceEnvPools(generics = out, pool = out.pool)
+    var finalEnv: MemberEnv = withInstances
+    var finalTable: TypeTable = finalEnv.types
+    finalTable.pool = out.pool
+    finalEnv.types = finalTable
+    var result: GenericOutcome = GenericOutcome()
+    result.env = finalEnv
+    result.generics = out
+    return result
+
+; 方法实例补建：新类型实例扫全单元，改动包实现块对既有实例只重建本包块。
+buildMethodInstancesSegmented|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, work: GenericFill, reused: Array<String>, unitPackages: Array<String>, baseline: Array<String>,) -> (GenericFill,):
+    var out: GenericFill = work
+    var currentEnv: MemberEnv = probeEnv(env = env, pool = out.pool)
+    let freshNames: Array<String> = typeInstanceNamesWithPool(instances = currentEnv.types.instances, pool = out.pool)
+    var newNames: Array<String> = []
+    var n: I32 = 0
+    while n < len(freshNames):
+        if !containsExactText(items = baseline, value = freshNames[n]):
+            if !containsExactText(items = newNames, value = freshNames[n]):
+                newNames = newNames.append(freshNames[n])
+        n = n + 1
+    var ti: I32 = 0
+    while ti < len(currentEnv.types.instances):
+        let typeInst: TypeInstance = currentEnv.types.instances[ti]
+        let instName: String = typeInstanceNameWithPool(typeInst = typeInst, pool = out.pool)
+        if containsExactText(items = newNames, value = instName):
+            out = buildInstancesOfType(env = probeEnv(env = currentEnv, pool = out.pool), typeInst = typeInst, work = out)
+        ti = ti + 1
+    ti = 0
+    while ti < len(currentEnv.types.instances):
+        let typeInst: TypeInstance = currentEnv.types.instances[ti]
+        let instName: String = typeInstanceNameWithPool(typeInst = typeInst, pool = out.pool)
+        if !containsExactText(items = newNames, value = instName):
+            if typeInst.typeId >= 0 && typeInst.typeId < len(out.pool.entries):
+                let ownerName: String = out.pool.entries[typeInst.typeId].name
+                var u: I32 = 0
+                while u < len(units):
+                    if !isNameIn(items = reused, value = unitPackages[u]):
+                        let unit: CompilationUnit = units[u]
+                        let bytes: Array<U8> = module_loader.unitBytes(unit)
+                        var d: I32 = 0
+                        while d < unit.ast.declCount():
+                            let block: DeclNode = unit.ast.decls[d]
+                            if isOwnerDeclCode(block.kind):
+                                if declSpelling(unit = unit, bytes = bytes, decl = block) == ownerName:
+                                    out = buildMethodsOfBlock(env = probeEnv(env = currentEnv, pool = out.pool), typeInst = typeInst, instName = instName, unitIndex = u, blockId = d, work = out)
+                            d = d + 1
+                    u = u + 1
+        ti = ti + 1
+    return out
+
+; 依赖受污判定：任一直接依赖在受污名单内即真，依赖方需跟着重算。
+requiresTainted|func(requires: Array<String>, tainted: Array<String>,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(requires):
+        if isNameIn(items = tainted, value = requires[i]):
+            return true
+        i = i + 1
+    return false
+
+; 依赖名是否全在前序包：前向引用或未知名都答假，强制重算保口径。
+requiresAreEarlier|func(requires: Array<String>, names: Array<String>, at: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(requires):
+        var found: I32 = -1
+        var k: I32 = 0
+        while k < len(names):
+            if names[k] == requires[i]:
+                found = k
+            k = k + 1
+        if found < 0 || found >= at:
+            return false
+        i = i + 1
+    return true
+
+; 分段装配入口：输入包组与本轮之前的装配状态，返回本快照的合并状态与重算/复用名单。
+assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (AssemblyState,):
+    var state: AssemblyState = AssemblyState()
+    state.revision = previous.revision + 1
+    var allUnits: Array<module_loader.CompilationUnit> = []
+    var groupNames: Array<String> = []
+    var p: I32 = 0
+    while p < len(groups):
+        groupNames = groupNames.append(groups[p].name)
+        var u: I32 = 0
+        while u < len(groups[p].units):
+            allUnits = allUnits.append(groups[p].units[u])
+            u = u + 1
+        p = p + 1
+    let units: Array<CompilationUnit> = sortedUnits(allUnits)
+    var unitPaths: Array<String> = []
+    var unitPackages: Array<String> = []
+    var i: I32 = 0
+    while i < len(units):
+        unitPaths = unitPaths.append(units[i].path)
+        unitPackages = unitPackages.append("")
+        i = i + 1
+    p = 0
+    while p < len(groups):
+        var u2: I32 = 0
+        while u2 < len(groups[p].units):
+            let at: I32 = unitIndexInPaths(paths = unitPaths, path = groups[p].units[u2].path)
+            if at >= 0:
+                unitPackages[at] = groups[p].name
+            u2 = u2 + 1
+        p = p + 1
+    state.unitPaths = unitPaths
+    state.unitPackages = unitPackages
+    let stdlibDigest: String = stdlibDigestOfUnits(units = units)
+    ; 阶段一：按包复用或重算注册切片，再按包序并成全局符号表。
+    var plans: Array<GroupPlan> = []
+    var globalTable: SymbolTable = SymbolTable()
+    p = 0
+    while p < len(groups):
+        let group: module_loader.PackageUnits = groups[p]
+        var plan: GroupPlan = GroupPlan()
+        plan.name = group.name
+        plan.rootPath = group.rootPath
+        plan.requires = summarySortedTexts(items = group.requires)
+        plan.sourceDigest = packageSourceDigest(units = group.units)
+        let prevAt: I32 = segmentIndexByName(segments = previous.segments, name = group.name)
+        if prevAt >= 0 && previous.segments[prevAt].sourceDigest == plan.sourceDigest:
+            plan.table = previous.segments[prevAt].symbolsTable
+        else:
+            plan.table = registerPackage(group.units)
+        globalTable = appendSymbolTableRows(base = globalTable, one = plan.table)
+        plans = plans.append(plan)
+        p = p + 1
+    globalTable = rebuildTopIndex(table = globalTable)
+    ; 阶段二：逐包判定复用或重算；重算包只解析本包标注并现算包摘要。
+    let params: TypeParams = collectTypeParams(units = units, pool = TypePool())
+    var pool: TypePool = params.pool
+    var envR: TypeEnv = TypeEnv()
+    envR.units = units
+    envR.table = globalTable
+    envR.genericBindings = params.bindings
+    var segments: Array<PackageSegment> = []
+    var recomputed: Array<String> = []
+    var reused: Array<String> = []
+    var tainted: Array<String> = []
+    var digests: Array<DependencyDigest> = []
+    p = 0
+    while p < len(groups):
+        let plan: GroupPlan = plans[p]
+        let group: module_loader.PackageUnits = groups[p]
+        let currentDeps: Array<DependencyDigest> = dependencyDigestsOf(names = plan.requires, known = digests)
+        let prevAt: I32 = segmentIndexByName(segments = previous.segments, name = plan.name)
+        var prevSeg: PackageSegment = PackageSegment()
+        if prevAt >= 0:
+            prevSeg = previous.segments[prevAt]
+        var canReuse: Bool = false
+        if prevAt >= 0:
+            canReuse = prevSeg.sourceDigest == plan.sourceDigest && prevSeg.stdlibDigest == stdlibDigest
+            if canReuse:
+                canReuse = sameTextList(first = prevSeg.requires, second = plan.requires)
+            if canReuse:
+                canReuse = sameDependencyDigests(first = prevSeg.dependencyDigests, second = currentDeps)
+            if canReuse:
+                canReuse = !requiresTainted(requires = plan.requires, tainted = tainted)
+            if canReuse:
+                canReuse = requiresAreEarlier(requires = plan.requires, names = groupNames, at = p)
+        var seg: PackageSegment = PackageSegment()
+        var unitIdx: Array<I32> = []
+        if canReuse:
+            seg = previous.segments[prevAt]
+            seg.recomputed = false
+            reused = reused.append(plan.name)
+        else:
+            var stage: TypePass = TypePass()
+            stage.pool = pool
+            let errFrom: I32 = len(pool.errors)
+            var u3: I32 = 0
+            while u3 < len(group.units):
+                let at: I32 = unitIndexInPaths(paths = unitPaths, path = group.units[u3].path)
+                if at >= 0:
+                    unitIdx = insertSortedIndex(items = unitIdx, value = at)
+                u3 = u3 + 1
+            var k: I32 = 0
+            while k < len(unitIdx):
+                stage = resolveUnit(stage = stage, env = envR, unitIndex = unitIdx[k])
+                k = k + 1
+            pool = stage.pool
+            seg.name = plan.name
+            seg.rootPath = plan.rootPath
+            seg.requires = plan.requires
+            seg.unitPaths = unitPathsOf(units = group.units)
+            seg.sourceDigest = plan.sourceDigest
+            seg.stdlibDigest = stdlibDigest
+            seg.symbolsTable = plan.table
+            seg.bindings = stage.bindings
+            seg.members = stage.members
+            seg.resolveErrors = errorSlice(items = pool.errors, from = errFrom, to = len(pool.errors))
+            seg.recomputed = true
+            recomputed = recomputed.append(plan.name)
+        if canReuse:
+            seg.dependencyDigests = currentDeps
+        else:
+            let summary: PackageSummary = packageSummary(name = plan.name, rootPath = plan.rootPath, units = group.units, allUnits = units, unitIndices = unitIdx, bindings = seg.bindings, pool = pool, table = seg.symbolsTable, stdlibDigest = stdlibDigest, dependencyDigests = currentDeps)
+            seg.summary = summary
+            seg.interfaceDigest = summary.interfaceDigest
+            seg.dependencyDigests = currentDeps
+        if !canReuse:
+            var taintOut: Bool = requiresTainted(requires = plan.requires, tainted = tainted)
+            if prevAt < 0:
+                taintOut = true
+            elif prevSeg.interfaceDigest != seg.interfaceDigest:
+                taintOut = true
+            elif !sameTextList(first = prevSeg.requires, second = plan.requires):
+                taintOut = true
+            elif prevSeg.stdlibDigest != stdlibDigest:
+                taintOut = true
+            if taintOut:
+                tainted = tainted.append(plan.name)
+        digests = putDependencyDigest(items = digests, name = plan.name, digest = seg.interfaceDigest)
+        segments = segments.append(seg)
+        p = p + 1
+    ; 阶段三：把复用段的绑定、成员、表达式类型与实例引用的类型收进闭包并回填到本池。
+    var oldToNew: Array<I32> = []
+    if len(reused) > 0:
+        let prevPool: TypePool = previous.env.types.pool
+        var roots: Array<I32> = []
+        var s: I32 = 0
+        while s < len(segments):
+            if isNameIn(items = reused, value = segments[s].name):
+                roots = appendBindingRoots(roots = roots, bindings = segments[s].bindings)
+                roots = appendMemberRoots(roots = roots, members = segments[s].members)
+            s = s + 1
+        var u4: I32 = 0
+        while u4 < len(units):
+            if isNameIn(items = reused, value = unitPackages[u4]):
+                let oldAt: I32 = unitIndexInPaths(paths = previous.unitPaths, path = unitPaths[u4])
+                if oldAt >= 0 && oldAt < len(previous.exprTypes.units):
+                    roots = appendRowRoots(roots = roots, row = previous.exprTypes.units[oldAt].types)
+            u4 = u4 + 1
+        var g: I32 = 0
+        while g < len(previous.generics.instances):
+            let inst: GenericInstance = previous.generics.instances[g]
+            if !instanceOwnedByDirty(inst = inst, state = previous, dirty = recomputed):
+                roots = appendInstanceRoots(roots = roots, inst = inst)
+            g = g + 1
+        let closure: TypeClosure = typeClosure(pool = prevPool, roots = roots)
+        let materialized: TypeMaterialize = materializeTypeClosure(pool = pool, closure = closure)
+        pool = materialized.pool
+        oldToNew = fullPoolMap(size = len(prevPool.entries), origins = closure.origins, mapped = materialized.map)
+        s = 0
+        while s < len(segments):
+            if isNameIn(items = reused, value = segments[s].name):
+                segments[s] = remapSegment(seg = segments[s], previous = previous, oldToNew = oldToNew, unitPaths = unitPaths)
+            s = s + 1
+    ; 阶段四：并表并判类型环，装配结果的本快照解析面就在这里定型。
+    let mergedBindings: Array<TypeBinding> = mergeBindings(units = units, unitPackages = unitPackages, segments = segments)
+    var mergedMembers: Array<TypeMember> = mergeMembers(units = units, unitPackages = unitPackages, segments = segments)
+    mergedMembers = mergeDuplicateOwners(members = mergedMembers)
+    let mergedErrors: Array<TypeError> = mergeResolutionErrors(units = units, unitPackages = unitPackages, unitPaths = unitPaths, segments = segments)
+    var poolErrors: TypePool = pool
+    poolErrors.errors = mergedErrors
+    var mergedTypes: TypeTable = TypeTable()
+    mergedTypes.pool = poolErrors
+    mergedTypes.bindings = mergedBindings
+    mergedTypes.members = mergedMembers
+    mergedTypes.unitStart = unitStarts(bindings = mergedBindings, unitCount = len(units))
+    var cycleStage: TypePass = TypePass()
+    cycleStage.pool = mergedTypes.pool
+    cycleStage.bindings = mergedTypes.bindings
+    cycleStage.members = mergedTypes.members
+    cycleStage = checkTypeCycles(cycleStage)
+    mergedTypes.pool = cycleStage.pool
+    state.table = globalTable
+    state.types = mergedTypes
+    ; 阶段五：建成员环境、填表达式类型与实例化；无复用包时走整工作区通道。
+    var env: MemberEnv = makeMemberEnv(units = units, table = globalTable, types = mergedTypes)
+    var exprTypes: ExprTypes = ExprTypes()
+    var generics: GenericFill = GenericFill()
+    if len(reused) == 0:
+        let fill: ExprFill = fillExprTypes(env = env, units = units)
+        generics = instantiateGenerics(env = env, units = units, fill = fill)
+        var tableEnv: TypeTable = env.types
+        tableEnv.pool = generics.pool
+        env.types = tableEnv
+        env = attachTypeInstances(env = env)
+        exprTypes = generics.types
+    else:
+        exprTypes = makeExprTypes(units)
+        var cu: I32 = 0
+        while cu < len(units):
+            if isNameIn(items = reused, value = unitPackages[cu]):
+                let oldAt: I32 = unitIndexInPaths(paths = previous.unitPaths, path = unitPaths[cu])
+                if oldAt >= 0 && oldAt < len(previous.exprTypes.units):
+                    let oldRow: Array<I32> = previous.exprTypes.units[oldAt].types
+                    exprTypes.units[cu].types = remapTypeIds(map = oldToNew, ids = oldRow)
+            cu = cu + 1
+        var poolCur: TypePool = env.types.pool
+        var du: I32 = 0
+        while du < len(units):
+            if !isNameIn(items = reused, value = unitPackages[du]):
+                let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = poolCur), unitIndex = du, types = exprTypes)
+                poolCur = one.pool
+                exprTypes = one.types
+            du = du + 1
+        let patched: DeclaredPatch = fillDeclaredTypesForDirty(env = env, units = units, unitPackages = unitPackages, dirty = recomputed, types = exprTypes, pool = poolCur)
+        exprTypes = patched.types
+        poolCur = patched.pool
+        var tableCur: TypeTable = env.types
+        tableCur.pool = poolCur
+        env.types = tableCur
+        let outcome: GenericOutcome = instantiateGenericsSegmented(env = env, units = units, exprTypes = exprTypes, pool = poolCur, previous = previous, dirty = recomputed, reused = reused, unitPackages = unitPackages, oldToNew = oldToNew, unitPaths = unitPaths)
+        var finalEnv: MemberEnv = outcome.env
+        var tableEnv: TypeTable = finalEnv.types
+        tableEnv.pool = outcome.generics.pool
+        finalEnv.types = tableEnv
+        finalEnv = attachTypeInstances(env = finalEnv)
+        env = finalEnv
+        generics = outcome.generics
+        generics.pool = env.types.pool
+        exprTypes = generics.types
+    state.segments = segments
+    state.recomputed = recomputed
+    state.reused = reused
+    state.env = env
+    state.exprTypes = exprTypes
+    state.generics = generics
+    return state
+
+; 装配入口：无前态时按全量包组装配，等价于首轮分段装配。
+assembleFresh|func(groups: Array<module_loader.PackageUnits>,) -> (AssemblyState,):
+    return assemblePackages(groups = groups, previous = AssemblyState())

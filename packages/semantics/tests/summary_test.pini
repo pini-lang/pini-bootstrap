@@ -1,0 +1,119 @@
+; 包摘要：源摘要认内容、接口摘要认声明面，依赖摘要与标准库摘要进入装配键。
+[summary_test|import]
+package = "../../package"
+module_loader = "../../module-loader"
+
+; 造单元：只走装载，失败即断言；路径决定可见性推导的输入。
+造摘要单元|func(path: String, text: String,) -> (module_loader.CompilationUnit,):
+    let loaded: UnitLoad = module_loader.loadUnit(path = path, text = text)
+    assert(!loaded.failed, "样例应可加载：" + path)
+    return loaded.unit
+
+; 造摘要：单包单单元走注册、解析与建环境，返回包摘要与解析表。
+(摘要样例)
+summary: PackageSummary = PackageSummary()
+types: TypeTable = TypeTable()
+module_table: SymbolTable = SymbolTable()
+source_digest: String = ""
+
+造包摘要|func(text: String, deps: Array<DependencyDigest>,) -> (摘要样例,):
+    let unit: CompilationUnit = 造摘要单元(path = "p/src/api/a.pini", text = text)
+    let units: Array<CompilationUnit> = sortedUnits([unit])
+    let table: SymbolTable = registerPackage([unit])
+    let types: TypeTable = resolvePackage(units = units, table = table)
+    var unitIndices: Array<I32> = [0]
+    let summary: PackageSummary = packageSummary(name = "p", rootPath = "p", units = units, allUnits = units, unitIndices = unitIndices, bindings = types.bindings, pool = types.pool, table = table, stdlibDigest = "", dependencyDigests = deps)
+    var out: 摘要样例 = 摘要样例()
+    out.summary = summary
+    out.types = types
+    out.module_table = table
+    out.source_digest = summary.sourceDigest
+    return out
+
+; 行表包含子串：任一行含该子串即真。
+含有文本|func(lines: Array<String>, need: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(lines):
+        if lines[i].contains(need):
+            return true
+        i = i + 1
+    return false
+
+; 接口忽略体：函数体改写只动源摘要，接口摘要与表面行保持。
+接口摘要忽略函数体|test() -> ():
+    let 首: String = "甲|func() -> (I32,):\n    return 1\n"
+    let 次: String = "甲|func() -> (I32,):\n    var v: I32 = 2\n    return v + 3\n"
+    var 无依赖: Array<DependencyDigest> = []
+    let 甲: 摘要样例 = 造包摘要(text = 首, deps = 无依赖)
+    let 乙: 摘要样例 = 造包摘要(text = 次, deps = 无依赖)
+    assert(甲.summary.sourceDigest != 乙.summary.sourceDigest, "体改写应改源摘要")
+    assert(甲.summary.interfaceDigest == 乙.summary.interfaceDigest, "体改写不该改接口摘要")
+    assert(len(甲.summary.surface) == len(乙.summary.surface), "表面行数应相同")
+    assert(assemblyKeyOf(summary = 甲.summary) != assemblyKeyOf(summary = 乙.summary), "装配键应随源摘要变")
+    return
+
+; 接口认签名：改形参或返回类型即改接口摘要与装配键。
+接口摘要随签名变|test() -> ():
+    let 原: String = "甲|func(x: I32,) -> (I32,):\n    return x\n"
+    let 改参: String = "甲|func(x: I32, y: I32,) -> (I32,):\n    return x\n"
+    let 改返回: String = "甲|func(x: I32,) -> (F64,):\n    return 1.0\n"
+    var 无依赖: Array<DependencyDigest> = []
+    let 基准: 摘要样例 = 造包摘要(text = 原, deps = 无依赖)
+    let 换参: 摘要样例 = 造包摘要(text = 改参, deps = 无依赖)
+    let 换回: 摘要样例 = 造包摘要(text = 改返回, deps = 无依赖)
+    assert(基准.summary.interfaceDigest != 换参.summary.interfaceDigest, "加形参应改接口摘要")
+    assert(基准.summary.interfaceDigest != 换回.summary.interfaceDigest, "换返回应改接口摘要")
+    assert(assemblyKeyOf(summary = 基准.summary) != assemblyKeyOf(summary = 换参.summary), "装配键应随接口变")
+    return
+
+; 表面行：字段、方法与函数带解析后的规范类型，符号行带稳定键与可见性。
+摘要表面行|test() -> ():
+    let 源: String = "(点)\nx: I32 = 0\ny: F64 = 0.0\n\n((点))\n取横|self() -> (I32,):\n    return self.x\n\n距离|func(a: I32, b: I32,) -> (I32,):\n    return a - b\n"
+    var 无依赖: Array<DependencyDigest> = []
+    let 样例: 摘要样例 = 造包摘要(text = 源, deps = 无依赖)
+    assert(len(样例.summary.surface) > 6, "表面行数应覆盖声明与符号，实得 " + "\(len(样例.summary.surface))")
+    assert(含有文本(lines = 样例.summary.surface, need = "field x"), "表面应含字段 x")
+    assert(含有文本(lines = 样例.summary.surface, need = "type=I32"), "表面应带规范类型文本")
+    assert(含有文本(lines = 样例.summary.surface, need = "function 距离"), "表面应含函数距离")
+    assert(含有文本(lines = 样例.summary.surface, need = "symbol p::点"), "符号行应带稳定键")
+    assert(样例.summary.symbolCount == len(样例.module_table.symbols), "符号计数应与注册切片一致")
+    assert(len(样例.summary.interfaceDigest) == 64, "接口摘要应是 sha256 十六进制串")
+    return
+
+; 依赖摘要：排序进摘要，排序无关；摘要值变化立即改变装配键。
+接口依赖摘要入键|test() -> ():
+    var 甲项: DependencyDigest = DependencyDigest()
+    甲项.name = "aaa"
+    甲项.digest = "d1"
+    var 乙项: DependencyDigest = DependencyDigest()
+    乙项.name = "bbb"
+    乙项.digest = "d2"
+    var 正序: Array<DependencyDigest> = [甲项, 乙项]
+    var 逆序: Array<DependencyDigest> = [乙项, 甲项]
+    let 源: String = "甲|func() -> ():\n    return\n"
+    let 正: 摘要样例 = 造包摘要(text = 源, deps = 正序)
+    let 逆: 摘要样例 = 造包摘要(text = 源, deps = 逆序)
+    assert(正.summary.dependencyDigests[0].name == "aaa", "依赖摘要应按名排序")
+    assert(sameDependencyDigests(first = 正.summary.dependencyDigests, second = 逆.summary.dependencyDigests), "次序不同不该改判定")
+    assert(assemblyKeyOf(summary = 正.summary) == assemblyKeyOf(summary = 逆.summary), "依赖次序不同不该改装配键")
+    乙项.digest = "d9"
+    var 改后: Array<DependencyDigest> = [甲项, 乙项]
+    let 变: 摘要样例 = 造包摘要(text = 源, deps = 改后)
+    assert(!sameDependencyDigests(first = 正.summary.dependencyDigests, second = 变.summary.dependencyDigests), "依赖摘要变化应被识别")
+    assert(assemblyKeyOf(summary = 正.summary) != assemblyKeyOf(summary = 变.summary), "依赖摘要变化应改装配键")
+    return
+
+; 标准库摘要：合成单元路径标记的单元进摘要，缺标记答空串；源摘要按文本摘要。
+接口标准库摘要|test() -> ():
+    let marker: String = module_loader.stdlibUnitPath()
+    let 库单元: CompilationUnit = 造摘要单元(path = marker, text = "库函数|func() -> ():\n    return\n")
+    let 普通单元: CompilationUnit = 造摘要单元(path = "p/src/api/a.pini", text = "甲|func() -> ():\n    return\n")
+    let 库摘要: String = stdlibDigestOfUnits(units = [库单元])
+    assert(len(库摘要) == 64, "合成单元应进标准库摘要")
+    assert(stdlibDigestOfUnits(units = [普通单元]) == "", "无合成单元应答空串")
+    let 源甲: String = packageSourceDigest(units = [普通单元])
+    let 次单元: CompilationUnit = 造摘要单元(path = "p/src/api/a.pini", text = "甲|func() -> ():\n    return\n\n乙|func() -> ():\n    return\n")
+    let 源乙: String = packageSourceDigest(units = [次单元])
+    assert(源甲 != 源乙, "文本变应改源摘要")
+    assert(len(源甲) == 64, "源摘要应是 sha256 十六进制串")
+    return

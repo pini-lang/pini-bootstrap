@@ -1,0 +1,362 @@
+; 包级导出摘要：包源摘要、依赖接口摘要与静态声明面合成包摘要，供装配判定复用。
+; 摘要行只收声明面（符号、声明类型、泛型形参与标志），函数体与局部变量不进摘要。
+[summary|import]
+package = "../../../package"
+module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+
+; 依赖接口摘要：包名与它的接口摘要串，排序后作失效键的一段。
+(DependencyDigest)
+name: String = ""
+digest: String = ""
+
+; 包摘要：源摘要、标准库摘要、依赖摘要表、接口摘要与规范行表。
+(PackageSummary)
+name: String = ""
+rootPath: String = ""
+sourceDigest: String = ""
+stdlibDigest: String = ""
+dependencyDigests: Array<DependencyDigest> = []
+interfaceDigest: String = ""
+surface: Array<String> = []
+symbolCount: I32 = 0
+
+; 文本表排序：字节序插入排序，重复项保留。
+summarySortedTexts|func(items: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = items
+    var i: I32 = 1
+    while i < len(out):
+        let value: String = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && package.comparePlanText(a = out[j], b = value) > 0:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = value
+        i = i + 1
+    return out
+
+; 文本表相等：长度相同且逐项相同。
+sameTextList|func(first: Array<String>, second: Array<String>,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if first[i] != second[i]:
+            return false
+        i = i + 1
+    return true
+
+; 名单命中：整串相等才真，空名不配任何项。
+isNameIn|func(items: Array<String>, value: String,) -> (Bool,):
+    if len(value) == 0:
+        return false
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 依赖摘要表排序：按包名升序，键串因此与依赖声明次序无关。
+sortedDependencyDigests|func(items: Array<DependencyDigest>,) -> (Array<DependencyDigest>,):
+    var out: Array<DependencyDigest> = items
+    var i: I32 = 1
+    while i < len(out):
+        let value: DependencyDigest = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && package.comparePlanText(a = out[j].name, b = value.name) > 0:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = value
+        i = i + 1
+    return out
+
+; 依赖摘要查表：给已算出的包摘要表，按名取摘要；未知包答空串。
+dependencyDigestsOf|func(names: Array<String>, known: Array<DependencyDigest>,) -> (Array<DependencyDigest>,):
+    var out: Array<DependencyDigest> = []
+    var i: I32 = 0
+    while i < len(names):
+        var row: DependencyDigest = DependencyDigest()
+        row.name = names[i]
+        row.digest = digestOfName(items = known, name = names[i])
+        out = out.append(row)
+        i = i + 1
+    return sortedDependencyDigests(items = out)
+
+; 按名取摘要：命中答摘要串，未命中答空串。
+digestOfName|func(items: Array<DependencyDigest>, name: String,) -> (String,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i].name == name:
+            return items[i].digest
+        i = i + 1
+    return ""
+
+; 登记摘要：同名替换，否则追加；返回新表。
+putDependencyDigest|func(items: Array<DependencyDigest>, name: String, digest: String,) -> (Array<DependencyDigest>,):
+    var out: Array<DependencyDigest> = []
+    var placed: Bool = false
+    var i: I32 = 0
+    while i < len(items):
+        if items[i].name == name:
+            var row: DependencyDigest = DependencyDigest()
+            row.name = name
+            row.digest = digest
+            out = out.append(row)
+            placed = true
+        else:
+            out = out.append(items[i])
+        i = i + 1
+    if !placed:
+        var fresh: DependencyDigest = DependencyDigest()
+        fresh.name = name
+        fresh.digest = digest
+        out = out.append(fresh)
+    return sortedDependencyDigests(items = out)
+
+; 依赖判断：按名查表，比较摘要串是否相同。
+sameDependencyDigests|func(first: Array<DependencyDigest>, second: Array<DependencyDigest>,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if first[i].name != second[i].name:
+            return false
+        if first[i].digest != second[i].digest:
+            return false
+        i = i + 1
+    return true
+
+; 依赖键文本：一行 pair，供摘要与测试读。
+dependencyDigestsText|func(items: Array<DependencyDigest>,) -> (String,):
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(items):
+        out = out + items[i].name + "=" + items[i].digest + "\n"
+        i = i + 1
+    return out
+
+; 声明类别标签：语法谓词逐类取固定拼写，未识别的按码兜底。
+declKindTagName|func(decl: syntax.DeclNode,) -> (String,):
+    if syntax.isStructDeclCode(decl.kind):
+        return "struct"
+    if syntax.isObjectDeclCode(decl.kind):
+        return "object"
+    if syntax.isEnumDeclCode(decl.kind):
+        return "enum"
+    if syntax.isTraitDeclCode(decl.kind):
+        return "trait"
+    if syntax.isGivenDeclCode(decl.kind):
+        return "given"
+    if syntax.isFunctionDeclCode(decl.kind):
+        return "function"
+    if syntax.isImplDeclCode(decl.kind):
+        return "impl"
+    if syntax.isTraitImplCode(decl.kind):
+        return "traitImpl"
+    if syntax.isFieldDeclCode(decl.kind):
+        return "field"
+    if syntax.isParamDeclCode(decl.kind):
+        return "param"
+    if syntax.isVariantDeclCode(decl.kind):
+        return "variant"
+    if syntax.isImportBlockCode(decl.kind):
+        return "importBlock"
+    if syntax.isImportEntryCode(decl.kind):
+        return "importEntry"
+    if syntax.isForeignDeclCode(decl.kind):
+        return "foreign"
+    if syntax.isForeignSymbolCode(decl.kind):
+        return "foreignSymbol"
+    if syntax.isForeignFlagCode(decl.kind):
+        return "foreignFlag"
+    if syntax.isExportBlockCode(decl.kind):
+        return "exportBlock"
+    if syntax.isExportEntryCode(decl.kind):
+        return "exportEntry"
+    if syntax.isExportTargetCode(decl.kind):
+        return "exportTarget"
+    if syntax.isImplementsDeclCode(decl.kind):
+        return "implements"
+    return "decl#" + "\(decl.kind)"
+
+; 声明标志文本：只落影响调用契约与成员解析的位，顺序固定。
+declModifierText|func(decl: syntax.DeclNode,) -> (String,):
+    var out: String = ""
+    if decl.isTest:
+        out = out + " test"
+    if decl.isOwn:
+        out = out + " own"
+    if decl.isSelf:
+        out = out + " self"
+    if decl.isAsync:
+        out = out + " async"
+    if decl.isForeign:
+        out = out + " foreign"
+    if decl.isUnsafe:
+        out = out + " unsafe"
+    if decl.isUsing:
+        out = out + " using"
+    if decl.composed:
+        out = out + " composed"
+    if decl.isFunc:
+        out = out + " func"
+    if decl.blockForm >= 0:
+        out = out + " form=" + "\(decl.blockForm)"
+    return out
+
+; 声明名文本：无名区间答空串。
+declSpellingText|func(bytes: Array<U8>, decl: syntax.DeclNode,) -> (String,):
+    if decl.nameStart < 0 || decl.nameEnd <= decl.nameStart:
+        return ""
+    return decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+
+; 泛型形参文本：有形参时按声明序写 generic<甲,乙>，无形参答空串。
+genericParamText|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: syntax.DeclNode,) -> (String,):
+    if len(decl.generic) == 0:
+        return ""
+    var out: String = " generic<"
+    var i: I32 = 0
+    while i < len(decl.generic):
+        if i > 0:
+            out = out + ","
+        let param: DeclNode = unit.ast.decls[decl.generic[i]]
+        out = out + declSpellingText(bytes = bytes, decl = param)
+        i = i + 1
+    return out + ">"
+
+; 绑定查类型：按单元与声明下标线性查绑定表，未命中答 -1。
+bindingTypeOf|func(bindings: Array<TypeBinding>, unit: I32, decl: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(bindings):
+        if bindings[i].unit == unit && bindings[i].decl == decl:
+            return bindings[i].typeId
+        i = i + 1
+    return -1
+
+; 子节点是否声明：只有容器类声明的 kids 全是声明下标，字段、形参与导入项的 kids 带表达式下标。
+declKidsAreDecls|func(kind: I32,) -> (Bool,):
+    if syntax.isStructDeclCode(kind) || syntax.isObjectDeclCode(kind):
+        return true
+    if syntax.isEnumDeclCode(kind) || syntax.isTraitDeclCode(kind) || syntax.isGivenDeclCode(kind):
+        return true
+    if syntax.isFunctionDeclCode(kind) || syntax.isImplDeclCode(kind) || syntax.isTraitImplCode(kind):
+        return true
+    if syntax.isForeignDeclCode(kind) || syntax.isVariantDeclCode(kind):
+        return true
+    return syntax.isExportBlockCode(kind)
+
+; 表面行：递归收一条声明的静态行；类型优先取解析后的规范文本，否则取标注原文。
+surfaceRowsForDecl|func(unit: module_loader.CompilationUnit, unitIndex: I32, bytes: Array<U8>, bindings: Array<TypeBinding>, pool: TypePool, declId: I32, address: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    if declId < 0 || declId >= len(unit.ast.decls):
+        return out
+    let decl: syntax.DeclNode = unit.ast.decls[declId]
+    var row: String = "decl " + address + " " + declKindTagName(decl = decl) + " " + declSpellingText(bytes = bytes, decl = decl) + declModifierText(decl = decl)
+    let typeId: I32 = bindingTypeOf(bindings = bindings, unit = unitIndex, decl = declId)
+    if typeId >= 0:
+        row = row + " type=" + typeText(pool = pool, id = typeId)
+    elif decl.typeId >= 0:
+        let rendered: String = typeTextOf(unit = unit, bytes = bytes, node = decl.typeId)
+        if len(rendered) > 0:
+            row = row + " ann=" + rendered
+    row = row + genericParamText(unit = unit, bytes = bytes, decl = decl)
+    out = out.append(row)
+    if declKidsAreDecls(kind = decl.kind):
+        var k: I32 = 0
+        while k < len(decl.kids):
+            let childId: I32 = decl.kids[k]
+            if childId >= 0 && childId < len(unit.ast.decls):
+                let childRows: Array<String> = surfaceRowsForDecl(unit = unit, unitIndex = unitIndex, bytes = bytes, bindings = bindings, pool = pool, declId = childId, address = address + ".k" + "\(k)")
+                var c: I32 = 0
+                while c < len(childRows):
+                    out = out.append(childRows[c])
+                    c = c + 1
+            k = k + 1
+    return out
+
+; 符号面行：注册切片里的符号与导入别名各成一行，带稳定键、种类、可见性与外部标志。
+symbolSurfaceRows|func(packageName: String, table: SymbolTable,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(table.symbols):
+        let symbol: Symbol = table.symbols[i]
+        var row: String = "symbol " + symbolStableId(packageName = packageName, symbol = symbol) + " " + symbolKindName(symbol.kind) + " " + visibilityName(symbol.visibility)
+        if len(symbol.owner) > 0:
+            row = row + " owner=" + symbol.owner
+        if symbol.isForeign:
+            row = row + " foreign=" + symbol.foreignShape
+        out = out.append(row)
+        i = i + 1
+    i = 0
+    while i < len(table.imports):
+        let symbol: Symbol = table.imports[i]
+        out = out.append("import " + symbolStableId(packageName = packageName, symbol = symbol))
+        i = i + 1
+    return out
+
+; 包表面：声明行与符号行合成，按字节序排序后返回，次序与单元遍历顺序无关。
+packageSurface|func(packageName: String, allUnits: Array<module_loader.CompilationUnit>, unitIndices: Array<I32>, bindings: Array<TypeBinding>, pool: TypePool, table: SymbolTable,) -> (Array<String>,):
+    var out: Array<String> = symbolSurfaceRows(packageName = packageName, table = table)
+    var u: I32 = 0
+    while u < len(unitIndices):
+        let index: I32 = unitIndices[u]
+        if index >= 0 && index < len(allUnits):
+            let unit: CompilationUnit = allUnits[index]
+            let bytes: Array<U8> = module_loader.unitBytes(unit)
+            var i: I32 = 0
+            while i < len(unit.ast.items):
+                let rows: Array<String> = surfaceRowsForDecl(unit = unit, unitIndex = index, bytes = bytes, bindings = bindings, pool = pool, declId = unit.ast.items[i], address = "i" + "\(i)")
+                var r: I32 = 0
+                while r < len(rows):
+                    out = out.append(rows[r])
+                    r = r + 1
+                i = i + 1
+        u = u + 1
+    return summarySortedTexts(items = out)
+
+; 行表拼串：每行一节，末尾补换行；摘要对空表也有固定文本。
+surfaceText|func(rows: Array<String>,) -> (String,):
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(rows):
+        out = out + rows[i] + "\n"
+        i = i + 1
+    return out
+
+; 源摘要：按路径排序后逐单元取「路径=文本摘要」一行，再整体取摘要。
+packageSourceDigest|func(units: Array<module_loader.CompilationUnit>,) -> (String,):
+    let ordered: Array<CompilationUnit> = sortedUnits(units)
+    var text: String = ""
+    var i: I32 = 0
+    while i < len(ordered):
+        text = text + ordered[i].path + "=" + package.sha256Hex(ordered[i].text) + "\n"
+        i = i + 1
+    return package.sha256Hex(text)
+
+; 标准库摘要：找合成单元取文本摘要，没有合成单元答空串。
+stdlibDigestOfUnits|func(units: Array<module_loader.CompilationUnit>,) -> (String,):
+    let marker: String = module_loader.stdlibUnitPath()
+    var i: I32 = 0
+    while i < len(units):
+        if units[i].path == marker:
+            return package.sha256Hex(units[i].text)
+        i = i + 1
+    return ""
+
+; 装配键：源摘要、标准库摘要、依赖键与格式号合成一串，任一段变化都换键。
+assemblyKeyOf|func(summary: PackageSummary,) -> (String,):
+    return package.sha256Hex("format=assembly-1\nsource=" + summary.sourceDigest + "\nstdlib=" + summary.stdlibDigest + "\ndeps=" + dependencyDigestsText(items = summary.dependencyDigests))
+
+; 包摘要：算源摘要、表面行与接口摘要，并收依赖摘要与符号计数。
+packageSummary|func(name: String, rootPath: String, units: Array<module_loader.CompilationUnit>, allUnits: Array<module_loader.CompilationUnit>, unitIndices: Array<I32>, bindings: Array<TypeBinding>, pool: TypePool, table: SymbolTable, stdlibDigest: String, dependencyDigests: Array<DependencyDigest>,) -> (PackageSummary,):
+    var out: PackageSummary = PackageSummary()
+    out.name = name
+    out.rootPath = rootPath
+    out.sourceDigest = packageSourceDigest(units = units)
+    out.stdlibDigest = stdlibDigest
+    out.dependencyDigests = sortedDependencyDigests(items = dependencyDigests)
+    out.surface = packageSurface(packageName = name, allUnits = allUnits, unitIndices = unitIndices, bindings = bindings, pool = pool, table = table)
+    out.interfaceDigest = package.sha256Hex(surfaceText(rows = out.surface))
+    out.symbolCount = len(table.symbols)
+    return out
