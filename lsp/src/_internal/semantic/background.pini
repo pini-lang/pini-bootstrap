@@ -1,0 +1,255 @@
+; 后台索引辅助：任务取消位查询与进度文件读写，供工作区构建与主循环共用。
+; 工作线程与主循环不共享可变内存：进度经唯一临时文件传递，取消走运行时任务取消位。
+[background|import]
+support = "../../../../packages/support"
+
+[background_cancel|foreign]
+pini_task_is_cancelled: () -> (I32,)
+
+; 当前任务取消判定：无任务上下文答假，工作线程被取消后答真。
+bgCancelled|func() -> (Bool,):
+    return unsafe pini_task_is_cancelled() != 0
+
+; 写进度：阶段号、百分比与状态码三列，状态零为进行中、一为完成、二为取消。
+bgReport|func(input: WorkspaceBuildInput, stage: I32, percent: I32, status: I32,) -> ():
+    if len(input.progressPath) == 0:
+        return
+    writeFile(input.progressPath, "\(stage) \(percent) \(status)\n")
+    return
+
+; 阶段名：进度消息按阶段号取中文名，未知号答准备。
+bgStageName|func(stage: I32,) -> (String,):
+    if stage == 1:
+        return "装载"
+    if stage == 2:
+        return "词法语法"
+    if stage == 3:
+        return "语义装配"
+    if stage == 4:
+        return "装配完成"
+    if stage == 5:
+        return "体检查"
+    if stage == 6:
+        return "出现表索引"
+    if stage == 7:
+        return "完成"
+    return "准备"
+
+; 进度通知体：按 kind 拼 begin/report/end 三形，token 取服务器当前索引令牌。
+indexProgressFrame|func(_server: LspServer, _kind: String, _message: String, _percent: I32,) -> (String,):
+    var value: Array<support.JsonMember> = []
+    value = value.append(support.jsonMember("kind", support.jsonEscapeText(_kind)))
+    if _kind == "begin":
+        value = value.append(support.jsonMember("title", support.jsonEscapeText("Pini 索引")))
+        value = value.append(support.jsonMember("percentage", "\(_percent)"))
+        value = value.append(support.jsonMember("message", support.jsonEscapeText(_message)))
+    elif _kind == "report":
+        value = value.append(support.jsonMember("percentage", "\(_percent)"))
+        value = value.append(support.jsonMember("message", support.jsonEscapeText(_message)))
+    else:
+        value = value.append(support.jsonMember("message", support.jsonEscapeText(_message)))
+    var params: Array<support.JsonMember> = []
+    params = params.append(support.jsonMember("token", support.jsonEscapeText(_server.indexProgressToken)))
+    params = params.append(support.jsonMember("value", support.jsonObjectText(value)))
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("jsonrpc", support.jsonEscapeText("2.0")))
+    fields = fields.append(support.jsonMember("method", support.jsonEscapeText("$/progress")))
+    fields = fields.append(support.jsonMember("params", support.jsonObjectText(params)))
+    return support.jsonObjectText(fields)
+
+; 起索引起始帧：客户端声明 workDoneProgress 时发创建请求与 begin 通知，未声明不发。
+beginIndexOutputs|func(_server: LspServer,) -> (Array<String>,):
+    var out: Array<String> = []
+    if !_server.clientWorkDone || len(_server.indexProgressToken) == 0:
+        return out
+    let reqId: String = pendingServerRequestId(_server)
+    var createParams: Array<support.JsonMember> = []
+    createParams = createParams.append(support.jsonMember("token", support.jsonEscapeText(_server.indexProgressToken)))
+    out = out.append(serverRequestJson(reqId, "window/workDoneProgress/create", support.jsonObjectText(createParams)))
+    out = out.append(indexProgressFrame(_server, "begin", "准备", 0))
+    return out
+
+; 准备后台索引输入：登记在途状态、生成唯一进度路径并取构建输入快照，不立即起任务。
+prepareIndexStart|func(_server: LspServer,) -> (WorkspaceBuildInput,):
+    _server.indexActive = true
+    _server.indexStartRequested = false
+    _server.indexDoneMarked = false
+    _server.indexCancelRequested = false
+    _server.indexFinishedStatus = "running"
+    _server.indexStartedMs = nowMillis()
+    _server.indexJobSeq = _server.indexJobSeq + 1
+    _server.indexInputGeneration = _server.dirtyCount
+    _server.indexProgressToken = "pini-index-" + "\(_server.indexJobSeq)"
+    _server.indexLastStage = -1
+    _server.indexLastPercent = -1
+    _server.indexProgressPath = "/tmp/pini-lsp-index-" + "\((nowMillis() % 1000000000) as I32)" + "-" + "\(_server.indexJobSeq)" + ".txt"
+    writeFile(_server.indexProgressPath, "0 0 0\n")
+    var input: WorkspaceBuildInput = buildInputOf(_server)
+    input.progressPath = _server.indexProgressPath
+    return input
+
+; 后台任务体：构建新快照；取消命中时置取消标记并仍回同一快照对象。
+bgIndexWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
+    let built: WorkspaceState = buildWorkspaceSnapshot(input = input)
+    if bgCancelled():
+        bgReport(input = input, stage = 7, percent = 100, status = 2)
+        built.cancelledBuild = true
+        return ok(built)
+    bgReport(input = input, stage = 7, percent = 100, status = 1)
+    return ok(built)
+
+; 读进度：解析进度文件，阶段或百分比变化且客户端支持时发 report；终态只置完成标记。
+serviceIndexProgress|func(_server: LspServer,) -> (Array<String>,):
+    var out: Array<String> = []
+    if !_server.indexActive || len(_server.indexProgressPath) == 0:
+        return out
+    if !exists(_server.indexProgressPath):
+        return out
+    let text: String = trimSpaces(readFile(_server.indexProgressPath))
+    let parts: Array<String> = text.split(" ")
+    if len(parts) < 3:
+        return out
+    let stage: I32 = parseDecimal(parts[0])
+    let percent: I32 = parseDecimal(parts[1])
+    let status: I32 = parseDecimal(parts[2])
+    if stage < 0 || percent < 0 || status < 0:
+        return out
+    if status != 0:
+        _server.indexDoneMarked = true
+        if status == 1:
+            _server.indexFinishedStatus = "done"
+        else:
+            _server.indexFinishedStatus = "cancelled"
+        return out
+    if stage != _server.indexLastStage || percent != _server.indexLastPercent:
+        _server.indexLastStage = stage
+        _server.indexLastPercent = percent
+        if _server.clientWorkDone && len(_server.indexProgressToken) > 0:
+            out = out.append(indexProgressFrame(_server, "report", bgStageName(stage = stage), percent))
+    return out
+
+; 结束进度帧：客户端支持时发 end 通知，消息按完成或取消选文。
+indexEndOutputs|func(_server: LspServer, _message: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    if _server.clientWorkDone && len(_server.indexProgressToken) > 0:
+        out = out.append(indexProgressFrame(_server, "end", _message, 100))
+    return out
+
+; 索引回执 JSON：与同步命令同字段，另带 status 标明完成或过期。
+indexResultJson|func(_server: LspServer, _state: WorkspaceState, _status: String,) -> (String,):
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("command", support.jsonEscapeText("pini.rebuildIndex")))
+    fields = fields.append(support.jsonMember("status", support.jsonEscapeText(_status)))
+    fields = fields.append(support.jsonMember("revision", "\(_state.revision)"))
+    fields = fields.append(support.jsonMember("units", "\(len(_state.units))"))
+    fields = fields.append(support.jsonMember("symbols", "\(len(_state.env.table.symbols))"))
+    fields = fields.append(support.jsonMember("elapsedMs", "\(_state.profile.totalMs)"))
+    fields = fields.append(support.jsonMember("profile", profileJson(_state.profile)))
+    return support.jsonObjectText(fields)
+
+; 清在途状态：任务完结后复位活动标志与响应编号，保留最近状态供查询。
+clearIndexJob|func(_server: LspServer,) -> ():
+    _server.indexActive = false
+    _server.indexDoneMarked = false
+    _server.indexCancelRequested = false
+    _server.indexResponseId = ""
+    _server.indexProgressPath = ""
+    _server.indexProgressToken = ""
+    return
+
+; 成功收尾：输入代次一致才发布新快照并清脏，否则丢弃旧结果保留旧快照与脏标记。
+finishIndexSuccess|func(_server: LspServer, _state: WorkspaceState,) -> (Array<String>,):
+    var out: Array<String> = []
+    let fresh: Bool = _server.indexInputGeneration == _server.dirtyCount
+    let responseId: String = _server.indexResponseId
+    if fresh:
+        _server.workspace = _state
+        _server.workspaceDirty = false
+        _server.dirtyCount = 0
+        _server.invalidatedPaths = []
+        _server.indexFinishedStatus = "done"
+        if len(responseId) > 0:
+            out = out.append(rpcResultBody(responseId, indexResultJson(_server, _state, "done")))
+        let ends: Array<String> = indexEndOutputs(_server, "索引完成")
+        var ei: I32 = 0
+        while ei < len(ends):
+            out = out.append(ends[ei])
+            ei = ei + 1
+        let pushes: Array<String> = workspaceDiagnosticPushes(_server)
+        var i: I32 = 0
+        while i < len(pushes):
+            out = out.append(pushes[i])
+            i = i + 1
+    else:
+        _server.indexFinishedStatus = "stale"
+        if len(responseId) > 0:
+            out = out.append(rpcResultBody(responseId, indexResultJson(_server, _server.workspace, "stale")))
+        let ends: Array<String> = indexEndOutputs(_server, "索引结果过期，已舍弃")
+        var ei: I32 = 0
+        while ei < len(ends):
+            out = out.append(ends[ei])
+            ei = ei + 1
+        if _server.autoIndex && _server.workspaceDirty:
+            _server.indexStartRequested = true
+    clearIndexJob(_server)
+    return out
+
+; 按结果快照收尾：取消标记置位走取消收尾，否则走成功发布。
+finishIndexBuilt|func(_server: LspServer, _built: WorkspaceState,) -> (Array<String>,):
+    if _built.cancelledBuild:
+        return finishIndexError(_server, "已取消")
+    return finishIndexSuccess(_server, _built)
+
+; 失败或取消收尾：不发新快照，取消按请求取消错误回应，其余按内部错误回应。
+finishIndexError|func(_server: LspServer, _message: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    let responseId: String = _server.indexResponseId
+    _server.indexFinishedStatus = "cancelled"
+    if len(responseId) > 0:
+        out = out.append(rpcErrorBody(responseId, -32800, "Request cancelled"))
+    let ends: Array<String> = indexEndOutputs(_server, "已取消")
+    var ei: I32 = 0
+    while ei < len(ends):
+        out = out.append(ends[ei])
+        ei = ei + 1
+    clearIndexJob(_server)
+    return out
+
+; 测试与同步驱动：起后台任务后轮询进度直至完成，拼出全部输出帧并收尾。
+driveIndexToCompletion|func(_server: LspServer,) -> (Array<String>,):
+    var out: Array<String> = []
+    let future = bgIndexWorker(input = prepareIndexStart(_server))
+    let beginFrames: Array<String> = beginIndexOutputs(_server)
+    var bi: I32 = 0
+    while bi < len(beginFrames):
+        out = out.append(beginFrames[bi])
+        bi = bi + 1
+    var guard: I32 = 0
+    while !_server.indexDoneMarked && guard < 60000:
+        let frames: Array<String> = serviceIndexProgress(_server)
+        var fi: I32 = 0
+        while fi < len(frames):
+            out = out.append(frames[fi])
+            fi = fi + 1
+        if _server.indexCancelRequested:
+            future.cancel()
+        if _server.indexDoneMarked:
+            guard = 60000
+        else:
+            sleep(1)
+            guard = guard + 1
+    _server.indexCancelRequested = false
+    match wait future:
+        case .ok(built,):
+            let finished: Array<String> = finishIndexBuilt(_server, built)
+            var k: I32 = 0
+            while k < len(finished):
+                out = out.append(finished[k])
+                k = k + 1
+        case .err(_reason,):
+            let failed: Array<String> = finishIndexError(_server, "已取消")
+            var k: I32 = 0
+            while k < len(failed):
+                out = out.append(failed[k])
+                k = k + 1
+    return out

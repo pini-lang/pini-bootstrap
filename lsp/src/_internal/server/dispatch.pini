@@ -38,6 +38,7 @@ handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
             _server.clientConfigSupported = clientSupportsConfig(doc, paramsNode)
             _server.clientWatchDynamic = clientSupportsWatchDynamic(doc, paramsNode)
             _server.clientApplyEdit = clientSupportsApplyEdit(doc, paramsNode)
+            _server.clientWorkDone = extractWorkDoneSupport(doc, paramsNode)
             markWorkspaceDirty(_server)
             let result: String = initializeResultText(encoding, package.piniVersion())
             out = out.append(rpcResultBody(idText, result))
@@ -50,6 +51,8 @@ handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
                 let key: String = idRawText(doc, targetId)
                 if !hasTextItem(_server.cancelledIds, key):
                     _server.cancelledIds = _server.cancelledIds.append(key)
+                if _server.indexActive && len(_server.indexResponseId) > 0 && _server.indexResponseId == key:
+                    _server.indexCancelRequested = true
         return out
     if methodName == "exit":
         _server.exitRequested = true
@@ -179,7 +182,16 @@ handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
         return out
     if methodName == "workspace/diagnostic":
         if hasId:
-            out = out.append(rpcResultBody(idText, workspaceDiagnosticResponse(_server, doc, paramsNode)))
+            let partialToken: String = partialTokenRaw(doc, paramsNode)
+            if len(partialToken) > 0:
+                let frames: Array<String> = workspaceDiagnosticPartialFrames(_server, doc, paramsNode, partialToken)
+                var fi: I32 = 0
+                while fi < len(frames):
+                    out = out.append(frames[fi])
+                    fi = fi + 1
+                out = out.append(rpcResultBody(idText, "{\"items\":[]}"))
+            else:
+                out = out.append(rpcResultBody(idText, workspaceDiagnosticResponse(_server, doc, paramsNode)))
         return out
     if methodName == "workspace/willCreateFiles":
         if hasId:
@@ -195,7 +207,9 @@ handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
         return out
     if methodName == "workspace/executeCommand":
         if hasId:
-            let reply: CommandReply = executeCommandReply(_server, doc, paramsNode)
+            let reply: CommandReply = executeCommandReply(_server, doc, paramsNode, idText)
+            if reply.deferred:
+                return out
             if reply.isError:
                 out = out.append(rpcErrorBody(idText, -32602, "Unknown command"))
             else:

@@ -50,7 +50,119 @@ diagnosticRescanned: I32 = 0
 unitDiagnosticReused: I32 = 0
 unitDiagnosticRescanned: I32 = 0
 semanticReused: Bool = false
+cancelledBuild: Bool = false
 fileCache: module_loader.FileUnitCache = module_loader.FileUnitCache()
+
+; 打开文档文本快照：后台构建只读这一份，主循环编辑缓冲不打断在途索引。
+(DocOverlay)
+uri: String = ""
+text: String = ""
+
+; 工作区构建输入：刷新链要的全部外部输入与上一份快照字段，值类型可交给后台任务。
+; 文件缓存拆成字段传递，任务内重建本地缓存对象并在结果快照里带回。
+; 单元快照：语法树按五张值数组拆存，跨任务传值时不携带引用对象。
+(UnitSnap)
+path: String = ""
+text: String = ""
+textDigest: String = ""
+bytes: Array<U8> = []
+segments: Array<syntax.Segment> = []
+tokens: Array<syntax.Token> = []
+comments: Array<syntax.Comment> = []
+astTypes: Array<syntax.TypeNode> = []
+astExprs: Array<syntax.ExprNode> = []
+astStmts: Array<syntax.StmtNode> = []
+astDecls: Array<syntax.DeclNode> = []
+astItems: Array<I32> = []
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+issues: Array<syntax.LexIssue> = []
+warnings: Array<syntax.LexWarning> = []
+
+; 成员环境快照：单元表改存单元快照，其余表项保持原值类型。
+(MemberEnvSnap)
+units: Array<UnitSnap> = []
+table: semantics.SymbolTable = semantics.SymbolTable()
+types: semantics.TypeTable = semantics.TypeTable()
+symbols: semantics.SymbolIndex = semantics.SymbolIndex()
+decls: semantics.DeclIndex = semantics.DeclIndex()
+builtins: Array<semantics.BuiltinMember> = []
+functions: Array<semantics.BuiltinFunction> = []
+genericBindings: Array<semantics.GenericBinding> = []
+compositions: Array<semantics.TypeComposition> = []
+
+; 泛型实例快照：实例环境里的单元表换快照，其余字段原样。
+(GenericInstanceSnap)
+name: String = ""
+key: String = ""
+unit: I32 = -1
+decl: I32 = -1
+argTexts: Array<String> = []
+returnType: I32 = -1
+paramTypes: Array<I32> = []
+overrides: Array<semantics.TypeBinding> = []
+selfType: I32 = -1
+env: MemberEnvSnap = MemberEnvSnap()
+types: semantics.ExprTypes = semantics.ExprTypes()
+
+; 泛型填充快照：实例表换快照项，调用点、池与类型表原样。
+(GenericFillSnap)
+instances: Array<GenericInstanceSnap> = []
+calls: Array<semantics.GenericCall> = []
+pool: semantics.TypePool = semantics.TypePool()
+types: semantics.ExprTypes = semantics.ExprTypes()
+
+; 装配状态快照：成员环境与泛型实例两处换快照，其余字段原样。
+(AssemblySnap)
+revision: I32 = 0
+unitPaths: Array<String> = []
+unitPackages: Array<String> = []
+segments: Array<semantics.PackageSegment> = []
+recomputed: Array<String> = []
+reused: Array<String> = []
+table: semantics.SymbolTable = semantics.SymbolTable()
+types: semantics.TypeTable = semantics.TypeTable()
+env: MemberEnvSnap = MemberEnvSnap()
+exprTypes: semantics.ExprTypes = semantics.ExprTypes()
+generics: GenericFillSnap = GenericFillSnap()
+typeMapFromPrevious: Array<I32> = []
+registerMs: I32 = 0
+resolveMs: I32 = 0
+memberMs: I32 = 0
+fillMs: I32 = 0
+genericMs: I32 = 0
+
+(WorkspaceBuildInput)
+profileEnabled: Bool = false
+roots: Array<String> = []
+docs: Array<DocOverlay> = []
+invalidated: Array<String> = []
+prevRevision: I32 = 0
+prevRoot: String = ""
+prevRootEntries: Array<RootEntry> = []
+prevUnits: Array<UnitSnap> = []
+prevAssembly: AssemblySnap = AssemblySnap()
+prevOccurrences: Array<PackageOccurrenceSlice> = []
+prevDiagnostics: Array<PackageDiagnosticSlice> = []
+prevUnitDiagnostics: Array<UnitDiagnosticSlice> = []
+prevEnv: MemberEnvSnap = MemberEnvSnap()
+prevTypes: semantics.ExprTypes = semantics.ExprTypes()
+prevDiagnosticsRows: Array<diagnosticsModule.Diagnostic> = []
+prevBuildErrors: Array<diagnosticsModule.Diagnostic> = []
+prevLocals: Array<LocalEntry> = []
+prevLocalFrom: Array<I32> = []
+prevLocalCount: Array<I32> = []
+prevOccurrenceRows: Array<Occurrence> = []
+prevStableSymbols: Array<String> = []
+prevStableImports: Array<String> = []
+cacheCapacity: I32 = 0
+cacheIdentity: String = ""
+cacheKeys: Array<String> = []
+cacheUnits: Array<UnitSnap> = []
+cacheStamps: Array<I64> = []
+cacheClock: I64 = 0
+cacheHits: I32 = 0
+cacheMisses: I32 = 0
+progressPath: String = ""
 
 ; 路径父目录：最后一个斜杠之前的部分，无斜杠答空串。
 parentDir|func(_path: String,) -> (String,):
@@ -197,31 +309,31 @@ unitIndexByPath|func(_state: WorkspaceState, _path: String,) -> (I32,):
         i = i + 1
     return -1
 
-; 查打开文档：打开文档的绝对路径与给定绝对路径相同即命中，未打开答负一。
-openDocPathIndex|func(_server: LspServer, _absPath: String,) -> (I32,):
+; 查文档快照：绝对路径与给定绝对路径相同即命中，未打开答负一。
+openDocPathIndexIn|func(_docs: Array<DocOverlay>, _absPath: String,) -> (I32,):
     var i: I32 = 0
-    while i < len(_server.documents):
-        let docPath: String = uriToPath(_server.documents[i].uri)
+    while i < len(_docs):
+        let docPath: String = uriToPath(_docs[i].uri)
         if docPath == _absPath:
             return i
         i = i + 1
     return -1
 
 ; 装载覆盖：已打开文档替换同路径单元，经进程内文件槽复用同文本解析结果。
-overlayUnit|func(_unit: module_loader.CompilationUnit, _doc: DocumentState, _memory: module_loader.FileUnitCache,) -> (module_loader.CompilationUnit,):
+overlayUnitText|func(_unit: module_loader.CompilationUnit, _text: String, _memory: module_loader.FileUnitCache,) -> (module_loader.CompilationUnit,):
     var diskCache: module_loader.UnitCache = module_loader.UnitCache()
-    let built: module_loader.UnitLoad = module_loader.loadUnitWithMemory(path = _unit.path, text = _doc.text, diskCache = diskCache, memory = _memory)
+    let built: module_loader.UnitLoad = module_loader.loadUnitWithMemory(path = _unit.path, text = _text, diskCache = diskCache, memory = _memory)
     if built.failed:
         return _unit
     return built.unit
 
-; 换上新单元文本：按单元实际路径查打开文档，命中且成功则替换，其余返回原单元。
-applyOverlayToUnit|func(_server: LspServer, _state: WorkspaceState, _unit: module_loader.CompilationUnit, _memory: module_loader.FileUnitCache,) -> (module_loader.CompilationUnit,):
+; 换上新单元文本：按单元实际路径查文档快照，命中且成功则替换，其余返回原单元。
+applyOverlayToUnitIn|func(_docs: Array<DocOverlay>, _state: WorkspaceState, _unit: module_loader.CompilationUnit, _memory: module_loader.FileUnitCache,) -> (module_loader.CompilationUnit,):
     let absPath: String = unitAbsFromState(_state, _unit.path)
-    let at: I32 = openDocPathIndex(_server, absPath)
+    let at: I32 = openDocPathIndexIn(_docs, absPath)
     if at < 0:
         return _unit
-    return overlayUnit(_unit, _server.documents[at], _memory)
+    return overlayUnitText(_unit, _docs[at].text, _memory)
 
 ; 根前缀：多根时按序号生成单元路径前缀，单根不用前缀。
 rootPrefixOf|func(_index: I32,) -> (String,):
@@ -279,8 +391,8 @@ collectUnits|func(_ws: module_loader.WorkspaceUnits,) -> (Array<module_loader.Co
     return semantics.sortedUnits(all)
 
 ; 单文件装载：无根时把打开的首份文档按独立文件通道装配并并入标准库。
-loadStandalone|func(_server: LspServer, _doc: DocumentState, _memory: module_loader.FileUnitCache,) -> (module_loader.WorkspaceUnits,):
-    let absPath: String = uriToPath(_doc.uri)
+loadStandaloneDoc|func(_uri: String, _memory: module_loader.FileUnitCache,) -> (module_loader.WorkspaceUnits,):
+    let absPath: String = uriToPath(_uri)
     return module_loader.loadFileGroupedCached(path = absPath, stdlib = module_loader.StdlibOption(), memory = _memory)
 
 ; 语义等价诊断：等价答空串，否则答首个差异原因的短标记，供快路径判定与排障。
@@ -301,64 +413,244 @@ unitsSemanticallySameReason|func(fresh: Array<module_loader.CompilationUnit>, pr
         i = i + 1
     return ""
 
-; 刷新工作区快照：复用未改文件与未改包缓存，按分段装配建语义环境并重算诊断与索引。
-; 入口先清空可弃快照字段降峰值；上一份装配态与切片活到新结果就绪再替换。
-refreshWorkspace|func(_server: LspServer,) -> ():
-    let state: WorkspaceState = _server.workspace
-    let prof: WorkspaceProfile = freshProfile(_server.profileEnabled)
+; 单元转快照：语法树五张池拆成值数组，其余字段原样复制。
+unitToSnap|func(_u: module_loader.CompilationUnit,) -> (UnitSnap,):
+    var out: UnitSnap = UnitSnap()
+    out.path = _u.path
+    out.text = _u.text
+    out.textDigest = _u.textDigest
+    out.bytes = _u.bytes
+    out.segments = _u.segments
+    out.tokens = _u.tokens
+    out.comments = _u.comments
+    out.astTypes = _u.ast.types
+    out.astExprs = _u.ast.exprs
+    out.astStmts = _u.ast.stmts
+    out.astDecls = _u.ast.decls
+    out.astItems = _u.ast.items
+    out.diagnostics = _u.diagnostics
+    out.issues = _u.issues
+    out.warnings = _u.warnings
+    return out
+
+; 快照转单元：新建语法树对象装入五张值数组，单元下标与树内引用保持原序。
+unitFromSnap|func(_s: UnitSnap,) -> (module_loader.CompilationUnit,):
+    var out: module_loader.CompilationUnit = module_loader.CompilationUnit()
+    out.path = _s.path
+    out.text = _s.text
+    out.textDigest = _s.textDigest
+    out.bytes = _s.bytes
+    out.segments = _s.segments
+    out.tokens = _s.tokens
+    out.comments = _s.comments
+    var ast: syntax.Ast = syntax.Ast()
+    ast.types = _s.astTypes
+    ast.exprs = _s.astExprs
+    ast.stmts = _s.astStmts
+    ast.decls = _s.astDecls
+    ast.items = _s.astItems
+    out.ast = ast
+    out.diagnostics = _s.diagnostics
+    out.issues = _s.issues
+    out.warnings = _s.warnings
+    return out
+
+; 单元表转快照：逐项拆树；空表答空表。
+unitsToSnap|func(_items: Array<module_loader.CompilationUnit>,) -> (Array<UnitSnap>,):
+    var out: Array<UnitSnap> = []
+    var i: I32 = 0
+    while i < len(_items):
+        out = out.append(unitToSnap(_items[i]))
+        i = i + 1
+    return out
+
+; 快照表转单元：逐项重装语法树；空表答空表。
+unitsFromSnap|func(_items: Array<UnitSnap>,) -> (Array<module_loader.CompilationUnit>,):
+    var out: Array<module_loader.CompilationUnit> = []
+    var i: I32 = 0
+    while i < len(_items):
+        out = out.append(unitFromSnap(_items[i]))
+        i = i + 1
+    return out
+
+; 成员环境转快照：只换单元表，其余表与索引原样带出。
+memberEnvToSnap|func(_env: semantics.MemberEnv,) -> (MemberEnvSnap,):
+    var out: MemberEnvSnap = MemberEnvSnap()
+    out.units = unitsToSnap(_env.units)
+    out.table = _env.table
+    out.types = _env.types
+    out.symbols = _env.symbols
+    out.decls = _env.decls
+    out.builtins = _env.builtins
+    out.functions = _env.functions
+    out.genericBindings = _env.genericBindings
+    out.compositions = _env.compositions
+    return out
+
+; 成员环境快照转值：重装单元表并把全部表项复位。
+memberEnvFromSnap|func(_s: MemberEnvSnap,) -> (semantics.MemberEnv,):
+    var out: semantics.MemberEnv = semantics.MemberEnv()
+    out.units = unitsFromSnap(_s.units)
+    out.table = _s.table
+    out.types = _s.types
+    out.symbols = _s.symbols
+    out.decls = _s.decls
+    out.builtins = _s.builtins
+    out.functions = _s.functions
+    out.genericBindings = _s.genericBindings
+    out.compositions = _s.compositions
+    return out
+
+; 泛型实例转快照：实例环境换成员环境快照，其余字段原样。
+genericInstanceToSnap|func(_inst: semantics.GenericInstance,) -> (GenericInstanceSnap,):
+    var out: GenericInstanceSnap = GenericInstanceSnap()
+    out.name = _inst.name
+    out.key = _inst.key
+    out.unit = _inst.unit
+    out.decl = _inst.decl
+    out.argTexts = _inst.argTexts
+    out.returnType = _inst.returnType
+    out.paramTypes = _inst.paramTypes
+    out.overrides = _inst.overrides
+    out.selfType = _inst.selfType
+    out.env = memberEnvToSnap(_inst.env)
+    out.types = _inst.types
+    return out
+
+; 实例快照转值：实例环境从快照复位。
+genericInstanceFromSnap|func(_s: GenericInstanceSnap,) -> (semantics.GenericInstance,):
+    var out: semantics.GenericInstance = semantics.GenericInstance()
+    out.name = _s.name
+    out.key = _s.key
+    out.unit = _s.unit
+    out.decl = _s.decl
+    out.argTexts = _s.argTexts
+    out.returnType = _s.returnType
+    out.paramTypes = _s.paramTypes
+    out.overrides = _s.overrides
+    out.selfType = _s.selfType
+    out.env = memberEnvFromSnap(_s.env)
+    out.types = _s.types
+    return out
+
+; 泛型填充转快照：逐实例换快照项，池与类型表原样。
+genericFillToSnap|func(_g: semantics.GenericFill,) -> (GenericFillSnap,):
+    var out: GenericFillSnap = GenericFillSnap()
+    var i: I32 = 0
+    while i < len(_g.instances):
+        out.instances = out.instances.append(genericInstanceToSnap(_g.instances[i]))
+        i = i + 1
+    out.calls = _g.calls
+    out.pool = _g.pool
+    out.types = _g.types
+    return out
+
+; 泛型填充快照转值：逐实例复位实例环境。
+genericFillFromSnap|func(_s: GenericFillSnap,) -> (semantics.GenericFill,):
+    var out: semantics.GenericFill = semantics.GenericFill()
+    var i: I32 = 0
+    while i < len(_s.instances):
+        out.instances = out.instances.append(genericInstanceFromSnap(_s.instances[i]))
+        i = i + 1
+    out.calls = _s.calls
+    out.pool = _s.pool
+    out.types = _s.types
+    return out
+
+; 装配状态转快照：成员环境与泛型实例换快照，其余字段原样。
+assemblyToSnap|func(_a: semantics.AssemblyState,) -> (AssemblySnap,):
+    var out: AssemblySnap = AssemblySnap()
+    out.revision = _a.revision
+    out.unitPaths = _a.unitPaths
+    out.unitPackages = _a.unitPackages
+    out.segments = _a.segments
+    out.recomputed = _a.recomputed
+    out.reused = _a.reused
+    out.table = _a.table
+    out.types = _a.types
+    out.env = memberEnvToSnap(_a.env)
+    out.exprTypes = _a.exprTypes
+    out.generics = genericFillToSnap(_a.generics)
+    out.typeMapFromPrevious = _a.typeMapFromPrevious
+    out.registerMs = _a.registerMs
+    out.resolveMs = _a.resolveMs
+    out.memberMs = _a.memberMs
+    out.fillMs = _a.fillMs
+    out.genericMs = _a.genericMs
+    return out
+
+; 装配状态快照转值：成员环境与泛型实例从快照复位。
+assemblyFromSnap|func(_s: AssemblySnap,) -> (semantics.AssemblyState,):
+    var out: semantics.AssemblyState = semantics.AssemblyState()
+    out.revision = _s.revision
+    out.unitPaths = _s.unitPaths
+    out.unitPackages = _s.unitPackages
+    out.segments = _s.segments
+    out.recomputed = _s.recomputed
+    out.reused = _s.reused
+    out.table = _s.table
+    out.types = _s.types
+    out.env = memberEnvFromSnap(_s.env)
+    out.exprTypes = _s.exprTypes
+    out.generics = genericFillFromSnap(_s.generics)
+    out.typeMapFromPrevious = _s.typeMapFromPrevious
+    out.registerMs = _s.registerMs
+    out.resolveMs = _s.resolveMs
+    out.memberMs = _s.memberMs
+    out.fillMs = _s.fillMs
+    out.genericMs = _s.genericMs
+    return out
+
+; 构建工作区快照：从值输入生成新快照，旧快照全程只读，供后台索引与同步刷新共用。
+; 入口先建新态并记进度/取消检查点；旧快照字段留在原处，发布由调用方决定。
+buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
+    var state: WorkspaceState = WorkspaceState()
+    state.revision = input.prevRevision
+    bgReport(input = input, stage = 0, percent = 0, status = 0)
+    let prof: WorkspaceProfile = freshProfile(input.profileEnabled)
     let totalStart: I64 = nowMillis()
     let releaseStart: I64 = totalStart
-    if state.fileCache.capacity <= 0:
-        state.fileCache = module_loader.newFileUnitCache(1024)
-    let prevAssembly: semantics.AssemblyState = state.assembly
-    let prevOccurrences: Array<PackageOccurrenceSlice> = state.packageOccurrences
-    let prevDiagnostics: Array<PackageDiagnosticSlice> = state.packageDiagnostics
-    let prevUnits: Array<module_loader.CompilationUnit> = state.units
-    let prevRoot: String = state.root
-    let prevInvalidated: Array<String> = _server.invalidatedPaths
-    let prevUnitDiagnostics: Array<UnitDiagnosticSlice> = state.unitDiagnostics
-    let prevRootEntries: Array<RootEntry> = state.rootEntries
-    let prevEnv: semantics.MemberEnv = state.env
-    let prevTypes: semantics.ExprTypes = state.types
-    let prevDiagnosticsRows: Array<diagnosticsModule.Diagnostic> = state.diagnostics
-    let prevBuildErrors: Array<diagnosticsModule.Diagnostic> = state.buildErrors
-    let prevLocals: Array<LocalEntry> = state.locals
-    let prevLocalFrom: Array<I32> = state.localUnitFrom
-    let prevLocalCount: Array<I32> = state.localUnitCount
-    let prevOccurrenceRows: Array<Occurrence> = state.occurrences
-    let prevStableSymbols: Array<String> = state.stableSymbols
-    let prevStableImports: Array<String> = state.stableImports
+    var cache: module_loader.FileUnitCache = module_loader.FileUnitCache()
+    cache.capacity = input.cacheCapacity
+    cache.identity = input.cacheIdentity
+    cache.keys = input.cacheKeys
+    cache.units = unitsFromSnap(input.cacheUnits)
+    cache.stamps = input.cacheStamps
+    cache.clock = input.cacheClock
+    cache.hits = input.cacheHits
+    cache.misses = input.cacheMisses
+    if cache.capacity <= 0:
+        cache = module_loader.newFileUnitCache(1024)
+    let prevAssembly: semantics.AssemblyState = assemblyFromSnap(input.prevAssembly)
+    let prevOccurrences: Array<PackageOccurrenceSlice> = input.prevOccurrences
+    let prevDiagnostics: Array<PackageDiagnosticSlice> = input.prevDiagnostics
+    let prevUnits: Array<module_loader.CompilationUnit> = unitsFromSnap(input.prevUnits)
+    let prevRoot: String = input.prevRoot
+    let prevInvalidated: Array<String> = input.invalidated
+    let prevUnitDiagnostics: Array<UnitDiagnosticSlice> = input.prevUnitDiagnostics
+    let prevRootEntries: Array<RootEntry> = input.prevRootEntries
+    let prevEnv: semantics.MemberEnv = memberEnvFromSnap(input.prevEnv)
+    let prevTypes: semantics.ExprTypes = input.prevTypes
+    let prevDiagnosticsRows: Array<diagnosticsModule.Diagnostic> = input.prevDiagnosticsRows
+    let prevBuildErrors: Array<diagnosticsModule.Diagnostic> = input.prevBuildErrors
+    let prevLocals: Array<LocalEntry> = input.prevLocals
+    let prevLocalFrom: Array<I32> = input.prevLocalFrom
+    let prevLocalCount: Array<I32> = input.prevLocalCount
+    let prevOccurrenceRows: Array<Occurrence> = input.prevOccurrenceRows
+    let prevStableSymbols: Array<String> = input.prevStableSymbols
+    let prevStableImports: Array<String> = input.prevStableImports
     var reusedBase: Bool = false
-    _server.invalidatedPaths = []
-    state.ready = false
-    state.units = []
-    state.extras = []
-    state.env = semantics.MemberEnv()
-    state.types = semantics.ExprTypes()
-    state.diagnostics = []
-    state.buildErrors = []
-    state.locals = []
-    state.localUnitFrom = []
-    state.localUnitCount = []
-    state.occurrences = []
-    state.rootEntries = []
-    state.stableSymbols = []
-    state.stableImports = []
-    state.packageOccurrences = []
-    state.packageDiagnostics = []
-    state.unitDiagnostics = []
-    state.semanticReused = false
     profileSetPhase(prof, "释放", profileElapsed(releaseStart))
     let loadStart: I64 = nowMillis()
     var roots: Array<String> = []
     var ri: I32 = 0
-    while ri < len(_server.workspaceRoots):
-        let cleaned: String = trimTrailingSlash(_server.workspaceRoots[ri])
+    while ri < len(input.roots):
+        let cleaned: String = trimTrailingSlash(input.roots[ri])
         if len(cleaned) > 0:
             roots = roots.append(cleaned)
         ri = ri + 1
-    if len(roots) == 0 && len(_server.documents) > 0:
-        let derived: String = workspaceRootFrom(uriToPath(_server.documents[0].uri))
+    if len(roots) == 0 && len(input.docs) > 0:
+        let derived: String = workspaceRootFrom(uriToPath(input.docs[0].uri))
         if len(derived) > 0:
             roots = roots.append(derived)
     var root: String = ""
@@ -380,17 +672,17 @@ refreshWorkspace|func(_server: LspServer,) -> ():
             usedPlan = true
             if plan.isOK():
                 if len(prevUnits) > 0 && prevRoot == root:
-                    ws = module_loader.loadWorkspaceGroupedReusing(plan, stdlib = module_loader.StdlibOption(), previousUnits = prevUnits, invalidated = prevInvalidated, memory = state.fileCache)
+                    ws = module_loader.loadWorkspaceGroupedReusing(plan, stdlib = module_loader.StdlibOption(), previousUnits = prevUnits, invalidated = prevInvalidated, memory = cache)
                     reusedBase = true
                 else:
-                    ws = module_loader.loadWorkspaceGroupedCached(plan, stdlib = module_loader.StdlibOption(), memory = state.fileCache)
+                    ws = module_loader.loadWorkspaceGroupedCached(plan, stdlib = module_loader.StdlibOption(), memory = cache)
                 wsParseMs = ws.parseMs
             else:
                 state.buildErrors = planErrorDiagnostics(plan)
                 planFailed = true
-        elif len(_server.documents) > 0:
+        elif len(input.docs) > 0:
             let standaloneStart: I64 = nowMillis()
-            ws = loadStandalone(_server, _server.documents[0], state.fileCache)
+            ws = loadStandaloneDoc(input.docs[0].uri, cache)
             wsParseMs = profileElapsed(standaloneStart)
     elif len(roots) > 1:
         usedPlan = true
@@ -414,7 +706,7 @@ refreshWorkspace|func(_server: LspServer,) -> ():
                         state.buildErrors = state.buildErrors.append(extra[e])
                         e = e + 1
                 else:
-                    let loaded: module_loader.WorkspaceUnits = module_loader.loadWorkspaceGroupedCached(plan, stdlib = module_loader.stdlibOff(), memory = state.fileCache)
+                    let loaded: module_loader.WorkspaceUnits = module_loader.loadWorkspaceGroupedCached(plan, stdlib = module_loader.stdlibOff(), memory = cache)
                     let prefixed: module_loader.WorkspaceUnits = prefixLoadedWorkspace(loaded, prefix, idx)
                     combined.parseMs = combined.parseMs + prefixed.parseMs
                     var p: I32 = 0
@@ -428,25 +720,30 @@ refreshWorkspace|func(_server: LspServer,) -> ():
             idx = idx + 1
         if len(combined.packages) > 0:
             let paths: Array<String> = module_loader.stdlibSourcePaths(option = module_loader.StdlibOption(), workspaceRoot = roots[0])
-            combined = module_loader.assembleStdlibCached(ws = combined, paths = paths, memory = state.fileCache)
+            combined = module_loader.assembleStdlibCached(ws = combined, paths = paths, memory = cache)
         ws = combined
         wsParseMs = combined.parseMs
-    if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(roots) <= 1 && len(_server.documents) > 0 && !usedPlan:
+    if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(roots) <= 1 && len(input.docs) > 0 && !usedPlan:
         let standaloneStart: I64 = nowMillis()
-        ws = loadStandalone(_server, _server.documents[0], state.fileCache)
+        ws = loadStandaloneDoc(input.docs[0].uri, cache)
         wsParseMs = profileElapsed(standaloneStart)
+    if bgCancelled():
+        bgReport(input = input, stage = 1, percent = 10, status = 2)
+        return state
+    bgReport(input = input, stage = 1, percent = 10, status = 0)
     if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(root) == 0:
         state.units = []
         state.extras = []
         state.diagnostics = []
         state.assembly = semantics.AssemblyState()
+        state.fileCache = cache
         state.ready = true
         profileSetPhase(prof, "装载", profileElapsed(loadStart))
         prof.totalMs = profileElapsed(totalStart)
         prof.cachedUnits = ws.cachedUnits
         prof.revision = state.revision
         state.profile = prof
-        return
+        return state
     ; 覆盖：逐包逐单元换文本，打开的文档若不在图中则追加独立单元。
     let overlayStart: I64 = nowMillis()
     var updated: module_loader.WorkspaceUnits = ws
@@ -455,13 +752,13 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     while p < len(updated.packages):
         u = 0
         while u < len(updated.packages[p].units):
-            let replaced: module_loader.CompilationUnit = applyOverlayToUnit(_server, state, updated.packages[p].units[u], state.fileCache)
+            let replaced: module_loader.CompilationUnit = applyOverlayToUnitIn(input.docs, state, updated.packages[p].units[u], cache)
             updated.packages[p].units[u] = replaced
             u = u + 1
         p = p + 1
     var d: I32 = 0
-    while d < len(_server.documents):
-        let absPath: String = uriToPath(_server.documents[d].uri)
+    while d < len(input.docs):
+        let absPath: String = uriToPath(input.docs[d].uri)
         var found: Bool = false
         p = 0
         while p < len(updated.packages):
@@ -487,7 +784,7 @@ refreshWorkspace|func(_server: LspServer,) -> ():
             group.name = "standalone_" + "\(d)"
             group.rootPath = "."
             var diskCache: module_loader.UnitCache = module_loader.UnitCache()
-            let loaded: module_loader.UnitLoad = module_loader.loadUnitWithMemory(path = unitPath, text = _server.documents[d].text, diskCache = diskCache, memory = state.fileCache)
+            let loaded: module_loader.UnitLoad = module_loader.loadUnitWithMemory(path = unitPath, text = input.docs[d].text, diskCache = diskCache, memory = cache)
             if !loaded.failed:
                 group.units = group.units.append(loaded.unit)
                 updated.packages = updated.packages.append(group)
@@ -513,6 +810,10 @@ refreshWorkspace|func(_server: LspServer,) -> ():
         extras = extras.append(extra)
         k = k + 1
     profileSetPhase(prof, "旁路记号", profileElapsed(extrasStart))
+    bgReport(input = input, stage = 2, percent = 30, status = 0)
+    if bgCancelled():
+        bgReport(input = input, stage = 2, percent = 30, status = 2)
+        return state
     ; 注释或空白改写若未改 AST 与词法报告，整份语义快照直接复用，只换文本与旁路记号。
     var fastReason: String = "condition"
     if reusedBase && len(prevUnits) > 0 && len(state.buildErrors) == 0 && len(prevBuildErrors) == 0:
@@ -553,13 +854,16 @@ refreshWorkspace|func(_server: LspServer,) -> ():
         state.semanticReused = true
         state.ready = true
         state.revision = state.revision + 1
+        state.fileCache = cache
         profileSetPhase(prof, "装载", profileElapsed(loadStart))
         profileSetPhase(prof, "词法语法", overlayMs)
         prof.totalMs = profileElapsed(totalStart)
         prof.cachedUnits = ws.cachedUnits
         prof.revision = state.revision
         state.profile = prof
-        return
+        bgReport(input = input, stage = 3, percent = 100, status = 0)
+        return state
+    bgReport(input = input, stage = 3, percent = 40, status = 0)
     ; 环境装配：分段装配按包复用，未改包不重算；阶段耗时由装配状态带回。
     var env: semantics.MemberEnv = semantics.MemberEnv()
     var types: semantics.ExprTypes = semantics.ExprTypes()
@@ -580,6 +884,11 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     state.assembly = assembly
     state.ready = true
     buildWorkspaceStableIds(state)
+    state.fileCache = cache
+    bgReport(input = input, stage = 4, percent = 75, status = 0)
+    if bgCancelled():
+        bgReport(input = input, stage = 4, percent = 75, status = 2)
+        return state
     if planFailed && len(state.buildErrors) > 0 && len(units) == 0:
         state.diagnostics = state.buildErrors
     else:
@@ -589,6 +898,10 @@ refreshWorkspace|func(_server: LspServer,) -> ():
             allDiagnostics = allDiagnostics.append(state.buildErrors[be])
             be = be + 1
         state.diagnostics = diagnosticsModule.sortDiagnostics(allDiagnostics)
+    bgReport(input = input, stage = 5, percent = 90, status = 0)
+    if bgCancelled():
+        bgReport(input = input, stage = 5, percent = 90, status = 2)
+        return state
     let tOccurrence: I64 = nowMillis()
     rebuildOccurrenceIndex(state, prevOccurrences)
     profileSetPhase(prof, "出现表索引", profileElapsed(tOccurrence))
@@ -597,7 +910,63 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     prof.cachedUnits = ws.cachedUnits
     prof.revision = state.revision
     state.profile = prof
+    state.fileCache = cache
+    bgReport(input = input, stage = 6, percent = 99, status = 0)
+    return state
+
+; 同步刷新：从服务器状态取输入快照，构建后替换当前快照；测试与直接调用通道用。
+refreshWorkspace|func(_server: LspServer,) -> ():
+    let state: WorkspaceState = _server.workspace
+    let input: WorkspaceBuildInput = buildInputOf(_server)
+    _server.invalidatedPaths = []
+    let built: WorkspaceState = buildWorkspaceSnapshot(input = input)
+    _server.workspace = built
     return
+
+; 收集构建输入：把服务器当前状态拷成值输入，文件缓存字段拆开后由任务重建。
+buildInputOf|func(_server: LspServer,) -> (WorkspaceBuildInput,):
+    let state: WorkspaceState = _server.workspace
+    var input: WorkspaceBuildInput = WorkspaceBuildInput()
+    input.profileEnabled = _server.profileEnabled
+    input.roots = _server.workspaceRoots
+    var docs: Array<DocOverlay> = []
+    var d: I32 = 0
+    while d < len(_server.documents):
+        var one: DocOverlay = DocOverlay()
+        one.uri = _server.documents[d].uri
+        one.text = _server.documents[d].text
+        docs = docs.append(one)
+        d = d + 1
+    input.docs = docs
+    input.invalidated = _server.invalidatedPaths
+    input.prevRevision = state.revision
+    input.prevRoot = state.root
+    input.prevRootEntries = state.rootEntries
+    input.prevUnits = unitsToSnap(state.units)
+    input.prevAssembly = assemblyToSnap(state.assembly)
+    input.prevOccurrences = state.packageOccurrences
+    input.prevDiagnostics = state.packageDiagnostics
+    input.prevUnitDiagnostics = state.unitDiagnostics
+    input.prevEnv = memberEnvToSnap(state.env)
+    input.prevTypes = state.types
+    input.prevDiagnosticsRows = state.diagnostics
+    input.prevBuildErrors = state.buildErrors
+    input.prevLocals = state.locals
+    input.prevLocalFrom = state.localUnitFrom
+    input.prevLocalCount = state.localUnitCount
+    input.prevOccurrenceRows = state.occurrences
+    input.prevStableSymbols = state.stableSymbols
+    input.prevStableImports = state.stableImports
+    let cache: module_loader.FileUnitCache = state.fileCache
+    input.cacheCapacity = cache.capacity
+    input.cacheIdentity = cache.identity
+    input.cacheKeys = cache.keys
+    input.cacheUnits = unitsToSnap(cache.units)
+    input.cacheStamps = cache.stamps
+    input.cacheClock = cache.clock
+    input.cacheHits = cache.hits
+    input.cacheMisses = cache.misses
+    return input
 
 ; 计划错误转诊断：清单类错误按输入输出类别落到文件头。
 planErrorDiagnostics|func(_plan: package.BuildPlan,) -> (Array<diagnosticsModule.Diagnostic>,):
@@ -613,9 +982,13 @@ planErrorDiagnostics|func(_plan: package.BuildPlan,) -> (Array<diagnosticsModule
         i = i + 1
     return out
 
-; 快照可用判定：就绪且无待重建脏标记；语义请求据此降级而不等待重建。
+; 快照可用判定：就绪且无待重建脏标记；写入类命令与新鲜诊断据此判新鲜度。
 workspaceAvailable|func(_server: LspServer,) -> (Bool,):
     return _server.workspace.ready && !_server.workspaceDirty
+
+; 只读语义判定：有已发布快照即可读，脏期间沿用上一快照而不排队等待重建。
+snapshotReadable|func(_server: LspServer,) -> (Bool,):
+    return _server.workspace.ready
 
 ; 文档转单元下标：按绝对路径逐单元比对实际路径，未入图答负一。
 documentUnitIndex|func(_server: LspServer, _state: WorkspaceState, _uri: String,) -> (I32,):

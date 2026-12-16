@@ -10,6 +10,7 @@ semantics = "../../../../packages/semantics"
 ; 命令回执：结果文本、随响应发出的服务器请求体与通知体。
 (CommandReply)
 isError: Bool = false
+deferred: Bool = false
 resultJson: String = "null"
 requests: Array<String> = []
 notes: Array<String> = []
@@ -19,6 +20,12 @@ clientSupportsConfig|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
     let caps: I32 = memberNode(_doc, _params, "capabilities")
     let ws: I32 = memberNode(_doc, caps, "workspace")
     return memberBool(_doc, ws, "configuration", false)
+
+; 客户端能力：原生进度由 capabilities.window.workDoneProgress 声明。
+extractWorkDoneSupport|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
+    let caps: I32 = memberNode(_doc, _params, "capabilities")
+    let window: I32 = memberNode(_doc, caps, "window")
+    return memberBool(_doc, window, "workDoneProgress", false)
 
 ; 客户端能力：文件监视动态登记由 workspace.didChangeWatchedFiles.dynamicRegistration 声明。
 clientSupportsWatchDynamic|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
@@ -468,27 +475,30 @@ commandRunTest|func(_server: LspServer, _uri: String, _only: String,) -> (Comman
     reply.resultJson = support.jsonObjectText(fields)
     return reply
 
-; 重建索引命令：运行显式索引任务并回读数回执，含阶段画像与诊断推送。
-commandRebuildIndex|func(_server: LspServer,) -> (CommandReply,):
-    let notes: Array<String> = runIndexTask(_server)
-    let state: WorkspaceState = _server.workspace
-    var fields: Array<support.JsonMember> = []
-    fields = fields.append(support.jsonMember("command", support.jsonEscapeText("pini.rebuildIndex")))
-    fields = fields.append(support.jsonMember("revision", "\(state.revision)"))
-    fields = fields.append(support.jsonMember("units", "\(len(state.units))"))
-    fields = fields.append(support.jsonMember("symbols", "\(len(state.env.table.symbols))"))
-    fields = fields.append(support.jsonMember("elapsedMs", "\(state.profile.totalMs)"))
-    fields = fields.append(support.jsonMember("profile", profileJson(state.profile)))
+; 重建索引命令：登记后台索引请求并延迟响应；回执在任务完成时由主循环发出。
+; 已在途时立即回 busy 回执，不重复派发。
+commandRebuildIndex|func(_server: LspServer, _idText: String,) -> (CommandReply,):
     var reply: CommandReply = CommandReply()
-    reply.resultJson = support.jsonObjectText(fields)
-    reply.notes = notes
+    if _server.indexActive || _server.indexStartRequested:
+        let state: WorkspaceState = _server.workspace
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("command", support.jsonEscapeText("pini.rebuildIndex")))
+        fields = fields.append(support.jsonMember("status", support.jsonEscapeText("busy")))
+        fields = fields.append(support.jsonMember("revision", "\(state.revision)"))
+        fields = fields.append(support.jsonMember("units", "\(len(state.units))"))
+        fields = fields.append(support.jsonMember("symbols", "\(len(state.env.table.symbols))"))
+        reply.resultJson = support.jsonObjectText(fields)
+        return reply
+    _server.indexStartRequested = true
+    _server.indexResponseId = _idText
+    reply.deferred = true
     return reply
 
 ; 命令分派：按命令名分派到补标注、单测试、重建索引，未知命令回错。
-executeCommandReply|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (CommandReply,):
+executeCommandReply|func(_server: LspServer, _doc: support.JsonDocument, _params: I32, _idText: String,) -> (CommandReply,):
     let command: String = memberString(_doc, _params, "command")
     if command == "pini.rebuildIndex":
-        return commandRebuildIndex(_server)
+        return commandRebuildIndex(_server, _idText)
     if command == "pini.fillTypes":
         var uri: String = commandArgString(_doc, _params, 0)
         if len(uri) == 0 && len(_server.documents) > 0:

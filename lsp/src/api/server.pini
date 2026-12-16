@@ -90,42 +90,106 @@ writeFrames|func(_items: Array<String>,) -> ():
         i = i + 1
     return
 
-; 标准流主循环：返回进程退出码，输入结束按零退出。
+; 单次输入轮询结果：输入结束、主循环退出码与本次要写出的帧。
+(ServerTick)
+eof: Bool = false
+exitServer: Bool = false
+exitCode: I32 = 0
+outputs: Array<String> = []
+
+; 轮询一轮输入：超时分支跑空闲维护；收到完整帧即分派并收集响应。
+pollServerInput|func(_server: LspServer, _timeoutMs: I32,) -> (ServerTick,):
+    var tick: ServerTick = ServerTick()
+    let first: String = stdioReadLine(8192, _timeoutMs)
+    if len(first) == 0:
+        if stdioAtEof():
+            tick.eof = true
+            return tick
+        let notes: Array<String> = serviceWorkspaceAt(_server, nowMillis())
+        var ni: I32 = 0
+        while ni < len(notes):
+            tick.outputs = tick.outputs.append(notes[ni])
+            ni = ni + 1
+        return tick
+    let header: HeaderRead = readFrameHeaderFrom(first)
+    if header.kind == 1:
+        tick.eof = true
+    elif header.kind == 2:
+        tick.outputs = tick.outputs.append(parseErrorBody())
+    elif header.length > 16777216:
+        tick.outputs = tick.outputs.append(parseErrorBody())
+        tick.exitServer = true
+        tick.exitCode = 1
+    else:
+        let body: String = stdioReadBody(header.length, -1)
+        if len(body) == 0:
+            if !stdioAtEof():
+                tick.outputs = tick.outputs.append(parseErrorBody())
+            tick.exitServer = true
+            tick.exitCode = 0
+        else:
+            tick.outputs = handleIncomingBody(_server, body)
+            if _server.exitRequested:
+                tick.exitServer = true
+                tick.exitCode = _server.exitCode
+    return tick
+
+; 追加帧表：把一帧表的全部条目并入目标表尾。
+appendFrameList|func(_base: Array<String>, _items: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = _base
+    var i: I32 = 0
+    while i < len(_items):
+        out = out.append(_items[i])
+        i = i + 1
+    return out
+
+; 标准流主循环：后台索引在途时继续轮询输入并上报进度，结束后延迟回应命令。
 runStdioServer|func() -> (I32,):
     let server: LspServer = LspServer()
     var code: I32 = 0
     var running: Bool = true
     while running:
-        let first: String = stdioReadLine(8192, 25)
-        if len(first) == 0:
-            if stdioAtEof():
-                code = 0
-                running = false
-            else:
-                let notes: Array<String> = serviceWorkspaceAt(server, nowMillis())
-                writeFrames(notes)
-            continue
-        let header: HeaderRead = readFrameHeaderFrom(first)
-        if header.kind == 1:
+        let tick: ServerTick = pollServerInput(server, 25)
+        writeFrames(tick.outputs)
+        if tick.eof:
             code = 0
             running = false
-        elif header.kind == 2:
-            writeFrames([parseErrorBody()])
-        elif header.length > 16777216:
-            writeFrames([parseErrorBody()])
-            code = 1
+            continue
+        if tick.exitServer:
+            code = tick.exitCode
             running = false
-        else:
-            let body: String = stdioReadBody(header.length, -1)
-            if len(body) == 0:
-                if !stdioAtEof():
-                    writeFrames([parseErrorBody()])
-                code = 0
+            continue
+        if server.indexStartRequested && !server.indexActive:
+            let future = bgIndexWorker(input = prepareIndexStart(server))
+            writeFrames(beginIndexOutputs(server))
+            var waiting: Bool = true
+            var stopCode: I32 = -1
+            while waiting:
+                let inner: ServerTick = pollServerInput(server, 25)
+                writeFrames(inner.outputs)
+                writeFrames(serviceIndexProgress(server))
+                if server.indexCancelRequested:
+                    future.cancel()
+                if inner.eof:
+                    stopCode = 0
+                    waiting = false
+                elif inner.exitServer:
+                    stopCode = inner.exitCode
+                    waiting = false
+                elif server.indexDoneMarked:
+                    waiting = false
+            if stopCode >= 0:
+                future.cancel()
+            match wait future:
+                case .ok(built,):
+                    if built.cancelledBuild:
+                        writeFrames(finishIndexError(server, "已取消"))
+                    else:
+                        writeFrames(finishIndexSuccess(server, built))
+                case .err(_reason,):
+                    writeFrames(finishIndexError(server, "已取消"))
+            if stopCode >= 0:
+                code = stopCode
                 running = false
-            else:
-                let outputs: Array<String> = handleIncomingBody(server, body)
-                writeFrames(outputs)
-                if server.exitRequested:
-                    code = server.exitCode
-                    running = false
+                continue
     return code
