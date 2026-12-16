@@ -438,3 +438,146 @@ pTestRequest|func(_id: I32, _method: String, _uri: String, _positionJson: String
         i = i + 1
     assert(found, "语义错误应随推送送达，实得：" + refreshed[0])
     return
+
+; 第二根目录：多根工作区夹具路径。
+otherRootDir|func() -> (String,):
+    return moduleRoot() + "/../fixtures/lsp/workspaces/other"
+
+; 监视目录：外部改盘触发的夹具路径。
+watchRootDir|func() -> (String,):
+    return moduleRoot() + "/../fixtures/lsp/workspaces/watch"
+
+; 工作区协同与多根：配置推拉、动态登记、双根索引与文件夹增删。
+工作区多根与配置|test() -> ():
+    let root: String = semRootDir()
+    let otherRoot: String = otherRootDir()
+    let server: LspServer = LspServer()
+    let caps: String = "{\"general\":{\"positionEncodings\":[\"utf-8\"]},\"workspace\":{\"configuration\":true,\"didChangeWatchedFiles\":{\"dynamicRegistration\":true},\"applyEdit\":true}}"
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":" + caps + ",\"workspaceFolders\":[{\"uri\":\"file://" + root + "\",\"name\":\"semantic\"},{\"uri\":\"file://" + otherRoot + "\",\"name\":\"other\"}]}}"
+    let initOut: Array<String> = handleIncomingBody(server, initReq)
+    assert(initOut[0].contains("documentFormattingProvider"), "应声明整文件格式化能力")
+    assert(initOut[0].contains("diagnosticProvider"), "应声明拉取诊断能力")
+    assert(initOut[0].contains("executeCommandProvider"), "应声明命令能力")
+    assert(initOut[0].contains("fileOperations"), "应声明文件操作能力")
+    let initEd: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    assert(len(initEd) == 2, "应发出配置拉取与动态登记两条服务器请求")
+    assert(initEd[0].contains("workspace/configuration") && initEd[1].contains("client/registerCapability"), "请求顺序应为配置拉取在前登记在后")
+    let cfgResp: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":\"pini-srv-1\",\"result\":[{\"inlayHints\":false}]}")
+    assert(len(cfgResp) == 0 && !server.inlineHintsEnabled, "配置回执应关掉内联提示")
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let otherText: String = normalizeLineEndings(readFile(otherRoot + "/other/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    let otherUri: String = "file://" + otherRoot + "/other/src/api/main.pini"
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(appText) + "}}}")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + otherUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(otherText) + "}}}")
+    let posOther: String = pTestPosJson(otherText, "甲|func", 0)
+    let hoverOther: String = firstOutput(handleIncomingBody(server, pTestRequest(10, "textDocument/hover", otherUri, posOther)))
+    assert(hoverOther.contains("根二函数"), "第二根文档悬停应命中，实得：" + hoverOther)
+    let hintsOffReq: String = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":40,\"character\":0}}}}"
+    let hintsOff: String = firstOutput(handleIncomingBody(server, hintsOffReq))
+    assert(hintsOff.contains("\"result\":[]"), "配置关闭后内联提示应为空，实得：" + hintsOff)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{\"pini\":{\"inlayHints\":true}}}}")
+    let hintsOn: String = firstOutput(handleIncomingBody(server, hintsOffReq))
+    assert(hintsOn.contains(": I32"), "推开配置后内联提示应恢复，实得：" + hintsOn)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[],\"removed\":[{\"uri\":\"file://" + otherRoot + "\",\"name\":\"other\"}]}}}")
+    assert(len(server.workspaceRoots) == 1, "移除文件夹后根表应只剩一根")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[{\"uri\":\"file://" + otherRoot + "\",\"name\":\"other\"}],\"removed\":[]}}}")
+    assert(len(server.workspaceRoots) == 2, "加回文件夹后根表应恢复两根")
+    return
+
+; 文件监视与导入改写：外部改盘触发失效重建，目录改名重写导入路径，改名事件更新打开文档。
+文件监视与导入改写|test() -> ():
+    let watchRoot: String = watchRootDir()
+    let watchFile: String = watchRoot + "/watch/src/api/main.pini"
+    let original: String = normalizeLineEndings(readFile(watchFile))
+    let server: LspServer = LspServer()
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + watchRoot + "\"}}")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let before: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"旧名\"}}"))
+    assert(before.contains("\"name\":\"旧名\""), "初始索引应见旧名，实得：" + before)
+    writeFile(watchFile, "; 监视夹具：外部改盘后触发重建。\n新名|func() -> (I32,):\n    return 2\n")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":[{\"uri\":\"file://" + watchFile + "\",\"type\":2}]}}")
+    assert(server.workspaceDirty, "监视事件应把快照标脏")
+    let tick: Array<String> = serviceWorkspaceAt(server, server.dirtySinceMs + 300)
+    assert(!server.workspaceDirty, "去抖到期后应完成重建")
+    let after: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"新名\"}}"))
+    assert(after.contains("\"name\":\"新名\""), "外部改盘重建后应见新名，实得：" + after)
+    let gone: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"旧名\"}}"))
+    assert(!gone.contains("\"name\":\"旧名\""), "外部改盘重建后不应再见旧名，实得：" + gone)
+    writeFile(watchFile, original)
+    let root: String = semRootDir()
+    let sem: LspServer = pTestOpenSemantic(root)
+    let oldDir: String = "file://" + root + "/lib"
+    let newDir: String = "file://" + root + "/lib2"
+    let renameReq: String = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"workspace/willRenameFiles\",\"params\":{\"files\":[{\"oldUri\":\"" + oldDir + "\",\"newUri\":\"" + newDir + "\"}]}}"
+    let renamed: String = firstOutput(handleIncomingBody(sem, renameReq))
+    assert(renamed.contains("../../../lib2"), "目录改名后导入路径应改写为 lib2，实得：" + renamed)
+    assert(renamed.contains("app/src/api/main.pini"), "改写编辑应落在应用包文件")
+    let libUri: String = semDocUri("lib/src/api/main.pini")
+    let lib2Uri: String = semDocUri("lib2/src/api/main.pini")
+    let didRen: Array<String> = handleIncomingBody(sem, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didRenameFiles\",\"params\":{\"files\":[{\"oldUri\":\"" + libUri + "\",\"newUri\":\"" + lib2Uri + "\"}]}}")
+    assert(len(didRen) == 0, "改名通知不回包")
+    assert(documentIndex(sem, lib2Uri) >= 0, "改名后打开文档应换到新 URI")
+    return
+
+; 格式化、代码操作、命令与拉取诊断：范围只动完整顶层声明，命令回执可观察，诊断带结果编号。
+格式化命令与拉取诊断|test() -> ():
+    let root: String = semRootDir()
+    let server: LspServer = pTestOpenSemantic(root)
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    let fmtUri: String = "file:///tmp/fmt-sem-test.pini"
+    let fmtText: String = "形|func(a: I32,) -> (I32,):\n    return a+1\n\n另|func() -> (I32,):\n    return  2\n"
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + fmtUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(fmtText) + "}}}")
+    let wholeReq: String = "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"" + fmtUri + "\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}"
+    let whole: String = firstOutput(handleIncomingBody(server, wholeReq))
+    assert(whole.contains("return a + 1") && whole.contains("return 2"), "整文件格式应规范两处表达式，实得：" + whole)
+    let rangeReq: String = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"textDocument/rangeFormatting\",\"params\":{\"textDocument\":{\"uri\":\"" + fmtUri + "\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1,\"character\":18}},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}"
+    let ranged: String = firstOutput(handleIncomingBody(server, rangeReq))
+    assert(pTestCount(ranged, "\"newText\"") == 1, "范围格式应只出一条编辑，实得：" + ranged)
+    assert(ranged.contains("return a + 1") && !ranged.contains("另|func"), "范围格式只改区间内完整声明，实得：" + ranged)
+    let caReq: String = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"range\":{\"start\":{\"line\":19,\"character\":0},\"end\":{\"line\":21,\"character\":0}},\"context\":{\"diagnostics\":[]}}}"
+    let actions: String = firstOutput(handleIncomingBody(server, caReq))
+    assert(actions.contains("补全类型标注") && actions.contains(": I32"), "代码操作应给补标注快速修复，实得：" + actions)
+    let fillReq: String = "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.fillTypes\",\"arguments\":[\"" + appUri + "\"]}}"
+    let fillOut: Array<String> = handleIncomingBody(server, fillReq)
+    assert(len(fillOut) == 2, "补标注命令应回响应与应用编辑请求，实得 " + "\(len(fillOut))")
+    assert(fillOut[0].contains("pini.fillTypes") && fillOut[0].contains("\"edits\":1"), "补标注回执应报一条编辑，实得：" + fillOut[0])
+    assert(fillOut[1].contains("workspace/applyEdit") && fillOut[1].contains(": I32"), "应发应用编辑请求带补标注编辑，实得：" + fillOut[1])
+    let applied: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":\"pini-srv-1\",\"result\":{\"applied\":true}}")
+    assert(len(applied) == 0 && server.lastApplyEditAccepted, "应用编辑回执应记为已接收")
+    let testDoc: String = "file:///tmp/test-doc-lsp.pini"
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + testDoc + "\",\"languageId\":\"pini\",\"version\":1,\"text\":\"样例|test() -> ():\\n    assert(true, \\\"ok\\\")\\n\"}}}")
+    let runReq: String = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.runTest\",\"arguments\":[\"" + testDoc + "\"]}}"
+    let runOut: String = firstOutput(handleIncomingBody(server, runReq))
+    assert(runOut.contains("样例") && runOut.contains("\"count\":1"), "单测试命令应回带名字与数量的回执，实得：" + runOut)
+    let rebuildReq: String = "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}"
+    let rebuildOut: String = firstOutput(handleIncomingBody(server, rebuildReq))
+    assert(rebuildOut.contains("\"revision\"") && rebuildOut.contains("\"units\""), "重建索引命令应回读数回执，实得：" + rebuildOut)
+    let pullReq: String = "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"}}}"
+    let pulled: String = firstOutput(handleIncomingBody(server, pullReq))
+    assert(pulled.contains("\"kind\":\"full\"") && pulled.contains("\"resultId\""), "拉取诊断应回全量报告与编号，实得：" + pulled)
+    let resultId: String = pTestExtractJsonString(pulled, "\"resultId\":\"")
+    assert(len(resultId) > 0, "应能取出结果编号，实得：" + pulled)
+    let pullSameReq: String = "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"previousResultId\":\"" + resultId + "\"}}"
+    let pullSame: String = firstOutput(handleIncomingBody(server, pullSameReq))
+    assert(pullSame.contains("\"kind\":\"unchanged\""), "编号相同应回未变报告，实得：" + pullSame)
+    let wsPull: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"workspace/diagnostic\",\"params\":{\"previousResultIds\":[]}}"))
+    assert(wsPull.contains("\"items\":[") && wsPull.contains("\"kind\":\"full\""), "工作区诊断应回文档报告数组，实得：" + wsPull)
+    return
+
+; 取 JSON 字符串值：从键标记之后读到下一个引号，供拉取诊断复用编号。
+pTestExtractJsonString|func(_text: String, _marker: String,) -> (String,):
+    let at: I32 = _text.indexOf(_marker)
+    if at < 0:
+        return ""
+    let startAt: I32 = pTestFindBytes(_text, _marker)
+    if startAt < 0:
+        return ""
+    let bytesLen: I32 = len(tempUtf8Bytes(_text))
+    let needleLen: I32 = len(tempUtf8Bytes(_marker))
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var end: I32 = startAt + needleLen
+    while end < bytesLen && tempByteToInt(bytes[end]) != 34:
+        end = end + 1
+    return utf8Decode(bytes, startAt + needleLen, end)

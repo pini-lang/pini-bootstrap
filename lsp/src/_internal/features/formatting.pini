@@ -1,0 +1,176 @@
+; 格式化与代码操作：整文件、范围与输入时格式化共用保真打印器，范围只动完整顶层声明。
+; 补类型标注、代码操作与命令共用同一份补标注编辑构造。
+[formatting|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+semantics = "../../../../packages/semantics"
+module_loader = "../../../../packages/module-loader"
+
+; 整文件格式化：打印器失败答 null，无变化答空数组，有变化整篇替换。
+formattingResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let uri: String = uriFromParams(_doc, _params)
+    let at: I32 = documentIndex(_server, uri)
+    if at < 0:
+        return "null"
+    let text: String = _server.documents[at].text
+    let printed: syntax.PrintResult = syntax.printChecked(text)
+    if !printed.ok:
+        return "null"
+    if printed.text == text:
+        return "[]"
+    let source: support.SourceText = support.makeSourceText(text)
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("range", fullRangeJson(source, _server.positionEncoding == 1)))
+    fields = fields.append(support.jsonMember("newText", support.jsonEscapeText(printed.text)))
+    var items: Array<String> = []
+    items = items.append(support.jsonObjectText(fields))
+    return support.jsonArrayText(items)
+
+; 整篇区间：首字节到末字节的协议区间对象。
+fullRangeJson|func(_source: support.SourceText, _utf16: Bool,) -> (String,):
+    let end: TextPos = positionOfOffset(_source, _source.byteLength(), _utf16)
+    return "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":" + "\(end.line)" + ",\"character\":" + "\(end.character)" + "}}"
+
+; 范围格式化：只对区间内完整顶层声明逐个重排，各自产出替换编辑。
+rangeFormattingResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let uri: String = uriFromParams(_doc, _params)
+    let at: I32 = documentIndex(_server, uri)
+    if at < 0:
+        return "null"
+    let text: String = _server.documents[at].text
+    let source: support.SourceText = support.makeSourceText(text)
+    let rangeNode: I32 = memberNode(_doc, _params, "range")
+    let startNode: I32 = memberNode(_doc, rangeNode, "start")
+    let endNode: I32 = memberNode(_doc, rangeNode, "end")
+    let startOffset: I32 = positionOffset(source, memberInt(_doc, startNode, "line", 0), memberInt(_doc, startNode, "character", 0), _server.positionEncoding == 1)
+    let endOffset: I32 = positionOffset(source, memberInt(_doc, endNode, "line", 0), memberInt(_doc, endNode, "character", 0), _server.positionEncoding == 1)
+    return formattedRangeJson(text, startOffset, endOffset, _server.positionEncoding == 1)
+
+; 区间编辑：解析原文档，对完全落在区间内的顶层声明逐条打印并拼替换编辑。
+formattedRangeJson|func(_text: String, _rangeStart: I32, _rangeEnd: I32, _utf16: Bool,) -> (String,):
+    let parsed: syntax.ParseResult = syntax.parseFile(text = _text, file = "")
+    if len(parsed.diagnostics) > 0:
+        return "null"
+    let source: support.SourceText = support.makeSourceText(_text)
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(parsed.ast.items):
+        let decl: syntax.DeclNode = parsed.ast.decls[parsed.ast.items[i]]
+        var declEnd: I32 = decl.end
+        var trimming: Bool = true
+        while declEnd > decl.start && trimming:
+            let last: I32 = tempByteToInt(bytes[declEnd - 1])
+            if last == 32 || last == 9 || last == 10 || last == 13:
+                declEnd = declEnd - 1
+            else:
+                trimming = false
+        if decl.start >= _rangeStart && declEnd <= _rangeEnd && declEnd > decl.start:
+            let snippet: String = utf8Decode(bytes, decl.start, declEnd)
+            let printed: syntax.PrintResult = syntax.printChecked(snippet)
+            if printed.ok:
+                var formatted: String = printed.text
+                while len(formatted) > 0 && formatted.slice(len(formatted) - 1, len(formatted)) == "\n":
+                    formatted = formatted.slice(0, len(formatted) - 1)
+                if formatted != snippet:
+                    var fields: Array<support.JsonMember> = []
+                    fields = fields.append(support.jsonMember("range", rangeJsonOf(source, decl.start, declEnd, _utf16)))
+                    fields = fields.append(support.jsonMember("newText", support.jsonEscapeText(formatted)))
+                    encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)
+
+; 输入时格式化：取位置所在顶层声明整条重排，位置不在声明内答空数组。
+onTypeFormattingResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let uri: String = uriFromParams(_doc, _params)
+    let at: I32 = documentIndex(_server, uri)
+    if at < 0:
+        return "null"
+    let text: String = _server.documents[at].text
+    let source: support.SourceText = support.makeSourceText(text)
+    let posNode: I32 = memberNode(_doc, _params, "position")
+    let offset: I32 = positionOffset(source, memberInt(_doc, posNode, "line", 0), memberInt(_doc, posNode, "character", 0), _server.positionEncoding == 1)
+    let parsed: syntax.ParseResult = syntax.parseFile(text = text, file = "")
+    if len(parsed.diagnostics) > 0:
+        return "null"
+    var i: I32 = 0
+    while i < len(parsed.ast.items):
+        let decl: syntax.DeclNode = parsed.ast.decls[parsed.ast.items[i]]
+        if decl.start <= offset && offset <= decl.end:
+            return formattedRangeJson(text, decl.start, decl.end, _server.positionEncoding == 1)
+        i = i + 1
+    return "[]"
+
+; 补标注结果：待应用编辑数组文本与条数。
+(FillOutcome)
+count: I32 = 0
+editsJson: String = "[]"
+
+; 补类型标注编辑：对区间内未标注且推断出类型的局部变量插入 `: 类型`。
+fillTypeEdits|func(_state: WorkspaceState, _unit: I32, _rangeStart: I32, _rangeEnd: I32, _utf16: Bool,) -> (FillOutcome,):
+    var out: FillOutcome = FillOutcome()
+    if _unit < 0 || _unit >= len(_state.units):
+        return out
+    let unit: module_loader.CompilationUnit = _state.units[_unit]
+    let ast: syntax.Ast = unit.ast
+    let source: support.SourceText = support.makeSourceText(unit.text)
+    var encoded: Array<String> = []
+    var s: I32 = 0
+    while s < ast.stmtCount():
+        let stmt: syntax.StmtNode = ast.stmtAt(s)
+        if ast.isVariableStmt(s) && stmt.typeId < 0 && stmt.start >= _rangeStart && stmt.end <= _rangeEnd:
+            let pattern: I32 = ast.stmtChild(id = s, index = 0)
+            if pattern >= 0 && pattern < ast.exprCount() && ast.isIdentifierExpr(pattern):
+                let pnode: syntax.ExprNode = ast.exprAt(pattern)
+                var typeId: I32 = semantics.exprTypeAt(table = _state.types, unit = _unit, node = pattern)
+                if typeId < 0:
+                    let init: I32 = ast.stmtChild(id = s, index = 1)
+                    if init >= 0:
+                        typeId = semantics.exprTypeAt(table = _state.types, unit = _unit, node = init)
+                if typeId >= 0 && typeId < len(_state.env.types.pool.entries):
+                    let typeName: String = semantics.typeText(pool = _state.env.types.pool, id = typeId)
+                    if len(typeName) > 0 && typeName.indexOf("<无效>") < 0:
+                        var fields: Array<support.JsonMember> = []
+                        fields = fields.append(support.jsonMember("range", rangeJsonOf(source, pnode.nameEnd, pnode.nameEnd, _utf16)))
+                        fields = fields.append(support.jsonMember("newText", support.jsonEscapeText(": " + typeName)))
+                        encoded = encoded.append(support.jsonObjectText(fields))
+                        out.count = out.count + 1
+        s = s + 1
+    out.editsJson = support.jsonArrayText(encoded)
+    return out
+
+; 代码操作响应：区间内有可补标注的局部时给快速修复，另给重建索引源码动作。
+codeActionResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let uri: String = uriFromParams(_doc, _params)
+    let docAt: I32 = documentIndex(_server, uri)
+    var actions: Array<String> = []
+    if docAt >= 0:
+        let unitAt: I32 = documentUnitIndex(_server, state, uri)
+        let source: support.SourceText = support.makeSourceText(_server.documents[docAt].text)
+        let rangeNode: I32 = memberNode(_doc, _params, "range")
+        let startNode: I32 = memberNode(_doc, rangeNode, "start")
+        let endNode: I32 = memberNode(_doc, rangeNode, "end")
+        let rangeStart: I32 = positionOffset(source, memberInt(_doc, startNode, "line", 0), memberInt(_doc, startNode, "character", 0), _server.positionEncoding == 1)
+        let rangeEnd: I32 = positionOffset(source, memberInt(_doc, endNode, "line", 0), memberInt(_doc, endNode, "character", 0), _server.positionEncoding == 1)
+        if unitAt >= 0:
+            let filled: FillOutcome = fillTypeEdits(state, unitAt, rangeStart, rangeEnd, _server.positionEncoding == 1)
+            if filled.count > 0:
+                var changes: Array<support.JsonMember> = []
+                changes = changes.append(support.jsonMember(uri, filled.editsJson))
+                var editObj: Array<support.JsonMember> = []
+                editObj = editObj.append(support.jsonMember("changes", support.jsonObjectText(changes)))
+                var action: Array<support.JsonMember> = []
+                action = action.append(support.jsonMember("title", support.jsonEscapeText("补全类型标注")))
+                action = action.append(support.jsonMember("kind", support.jsonEscapeText("quickfix")))
+                action = action.append(support.jsonMember("edit", support.jsonObjectText(editObj)))
+                actions = actions.append(support.jsonObjectText(action))
+    var commandFields: Array<support.JsonMember> = []
+    commandFields = commandFields.append(support.jsonMember("title", support.jsonEscapeText("重建索引")))
+    commandFields = commandFields.append(support.jsonMember("command", support.jsonEscapeText("pini.rebuildIndex")))
+    var sourceAction: Array<support.JsonMember> = []
+    sourceAction = sourceAction.append(support.jsonMember("title", support.jsonEscapeText("重建索引")))
+    sourceAction = sourceAction.append(support.jsonMember("kind", support.jsonEscapeText("source")))
+    sourceAction = sourceAction.append(support.jsonMember("command", support.jsonObjectText(commandFields)))
+    actions = actions.append(support.jsonObjectText(sourceAction))
+    return support.jsonArrayText(actions)

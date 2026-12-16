@@ -1,0 +1,118 @@
+; 拉取式诊断：单文档与工作区诊断都带结果编号，编号相同回未变报告。
+; 单文档取打开文档的工作区诊断或语法快照，工作区诊断覆盖未打开的工作区单元。
+[diagnostics_pull|import]
+support = "../../../../packages/support"
+package = "../../../../packages/package"
+diagnosticsModule = "../../../../packages/diagnostics"
+module_loader = "../../../../packages/module-loader"
+
+; 协议诊断数组编码：条目转区间、严重度、码、来源与消息。
+encodeLspItems|func(_items: Array<LspDiagnostic>, _source: support.SourceText, _utf16: Bool,) -> (String,):
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(_items):
+        let one: LspDiagnostic = _items[i]
+        let range: String = rangeJsonOf(_source, one.start, one.end, _utf16)
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("range", range))
+        fields = fields.append(support.jsonMember("severity", "\(one.severity)"))
+        fields = fields.append(support.jsonMember("code", support.jsonEscapeText(one.code)))
+        fields = fields.append(support.jsonMember("source", support.jsonEscapeText("pini")))
+        fields = fields.append(support.jsonMember("message", support.jsonEscapeText(one.message)))
+        encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)
+
+; 文档结果编号：正文、版本与快照轮次一起取摘要，任一变化都换编号。
+docResultId|func(_server: LspServer, _doc: DocumentState,) -> (String,):
+    return package.sha256Hex(_doc.text + "\n" + "\(_doc.version)" + ":" + "\(_server.workspace.revision)")
+
+; 单文档诊断响应：编号相符回未变报告，否则回全量条目。
+documentDiagnosticResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let uri: String = uriFromParams(_doc, _params)
+    let docAt: I32 = documentIndex(_server, uri)
+    if docAt < 0:
+        var empty: Array<support.JsonMember> = []
+        empty = empty.append(support.jsonMember("kind", support.jsonEscapeText("full")))
+        empty = empty.append(support.jsonMember("resultId", support.jsonEscapeText(package.sha256Hex(uri))))
+        empty = empty.append(support.jsonMember("items", "[]"))
+        return support.jsonObjectText(empty)
+    let doc: DocumentState = _server.documents[docAt]
+    let resultId: String = docResultId(_server, doc)
+    let previous: String = memberString(_doc, _params, "previousResultId")
+    if len(previous) > 0 && previous == resultId:
+        var unchanged: Array<support.JsonMember> = []
+        unchanged = unchanged.append(support.jsonMember("kind", support.jsonEscapeText("unchanged")))
+        unchanged = unchanged.append(support.jsonMember("resultId", support.jsonEscapeText(resultId)))
+        return support.jsonObjectText(unchanged)
+    var itemsJson: String = workspaceDiagnosticsArrayJson(_server, doc)
+    if len(itemsJson) == 0:
+        itemsJson = diagnosticsJsonOf(doc, _server.positionEncoding == 1)
+    var out: Array<support.JsonMember> = []
+    out = out.append(support.jsonMember("kind", support.jsonEscapeText("full")))
+    out = out.append(support.jsonMember("resultId", support.jsonEscapeText(resultId)))
+    out = out.append(support.jsonMember("items", itemsJson))
+    return support.jsonObjectText(out)
+
+; 前次结果编号：从 previousResultIds 数组里按 uri 查值，未命中答空串。
+previousResultFor|func(_doc: support.JsonDocument, _params: I32, _uri: String,) -> (String,):
+    let listNode: I32 = memberNode(_doc, _params, "previousResultIds")
+    if listNode < 0 || support.jsonKindTagOf(_doc, listNode) != 4:
+        return ""
+    let count: I32 = support.jsonChildCount(_doc, listNode)
+    var i: I32 = 0
+    while i < count:
+        let item: I32 = support.jsonChildAt(_doc, listNode, i)
+        if memberString(_doc, item, "uri") == _uri:
+            return memberString(_doc, item, "value")
+        i = i + 1
+    return ""
+
+; 单份报告拼装：前次编号相同回未变报告，否则回全量报告。
+workspaceDocReport|func(_uri: String, _resultId: String, _itemsJson: String, _previous: String,) -> (String,):
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("uri", support.jsonEscapeText(_uri)))
+    if len(_previous) > 0 && _previous == _resultId:
+        fields = fields.append(support.jsonMember("kind", support.jsonEscapeText("unchanged")))
+        fields = fields.append(support.jsonMember("resultId", support.jsonEscapeText(_resultId)))
+        return support.jsonObjectText(fields)
+    fields = fields.append(support.jsonMember("kind", support.jsonEscapeText("full")))
+    fields = fields.append(support.jsonMember("resultId", support.jsonEscapeText(_resultId)))
+    fields = fields.append(support.jsonMember("items", _itemsJson))
+    return support.jsonObjectText(fields)
+
+; 工作区诊断响应：先列打开文档，再补未打开但有诊断的工作区单元。
+workspaceDiagnosticResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let utf16: Bool = _server.positionEncoding == 1
+    var reports: Array<String> = []
+    var seen: Array<String> = []
+    var i: I32 = 0
+    while i < len(_server.documents):
+        let doc: DocumentState = _server.documents[i]
+        let resultId: String = docResultId(_server, doc)
+        var itemsJson: String = workspaceDiagnosticsArrayJson(_server, doc)
+        if len(itemsJson) == 0:
+            itemsJson = diagnosticsJsonOf(doc, utf16)
+        let previous: String = previousResultFor(_doc, _params, doc.uri)
+        reports = reports.append(workspaceDocReport(doc.uri, resultId, itemsJson, previous))
+        seen = seen.append(doc.uri)
+        i = i + 1
+    var u: I32 = 0
+    while u < len(state.units):
+        let unit: module_loader.CompilationUnit = state.units[u]
+        let uriText: String = pathToUri(unitAbsFromState(state, unit.path))
+        if !hasTextItem(seen, uriText):
+            let source: support.SourceText = support.makeSourceText(unit.text)
+            let items: Array<LspDiagnostic> = workspaceLspDiagnostics(state, u, source.byteLength())
+            if len(items) > 0:
+                let resultId: String = package.sha256Hex(unit.text + "\n" + "\(state.revision)")
+                let itemsJson: String = encodeLspItems(items, source, utf16)
+                let previous: String = previousResultFor(_doc, _params, uriText)
+                reports = reports.append(workspaceDocReport(uriText, resultId, itemsJson, previous))
+                seen = seen.append(uriText)
+        u = u + 1
+    var out: Array<support.JsonMember> = []
+    out = out.append(support.jsonMember("items", support.jsonArrayText(reports)))
+    return support.jsonObjectText(out)
