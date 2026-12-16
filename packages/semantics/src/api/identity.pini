@@ -1,0 +1,232 @@
+; 稳定身份：跨快照不随全量下标漂移的符号键，以及类型池的结构指纹、闭包与映射。
+; 符号键由包名、宿主限定名与拼写组成；类型映射按结构等价把一份池的下标译到另一份池。
+
+; 稳定符号键表：与符号表 symbols/imports 同序，下标只在本表内有效。
+(StableSymbolIds)
+symbols: Array<String> = []
+imports: Array<String> = []
+
+; 类型闭包：只保留被引用根可达的条目，下标局部从零起；origins 记其在来源池的下标。
+(TypeClosure)
+entries: Array<TypeEntry> = []
+origins: Array<I32> = []
+roots: Array<I32> = []
+
+; 闭包回填结果：目标池、局部下标到目标池下标的映射与根映射。
+(TypeMaterialize)
+pool: TypePool = TypePool()
+map: Array<I32> = []
+roots: Array<I32> = []
+
+; 规范拼写：键是 NFC 字节，解码后作身份用，原始拼写留给诊断。
+canonicalSpelling|func(symbol: Symbol,) -> (String,):
+    return decodeRange(bytes = symbol.key, start = 0, end = len(symbol.key))
+
+; 稳定符号键：顶层包::名，成员包::宿主.名，参数包::宿主#名，导入包::import#文件#别名。
+symbolStableId|func(packageName: String, symbol: Symbol,) -> (String,):
+    let base: String = canonicalSpelling(symbol = symbol)
+    if isSymbolKind(kind = symbol.kind, expected = .symbolImport):
+        return packageName + "::import#" + symbol.file + "#" + base
+    if len(symbol.owner) == 0:
+        return packageName + "::" + base
+    if isSymbolKind(kind = symbol.kind, expected = .symbolParam):
+        return packageName + "::" + symbol.owner + "#" + base
+    return packageName + "::" + symbol.owner + "." + base
+
+; 稳定键表：按本包注册切片生成，与符号表同序。
+stableSymbolIds|func(packageName: String, table: SymbolTable,) -> (StableSymbolIds,):
+    var out: StableSymbolIds = StableSymbolIds()
+    var i: I32 = 0
+    while i < len(table.symbols):
+        out.symbols = out.symbols.append(symbolStableId(packageName = packageName, symbol = table.symbols[i]))
+        i = i + 1
+    i = 0
+    while i < len(table.imports):
+        out.imports = out.imports.append(symbolStableId(packageName = packageName, symbol = table.imports[i]))
+        i = i + 1
+    return out
+
+; 键查下标：线性查，未命中答 -1。
+stableIndexOf|func(ids: Array<String>, id: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(ids):
+        if ids[i] == id:
+            return i
+        i = i + 1
+    return -1
+
+; 键表重编号：按旧表逐项到新表查下标，未命中写 -1；入参与出参同序。
+remapStableIds|func(oldIds: Array<String>, newIds: Array<String>,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(oldIds):
+        out = out.append(stableIndexOf(ids = newIds, id = oldIds[i]))
+        i = i + 1
+    return out
+
+; 下标翻译：负哨兵原样保留，越界或表内为负答 -1。
+remapTypeId|func(map: Array<I32>, id: I32,) -> (I32,):
+    if id < 0:
+        return id
+    if id >= len(map):
+        return -1
+    return map[id]
+
+; 下标列表翻译：逐项走 remapTypeId，长度与入参相同。
+remapTypeIds|func(map: Array<I32>, ids: Array<I32>,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(ids):
+        out = out.append(remapTypeId(map = map, id = ids[i]))
+        i = i + 1
+    return out
+
+; 结构指纹：类别码、规范名、实参指纹与返回指纹拼成；哨兵与越界各有固定拼写。
+typeFingerprint|func(pool: TypePool, id: I32,) -> (String,):
+    return fingerprintAt(pool = pool, id = id, depth = 0)
+
+; 递归拼指纹：深度上限挡住畸形环，孩子先于父的池由调用方保证。
+fingerprintAt|func(pool: TypePool, id: I32, depth: I32,) -> (String,):
+    if id == -1:
+        return "<unset>"
+    if id == -2:
+        return "<error>"
+    if id < 0 || id >= len(pool.entries):
+        return "<invalid>"
+    if depth > 64:
+        return "<deep>"
+    let entry: TypeEntry = pool.entries[id]
+    var text: String = "#" + "\(typeClassTag(entry.kind))" + "#" + "\(len(entry.name))" + ":" + entry.name + "#" + "\(len(entry.kids))" + "["
+    var i: I32 = 0
+    while i < len(entry.kids):
+        if i > 0:
+            text = text + ","
+        text = text + fingerprintAt(pool = pool, id = entry.kids[i], depth = depth + 1)
+        i = i + 1
+    text = text + "]->" + fingerprintAt(pool = pool, id = entry.ret, depth = depth + 1)
+    return text
+
+; 标记可达：把根及其分量、返回在 mark 上置 1；负哨兵与越界忽略。
+markReachable|func(pool: TypePool, id: I32, mark: Array<I32>, depth: I32,) -> (Array<I32>,):
+    if id < 0 || id >= len(pool.entries) || id >= len(mark) || depth > 64:
+        return mark
+    if mark[id] != 0:
+        return mark
+    var out: Array<I32> = mark
+    out[id] = 1
+    let entry: TypeEntry = pool.entries[id]
+    var i: I32 = 0
+    while i < len(entry.kids):
+        out = markReachable(pool = pool, id = entry.kids[i], mark = out, depth = depth + 1)
+        i = i + 1
+    out = markReachable(pool = pool, id = entry.ret, mark = out, depth = depth + 1)
+    return out
+
+; 闭包提取：按来源池升序收拢可达条目，kids/ret 改写为闭包内下标。
+; 池由 intern 追加，孩子总在父之前，故升序一轮即可完成改写。
+typeClosure|func(pool: TypePool, roots: Array<I32>,) -> (TypeClosure,):
+    var mark: Array<I32> = []
+    var n: I32 = 0
+    while n < len(pool.entries):
+        mark = mark.append(0)
+        n = n + 1
+    var r: I32 = 0
+    while r < len(roots):
+        mark = markReachable(pool = pool, id = roots[r], mark = mark, depth = 0)
+        r = r + 1
+    var oldToLocal: Array<I32> = []
+    n = 0
+    while n < len(pool.entries):
+        oldToLocal = oldToLocal.append(-1)
+        n = n + 1
+    var out: TypeClosure = TypeClosure()
+    var i: I32 = 0
+    while i < len(pool.entries):
+        if mark[i] == 1:
+            let src: TypeEntry = pool.entries[i]
+            var entry: TypeEntry = TypeEntry()
+            entry.kind = src.kind
+            entry.name = src.name
+            entry.key = src.key
+            entry.ret = remapTypeId(map = oldToLocal, id = src.ret)
+            var kids: Array<I32> = []
+            var k: I32 = 0
+            while k < len(src.kids):
+                kids = kids.append(remapTypeId(map = oldToLocal, id = src.kids[k]))
+                k = k + 1
+            entry.kids = kids
+            oldToLocal[i] = len(out.entries)
+            out.entries = out.entries.append(entry)
+            out.origins = out.origins.append(i)
+        i = i + 1
+    r = 0
+    while r < len(roots):
+        let rootId: I32 = roots[r]
+        if rootId < 0:
+            out.roots = out.roots.append(rootId)
+        elif rootId < len(oldToLocal):
+            out.roots = out.roots.append(oldToLocal[rootId])
+        else:
+            out.roots = out.roots.append(-1)
+        r = r + 1
+    return out
+
+; 闭包回填：逐条在目标池驻留同形条目，孩子先于父；map 记局部下标到目标池下标。
+materializeTypeClosure|func(pool: TypePool, closure: TypeClosure,) -> (TypeMaterialize,):
+    var out: TypeMaterialize = TypeMaterialize()
+    var working: TypePool = pool
+    var localMap: Array<I32> = []
+    var i: I32 = 0
+    while i < len(closure.entries):
+        let src: TypeEntry = closure.entries[i]
+        var kids: Array<I32> = []
+        var k: I32 = 0
+        while k < len(src.kids):
+            kids = kids.append(remapTypeId(map = localMap, id = src.kids[k]))
+            k = k + 1
+        let ret: I32 = remapTypeId(map = localMap, id = src.ret)
+        let inserted: TypeInsert = intern(pool = working, kind = src.kind, name = src.name, kids = kids, ret = ret)
+        working = inserted.pool
+        localMap = localMap.append(inserted.id)
+        i = i + 1
+    out.pool = working
+    out.map = localMap
+    var r: I32 = 0
+    while r < len(closure.roots):
+        let rootId: I32 = closure.roots[r]
+        if rootId < 0:
+            out.roots = out.roots.append(rootId)
+        elif rootId < len(localMap):
+            out.roots = out.roots.append(localMap[rootId])
+        else:
+            out.roots = out.roots.append(-1)
+        r = r + 1
+    return out
+
+; 池映射：按结构等价把来源池每个下标译到目标池；分量先译，未命中答 -1。
+mapTypePool|func(oldPool: TypePool, newPool: TypePool,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(oldPool.entries):
+        let entry: TypeEntry = oldPool.entries[i]
+        var kids: Array<I32> = []
+        var ok: Bool = true
+        var k: I32 = 0
+        while k < len(entry.kids):
+            let mappedKid: I32 = remapTypeId(map = out, id = entry.kids[k])
+            if mappedKid < 0 && entry.kids[k] >= 0:
+                ok = false
+            kids = kids.append(mappedKid)
+            k = k + 1
+        var ret: I32 = entry.ret
+        if entry.ret >= 0:
+            ret = remapTypeId(map = out, id = entry.ret)
+            if ret < 0:
+                ok = false
+        if !ok:
+            out = out.append(-1)
+        else:
+            let at: I32 = findTypeEntry(pool = newPool, kind = entry.kind, key = keyOfText(entry.name), kids = kids, ret = ret)
+            out = out.append(at)
+        i = i + 1
+    return out

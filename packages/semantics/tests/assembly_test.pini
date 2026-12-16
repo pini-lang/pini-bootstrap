@@ -1,0 +1,125 @@
+; 分段装配：首轮全重算，体改写只重算本包，签名改动连带依赖方，前向传递按受污闭包扩散。
+[assembly_test|import]
+module_loader = "../../module-loader"
+
+; 造包组：单单元包，路径决定可见性推导输入，依赖名进 requires。
+造包组|func(name: String, rootPath: String, requires: Array<String>, unitPath: String, source: String,) -> (module_loader.PackageUnits,):
+    var group: module_loader.PackageUnits = module_loader.PackageUnits()
+    group.name = name
+    group.rootPath = rootPath
+    group.requires = requires
+    let loaded: UnitLoad = module_loader.loadUnit(path = unitPath, text = source)
+    assert(!loaded.failed, "样例应可加载：" + unitPath)
+    group.units = group.units.append(loaded.unit)
+    return group
+
+; 基础源：返回入参加一。
+基础源|func() -> (String,):
+    return "甲|func(x: I32,) -> (I32,):\n    return x + 1\n"
+
+; 中间源：跨包调用基础函数。
+中间源|func(extra: String,) -> (String,):
+    return "[base|import]\nbase = \"../../../base\"\n\n中值|func(x: I32,) -> (I32,):\n    return base.甲(x)" + extra + "\n"
+
+; 应用源：跨包调用中间函数。
+应用源|func() -> (String,):
+    return "[mid|import]\nmid = \"../../../mid\"\n\n入口|func() -> (I32,):\n    return mid.中值(41)\n"
+
+; 独立源：无依赖的旁支包。
+独立源|func() -> (String,):
+    return "辅助|func() -> (I32,):\n    return 7\n"
+
+; 造四包表：base、mid、app 逐级依赖，extra 独立。
+造四包|func(baseSrc: String, midSrc: String,) -> (Array<module_loader.PackageUnits>,):
+    var groups: Array<module_loader.PackageUnits> = []
+    groups = groups.append(造包组(name = "base", rootPath = "base", requires = [], unitPath = "base/src/api/main.pini", source = baseSrc))
+    var 中间依赖: Array<String> = ["base"]
+    groups = groups.append(造包组(name = "mid", rootPath = "mid", requires = 中间依赖, unitPath = "mid/src/api/main.pini", source = midSrc))
+    var 应用依赖: Array<String> = ["mid"]
+    groups = groups.append(造包组(name = "app", rootPath = "app", requires = 应用依赖, unitPath = "app/src/api/main.pini", source = 应用源()))
+    groups = groups.append(造包组(name = "extra", rootPath = "extra", requires = [], unitPath = "extra/src/api/main.pini", source = 独立源()))
+    return groups
+
+; 单元行结构比较：两侧同一单元下标按路径对齐，逐槽比类型指纹。
+同行结构|func(甲: AssemblyState, 乙: AssemblyState, path: String,) -> (Bool,):
+    let 甲下标: I32 = unitIndexInPaths(paths = 甲.unitPaths, path = path)
+    let 乙下标: I32 = unitIndexInPaths(paths = 乙.unitPaths, path = path)
+    if 甲下标 < 0 || 乙下标 < 0:
+        return false
+    let 甲行: Array<I32> = 甲.exprTypes.units[甲下标].types
+    let 乙行: Array<I32> = 乙.exprTypes.units[乙下标].types
+    if len(甲行) != len(乙行):
+        return false
+    var i: I32 = 0
+    while i < len(甲行):
+        let 甲型: String = typeFingerprint(pool = 甲.env.types.pool, id = 甲行[i])
+        let 乙型: String = typeFingerprint(pool = 乙.env.types.pool, id = 乙行[i])
+        if 甲型 != 乙型:
+            return false
+        i = i + 1
+    return true
+
+; 首轮装配：所有包重算且复用名单为空，包段摘要与稳定键就位。
+接口分段首轮全重算|test() -> ():
+    let groups: Array<PackageUnits> = 造四包(baseSrc = 基础源(), midSrc = 中间源(extra = ""))
+    let state: AssemblyState = assembleFresh(groups = groups)
+    assert(state.revision == 1, "首轮版本号应为 1")
+    assert(len(state.segments) == 4, "应有四个包段，实得 " + "\(len(state.segments))")
+    assert(len(state.recomputed) == 4 && len(state.reused) == 0, "首轮应全重算")
+    assert(isNameIn(items = state.recomputed, value = "base"), "base 应在重算名单")
+    assert(isNameIn(items = state.recomputed, value = "app"), "app 应在重算名单")
+    assert(len(segmentOf(state = state, name = "base").summary.interfaceDigest) == 64, "基础包应有接口摘要")
+    assert(len(segmentOf(state = state, name = "mid").interfaceDigest) == 64, "中间包应有接口摘要")
+    let 键表: StableSymbolIds = stableSymbolIds(packageName = "base", table = segmentOf(state = state, name = "base").symbolsTable)
+    assert(stableIndexOf(ids = 键表.symbols, id = "base::甲") >= 0, "基础包符号稳定键应可查")
+    assert(len(state.table.symbols) >= 3, "全局符号表应合并各包符号")
+    assert(len(state.types.bindings) >= 3, "解析表应合并各包绑定")
+    assert(len(state.exprTypes.units) == 4, "表达式类型表应与单元数一致")
+    return
+
+; 体改写：只重算改动包，依赖它的应用包接口未变而与旁支一并复用。
+接口体改写只重算本包|test() -> ():
+    let 首轮: Array<PackageUnits> = 造四包(baseSrc = 基础源(), midSrc = 中间源(extra = ""))
+    let 甲: AssemblyState = assembleFresh(groups = 首轮)
+    let 次轮: Array<PackageUnits> = 造四包(baseSrc = 基础源(), midSrc = 中间源(extra = " + 0"))
+    let 乙: AssemblyState = assemblePackages(groups = 次轮, previous = 甲)
+    assert(乙.revision == 2, "次轮版本号应为 2")
+    assert(len(乙.recomputed) == 1 && 乙.recomputed[0] == "mid", "次轮只应重算 mid，实得 " + "\(len(乙.recomputed))" + " 个")
+    assert(len(乙.reused) == 3, "其余三包应复用，实得 " + "\(len(乙.reused))")
+    assert(isNameIn(items = 乙.reused, value = "base") && isNameIn(items = 乙.reused, value = "app"), "基础与应用包应复用")
+    assert(isNameIn(items = 乙.reused, value = "extra"), "旁支包应复用")
+    assert(segmentOf(state = 甲, name = "mid").interfaceDigest == segmentOf(state = 乙, name = "mid").interfaceDigest, "体改写不该改接口摘要")
+    assert(segmentOf(state = 甲, name = "mid").sourceDigest != segmentOf(state = 乙, name = "mid").sourceDigest, "体改写应改源摘要")
+    assert(同行结构(甲 = 甲, 乙 = 乙, path = "app/src/api/main.pini"), "应用包复用后单元类型结构应不变")
+    return
+
+; 签名改动：改动包接口摘要变，直接依赖方跟着重算，无关旁支仍复用。
+接口签名改动连带依赖方|test() -> ():
+    let 首轮: Array<PackageUnits> = 造四包(baseSrc = 基础源(), midSrc = 中间源(extra = ""))
+    let 甲: AssemblyState = assembleFresh(groups = 首轮)
+    let 新中间: String = "[base|import]\nbase = \"../../../base\"\n\n中值|func(x: I32, y: I32,) -> (I32,):\n    return base.甲(x) + y\n"
+    let 次轮: Array<PackageUnits> = 造四包(baseSrc = 基础源(), midSrc = 新中间)
+    let 乙: AssemblyState = assemblePackages(groups = 次轮, previous = 甲)
+    assert(len(乙.recomputed) == 2, "应重算 mid 与 app，实得 " + "\(len(乙.recomputed))")
+    assert(isNameIn(items = 乙.recomputed, value = "mid") && isNameIn(items = 乙.recomputed, value = "app"), "mid 与 app 应重算")
+    assert(len(乙.reused) == 2, "base 与 extra 应复用")
+    assert(isNameIn(items = 乙.reused, value = "base") && isNameIn(items = 乙.reused, value = "extra"), "base 与 extra 应在复用名单")
+    assert(segmentOf(state = 甲, name = "mid").interfaceDigest != segmentOf(state = 乙, name = "mid").interfaceDigest, "签名改动应改接口摘要")
+    assert(segmentOf(state = 甲, name = "app").interfaceDigest == segmentOf(state = 乙, name = "app").interfaceDigest, "应用包接口面未变")
+    return
+
+; 基础签名改动：受污沿依赖链传到应用包，无关旁支不受牵连。
+接口受污沿链传递|test() -> ():
+    let 首轮: Array<PackageUnits> = 造四包(baseSrc = 基础源(), midSrc = 中间源(extra = ""))
+    let 甲: AssemblyState = assembleFresh(groups = 首轮)
+    let 新基础: String = "甲|func(x: I32, y: I32,) -> (I32,):\n    return x + y\n"
+    let 次轮: Array<PackageUnits> = 造四包(baseSrc = 新基础, midSrc = 中间源(extra = ""))
+    let 乙: AssemblyState = assemblePackages(groups = 次轮, previous = 甲)
+    assert(len(乙.recomputed) == 3, "base、mid、app 应重算，实得 " + "\(len(乙.recomputed))")
+    assert(isNameIn(items = 乙.recomputed, value = "base"), "base 应重算")
+    assert(isNameIn(items = 乙.recomputed, value = "mid"), "mid 应重算")
+    assert(isNameIn(items = 乙.recomputed, value = "app"), "app 应随受污链重算")
+    assert(len(乙.reused) == 1 && 乙.reused[0] == "extra", "只有 extra 复用")
+    assert(segmentOf(state = 甲, name = "base").interfaceDigest != segmentOf(state = 乙, name = "base").interfaceDigest, "基础包接口摘要应变")
+    assert(segmentOf(state = 甲, name = "mid").interfaceDigest == segmentOf(state = 乙, name = "mid").interfaceDigest, "中间包接口面未变但语义环境已变")
+    return
