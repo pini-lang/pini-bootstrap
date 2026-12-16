@@ -101,8 +101,8 @@ def ensure_fresh(host, mine):
         # 运行时库不是宿主二进制的链接输入（CLI 只经 dlopen 加载它），不算它落后。
         if path.relative_to(SEED / "Sources").parts[0] != "PiniRuntime"
     ] + [SEED / "Package.swift"]
-    mine_sources = [path for path in (ROOT / "packages").rglob("*.pini")
-                    if "src" in path.parts]
+    mine_sources = [path for base in (ROOT / "packages", ROOT / "lsp")
+                    for path in base.rglob("*.pini") if "src" in path.parts]
     if newest_mtime(host_sources) > host.stat().st_mtime + 1:
         fail("宿主产物落后于源码；先 swift build -c release")
         sys.exit(2)
