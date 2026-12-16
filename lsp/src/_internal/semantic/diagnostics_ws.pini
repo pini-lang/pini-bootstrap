@@ -14,6 +14,12 @@ key: String = ""
 packageName: String = ""
 diagnostics: Array<diagnosticsModule.Diagnostic> = []
 
+; 单元诊断切片：单元路径、环境键加文本摘要合成键与只含该单元体的诊断结果。
+(UnitDiagnosticSlice)
+key: String = ""
+unitPath: String = ""
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+
 ; 造诊断：给定偏移时挂零宽主标签，无偏移只留文件头。
 wsDiagnostic|func(_file: String, _category: diagnosticsModule.Category, _severity: diagnosticsModule.Severity, _code: String, _message: String, _offset: I32,) -> (diagnosticsModule.Diagnostic,):
     var out: diagnosticsModule.Diagnostic = diagnosticsModule.makeDiagnostic(file = _file, category = _category, severity = _severity, code = _code, message = _message)
@@ -312,19 +318,39 @@ diagSliceIndex|func(items: Array<PackageDiagnosticSlice>, packageName: String, k
         i = i + 1
     return -1
 
+; 单元切片查表：单元路径与键都相同才算可复用候选，未命中答 -1。
+diagUnitIndex|func(items: Array<UnitDiagnosticSlice>, unitPath: String, key: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i].unitPath == unitPath && items[i].key == key:
+            return i
+        i = i + 1
+    return -1
+
+; 单元体检查：单单元声明体与表达式面诊断，结果按单元切片缓存。
+checkOneUnitBodies|func(_state: WorkspaceState, _u: I32,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    let units: Array<module_loader.CompilationUnit> = _state.units
+    let bytes: Array<U8> = module_loader.unitBytes(units[_u])
+    var d: I32 = 0
+    while d < len(units[_u].ast.items):
+        out = wsCheckDeclBodies(_state, _u, units[_u].ast.items[d], bytes, out)
+        d = d + 1
+    let check: semantics.ExprCheck = semantics.checkUnitExprsGated(env = _state.env, unitIndex = _u, types = _state.types, skips = [], strict = false)
+    let list: Array<diagnosticsModule.Diagnostic> = wsExprDiagnostics(check)
+    var k: I32 = 0
+    while k < len(list):
+        out = out.append(list[k])
+        k = k + 1
+    return out
+
 ; 包体检查：只跑本包单元的声明体与表达式面，结果按诊断切片缓存。
 checkPackageBodies|func(_state: WorkspaceState, _pkg: String, _units: Array<module_loader.CompilationUnit>, _unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
     var out: Array<diagnosticsModule.Diagnostic> = []
     var u: I32 = 0
     while u < len(_units):
         if u < len(_unitPackages) && _unitPackages[u] == _pkg:
-            let bytes: Array<U8> = module_loader.unitBytes(_units[u])
-            var d: I32 = 0
-            while d < len(_units[u].ast.items):
-                out = wsCheckDeclBodies(_state, u, _units[u].ast.items[d], bytes, out)
-                d = d + 1
-            let check: semantics.ExprCheck = semantics.checkUnitExprsGated(env = _state.env, unitIndex = u, types = _state.types, skips = [], strict = false)
-            let list: Array<diagnosticsModule.Diagnostic> = wsExprDiagnostics(check)
+            let list: Array<diagnosticsModule.Diagnostic> = checkOneUnitBodies(_state, u)
             var k: I32 = 0
             while k < len(list):
                 out = out.append(list[k])
@@ -334,7 +360,7 @@ checkPackageBodies|func(_state: WorkspaceState, _pkg: String, _units: Array<modu
 
 ; 工作区诊断：词法语法先跑，有错即短路；其余按注册、类型、边界、体与表达式串起。
 ; 体与表达式诊断按包切片复用未改包，改动包只重查本包单元；其余全局面每次现算。
-workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan, _profile: WorkspaceProfile, _previous: Array<PackageDiagnosticSlice>,) -> (Array<diagnosticsModule.Diagnostic>,):
+workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan, _profile: WorkspaceProfile, _previous: Array<PackageDiagnosticSlice>, _previousUnits: Array<UnitDiagnosticSlice>,) -> (Array<diagnosticsModule.Diagnostic>,):
     var out: Array<diagnosticsModule.Diagnostic> = []
     let diagStart: I64 = nowMillis()
     let units: Array<module_loader.CompilationUnit> = _state.units
@@ -361,8 +387,11 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
         i = i + 1
     if hasError:
         _state.packageDiagnostics = _previous
+        _state.unitDiagnostics = _previousUnits
         _state.diagnosticReused = 0
         _state.diagnosticRescanned = 0
+        _state.unitDiagnosticReused = 0
+        _state.unitDiagnosticRescanned = 0
         profileAddPhase(_profile, "诊断", profileElapsed(diagStart))
         return diagnosticsModule.sortDiagnostics(out)
     let symbols: Array<diagnosticsModule.Diagnostic> = wsSymbolDiagnostics(_state.env.table)
@@ -394,12 +423,16 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
     let bodyStart: I64 = nowMillis()
     let unitPackages: Array<String> = _state.assembly.unitPackages
     var slices: Array<PackageDiagnosticSlice> = []
+    var newUnits: Array<UnitDiagnosticSlice> = []
     var reusedCount: I32 = 0
     var rescannedCount: I32 = 0
+    var unitReused: I32 = 0
+    var unitRescanned: I32 = 0
     var s: I32 = 0
     while s < len(_state.assembly.segments):
         let seg: semantics.PackageSegment = _state.assembly.segments[s]
         let key: String = semantics.assemblyKeyOf(summary = seg.summary)
+        let envKey: String = semantics.packageEnvKeyOf(summary = seg.summary)
         let prevAt: I32 = diagSliceIndex(items = _previous, packageName = seg.name, key = key)
         var slice: PackageDiagnosticSlice = PackageDiagnosticSlice()
         if prevAt >= 0:
@@ -409,21 +442,60 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
             while p < len(slice.diagnostics):
                 out = out.append(slice.diagnostics[p])
                 p = p + 1
+            var u: I32 = 0
+            while u < len(units):
+                if u < len(unitPackages) && unitPackages[u] == seg.name:
+                    let unitKey: String = envKey + "|" + units[u].textDigest
+                    let uAt: I32 = diagUnitIndex(items = _previousUnits, unitPath = units[u].path, key = unitKey)
+                    if uAt >= 0:
+                        newUnits = newUnits.append(_previousUnits[uAt])
+                        unitReused = unitReused + 1
+                    else:
+                        var fresh: UnitDiagnosticSlice = UnitDiagnosticSlice()
+                        fresh.key = unitKey
+                        fresh.unitPath = units[u].path
+                        fresh.diagnostics = checkOneUnitBodies(_state, u)
+                        newUnits = newUnits.append(fresh)
+                        unitRescanned = unitRescanned + 1
+                u = u + 1
         else:
             rescannedCount = rescannedCount + 1
-            let computed: Array<diagnosticsModule.Diagnostic> = checkPackageBodies(_state, seg.name, units, unitPackages)
+            var computed: Array<diagnosticsModule.Diagnostic> = []
+            var u: I32 = 0
+            while u < len(units):
+                if u < len(unitPackages) && unitPackages[u] == seg.name:
+                    let unitKey: String = envKey + "|" + units[u].textDigest
+                    let uAt: I32 = diagUnitIndex(items = _previousUnits, unitPath = units[u].path, key = unitKey)
+                    var one: UnitDiagnosticSlice = UnitDiagnosticSlice()
+                    var got: Array<diagnosticsModule.Diagnostic> = []
+                    if uAt >= 0:
+                        one = _previousUnits[uAt]
+                        got = one.diagnostics
+                        unitReused = unitReused + 1
+                    else:
+                        got = checkOneUnitBodies(_state, u)
+                        one.key = unitKey
+                        one.unitPath = units[u].path
+                        one.diagnostics = got
+                        unitRescanned = unitRescanned + 1
+                    newUnits = newUnits.append(one)
+                    var p: I32 = 0
+                    while p < len(got):
+                        computed = computed.append(got[p])
+                        out = out.append(got[p])
+                        p = p + 1
+                u = u + 1
             slice.packageName = seg.name
             slice.key = key
             slice.diagnostics = computed
-            var p: I32 = 0
-            while p < len(computed):
-                out = out.append(computed[p])
-                p = p + 1
         slices = slices.append(slice)
         s = s + 1
     _state.packageDiagnostics = slices
+    _state.unitDiagnostics = newUnits
     _state.diagnosticReused = reusedCount
     _state.diagnosticRescanned = rescannedCount
+    _state.unitDiagnosticReused = unitReused
+    _state.unitDiagnosticRescanned = unitRescanned
     profileAddPhase(_profile, "体检查", profileElapsed(bodyStart))
     return diagnosticsModule.sortDiagnostics(out)
 

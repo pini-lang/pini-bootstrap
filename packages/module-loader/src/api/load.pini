@@ -410,6 +410,95 @@ loadWorkspaceGroupedWith|func(_plan: BuildPlan, stdlib: StdlibOption, memory: Fi
         out = assembleStdlibCached(ws = out, paths = paths, memory = memory)
     return out
 
+; 路径命中：整串相等即真，空表答假。
+pathInListBasic|func(items: Array<String>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 按单元路径查上轮单元：线性查，未命中答 -1；同路径复用要求调用方另查失效名单。
+findPreviousUnitByPath|func(units: Array<CompilationUnit>, path: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(units):
+        if units[i].path == path:
+            return i
+        i = i + 1
+    return -1
+
+; 带路径失效名单的增量工作区装载：未失效且上轮存在的单元直接复用，改动文件才读盘装载。
+; 目录与源集仍重新收集，新增与删除文件按当前盘面进出；生成模块照常按脚本步骤附着。
+loadWorkspaceGroupedReusing|func(_plan: BuildPlan, stdlib: StdlibOption, previousUnits: Array<CompilationUnit>, invalidated: Array<String>, memory: FileUnitCache,) -> (WorkspaceUnits,):
+    var out: WorkspaceUnits = WorkspaceUnits()
+    if !_plan.isOK():
+        return out
+    let planRead: PlanRead = package.readPlanFile(root = _plan.rootPath, profile = _plan.profile)
+    out.macros = planRead.macros
+    out.skips = planRead.skips
+    let cache: UnitCache = workspaceUnitCache(plan = _plan)
+    var i: I32 = 0
+    while i < len(_plan.packages):
+        let planned: PackagePlan = _plan.packages[i]
+        let packageAbs: String = _plan.rootPath + "/" + planned.rootPath
+        let set: SourceSet = collectPackage(packageAbs = packageAbs, plan = planned, includeTests = _plan.includeTests)
+        var loaded: LoadResult = LoadResult()
+        loaded.errors = set.errors
+        var fi: I32 = 0
+        while fi < len(set.files):
+            let absPath: String = set.files[fi].absPath
+            let unitPath: String = set.files[fi].unitPath
+            var reused: Bool = false
+            if !pathInListBasic(items = invalidated, value = absPath):
+                let prevAt: I32 = findPreviousUnitByPath(units = previousUnits, path = unitPath)
+                if prevAt >= 0:
+                    loaded.units = loaded.units.append(previousUnits[prevAt])
+                    loaded.cachedUnits = loaded.cachedUnits + 1
+                    reused = true
+            if !reused:
+                let one: UnitLoad = loadUnitFileWithMemory(absPath = absPath, unitPath = unitPath, diskCache = cache, memory = memory)
+                if one.failed:
+                    loaded.errors = loaded.errors.append(one.error)
+                else:
+                    loaded.units = loaded.units.append(one.unit)
+                    loaded.parseMs = loaded.parseMs + one.parseMs
+                    if one.cached:
+                        loaded.cachedUnits = loaded.cachedUnits + 1
+            fi = fi + 1
+        out.cachedUnits = out.cachedUnits + loaded.cachedUnits
+        out.parseMs = out.parseMs + loaded.parseMs
+        var group: PackageUnits = PackageUnits()
+        group.name = planned.name
+        group.rootPath = planned.rootPath
+        group.requires = planned.requires
+        var t: I32 = 0
+        while t < len(planned.targets):
+            if package.isTestTarget(planned.targets[t]):
+                group.testRoots = group.testRoots.append(planned.targets[t].sourceRoot)
+            t = t + 1
+        group.units = loaded.units
+        var e: I32 = 0
+        while e < len(loaded.errors):
+            out.errors = out.errors.append(loaded.errors[e])
+            e = e + 1
+        let declared: GeneratedPackage = declaredPackage(planned)
+        let attached: GeneratedAttach = attachGenerated(root = _plan.rootPath, profile = _plan.profile, plan = planRead, pkg = declared)
+        e = 0
+        while e < len(attached.errors):
+            out.errors = out.errors.append(attached.errors[e])
+            e = e + 1
+        var a: I32 = 0
+        while a < len(attached.units):
+            group.units = insertGeneratedUnit(items = group.units, value = attached.units[a])
+            a = a + 1
+        out.packages = out.packages.append(group)
+        i = i + 1
+    if stdlib.enabled:
+        let paths: Array<String> = stdlibSourcePaths(option = stdlib, workspaceRoot = _plan.rootPath)
+        out = assembleStdlibCached(ws = out, paths = paths, memory = memory)
+    return out
+
 ; 单元包名表：与单元数组同序，逐项按归属取包名；降载与诊断按这个下标查本包宏表。
 unitPackagesOf|func(ws: WorkspaceUnits, units: Array<CompilationUnit>,) -> (Array<String>,):
     var out: Array<String> = []

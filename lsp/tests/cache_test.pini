@@ -186,3 +186,72 @@ diagnosticsModule = "../../packages/diagnostics"
     assert(缓存诊断文本(server) == 缓存诊断文本(freshAppMore), "应用新增声明后诊断应与整工作区通道一致")
     assert(缓存局部悬停含类型(server, appUri, appMore), "新增声明后局部悬停仍应正确")
     return
+
+; 补全分层：未就绪时给文档记号与关键字，已就绪但脏时用上一快照语义补全不返回空。
+缓存补全分层可用|test() -> ():
+    let root: String = 缓存根目录()
+    let appUri: String = 缓存文档URI("app/src/api/main.pini")
+    let libUri: String = 缓存文档URI("lib/src/api/main.pini")
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let libText: String = normalizeLineEndings(readFile(root + "/lib/src/api/main.pini"))
+    let server: LspServer = LspServer()
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + root + "\"}}")
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(appText) + "}}}")
+    assert(!server.workspace.ready, "只打开未索引时应未就绪")
+    let fragPos: String = 缓存位置Json(appText, "差值", 3)
+    let fragOut: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"position\":" + fragPos + "}}")
+    let frag: String = 缓存首条(fragOut)
+    assert(frag.contains("\"label\":\"差值\""), "未就绪补全应回缓冲标识符，实得：" + frag)
+    let kwPos: String = 缓存位置Json(appText, "return 差值", 3)
+    let kwOut: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"position\":" + kwPos + "}}")
+    let kw: String = 缓存首条(kwOut)
+    assert(kw.contains("\"label\":\"return\""), "未就绪补全应回关键字，实得：" + kw)
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(libText) + "}}}")
+    缓存重建(server)
+    assert(server.workspace.ready, "重建后应就绪")
+    let commented: String = appText + "\n; 脏期间补全仍可用的注释。\n"
+    缓存改文档(server, appUri, 2, commented)
+    assert(server.workspaceDirty, "编辑后应标脏")
+    let dirtyPos: String = 缓存位置Json(commented, "return 差值", 7)
+    let dirtyOut: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"position\":" + dirtyPos + "}}")
+    let dirty: String = 缓存首条(dirtyOut)
+    assert(dirty.contains("\"label\":\"差值\""), "脏期间补全应回上一快照语义项，实得：" + dirty)
+    缓存重建(server)
+    assert(server.workspace.semanticReused, "纯注释改写应走语义快照整份复用")
+    assert(len(server.workspace.diagnostics) == 0, "注释改写后仍应无诊断")
+    let afterPos: String = 缓存位置Json(commented, "return 差值", 7)
+    let after: String = 缓存首条(handleIncomingBody(server, 缓存请求(5, "textDocument/hover", appUri, afterPos)))
+    assert(after.contains("差值"), "快照复用后局部悬停仍应命中")
+    return
+
+; 多单元诊断切片：包内未改单元复用诊断切片，改动单元重查且无语义整份复用。
+缓存单元诊断切片|test() -> ():
+    let root: String = "/tmp/pini-cache-multi/pkgroot"
+    ensureDir(root + "/a/src/api")
+    writeFile(root + "/pini.toml", "[workspace]\nmembers = [\"a\"]\nprofile = \"debug\"\n")
+    writeFile(root + "/a/pini.toml", "[package]\nname = \"a\"\n\n[lib]\nname = \"a\"\nentry = \"src/api/main.pini\"\n")
+    let mainText: String = "入口|func() -> (I32,):\n    return 乙()\n"
+    writeFile(root + "/a/src/api/main.pini", mainText)
+    writeFile(root + "/a/src/api/other.pini", "乙|func() -> (I32,):\n    return 1\n")
+    let server: LspServer = LspServer()
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + root + "\"}}")
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let uri: String = "file://" + root + "/a/src/api/main.pini"
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(mainText) + "}}}")
+    缓存重建(server)
+    assert(server.workspace.unitDiagnosticRescanned >= 2 && server.workspace.unitDiagnosticReused == 0, "首轮单元应全重查")
+    let edited: String = "入口|func() -> (I32,):\n    return 乙() + 0\n"
+    缓存改文档(server, uri, 2, edited)
+    缓存重建(server)
+    assert(!server.workspace.semanticReused, "函数体改动不应整份复用")
+    assert(server.workspace.unitDiagnosticReused >= 1 && server.workspace.unitDiagnosticRescanned == 1, "未改单元诊断切片应复用")
+    assert(len(server.workspace.diagnostics) == 0, "合法体改写应无诊断")
+    let otherUri: String = "file://" + root + "/a/src/api/other.pini"
+    let otherText: String = "乙|func() -> (I32,):\n    return 1\n"
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + otherUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(otherText) + "}}}")
+    缓存改文档(server, otherUri, 2, "乙|func() -> (I32,):\n    return 2\n")
+    缓存重建(server)
+    assert(!server.workspace.semanticReused, "改字面量不应整份复用")
+    assert(server.workspace.unitDiagnosticRescanned == 1 && server.workspace.unitDiagnosticReused >= 2, "改字面量只应重查本单元")
+    return

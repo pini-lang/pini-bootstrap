@@ -42,10 +42,14 @@ stableSymbols: Array<String> = []
 stableImports: Array<String> = []
 packageOccurrences: Array<PackageOccurrenceSlice> = []
 packageDiagnostics: Array<PackageDiagnosticSlice> = []
+unitDiagnostics: Array<UnitDiagnosticSlice> = []
 occurrenceReused: I32 = 0
 occurrenceRescanned: I32 = 0
 diagnosticReused: I32 = 0
 diagnosticRescanned: I32 = 0
+unitDiagnosticReused: I32 = 0
+unitDiagnosticRescanned: I32 = 0
+semanticReused: Bool = false
 fileCache: module_loader.FileUnitCache = module_loader.FileUnitCache()
 
 ; 路径父目录：最后一个斜杠之前的部分，无斜杠答空串。
@@ -279,6 +283,24 @@ loadStandalone|func(_server: LspServer, _doc: DocumentState, _memory: module_loa
     let absPath: String = uriToPath(_doc.uri)
     return module_loader.loadFileGroupedCached(path = absPath, stdlib = module_loader.StdlibOption(), memory = _memory)
 
+; 语义等价诊断：等价答空串，否则答首个差异原因的短标记，供快路径判定与排障。
+unitsSemanticallySameReason|func(fresh: Array<module_loader.CompilationUnit>, previous: Array<module_loader.CompilationUnit>,) -> (String,):
+    if len(fresh) != len(previous):
+        return "len"
+    if len(fresh) == 0:
+        return "empty"
+    var i: I32 = 0
+    while i < len(fresh):
+        if fresh[i].path != previous[i].path:
+            return "path:" + fresh[i].path
+        if fresh[i].textDigest != previous[i].textDigest:
+            if !semantics.sameUnitAst(unit = fresh[i], other = previous[i]):
+                return "ast:" + fresh[i].path
+            if !semantics.sameUnitReports(unit = fresh[i], other = previous[i]):
+                return "reports:" + fresh[i].path
+        i = i + 1
+    return ""
+
 ; 刷新工作区快照：复用未改文件与未改包缓存，按分段装配建语义环境并重算诊断与索引。
 ; 入口先清空可弃快照字段降峰值；上一份装配态与切片活到新结果就绪再替换。
 refreshWorkspace|func(_server: LspServer,) -> ():
@@ -291,6 +313,23 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     let prevAssembly: semantics.AssemblyState = state.assembly
     let prevOccurrences: Array<PackageOccurrenceSlice> = state.packageOccurrences
     let prevDiagnostics: Array<PackageDiagnosticSlice> = state.packageDiagnostics
+    let prevUnits: Array<module_loader.CompilationUnit> = state.units
+    let prevRoot: String = state.root
+    let prevInvalidated: Array<String> = _server.invalidatedPaths
+    let prevUnitDiagnostics: Array<UnitDiagnosticSlice> = state.unitDiagnostics
+    let prevRootEntries: Array<RootEntry> = state.rootEntries
+    let prevEnv: semantics.MemberEnv = state.env
+    let prevTypes: semantics.ExprTypes = state.types
+    let prevDiagnosticsRows: Array<diagnosticsModule.Diagnostic> = state.diagnostics
+    let prevBuildErrors: Array<diagnosticsModule.Diagnostic> = state.buildErrors
+    let prevLocals: Array<LocalEntry> = state.locals
+    let prevLocalFrom: Array<I32> = state.localUnitFrom
+    let prevLocalCount: Array<I32> = state.localUnitCount
+    let prevOccurrenceRows: Array<Occurrence> = state.occurrences
+    let prevStableSymbols: Array<String> = state.stableSymbols
+    let prevStableImports: Array<String> = state.stableImports
+    var reusedBase: Bool = false
+    _server.invalidatedPaths = []
     state.ready = false
     state.units = []
     state.extras = []
@@ -307,6 +346,8 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     state.stableImports = []
     state.packageOccurrences = []
     state.packageDiagnostics = []
+    state.unitDiagnostics = []
+    state.semanticReused = false
     profileSetPhase(prof, "释放", profileElapsed(releaseStart))
     let loadStart: I64 = nowMillis()
     var roots: Array<String> = []
@@ -338,7 +379,11 @@ refreshWorkspace|func(_server: LspServer,) -> ():
             plan.includeTests = true
             usedPlan = true
             if plan.isOK():
-                ws = module_loader.loadWorkspaceGroupedCached(plan, stdlib = module_loader.StdlibOption(), memory = state.fileCache)
+                if len(prevUnits) > 0 && prevRoot == root:
+                    ws = module_loader.loadWorkspaceGroupedReusing(plan, stdlib = module_loader.StdlibOption(), previousUnits = prevUnits, invalidated = prevInvalidated, memory = state.fileCache)
+                    reusedBase = true
+                else:
+                    ws = module_loader.loadWorkspaceGroupedCached(plan, stdlib = module_loader.StdlibOption(), memory = state.fileCache)
                 wsParseMs = ws.parseMs
             else:
                 state.buildErrors = planErrorDiagnostics(plan)
@@ -468,6 +513,53 @@ refreshWorkspace|func(_server: LspServer,) -> ():
         extras = extras.append(extra)
         k = k + 1
     profileSetPhase(prof, "旁路记号", profileElapsed(extrasStart))
+    ; 注释或空白改写若未改 AST 与词法报告，整份语义快照直接复用，只换文本与旁路记号。
+    var fastReason: String = "condition"
+    if reusedBase && len(prevUnits) > 0 && len(state.buildErrors) == 0 && len(prevBuildErrors) == 0:
+        fastReason = unitsSemanticallySameReason(fresh = units, previous = prevUnits)
+    if fastReason == "":
+        state.units = units
+        state.extras = extras
+        state.rootEntries = prevRootEntries
+        state.env = prevEnv
+        state.types = prevTypes
+        state.assembly = prevAssembly
+        state.diagnostics = prevDiagnosticsRows
+        state.buildErrors = prevBuildErrors
+        state.locals = prevLocals
+        state.localUnitFrom = prevLocalFrom
+        state.localUnitCount = prevLocalCount
+        state.occurrences = prevOccurrenceRows
+        state.stableSymbols = prevStableSymbols
+        state.stableImports = prevStableImports
+        state.packageOccurrences = prevOccurrences
+        state.packageDiagnostics = prevDiagnostics
+        state.unitDiagnostics = prevUnitDiagnostics
+        var fastAssembly: semantics.AssemblyState = prevAssembly
+        var fastReused: Array<String> = []
+        var si: I32 = 0
+        while si < len(prevAssembly.segments):
+            fastReused = fastReused.append(prevAssembly.segments[si].name)
+            si = si + 1
+        fastAssembly.recomputed = []
+        fastAssembly.reused = fastReused
+        state.assembly = fastAssembly
+        state.occurrenceReused = len(fastReused)
+        state.occurrenceRescanned = 0
+        state.diagnosticReused = len(fastReused)
+        state.diagnosticRescanned = 0
+        state.unitDiagnosticReused = len(units)
+        state.unitDiagnosticRescanned = 0
+        state.semanticReused = true
+        state.ready = true
+        state.revision = state.revision + 1
+        profileSetPhase(prof, "装载", profileElapsed(loadStart))
+        profileSetPhase(prof, "词法语法", overlayMs)
+        prof.totalMs = profileElapsed(totalStart)
+        prof.cachedUnits = ws.cachedUnits
+        prof.revision = state.revision
+        state.profile = prof
+        return
     ; 环境装配：分段装配按包复用，未改包不重算；阶段耗时由装配状态带回。
     var env: semantics.MemberEnv = semantics.MemberEnv()
     var types: semantics.ExprTypes = semantics.ExprTypes()
@@ -491,7 +583,7 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     if planFailed && len(state.buildErrors) > 0 && len(units) == 0:
         state.diagnostics = state.buildErrors
     else:
-        var allDiagnostics: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, updated, package.BuildPlan(), prof, prevDiagnostics)
+        var allDiagnostics: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, updated, package.BuildPlan(), prof, prevDiagnostics, prevUnitDiagnostics)
         var be: I32 = 0
         while be < len(state.buildErrors):
             allDiagnostics = allDiagnostics.append(state.buildErrors[be])
