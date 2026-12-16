@@ -33,6 +33,7 @@ diagnostics: Array<diagnosticsModule.Diagnostic> = []
 buildErrors: Array<diagnosticsModule.Diagnostic> = []
 locals: Array<LocalEntry> = []
 occurrences: Array<Occurrence> = []
+profile: WorkspaceProfile = WorkspaceProfile()
 
 ; 路径父目录：最后一个斜杠之前的部分，无斜杠答空串。
 parentDir|func(_path: String,) -> (String,):
@@ -214,6 +215,7 @@ prefixLoadedWorkspace|func(_loaded: module_loader.WorkspaceUnits, _prefix: Strin
     out.macros = _loaded.macros
     out.skips = _loaded.skips
     out.cachedUnits = _loaded.cachedUnits
+    out.parseMs = _loaded.parseMs
     out.errors = _loaded.errors
     let packagePrefix: String = "root" + "\(_index)" + "_"
     var p: I32 = 0
@@ -264,11 +266,24 @@ loadStandalone|func(_server: LspServer, _doc: DocumentState,) -> (module_loader.
     return module_loader.loadFileGrouped(path = absPath, stdlib = module_loader.StdlibOption())
 
 ; 刷新工作区快照：重装单元、套覆盖、建语义环境并重算诊断与索引。
+; 入口先清空旧快照字段降峰值，各阶段按画像开关记录耗时。
 refreshWorkspace|func(_server: LspServer,) -> ():
     let state: WorkspaceState = _server.workspace
+    let prof: WorkspaceProfile = freshProfile(_server.profileEnabled)
+    let totalStart: I64 = nowMillis()
+    let releaseStart: I64 = totalStart
     state.ready = false
+    state.units = []
+    state.extras = []
+    state.env = semantics.MemberEnv()
+    state.types = semantics.ExprTypes()
+    state.diagnostics = []
     state.buildErrors = []
+    state.locals = []
+    state.occurrences = []
     state.rootEntries = []
+    profileSetPhase(prof, "释放", profileElapsed(releaseStart))
+    let loadStart: I64 = nowMillis()
     var roots: Array<String> = []
     var ri: I32 = 0
     while ri < len(_server.workspaceRoots):
@@ -285,6 +300,7 @@ refreshWorkspace|func(_server: LspServer,) -> ():
         root = roots[0]
     state.root = root
     var ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+    var wsParseMs: I32 = 0
     var usedPlan: Bool = false
     var planFailed: Bool = false
     if len(roots) == 1:
@@ -298,11 +314,14 @@ refreshWorkspace|func(_server: LspServer,) -> ():
             usedPlan = true
             if plan.isOK():
                 ws = module_loader.loadWorkspaceGrouped(plan, stdlib = module_loader.StdlibOption())
+                wsParseMs = ws.parseMs
             else:
                 state.buildErrors = planErrorDiagnostics(plan)
                 planFailed = true
         elif len(_server.documents) > 0:
+            let standaloneStart: I64 = nowMillis()
             ws = loadStandalone(_server, _server.documents[0])
+            wsParseMs = profileElapsed(standaloneStart)
     elif len(roots) > 1:
         usedPlan = true
         var combined: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
@@ -327,6 +346,7 @@ refreshWorkspace|func(_server: LspServer,) -> ():
                 else:
                     let loaded: module_loader.WorkspaceUnits = module_loader.loadWorkspaceGrouped(plan, stdlib = module_loader.stdlibOff())
                     let prefixed: module_loader.WorkspaceUnits = prefixLoadedWorkspace(loaded, prefix, idx)
+                    combined.parseMs = combined.parseMs + prefixed.parseMs
                     var p: I32 = 0
                     while p < len(prefixed.packages):
                         combined.packages = combined.packages.append(prefixed.packages[p])
@@ -340,15 +360,24 @@ refreshWorkspace|func(_server: LspServer,) -> ():
             let paths: Array<String> = module_loader.stdlibSourcePaths(option = module_loader.StdlibOption(), workspaceRoot = roots[0])
             combined = module_loader.assembleStdlib(ws = combined, paths = paths)
         ws = combined
+        wsParseMs = combined.parseMs
     if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(roots) <= 1 && len(_server.documents) > 0 && !usedPlan:
+        let standaloneStart: I64 = nowMillis()
         ws = loadStandalone(_server, _server.documents[0])
+        wsParseMs = profileElapsed(standaloneStart)
     if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(root) == 0:
         state.units = []
         state.extras = []
         state.diagnostics = []
         state.ready = true
+        profileSetPhase(prof, "装载", profileElapsed(loadStart))
+        prof.totalMs = profileElapsed(totalStart)
+        prof.cachedUnits = ws.cachedUnits
+        prof.revision = state.revision
+        state.profile = prof
         return
     ; 覆盖：逐包逐单元换文本，打开的文档若不在图中则追加独立单元。
+    let overlayStart: I64 = nowMillis()
     var updated: module_loader.WorkspaceUnits = ws
     var p: I32 = 0
     var u: I32 = 0
@@ -391,8 +420,17 @@ refreshWorkspace|func(_server: LspServer,) -> ():
                 group.units = group.units.append(loaded.unit)
                 updated.packages = updated.packages.append(group)
         d = d + 1
+    let overlayMs: I32 = profileElapsed(overlayStart)
+    let units: Array<module_loader.CompilationUnit> = collectUnits(updated)
+    let syntaxMs: I32 = wsParseMs + overlayMs
+    let loadElapsed: I32 = profileElapsed(loadStart)
+    if loadElapsed > syntaxMs:
+        profileSetPhase(prof, "装载", loadElapsed - syntaxMs)
+    else:
+        profileSetPhase(prof, "装载", 0)
+    profileSetPhase(prof, "词法语法", syntaxMs)
     ; 语法与词法视图：每份单元旁挂记号与注释。
-    var units: Array<module_loader.CompilationUnit> = collectUnits(updated)
+    let extrasStart: I64 = nowMillis()
     var extras: Array<UnitExtras> = []
     var k: I32 = 0
     while k < len(units):
@@ -403,20 +441,35 @@ refreshWorkspace|func(_server: LspServer,) -> ():
         extra.comments = lexed.comments
         extras = extras.append(extra)
         k = k + 1
+    profileSetPhase(prof, "旁路记号", profileElapsed(extrasStart))
     ; 环境装配：注册、类型标注、成员环境、深链推断四步固定顺序。
     var env: semantics.MemberEnv = semantics.MemberEnv()
     var types: semantics.ExprTypes = semantics.ExprTypes()
     if len(units) > 0:
-        let table: semantics.SymbolTable = semantics.registerPackages(updated.packages)
-        let resolved: semantics.TypeTable = semantics.resolvePackage(units = units, table = table)
+        let tRegister: I64 = nowMillis()
+        var table: semantics.SymbolTable = semantics.registerPackages(updated.packages)
+        profileSetPhase(prof, "注册", profileElapsed(tRegister))
+        let tResolve: I64 = nowMillis()
+        var resolved: semantics.TypeTable = semantics.resolvePackage(units = units, table = table)
+        profileSetPhase(prof, "类型解析", profileElapsed(tResolve))
+        let tMember: I64 = nowMillis()
         env = semantics.makeMemberEnv(units = units, table = table, types = resolved)
-        let fill: semantics.ExprFill = semantics.fillExprTypes(env = env, units = units)
-        let generics: semantics.GenericFill = semantics.instantiateGenerics(env = env, units = units, fill = fill)
+        profileSetPhase(prof, "成员环境", profileElapsed(tMember))
+        table = semantics.SymbolTable()
+        resolved = semantics.TypeTable()
+        let tFill: I64 = nowMillis()
+        var fill: semantics.ExprFill = semantics.fillExprTypes(env = env, units = units)
+        profileSetPhase(prof, "填表", profileElapsed(tFill))
+        let tGeneric: I64 = nowMillis()
+        var generics: semantics.GenericFill = semantics.instantiateGenerics(env = env, units = units, fill = fill)
+        fill = semantics.ExprFill()
         var table2: semantics.TypeTable = env.types
         table2.pool = generics.pool
         env.types = table2
         env = semantics.attachTypeInstances(env = env)
         types = generics.types
+        generics = semantics.GenericFill()
+        profileSetPhase(prof, "泛型实例", profileElapsed(tGeneric))
     state.units = units
     state.extras = extras
     state.env = env
@@ -425,14 +478,20 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     if planFailed && len(state.buildErrors) > 0 && len(units) == 0:
         state.diagnostics = state.buildErrors
     else:
-        var allDiagnostics: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, updated, package.BuildPlan())
+        var allDiagnostics: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, updated, package.BuildPlan(), prof)
         var be: I32 = 0
         while be < len(state.buildErrors):
             allDiagnostics = allDiagnostics.append(state.buildErrors[be])
             be = be + 1
         state.diagnostics = diagnosticsModule.sortDiagnostics(allDiagnostics)
+    let tOccurrence: I64 = nowMillis()
     rebuildOccurrenceIndex(state)
+    profileSetPhase(prof, "出现表索引", profileElapsed(tOccurrence))
     state.revision = state.revision + 1
+    prof.totalMs = profileElapsed(totalStart)
+    prof.cachedUnits = ws.cachedUnits
+    prof.revision = state.revision
+    state.profile = prof
     return
 
 ; 计划错误转诊断：清单类错误按输入输出类别落到文件头。
@@ -449,13 +508,9 @@ planErrorDiagnostics|func(_plan: package.BuildPlan,) -> (Array<diagnosticsModule
         i = i + 1
     return out
 
-; 确保快照可用：脏标记或未就绪时整份重建，干净时直接复用。
-ensureWorkspace|func(_server: LspServer,) -> (WorkspaceState,):
-    if !_server.workspace.ready || _server.workspaceDirty:
-        refreshWorkspace(_server)
-        _server.workspaceDirty = false
-        _server.dirtyCount = 0
-    return _server.workspace
+; 快照可用判定：就绪且无待重建脏标记；语义请求据此降级而不等待重建。
+workspaceAvailable|func(_server: LspServer,) -> (Bool,):
+    return _server.workspace.ready && !_server.workspaceDirty
 
 ; 文档转单元下标：按绝对路径逐单元比对实际路径，未入图答负一。
 documentUnitIndex|func(_server: LspServer, _state: WorkspaceState, _uri: String,) -> (I32,):

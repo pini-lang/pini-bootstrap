@@ -15,7 +15,7 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | 代码折叠 | `textDocument/foldingRange` |
 | 选区范围 | `textDocument/selectionRange` |
 | 文档链接 | `textDocument/documentLink` |
-| 诊断（推送） | `textDocument/publishDiagnostics`（打开、变更、保存时推语法诊断；空闲去抖刷新后推语义诊断；关闭时清空） |
+| 诊断（推送） | `textDocument/publishDiagnostics`（打开、变更、保存时推语法诊断；显式索引任务完成后推语义诊断；关闭时清空） |
 | 悬停提示 | `textDocument/hover`（声明签名、类型与上方连续 `#` 文档注释） |
 | 跳转导航 | `textDocument/definition`、`textDocument/declaration`、`textDocument/typeDefinition`、`textDocument/implementation` |
 | 引用查找 | `textDocument/references`（含声明位开关，跨包按符号身份归并） |
@@ -35,7 +35,9 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | 应用编辑 | `workspace/applyEdit`（服务器发起，命令补标注等编辑经它落地） |
 | 执行命令 | `workspace/executeCommand`：`pini.rebuildIndex`、`pini.fillTypes`、`pini.runTest` |
 
-其余语言特性与工作区特性按批上线，能力协商只声明已经实现的方法。语义深度结果在编辑后由空闲去抖刷新重算，请求前若快照脏则同步重建；配置拉取、动态登记与应用编辑请求只在客户端声明对应能力时发出。
+其余语言特性与工作区特性按批上线，能力协商只声明已经实现的方法。配置拉取、动态登记与应用编辑请求只在客户端声明对应能力时发出。
+
+语义快照不随打开、编辑或空闲自动重建：打开、变更、保存、关闭、文件监视与文件操作事件只标脏并推单文件语法诊断；全量索引是显式任务，由 `workspace/executeCommand` 的 `pini.rebuildIndex` 触发，完成后回执带阶段耗时画像并向打开文档推语义诊断。配置节 `pini` 支持 `autoIndex`（缺省 `false`：置真时空闲去抖到期自动运行索引任务）与 `profile`（缺省 `true`：记录刷新十二个阶段的耗时）。快照未就绪或脏期间，语义请求（悬停、跳转、引用、重命名、补全、签名、内联提示、代码透镜、代码操作修复、工作区符号、命令补标注与测试扫描）快速降级为空结果，不阻塞消息循环；拉取式诊断在此时只回语法快照结果并更新结果编号；语法层能力（文档符号、折叠、选区、文档链接、语义记号、格式化）与打开文档的语法诊断不依赖快照。
 
 ## Neovim 配置样例
 
@@ -56,5 +58,6 @@ vim.lsp.start({
 | 脚本 | 判据 |
 | --- | --- |
 | `bash tools/lsp-smoke.sh` | 标准流握手、能力协商、文档同步与关停 |
-| `bash tools/lsp-nvim-smoke.sh` | Neovim 内置 LSP 客户端全链路：打开、诊断、悬停、补全、签名、跳转、格式化、重命名 |
+| `bash tools/lsp-nvim-smoke.sh` | Neovim 内置 LSP 客户端全链路：降级悬停、显式重建索引、诊断、悬停、补全、签名、跳转、格式化、重命名 |
+| `python3 tools/lsp-profile.py --rebuilds 2` | 自举仓显式索引画像：阶段耗时表、降级响应耗时与索引峰谷 RSS；`--rebuilds 2` 追加编辑后重建 |
 | `bash tools/selfhost.sh` | 自洽协议；`pini` 走 driver 闭包、`pini-lsp` 走 lsp 闭包，两代分别链接并同跑门禁与不动点 |

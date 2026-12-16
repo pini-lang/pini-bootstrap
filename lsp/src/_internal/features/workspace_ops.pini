@@ -7,11 +7,12 @@ module_loader = "../../../../packages/module-loader"
 package = "../../../../packages/package"
 semantics = "../../../../packages/semantics"
 
-; 命令回执：结果文本与需要随响应一并发出的服务器请求体。
+; 命令回执：结果文本、随响应发出的服务器请求体与通知体。
 (CommandReply)
 isError: Bool = false
 resultJson: String = "null"
 requests: Array<String> = []
+notes: Array<String> = []
 
 ; 客户端能力：配置拉取由 workspace.configuration 声明。
 clientSupportsConfig|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
@@ -100,6 +101,12 @@ applyConfigObject|func(_server: LspServer, _doc: support.JsonDocument, _node: I3
     let modeNode: I32 = memberNode(_doc, _node, "diagnosticMode")
     if modeNode >= 0 && support.jsonKindTagOf(_doc, modeNode) == 3:
         _server.diagnosticMode = support.jsonTextOf(_doc, modeNode)
+    let autoNode: I32 = memberNode(_doc, _node, "autoIndex")
+    if autoNode >= 0 && support.jsonKindTagOf(_doc, autoNode) == 1:
+        _server.autoIndex = support.jsonBoolOf(_doc, autoNode)
+    let profileNode: I32 = memberNode(_doc, _node, "profile")
+    if profileNode >= 0 && support.jsonKindTagOf(_doc, profileNode) == 1:
+        _server.profileEnabled = support.jsonBoolOf(_doc, profileNode)
     return
 
 ; 配置通知：settings 对象就地应用，不立即重建快照。
@@ -310,7 +317,9 @@ opsMappedTarget|func(_targetAbs: String, _oldPaths: Array<String>, _newPaths: Ar
 
 ; 导入改写：扫描全部单元的导入块，按旧到新路径映射重算相对导入串。
 opsImportRewriteEdit|func(_server: LspServer, _oldPaths: Array<String>, _newPaths: Array<String>,) -> (String,):
-    let state: WorkspaceState = ensureWorkspace(_server)
+    if !workspaceAvailable(_server):
+        return "{\"changes\":{}}"
+    let state: WorkspaceState = _server.workspace
     var changes: Array<support.JsonMember> = []
     var u: I32 = 0
     while u < len(state.units):
@@ -388,7 +397,15 @@ commandArgString|func(_doc: support.JsonDocument, _params: I32, _index: I32,) ->
 ; 补标注命令：对目标文档全部未标注局部计算编辑，发应用编辑请求并回回执。
 commandFillTypes|func(_server: LspServer, _uri: String,) -> (CommandReply,):
     var reply: CommandReply = CommandReply()
-    let state: WorkspaceState = ensureWorkspace(_server)
+    if !workspaceAvailable(_server):
+        var degraded: Array<support.JsonMember> = []
+        degraded = degraded.append(support.jsonMember("command", support.jsonEscapeText("pini.fillTypes")))
+        degraded = degraded.append(support.jsonMember("edits", "0"))
+        degraded = degraded.append(support.jsonMember("uri", support.jsonEscapeText(_uri)))
+        degraded = degraded.append(support.jsonMember("degraded", "true"))
+        reply.resultJson = support.jsonObjectText(degraded)
+        return reply
+    let state: WorkspaceState = _server.workspace
     let unitAt: I32 = documentUnitIndex(_server, state, _uri)
     if unitAt < 0:
         reply.isError = true
@@ -420,7 +437,15 @@ commandFillTypes|func(_server: LspServer, _uri: String,) -> (CommandReply,):
 ; 单测试命令：扫描目标文档里的测试函数，回带名字与数量的排队回执。
 commandRunTest|func(_server: LspServer, _uri: String, _only: String,) -> (CommandReply,):
     var reply: CommandReply = CommandReply()
-    let state: WorkspaceState = ensureWorkspace(_server)
+    if !workspaceAvailable(_server):
+        var emptyFields: Array<support.JsonMember> = []
+        emptyFields = emptyFields.append(support.jsonMember("command", support.jsonEscapeText("pini.runTest")))
+        emptyFields = emptyFields.append(support.jsonMember("status", support.jsonEscapeText("queued")))
+        emptyFields = emptyFields.append(support.jsonMember("count", "0"))
+        emptyFields = emptyFields.append(support.jsonMember("tests", "[]"))
+        reply.resultJson = support.jsonObjectText(emptyFields)
+        return reply
+    let state: WorkspaceState = _server.workspace
     let unitAt: I32 = documentUnitIndex(_server, state, _uri)
     var names: Array<String> = []
     if unitAt >= 0:
@@ -443,19 +468,20 @@ commandRunTest|func(_server: LspServer, _uri: String, _only: String,) -> (Comman
     reply.resultJson = support.jsonObjectText(fields)
     return reply
 
-; 重建索引命令：强制重建快照并回读数回执。
+; 重建索引命令：运行显式索引任务并回读数回执，含阶段画像与诊断推送。
 commandRebuildIndex|func(_server: LspServer,) -> (CommandReply,):
-    refreshWorkspace(_server)
-    _server.workspaceDirty = false
-    _server.dirtyCount = 0
+    let notes: Array<String> = runIndexTask(_server)
     let state: WorkspaceState = _server.workspace
     var fields: Array<support.JsonMember> = []
     fields = fields.append(support.jsonMember("command", support.jsonEscapeText("pini.rebuildIndex")))
     fields = fields.append(support.jsonMember("revision", "\(state.revision)"))
     fields = fields.append(support.jsonMember("units", "\(len(state.units))"))
     fields = fields.append(support.jsonMember("symbols", "\(len(state.env.table.symbols))"))
+    fields = fields.append(support.jsonMember("elapsedMs", "\(state.profile.totalMs)"))
+    fields = fields.append(support.jsonMember("profile", profileJson(state.profile)))
     var reply: CommandReply = CommandReply()
     reply.resultJson = support.jsonObjectText(fields)
+    reply.notes = notes
     return reply
 
 ; 命令分派：按命令名分派到补标注、单测试、重建索引，未知命令回错。

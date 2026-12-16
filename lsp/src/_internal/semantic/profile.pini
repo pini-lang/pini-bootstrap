@@ -1,0 +1,84 @@
+; 刷新阶段计时：刷新链十二个阶段耗时记录与画像 JSON 编码。
+; 阶段表按固定次序预置，未走到的阶段记零；配置关闭时只留空阶段表。
+[profile|import]
+support = "../../../../packages/support"
+
+; 阶段计时条目：阶段名与本次刷新该阶段耗时毫秒。
+(PhaseTiming)
+name: String = ""
+elapsedMs: I32 = 0
+
+; 工作区刷新画像：阶段表、总耗时、缓存命中数与轮次。
+{WorkspaceProfile}
+enabled: Bool = false
+phases: Array<PhaseTiming> = []
+totalMs: I32 = 0
+cachedUnits: I32 = 0
+revision: I32 = 0
+
+; 经过毫秒：从起点到当前的毫秒差折成 I32，供阶段表与 JSON 字符串化。
+profileElapsed|func(_startMs: I64,) -> (I32,):
+    return (nowMillis() - _startMs) as I32
+
+; 新画像：参与记录时按刷新链固定次序预置十二个阶段，耗时全零。
+freshProfile|func(_enabled: Bool,) -> (WorkspaceProfile,):
+    var out: WorkspaceProfile = WorkspaceProfile()
+    out.enabled = _enabled
+    if !_enabled:
+        return out
+    let names: Array<String> = ["装载", "词法语法", "旁路记号", "注册", "类型解析", "成员环境", "填表", "泛型实例", "体检查", "诊断", "出现表索引", "释放"]
+    var i: I32 = 0
+    while i < len(names):
+        var row: PhaseTiming = PhaseTiming()
+        row.name = names[i]
+        out.phases = out.phases.append(row)
+        i = i + 1
+    return out
+
+; 写阶段耗时：按名字命中就覆盖，未命中追加；关闭画像时不动。
+profileSetPhase|func(_profile: WorkspaceProfile, _name: String, _ms: I32,) -> ():
+    if !_profile.enabled:
+        return
+    var i: I32 = 0
+    while i < len(_profile.phases):
+        if _profile.phases[i].name == _name:
+            _profile.phases[i].elapsedMs = _ms
+            return
+        i = i + 1
+    var row: PhaseTiming = PhaseTiming()
+    row.name = _name
+    row.elapsedMs = _ms
+    _profile.phases = _profile.phases.append(row)
+    return
+
+; 累加阶段耗时：供诊断子阶段在同一画像里按名字相加。
+profileAddPhase|func(_profile: WorkspaceProfile, _name: String, _ms: I32,) -> ():
+    if !_profile.enabled:
+        return
+    var i: I32 = 0
+    while i < len(_profile.phases):
+        if _profile.phases[i].name == _name:
+            _profile.phases[i].elapsedMs = _profile.phases[i].elapsedMs + _ms
+            return
+        i = i + 1
+    var row: PhaseTiming = PhaseTiming()
+    row.name = _name
+    row.elapsedMs = _ms
+    _profile.phases = _profile.phases.append(row)
+    return
+
+; 画像 JSON：总耗时、缓存命中数与阶段名耗时数组。
+profileJson|func(_profile: WorkspaceProfile,) -> (String,):
+    var stages: Array<String> = []
+    var i: I32 = 0
+    while i < len(_profile.phases):
+        var row: Array<support.JsonMember> = []
+        row = row.append(support.jsonMember("name", support.jsonEscapeText(_profile.phases[i].name)))
+        row = row.append(support.jsonMember("ms", "\(_profile.phases[i].elapsedMs)"))
+        stages = stages.append(support.jsonObjectText(row))
+        i = i + 1
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("totalMs", "\(_profile.totalMs)"))
+    fields = fields.append(support.jsonMember("cachedUnits", "\(_profile.cachedUnits)"))
+    fields = fields.append(support.jsonMember("stages", support.jsonArrayText(stages)))
+    return support.jsonObjectText(fields)

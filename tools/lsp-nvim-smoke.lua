@@ -27,8 +27,8 @@ local function find_pos(lines, needle, extra)
   return nil
 end
 
-local function request(bufnr, method, params)
-  local responses = vim.lsp.buf_request_sync(bufnr, method, params, 10000)
+local function request(bufnr, method, params, timeout_ms)
+  local responses = vim.lsp.buf_request_sync(bufnr, method, params, timeout_ms or 10000)
   assert(responses, "无响应：" .. method)
   for cid, response in pairs(responses) do
     assert(vim.lsp.get_client_by_id(cid), "客户端已断开：" .. method)
@@ -38,6 +38,20 @@ local function request(bufnr, method, params)
     return response.result
   end
   check(method, false, "空响应表")
+end
+
+local function rebuild_index(buf)
+  -- 等客户端把缓冲变更防抖队列发完，再触发服务端显式索引。
+  vim.wait(300, function() return false end, 20)
+  local result = request(buf, "workspace/executeCommand", {
+    command = "pini.rebuildIndex",
+    arguments = {},
+  }, 30000)
+  check("rebuild-index",
+    type(result) == "table" and type(result.profile) == "table"
+      and type(result.profile.stages) == "table" and #result.profile.stages == 12,
+    vim.inspect(result):sub(1, 400))
+  return result
 end
 
 local app_path = root .. "/app/src/api/main.pini"
@@ -75,6 +89,15 @@ check("diagnostics-clean", #vim.diagnostic.get(app_buf) == 0,
   vim.inspect(vim.diagnostic.get(app_buf)))
 
 local usage = find_pos(app_lines, "辅助.距离", 7)
+local degraded_start = vim.uv.hrtime()
+local degraded = request(app_buf, "textDocument/hover", {
+  textDocument = { uri = vim.uri_from_bufnr(app_buf) },
+  position = usage,
+})
+local degraded_ms = (vim.uv.hrtime() - degraded_start) / 1e6
+check("degraded-hover", degraded == nil or degraded == vim.NIL, vim.inspect(degraded))
+check("degraded-fast", degraded_ms < 1000, string.format("%.1f ms", degraded_ms))
+rebuild_index(app_buf)
 local hover = request(app_buf, "textDocument/hover", {
   textDocument = { uri = vim.uri_from_bufnr(app_buf) },
   position = usage,
@@ -124,6 +147,7 @@ check("formatting", formatted, vim.inspect(vim.api.nvim_buf_get_lines(fmt_buf, 0
 vim.cmd("edit " .. vim.fn.fnameescape(app_path))
 app_buf = vim.api.nvim_get_current_buf()
 ensure_attached(app_buf)
+rebuild_index(app_buf)
 local before_rename = table.concat(vim.api.nvim_buf_get_lines(app_buf, 0, -1, false), "\n")
 local rename_line = nil
 for i, line in ipairs(vim.api.nvim_buf_get_lines(app_buf, 0, -1, false)) do
@@ -150,6 +174,7 @@ check("rename-lib-untouched", lib_text:find("\nx: I32 = 0", 1, true) ~= nil
 vim.cmd("edit " .. vim.fn.fnameescape(bad_path))
 local bad_buf = vim.api.nvim_get_current_buf()
 ensure_attached(bad_buf)
+rebuild_index(bad_buf)
 local got_error = vim.wait(15000, function()
   local diags = vim.diagnostic.get(bad_buf)
   return #diags > 0
