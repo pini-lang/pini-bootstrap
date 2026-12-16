@@ -27,27 +27,107 @@ isDecl: Bool = false
 kind: I32 = 0
 name: String = ""
 
+; 包级出现切片：包装配键、生成时的快照单元路径表与包内局部/出现行，供未改包复用。
+; 行内 unit 与 L 目标按生成时的快照单元下标记，复用时按路径表重映射；S/I 目标本就是稳定键。
+(PackageOccurrenceSlice)
+key: String = ""
+packageName: String = ""
+snapshotUnitPaths: Array<String> = []
+locals: Array<LocalEntry> = []
+occurrences: Array<Occurrence> = []
+
+; 出现复用结果：重映射成功时带出可装入快照的行与当前单元路径表，任一索引失效即拒复用。
+(OccurrenceMaterial)
+ok: Bool = true
+locals: Array<LocalEntry> = []
+occurrences: Array<Occurrence> = []
+
+; 声明头符号条目：文件内声明头偏移对应全局符号或导入下标，供单元扫描按偏移查表。
+(OccDeclRef)
+offset: I32 = 0
+index: I32 = 0
+
 ; 局部身份串：单元与被声明名字起点拼成唯一键。
 occLocalTarget|func(_unit: I32, _nameStart: I32,) -> (String,):
     return "L" + "\(_unit)" + ":" + "\(_nameStart)"
 
-; 顶层或成员符号身份串：取符号表下标。
-occSymbolTarget|func(_symbol: I32,) -> (String,):
-    return "S" + "\(_symbol)"
+; 顶层或成员符号身份串：取稳定符号键，跨快照不随全局下标漂移。
+occSymbolTarget|func(_state: WorkspaceState, _symbol: I32,) -> (String,):
+    if _symbol < 0 || _symbol >= len(_state.stableSymbols):
+        return ""
+    return "S" + _state.stableSymbols[_symbol]
 
-; 导入别名身份串：取导入表下标。
-occImportTarget|func(_index: I32,) -> (String,):
-    return "I" + "\(_index)"
+; 导入别名身份串：取稳定导入键，跨快照不随导入表下标漂移。
+occImportTarget|func(_state: WorkspaceState, _index: I32,) -> (String,):
+    if _index < 0 || _index >= len(_state.stableImports):
+        return ""
+    return "I" + _state.stableImports[_index]
+
+; 符号稳定键表：按包段次序合并各段符号与导入的稳定键，与全局表同序。
+buildWorkspaceStableIds|func(_state: WorkspaceState,) -> ():
+    var syms: Array<String> = []
+    var imps: Array<String> = []
+    var s: I32 = 0
+    while s < len(_state.assembly.segments):
+        let seg: PackageSegment = _state.assembly.segments[s]
+        var i: I32 = 0
+        while i < len(seg.symbolsTable.symbols):
+            syms = syms.append(semantics.symbolStableId(packageName = seg.name, symbol = seg.symbolsTable.symbols[i]))
+            i = i + 1
+        i = 0
+        while i < len(seg.symbolsTable.imports):
+            imps = imps.append(semantics.symbolStableId(packageName = seg.name, symbol = seg.symbolsTable.imports[i]))
+            i = i + 1
+        s = s + 1
+    if len(syms) != len(_state.env.table.symbols) || len(imps) != len(_state.env.table.imports):
+        syms = []
+        imps = []
+        var k: I32 = 0
+        while k < len(_state.env.table.symbols):
+            let sym: semantics.Symbol = _state.env.table.symbols[k]
+            syms = syms.append(semantics.symbolStableId(packageName = packageNameOfUnit(_state, sym.file), symbol = sym))
+            k = k + 1
+        k = 0
+        while k < len(_state.env.table.imports):
+            let sym: semantics.Symbol = _state.env.table.imports[k]
+            imps = imps.append(semantics.symbolStableId(packageName = packageNameOfUnit(_state, sym.file), symbol = sym))
+            k = k + 1
+    _state.stableSymbols = syms
+    _state.stableImports = imps
+    return
+
+; 文件属包：按装配单元路径表查所属包名，未命中答空串。
+packageNameOfUnit|func(_state: WorkspaceState, _file: String,) -> (String,):
+    let at: I32 = semantics.unitIndexInPaths(paths = _state.assembly.unitPaths, path = _file)
+    if at >= 0 && at < len(_state.assembly.unitPackages):
+        return _state.assembly.unitPackages[at]
+    return ""
 
 ; 内建身份串：名字本身即身份。
 occBuiltinTarget|func(_name: String,) -> (String,):
     return "B" + _name
 
+; 单元局部范围：本快照内某单元的局部行起始下标与条数，越界单元答零条。
+(LocalEntryRange)
+from: I32 = 0
+count: I32 = 0
+
+; 取单元局部范围：单元下标越界即答零条，供查局部与单元扫描只走本单元行。
+localEntryRange|func(_state: WorkspaceState, _unit: I32,) -> (LocalEntryRange,):
+    var out: LocalEntryRange = LocalEntryRange()
+    if _unit < 0 || _unit >= len(_state.localUnitFrom) || _unit >= len(_state.localUnitCount):
+        return out
+    out.from = _state.localUnitFrom[_unit]
+    out.count = _state.localUnitCount[_unit]
+    return out
+
 ; 查局部条目：同单元、同名且位置落在可见区间内，取最靠后的声明。
 findLocalEntry|func(_state: WorkspaceState, _unit: I32, _name: String, _offset: I32,) -> (I32,):
     var found: I32 = -1
-    var i: I32 = 0
-    while i < len(_state.locals):
+    let range: LocalEntryRange = localEntryRange(_state, _unit)
+    var i: I32 = range.from
+    let end: I32 = range.from + range.count
+    while i < end:
         let row: LocalEntry = _state.locals[i]
         if row.unit == _unit && row.name == _name:
             if _offset >= row.visibleFrom && _offset <= row.scopeEnd:
@@ -259,15 +339,6 @@ occSymbolAtDecl|func(_state: WorkspaceState, _file: String, _offset: I32,) -> (I
         i = i + 1
     return -1
 
-; 导入声明查表：按文件与声明头偏移找导入下标，未命中答负一。
-occImportAtDecl|func(_state: WorkspaceState, _file: String, _offset: I32,) -> (I32,):
-    var i: I32 = 0
-    while i < len(_state.env.table.imports):
-        if _state.env.table.imports[i].file == _file && _state.env.table.imports[i].offset == _offset:
-            return i
-        i = i + 1
-    return -1
-
 ; 追加出现：身份为空或区间为空时跳过。
 occAppend|func(_state: WorkspaceState, _target: String, _unit: I32, _start: I32, _end: I32, _isDecl: Bool, _kind: I32, _name: String,) -> ():
     if len(_target) == 0 || _start < 0 || _end <= _start:
@@ -282,61 +353,6 @@ occAppend|func(_state: WorkspaceState, _target: String, _unit: I32, _start: I32,
     row.name = _name
     _state.occurrences = _state.occurrences.append(row)
     return
-
-; 表达式是否作为声明模式：变量、循环与模式绑定节点不当引用统计。
-occIsDeclExpr|func(_unit: module_loader.CompilationUnit, _expr: I32,) -> (Bool,):
-    let ast: syntax.Ast = _unit.ast
-    var s: I32 = 0
-    while s < ast.stmtCount():
-        if ast.isVariableStmt(s):
-            let pattern: I32 = ast.stmtChild(id = s, index = 0)
-            if occPatternHas(ast, pattern, _expr):
-                return true
-        elif ast.isForStmt(s) || ast.isUnrollStmt(s):
-            let pattern: I32 = ast.stmtChild(id = s, index = 0)
-            if occPatternHas(ast, pattern, _expr):
-                return true
-        elif ast.isMatchStmt(s):
-            let node: StmtNode = ast.stmtAt(s)
-            var m: I32 = 1
-            while m + 1 < len(node.kids):
-                let pattern: I32 = node.kids[m]
-                if occPatternHas(ast, pattern, _expr):
-                    return true
-                m = m + 2
-        s = s + 1
-    var e: I32 = 0
-    while e < ast.exprCount():
-        if ast.isFunctionExpr(e):
-            let node: ExprNode = ast.exprAt(e)
-            var i: I32 = 0
-            while i < len(node.kids) - 1:
-                let kid: I32 = node.kids[i]
-                if kid >= 0 && kid < ast.declCount():
-                    let param: DeclNode = ast.decls[kid]
-                    if syntax.isParamDeclCode(param.kind):
-                        var k: I32 = 0
-                        while k < len(param.kids):
-                            if param.kids[k] == _expr:
-                                return true
-                            k = k + 1
-                i = i + 1
-        e = e + 1
-    return false
-
-; 模式含节点：递归比较模式树里的表达式下标。
-occPatternHas|func(_ast: syntax.Ast, _pattern: I32, _expr: I32,) -> (Bool,):
-    if _pattern < 0 || _pattern >= _ast.exprCount():
-        return false
-    if _pattern == _expr:
-        return true
-    let kids: Array<I32> = _ast.exprAt(_pattern).kids
-    var i: I32 = 0
-    while i < len(kids):
-        if occPatternHas(_ast, kids[i], _expr):
-            return true
-        i = i + 1
-    return false
 
 ; 外层类型名：取包含该偏移的类型或实现块声明名，未命中答空串。
 occEnclosingOwner|func(_state: WorkspaceState, _unit: I32, _offset: I32,) -> (String,):
@@ -378,10 +394,10 @@ occResolveIdentifier|func(_state: WorkspaceState, _unit: I32, _file: String, _na
         return occLocalTarget(_unit, row.declStart)
     let imp: I32 = semantics.lookupImportByName(index = _state.env.symbols, file = _file, name = _name)
     if imp >= 0:
-        return occImportTarget(imp)
+        return occImportTarget(_state, imp)
     let top: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = _name)
     if top >= 0:
-        return occSymbolTarget(top)
+        return occSymbolTarget(_state, top)
     if semantics.findBuiltinFunction(functions = _state.env.functions, name = _name) >= 0:
         return occBuiltinTarget(_name)
     return ""
@@ -401,7 +417,7 @@ occResolveMember|func(_state: WorkspaceState, _unit: I32, _file: String, _node: 
         if semantics.lookupImportByName(index = _state.env.symbols, file = _file, name = recvName) >= 0:
             let imported: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = _name)
             if imported >= 0:
-                return occSymbolTarget(imported)
+                return occSymbolTarget(_state, imported)
         if receiverType < 0:
             let localAt: I32 = findLocalEntry(_state, _unit, recvName, recvNode.nameStart)
             if localAt >= 0:
@@ -419,7 +435,7 @@ occResolveMember|func(_state: WorkspaceState, _unit: I32, _file: String, _node: 
     if result.failed:
         return ""
     if result.symbol >= 0:
-        return occSymbolTarget(result.symbol)
+        return occSymbolTarget(_state, result.symbol)
     let ownerText: String = semantics.typeText(pool = result.pool, id = receiverType)
     return occBuiltinTarget(ownerText + "." + _name)
 
@@ -438,28 +454,117 @@ occResolveCase|func(_state: WorkspaceState, _unit: I32, _nodeId: I32, _name: Str
     let symbol: I32 = semantics.lookupMemberByName(index = _state.env.symbols, owner = owner, name = _name)
     if symbol < 0:
         return ""
-    return occSymbolTarget(symbol)
+    return occSymbolTarget(_state, symbol)
+
+; 标记模式子树：把模式节点及其后代在 marks 上置 1，供标识符扫描判是否声明位。
+occMarkPattern|func(ast: syntax.Ast, pattern: I32, marks: Array<I32>, depth: I32,) -> (Array<I32>,):
+    if pattern < 0 || pattern >= len(marks) || depth > 64:
+        return marks
+    var out: Array<I32> = marks
+    out[pattern] = 1
+    let kids: Array<I32> = ast.exprAt(pattern).kids
+    var i: I32 = 0
+    while i < len(kids):
+        out = occMarkPattern(ast = ast, pattern = kids[i], marks = out, depth = depth + 1)
+        i = i + 1
+    return out
+
+; 声明位标记表：一次遍历语句模式与函数形参，登记不按引用统计的表达式下标。
+occBuildDeclMarks|func(unit: module_loader.CompilationUnit,) -> (Array<I32>,):
+    let ast: syntax.Ast = unit.ast
+    var marks: Array<I32> = []
+    var n: I32 = 0
+    while n < ast.exprCount():
+        marks = marks.append(0)
+        n = n + 1
+    var s: I32 = 0
+    while s < ast.stmtCount():
+        if ast.isVariableStmt(s) || ast.isForStmt(s) || ast.isUnrollStmt(s):
+            marks = occMarkPattern(ast = ast, pattern = ast.stmtChild(id = s, index = 0), marks = marks, depth = 0)
+        elif ast.isMatchStmt(s):
+            let node: StmtNode = ast.stmtAt(s)
+            var m: I32 = 1
+            while m + 1 < len(node.kids):
+                marks = occMarkPattern(ast = ast, pattern = node.kids[m], marks = marks, depth = 0)
+                m = m + 2
+        s = s + 1
+    var e: I32 = 0
+    while e < ast.exprCount():
+        if ast.isFunctionExpr(e):
+            let node: ExprNode = ast.exprAt(e)
+            var i: I32 = 0
+            while i < len(node.kids) - 1:
+                let kid: I32 = node.kids[i]
+                if kid >= 0 && kid < ast.declCount():
+                    let param: DeclNode = ast.decls[kid]
+                    if syntax.isParamDeclCode(param.kind):
+                        var k: I32 = 0
+                        while k < len(param.kids):
+                            let at: I32 = param.kids[k]
+                            if at >= 0 && at < len(marks):
+                                marks[at] = 1
+                            k = k + 1
+                i = i + 1
+        e = e + 1
+    return marks
+
+; 单元声明头条目：一次扫过符号表或导入表，只留指定文件的条目。
+occUnitDeclRefs|func(_table: semantics.SymbolTable, _file: String, _imports: Bool,) -> (Array<OccDeclRef>,):
+    var out: Array<OccDeclRef> = []
+    if _imports:
+        var i: I32 = 0
+        while i < len(_table.imports):
+            if _table.imports[i].file == _file:
+                var row: OccDeclRef = OccDeclRef()
+                row.offset = _table.imports[i].offset
+                row.index = i
+                out = out.append(row)
+            i = i + 1
+        return out
+    var k: I32 = 0
+    while k < len(_table.symbols):
+        if _table.symbols[k].file == _file:
+            var row: OccDeclRef = OccDeclRef()
+            row.offset = _table.symbols[k].offset
+            row.index = k
+            out = out.append(row)
+        k = k + 1
+    return out
+
+; 条目查偏移：条目表很小，线性查同偏移项，未命中答负一。
+occDeclRefAt|func(refs: Array<OccDeclRef>, offset: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(refs):
+        if refs[i].offset == offset:
+            return refs[i].index
+        i = i + 1
+    return -1
 
 ; 扫描单元出现：声明、局部声明、类型名与表达式逐类登记。
 occScanUnit|func(_state: WorkspaceState, _unit: I32,) -> ():
     let unit: module_loader.CompilationUnit = _state.units[_unit]
     let ast: syntax.Ast = unit.ast
     let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let unitSymbols: Array<OccDeclRef> = occUnitDeclRefs(_state.env.table, unit.path, false)
+    let unitImports: Array<OccDeclRef> = occUnitDeclRefs(_state.env.table, unit.path, true)
+    let declMarks: Array<I32> = occBuildDeclMarks(unit = unit)
     var d: I32 = 0
     while d < ast.declCount():
         let decl: DeclNode = ast.decls[d]
         if decl.nameStart >= 0 && decl.nameEnd > decl.nameStart && !syntax.isParamDeclCode(decl.kind):
             let name: String = semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
-            let symbol: I32 = occSymbolAtDecl(_state, unit.path, decl.start)
+            let symbol: I32 = occDeclRefAt(refs = unitSymbols, offset = decl.start)
             if symbol >= 0:
-                occAppend(_state, occSymbolTarget(symbol), _unit, decl.nameStart, decl.nameEnd, true, 1, name)
+                occAppend(_state, occSymbolTarget(_state, symbol), _unit, decl.nameStart, decl.nameEnd, true, 1, name)
             else:
-                let imp: I32 = occImportAtDecl(_state, unit.path, decl.start)
+                let imp: I32 = occDeclRefAt(refs = unitImports, offset = decl.start)
                 if imp >= 0:
-                    occAppend(_state, occImportTarget(imp), _unit, decl.nameStart, decl.nameEnd, true, 4, name)
+                    occAppend(_state, occImportTarget(_state, imp), _unit, decl.nameStart, decl.nameEnd, true, 4, name)
         d = d + 1
-    var l: I32 = 0
-    while l < len(_state.locals):
+    let lrange: LocalEntryRange = localEntryRange(_state, _unit)
+    var l: I32 = lrange.from
+    let lend: I32 = lrange.from + lrange.count
+    while l < lend:
         let row: LocalEntry = _state.locals[l]
         if row.unit == _unit:
             occAppend(_state, occLocalTarget(_unit, row.declStart), _unit, row.declStart, row.declEnd, true, 2, row.name)
@@ -471,12 +576,12 @@ occScanUnit|func(_state: WorkspaceState, _unit: I32,) -> ():
             let name: String = semantics.decodeSpelling(bytes = bytes, start = typeNode.nameStart, end = typeNode.nameEnd)
             let symbol: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = name)
             if symbol >= 0:
-                occAppend(_state, occSymbolTarget(symbol), _unit, typeNode.nameStart, typeNode.nameEnd, false, 1, name)
+                occAppend(_state, occSymbolTarget(_state, symbol), _unit, typeNode.nameStart, typeNode.nameEnd, false, 1, name)
         t = t + 1
     var e: I32 = 0
     while e < ast.exprCount():
         let node: ExprNode = ast.exprAt(e)
-        if ast.isIdentifierExpr(e) && !occIsDeclExpr(unit, e):
+        if ast.isIdentifierExpr(e) && declMarks[e] == 0:
             let name: String = occExprName(bytes, node)
             if len(name) > 0 && name != "_" && node.nameStart >= 0:
                 let target: String = occResolveIdentifier(_state, _unit, unit.path, name, node.nameStart)
@@ -504,45 +609,240 @@ occScanUnit|func(_state: WorkspaceState, _unit: I32,) -> ():
         e = e + 1
     return
 
-; 重建索引：清表后逐单元收集局部与出现位置。
-rebuildOccurrenceIndex|func(_state: WorkspaceState,) -> ():
-    _state.locals = []
-    _state.occurrences = []
+; 单元路径表：按快照单元数组收路径，供切片的单元索引重映射。
+occUnitPaths|func(_state: WorkspaceState,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(_state.units):
+        out = out.append(_state.units[i].path)
+        i = i + 1
+    return out
+
+; 切片查表：包名与装配键都相同才算可复用候选，未命中答 -1。
+occSliceIndex|func(items: Array<PackageOccurrenceSlice>, packageName: String, key: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i].packageName == packageName && items[i].key == key:
+            return i
+        i = i + 1
+    return -1
+
+; 单元下标重映射：旧快照单元下标按路径表查新下标，查不到答 -1。
+occUnitRemap|func(oldPaths: Array<String>, newPaths: Array<String>,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(oldPaths):
+        out = out.append(semantics.unitIndexInPaths(paths = newPaths, path = oldPaths[i]))
+        i = i + 1
+    return out
+
+; 局部行重映射：单元下标按映射表译，类型下标按上一份池映射译；任一映射失效答负单元哨兵行。
+occRemapLocals|func(rows: Array<LocalEntry>, unitMap: Array<I32>, typeMap: Array<I32>, needsUnit: Bool,) -> (Array<LocalEntry>,):
+    var out: Array<LocalEntry> = []
+    var i: I32 = 0
+    while i < len(rows):
+        let row: LocalEntry = rows[i]
+        var next: LocalEntry = row
+        if needsUnit:
+            if row.unit < 0 || row.unit >= len(unitMap) || unitMap[row.unit] < 0:
+                next.unit = -1
+                out = out.append(next)
+                return out
+            next.unit = unitMap[row.unit]
+        if row.typeId >= 0:
+            if row.typeId >= len(typeMap) || typeMap[row.typeId] < 0:
+                next.unit = -1
+                out = out.append(next)
+                return out
+            next.typeId = typeMap[row.typeId]
+        out = out.append(next)
+        i = i + 1
+    return out
+
+; 出现行重映射：单元下标与 L 目标的单元段按映射表译，S/I 稳定键与其余字段保持。
+occRemapOccurrences|func(rows: Array<Occurrence>, unitMap: Array<I32>, needsUnit: Bool,) -> (Array<Occurrence>,):
+    var out: Array<Occurrence> = []
+    var i: I32 = 0
+    while i < len(rows):
+        let row: Occurrence = rows[i]
+        var next: Occurrence = row
+        if needsUnit:
+            if row.unit < 0 || row.unit >= len(unitMap) || unitMap[row.unit] < 0:
+                next.unit = -1
+                out = out.append(next)
+                return out
+            next.unit = unitMap[row.unit]
+            if hasTextPrefix(row.target, "L"):
+                let sep: I32 = row.target.indexOf(":")
+                if sep > 1:
+                    let oldUnit: I32 = parseDecimal(row.target.slice(1, sep))
+                    if oldUnit >= 0 && oldUnit < len(unitMap) && unitMap[oldUnit] >= 0:
+                        next.target = "L" + "\(unitMap[oldUnit])" + row.target.substring(sep, len(row.target))
+        out = out.append(next)
+        i = i + 1
+    return out
+
+; 复用切片：校验单元与类型映射后重映射行；任一索引失效即答 ok 假，由调用方重扫本包。
+occMaterializeSlice|func(_state: WorkspaceState, _slice: PackageOccurrenceSlice, _unitPaths: Array<String>,) -> (OccurrenceMaterial,):
+    var out: OccurrenceMaterial = OccurrenceMaterial()
+    let sameUnits: Bool = semantics.sameTextList(first = _slice.snapshotUnitPaths, second = _unitPaths)
+    var unitMap: Array<I32> = []
+    if !sameUnits:
+        unitMap = occUnitRemap(oldPaths = _slice.snapshotUnitPaths, newPaths = _unitPaths)
+    let typeMap: Array<I32> = _state.assembly.typeMapFromPrevious
+    let locals: Array<LocalEntry> = occRemapLocals(rows = _slice.locals, unitMap = unitMap, typeMap = typeMap, needsUnit = !sameUnits)
+    var i: I32 = 0
+    while i < len(locals):
+        if locals[i].unit < 0:
+            out.ok = false
+            return out
+        i = i + 1
+    let occurrences: Array<Occurrence> = occRemapOccurrences(rows = _slice.occurrences, unitMap = unitMap, needsUnit = !sameUnits)
+    i = 0
+    while i < len(occurrences):
+        if occurrences[i].unit < 0:
+            out.ok = false
+            return out
+        i = i + 1
+    out.locals = locals
+    out.occurrences = occurrences
+    return out
+
+; 重扫包：按全局单元序收本包局部与出现位置，切成新切片返回。
+occScanPackage|func(_state: WorkspaceState, _packageName: String, _unitPaths: Array<String>,) -> (PackageOccurrenceSlice,):
+    var slice: PackageOccurrenceSlice = PackageOccurrenceSlice()
+    slice.packageName = _packageName
+    slice.snapshotUnitPaths = _unitPaths
+    var indices: Array<I32> = []
     var u: I32 = 0
     while u < len(_state.units):
-        occCollectUnitLocals(_state, u)
+        if u < len(_state.assembly.unitPackages) && _state.assembly.unitPackages[u] == _packageName:
+            indices = indices.append(u)
         u = u + 1
-    u = 0
-    while u < len(_state.units):
-        occScanUnit(_state, u)
-        u = u + 1
+    let localFrom: I32 = len(_state.locals)
+    let occFrom: I32 = len(_state.occurrences)
+    var k: I32 = 0
+    while k < len(indices):
+        let unitFrom: I32 = len(_state.locals)
+        occCollectUnitLocals(_state, indices[k])
+        let unit: I32 = indices[k]
+        if unit >= 0 && unit < len(_state.localUnitFrom):
+            _state.localUnitFrom[unit] = unitFrom
+            _state.localUnitCount[unit] = len(_state.locals) - unitFrom
+        k = k + 1
+    k = 0
+    while k < len(indices):
+        occScanUnit(_state, indices[k])
+        k = k + 1
+    slice.locals = _state.locals.slice(localFrom, len(_state.locals)).toArray()
+    slice.occurrences = _state.occurrences.slice(occFrom, len(_state.occurrences)).toArray()
+    return slice
+
+; 重建索引：按包段复用未改包切片，只重扫改动包，并汇总成全局局部表与出现表。
+; 切片键为装配键；出现目标用稳定键，跨包与跨快照都不随下标漂移。
+rebuildOccurrenceIndex|func(_state: WorkspaceState, _previousSlices: Array<PackageOccurrenceSlice>,) -> ():
+    _state.locals = []
+    _state.occurrences = []
+    var scanFroms: Array<I32> = []
+    var scanCounts: Array<I32> = []
+    var si: I32 = 0
+    while si < len(_state.units):
+        scanFroms = scanFroms.append(-1)
+        scanCounts = scanCounts.append(0)
+        si = si + 1
+    _state.localUnitFrom = scanFroms
+    _state.localUnitCount = scanCounts
+    let unitPaths: Array<String> = occUnitPaths(_state)
+    var slices: Array<PackageOccurrenceSlice> = []
+    var reusedCount: I32 = 0
+    var rescannedCount: I32 = 0
+    var s: I32 = 0
+    while s < len(_state.assembly.segments):
+        let seg: PackageSegment = _state.assembly.segments[s]
+        let key: String = semantics.assemblyKeyOf(summary = seg.summary)
+        let prevAt: I32 = occSliceIndex(items = _previousSlices, packageName = seg.name, key = key)
+        var slice: PackageOccurrenceSlice = PackageOccurrenceSlice()
+        var reused: Bool = false
+        if prevAt >= 0:
+            let material: OccurrenceMaterial = occMaterializeSlice(_state, _previousSlices[prevAt], unitPaths)
+            if material.ok:
+                slice = _previousSlices[prevAt]
+                slice.snapshotUnitPaths = unitPaths
+                slice.locals = material.locals
+                slice.occurrences = material.occurrences
+                reused = true
+        if reused:
+            reusedCount = reusedCount + 1
+        else:
+            rescannedCount = rescannedCount + 1
+            slice = occScanPackage(_state, seg.name, unitPaths)
+        slice.key = key
+        slices = slices.append(slice)
+        s = s + 1
+    var locals: Array<LocalEntry> = []
+    var occurrences: Array<Occurrence> = []
+    var localFroms: Array<I32> = []
+    var localCounts: Array<I32> = []
+    var ui: I32 = 0
+    while ui < len(_state.units):
+        localFroms = localFroms.append(-1)
+        localCounts = localCounts.append(0)
+        ui = ui + 1
+    s = 0
+    while s < len(slices):
+        var i: I32 = 0
+        while i < len(slices[s].locals):
+            let row: LocalEntry = slices[s].locals[i]
+            if row.unit >= 0 && row.unit < len(localFroms):
+                if localFroms[row.unit] < 0:
+                    localFroms[row.unit] = len(locals)
+                localCounts[row.unit] = localCounts[row.unit] + 1
+            locals = locals.append(row)
+            i = i + 1
+        i = 0
+        while i < len(slices[s].occurrences):
+            occurrences = occurrences.append(slices[s].occurrences[i])
+            i = i + 1
+        s = s + 1
+    _state.locals = locals
+    _state.occurrences = occurrences
+    _state.localUnitFrom = localFroms
+    _state.localUnitCount = localCounts
+    _state.packageOccurrences = slices
+    _state.occurrenceReused = reusedCount
+    _state.occurrenceRescanned = rescannedCount
     return
+
+; 符号声明位：按全局符号下标取声明名区间，定义跳转与工作区符号共用。
+symbolDeclSite|func(_state: WorkspaceState, _symbol: I32,) -> (Occurrence,):
+    var out: Occurrence = Occurrence()
+    if _symbol < 0 || _symbol >= len(_state.env.table.symbols):
+        return out
+    let sym: semantics.Symbol = _state.env.table.symbols[_symbol]
+    let unitAt: I32 = unitIndexByPath(_state, sym.file)
+    if unitAt < 0:
+        return out
+    let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
+    var start: I32 = sym.offset
+    var end: I32 = sym.offset
+    if ref.unit >= 0 && ref.decl >= 0 && ref.unit < len(_state.units):
+        let decl: DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
+        start = decl.nameStart
+        end = decl.nameEnd
+    out.unit = unitAt
+    out.start = start
+    out.end = end
+    out.name = sym.spelling
+    out.isDecl = true
+    out.kind = 1
+    return out
 
 ; 目标定义区间：符号取声明名区间，局部取声明名区间，导入取别名区间。
 targetDeclSite|func(_state: WorkspaceState, _target: String,) -> (Occurrence,):
     var out: Occurrence = Occurrence()
     if hasTextPrefix(_target, "S"):
-        let symbolAt: I32 = parseDecimal(_target.substring(1, len(_target)))
-        if symbolAt < 0 || symbolAt >= len(_state.env.table.symbols):
-            return out
-        let sym: semantics.Symbol = _state.env.table.symbols[symbolAt]
-        let unitAt: I32 = unitIndexByPath(_state, sym.file)
-        if unitAt < 0:
-            return out
-        let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
-        var start: I32 = sym.offset
-        var end: I32 = sym.offset
-        if ref.unit >= 0 && ref.decl >= 0 && ref.unit < len(_state.units):
-            let decl: DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
-            start = decl.nameStart
-            end = decl.nameEnd
-        out.unit = unitAt
-        out.start = start
-        out.end = end
-        out.name = sym.spelling
-        out.isDecl = true
-        out.kind = 1
-        return out
+        let symbolAt: I32 = semantics.stableIndexOf(ids = _state.stableSymbols, id = _target.substring(1, len(_target)))
+        return symbolDeclSite(_state, symbolAt)
     if hasTextPrefix(_target, "L"):
         let sep: I32 = _target.indexOf(":")
         if sep <= 1:
@@ -551,8 +851,10 @@ targetDeclSite|func(_state: WorkspaceState, _target: String,) -> (Occurrence,):
         let start: I32 = parseDecimal(_target.substring(sep + 1, len(_target)))
         if unitAt < 0 || unitAt >= len(_state.units):
             return out
-        var i: I32 = 0
-        while i < len(_state.locals):
+        let lrange: LocalEntryRange = localEntryRange(_state, unitAt)
+        var i: I32 = lrange.from
+        let lend: I32 = lrange.from + lrange.count
+        while i < lend:
             let row: LocalEntry = _state.locals[i]
             if row.unit == unitAt && row.declStart == start:
                 out.unit = unitAt
@@ -565,7 +867,7 @@ targetDeclSite|func(_state: WorkspaceState, _target: String,) -> (Occurrence,):
             i = i + 1
         return out
     if hasTextPrefix(_target, "I"):
-        let impAt: I32 = parseDecimal(_target.substring(1, len(_target)))
+        let impAt: I32 = semantics.stableIndexOf(ids = _state.stableImports, id = _target.substring(1, len(_target)))
         if impAt < 0 || impAt >= len(_state.env.table.imports):
             return out
         let sym: semantics.Symbol = _state.env.table.imports[impAt]

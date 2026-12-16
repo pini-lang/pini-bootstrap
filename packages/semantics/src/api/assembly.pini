@@ -29,7 +29,8 @@ members: Array<TypeMember> = []
 resolveErrors: Array<TypeError> = []
 recomputed: Bool = false
 
-; 装配状态：合并后的表与环境、各包段、本次重算与复用的包名表。
+; 装配状态：合并后的表与环境、各包段、本次重算与复用的包名表、阶段耗时与本轮类型池映射。
+; typeMapFromPrevious 把上一份状态类型池下标译到本轮池，未保留条目为 -1；无复用包时为空表。
 (AssemblyState)
 revision: I32 = 0
 unitPaths: Array<String> = []
@@ -42,6 +43,12 @@ types: TypeTable = TypeTable()
 env: MemberEnv = MemberEnv()
 exprTypes: ExprTypes = ExprTypes()
 generics: GenericFill = GenericFill()
+typeMapFromPrevious: Array<I32> = []
+registerMs: I32 = 0
+resolveMs: I32 = 0
+memberMs: I32 = 0
+fillMs: I32 = 0
+genericMs: I32 = 0
 
 ; 声明局部类型补齐结果：填过局部标注后的表达式类型表与池。
 (DeclaredPatch)
@@ -669,6 +676,7 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
     state.unitPackages = unitPackages
     let stdlibDigest: String = stdlibDigestOfUnits(units = units)
     ; 阶段一：按包复用或重算注册切片，再按包序并成全局符号表。
+    let regStart: I64 = module_loader.loadClockMillis()
     var plans: Array<GroupPlan> = []
     var globalTable: SymbolTable = SymbolTable()
     p = 0
@@ -688,7 +696,9 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         plans = plans.append(plan)
         p = p + 1
     globalTable = rebuildTopIndex(table = globalTable)
+    state.registerMs = (module_loader.loadClockMillis() - regStart) as I32
     ; 阶段二：逐包判定复用或重算；重算包只解析本包标注并现算包摘要。
+    let resolveStart: I64 = module_loader.loadClockMillis()
     let params: TypeParams = collectTypeParams(units = units, pool = TypePool())
     var pool: TypePool = params.pool
     var envR: TypeEnv = TypeEnv()
@@ -828,19 +838,28 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
     mergedTypes.pool = cycleStage.pool
     state.table = globalTable
     state.types = mergedTypes
+    state.resolveMs = (module_loader.loadClockMillis() - resolveStart) as I32
+    state.typeMapFromPrevious = oldToNew
     ; 阶段五：建成员环境、填表达式类型与实例化；无复用包时走整工作区通道。
+    let envStart: I64 = module_loader.loadClockMillis()
     var env: MemberEnv = makeMemberEnv(units = units, table = globalTable, types = mergedTypes)
+    state.memberMs = (module_loader.loadClockMillis() - envStart) as I32
     var exprTypes: ExprTypes = ExprTypes()
     var generics: GenericFill = GenericFill()
     if len(reused) == 0:
+        let fillStart: I64 = module_loader.loadClockMillis()
         let fill: ExprFill = fillExprTypes(env = env, units = units)
+        state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+        let genStart: I64 = module_loader.loadClockMillis()
         generics = instantiateGenerics(env = env, units = units, fill = fill)
         var tableEnv: TypeTable = env.types
         tableEnv.pool = generics.pool
         env.types = tableEnv
         env = attachTypeInstances(env = env)
         exprTypes = generics.types
+        state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
     else:
+        let fillStart: I64 = module_loader.loadClockMillis()
         exprTypes = makeExprTypes(units)
         var cu: I32 = 0
         while cu < len(units):
@@ -864,6 +883,8 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         var tableCur: TypeTable = env.types
         tableCur.pool = poolCur
         env.types = tableCur
+        state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+        let genStart: I64 = module_loader.loadClockMillis()
         let outcome: GenericOutcome = instantiateGenericsSegmented(env = env, units = units, exprTypes = exprTypes, pool = poolCur, previous = previous, dirty = recomputed, reused = reused, unitPackages = unitPackages, oldToNew = oldToNew, unitPaths = unitPaths)
         var finalEnv: MemberEnv = outcome.env
         var tableEnv: TypeTable = finalEnv.types
@@ -874,6 +895,7 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         generics = outcome.generics
         generics.pool = env.types.pool
         exprTypes = generics.types
+        state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
     state.segments = segments
     state.recomputed = recomputed
     state.reused = reused

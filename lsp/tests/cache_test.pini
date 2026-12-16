@@ -1,0 +1,188 @@
+; 内存缓存用例：语义包复用、文件与切片复用、单元下标位移后的查询正确性与诊断全量等价。
+[cache_test|import]
+support = "../../packages/support"
+diagnosticsModule = "../../packages/diagnostics"
+
+; 夹具根：多包语义工作区目录。
+缓存根目录|func() -> (String,):
+    return moduleRoot() + "/../fixtures/lsp/workspaces/semantic"
+
+; 夹具文档 URI：按工作区相对路径拼出。
+缓存文档URI|func(_rel: String,) -> (String,):
+    return "file://" + 缓存根目录() + "/" + _rel
+
+; 发一条通知或请求，输出丢弃。
+缓存发送|func(_server: LspServer, _body: String,) -> ():
+    let ignored: Array<String> = handleIncomingBody(_server, _body)
+    return
+
+; 重建索引命令：触发一次显式索引并回执输出。
+缓存重建|func(_server: LspServer,) -> (Array<String>,):
+    return handleIncomingBody(_server, "{\"jsonrpc\":\"2.0\",\"id\":95,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+
+; 位置 JSON：按子串首次出现的字节偏移折算成 utf-8 行列。
+缓存位置Json|func(_text: String, _needle: String, _extraBytes: I32,) -> (String,):
+    let at: I32 = 缓存查字节(_text, _needle) + _extraBytes
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var line: I32 = 0
+    var lastNl: I32 = -1
+    var i: I32 = 0
+    while i < at && i < len(bytes):
+        if tempByteToInt(bytes[i]) == 10:
+            line = line + 1
+            lastNl = i
+        i = i + 1
+    let col: I32 = at - lastNl - 1
+    return "{\"line\":" + "\(line)" + ",\"character\":" + "\(col)" + "}"
+
+; 字节查串：首次出现偏移，未命中答负一。
+缓存查字节|func(_text: String, _needle: String,) -> (I32,):
+    let hay: Array<U8> = tempUtf8Bytes(_text)
+    let pin: Array<U8> = tempUtf8Bytes(_needle)
+    if len(pin) == 0:
+        return 0
+    var i: I32 = 0
+    while i + len(pin) <= len(hay):
+        var same: Bool = true
+        var j: I32 = 0
+        while j < len(pin):
+            if tempByteToInt(hay[i + j]) != tempByteToInt(pin[j]):
+                same = false
+                j = len(pin)
+            else:
+                j = j + 1
+        if same:
+            return i
+        i = i + 1
+    return -1
+
+; 请求体：按方法、URI 与位置拼请求 JSON。
+缓存请求|func(_id: I32, _method: String, _uri: String, _positionJson: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"" + _method + "\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\"},\"position\":" + _positionJson + "}}"
+
+; 首条输出：无输出答空串。
+缓存首条|func(_outputs: Array<String>,) -> (String,):
+    if len(_outputs) == 0:
+        return ""
+    return _outputs[0]
+
+; 诊断渲染：逐条拼文件、码、消息与标签，供新旧通道逐字比较。
+缓存诊断文本|func(_server: LspServer,) -> (String,):
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(_server.workspace.diagnostics):
+        let d: diagnosticsModule.Diagnostic = _server.workspace.diagnostics[i]
+        out = out + d.file + "|" + d.code + "|" + d.message + "\n"
+        var l: I32 = 0
+        while l < len(d.labels):
+            out = out + "  " + "\(d.labels[l].start)" + "-" + "\(d.labels[l].end)" + ":" + d.labels[l].message + "\n"
+            l = l + 1
+        i = i + 1
+    return out
+
+; 开语义会话：初始化、按给定正文打开应用与库文档，再跑一次显式索引。
+缓存开会话|func(_root: String, _appText: String, _libText: String,) -> (LspServer,):
+    let server: LspServer = LspServer()
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + _root + "\"}}"
+    缓存发送(server, initReq)
+    缓存发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let openApp: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + 缓存文档URI("app/src/api/main.pini") + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(_appText) + "}}}"
+    let openLib: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + 缓存文档URI("lib/src/api/main.pini") + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(_libText) + "}}}"
+    缓存发送(server, openApp)
+    缓存发送(server, openLib)
+    let out: Array<String> = 缓存重建(server)
+    assert(len(out) >= 1, "重建索引应有回执")
+    return server
+
+; 改文档正文：整篇替换并推进版本。
+缓存改文档|func(_server: LspServer, _uri: String, _version: I32, _text: String,) -> ():
+    let body: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\",\"version\":" + "\(_version)" + "},\"contentChanges\":[{\"text\":" + support.jsonEscapeText(_text) + "}]}}"
+    缓存发送(_server, body)
+
+; 局部悬停：断言局部名与类型都可见，验证类型下标跨池映射未失效。
+缓存局部悬停含类型|func(_server: LspServer, _uri: String, _text: String,) -> (Bool,):
+    let pos: String = 缓存位置Json(_text, "return 差值", 7)
+    let hover: String = 缓存首条(handleIncomingBody(_server, 缓存请求(70, "textDocument/hover", _uri, pos)))
+    return hover.contains("差值") && hover.contains("I32")
+
+; 增量编辑：体改写只重算改动包，未改包的文件与切片命中，单元下标位移后查询仍正确。
+缓存体改写只重算本包|test() -> ():
+    let root: String = 缓存根目录()
+    let appUri: String = 缓存文档URI("app/src/api/main.pini")
+    let libUri: String = 缓存文档URI("lib/src/api/main.pini")
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let libText: String = normalizeLineEndings(readFile(root + "/lib/src/api/main.pini"))
+    let server: LspServer = 缓存开会话(root, appText, libText)
+    assert(server.workspace.ready && !server.workspaceDirty, "首轮索引后应就绪")
+    assert(len(server.workspace.assembly.recomputed) == 2 && len(server.workspace.assembly.reused) == 0, "首轮应全重算两包")
+    assert(server.workspace.diagnosticRescanned == 2 && server.workspace.occurrenceRescanned == 2, "首轮切片应全重扫")
+    assert(len(server.workspace.extras) == len(server.workspace.units) && len(server.workspace.extras[0].tokens) > 0, "旁路记号应随单元带出")
+    let at: I32 = appText.indexOf("return 差值")
+    let edited: String = appText.slice(0, at) + "return 差值 + 0" + appText.substring(at + len("return 差值"), len(appText))
+    缓存改文档(server, appUri, 2, edited)
+    缓存重建(server)
+    assert(len(server.workspace.assembly.recomputed) == 1 && server.workspace.assembly.recomputed[0] == "app", "体改写只应重算 app")
+    assert(len(server.workspace.assembly.reused) == 1 && server.workspace.assembly.reused[0] == "lib", "未改的 lib 应复用")
+    assert(server.workspace.occurrenceReused == 1 && server.workspace.occurrenceRescanned == 1, "出现切片应只重扫 app")
+    assert(server.workspace.diagnosticReused == 1 && server.workspace.diagnosticRescanned == 1, "诊断切片应只重扫 app")
+    assert(server.workspace.fileCache.hits > 0, "未改文件应命中内存槽")
+    assert(len(server.workspace.diagnostics) == 0, "合法改写不应带诊断")
+    assert(缓存局部悬停含类型(server, appUri, edited), "改写后局部悬停仍应带类型")
+    let usagePos: String = 缓存位置Json(appText, "辅助.距离", 7)
+    let hover: String = 缓存首条(handleIncomingBody(server, 缓存请求(71, "textDocument/hover", appUri, usagePos)))
+    assert(hover.contains("距离：库侧函数"), "跨包悬停仍应命中")
+    缓存重建(server)
+    assert(len(server.workspace.assembly.recomputed) == 0 && len(server.workspace.assembly.reused) == 2, "无改动重建应全复用")
+    assert(server.workspace.occurrenceReused == 2 && server.workspace.occurrenceRescanned == 0, "无改动重建出现切片应全复用")
+    assert(server.workspace.diagnosticReused == 2 && server.workspace.diagnosticRescanned == 0, "无改动重建诊断切片应全复用")
+    let shiftUri: String = "file:///tmp/pini-cache-shift.pini"
+    let openShift: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + shiftUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":\"临时|func() -> (I32,):\\n    return 1\\n\"}}}"
+    缓存发送(server, openShift)
+    缓存重建(server)
+    assert(len(server.workspace.assembly.reused) == 2, "新开文档不应让未改包重算")
+    assert(server.workspace.occurrenceReused == 2 && server.workspace.occurrenceRescanned == 1, "单元下标位移后未改包切片仍应复用")
+    assert(缓存局部悬停含类型(server, appUri, edited), "单元下标位移后局部悬停仍应正确")
+    let hoverShift: String = 缓存首条(handleIncomingBody(server, 缓存请求(72, "textDocument/hover", appUri, usagePos)))
+    assert(hoverShift.contains("距离：库侧函数"), "单元下标位移后跨包悬停仍应命中")
+    let closeShift: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"" + shiftUri + "\"}}}"
+    缓存发送(server, closeShift)
+    缓存重建(server)
+    assert(len(server.workspace.assembly.reused) == 2 && len(server.workspace.assembly.recomputed) == 0, "关文档后仍应全复用未改包")
+    assert(缓存局部悬停含类型(server, appUri, edited), "关闭临时文档后局部悬停仍应正确")
+    return
+
+; 诊断等价：体错误、签名改动与新增声明后，增量通道与整工作区新通道逐条一致。
+缓存诊断与全量一致|test() -> ():
+    let root: String = 缓存根目录()
+    let appUri: String = 缓存文档URI("app/src/api/main.pini")
+    let libUri: String = 缓存文档URI("lib/src/api/main.pini")
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let libText: String = normalizeLineEndings(readFile(root + "/lib/src/api/main.pini"))
+    let server: LspServer = 缓存开会话(root, appText, libText)
+    let badText: String = appText + "\n; 错标：字符串塞进整数。\n坏|func() -> (I32,):\n    let 数: I32 = \"文本\"\n    return 数\n"
+    缓存改文档(server, appUri, 2, badText)
+    缓存重建(server)
+    assert(server.workspace.occurrenceReused == 1 && server.workspace.occurrenceRescanned == 1, "出错编辑应只重扫 app 切片")
+    let freshBad: LspServer = 缓存开会话(root, badText, libText)
+    assert(len(server.workspace.diagnostics) > 0, "错误样例应产出诊断")
+    assert(缓存诊断文本(server) == 缓存诊断文本(freshBad), "体错误诊断应与整工作区通道一致")
+    let at: I32 = badText.indexOf("let 数: I32 = \"文本\"")
+    let fixed: String = badText.slice(0, at) + "let 数: I32 = 7" + badText.substring(at + len("let 数: I32 = \"文本\""), len(badText))
+    缓存改文档(server, appUri, 3, fixed)
+    缓存重建(server)
+    let freshFixed: LspServer = 缓存开会话(root, fixed, libText)
+    assert(len(server.workspace.diagnostics) == 0 && 缓存诊断文本(server) == 缓存诊断文本(freshFixed), "修正后诊断应与整工作区通道一致")
+    let libMore: String = libText + "\n距离二|func(a: I32,) -> (I32,):\n    return a\n"
+    缓存改文档(server, libUri, 2, libMore)
+    缓存重建(server)
+    let freshMore: LspServer = 缓存开会话(root, fixed, libMore)
+    assert(len(server.workspace.assembly.recomputed) == 2 && len(server.workspace.assembly.reused) == 0, "库接口改动应连带重算依赖方")
+    assert(缓存诊断文本(server) == 缓存诊断文本(freshMore), "库接口改动后诊断应与整工作区通道一致")
+    let appMore: String = fixed + "\n新入口|func() -> (I32,):\n    return 辅助.距离(3, 1)\n"
+    缓存改文档(server, appUri, 4, appMore)
+    缓存重建(server)
+    let freshAppMore: LspServer = 缓存开会话(root, appMore, libMore)
+    assert(server.workspace.occurrenceReused == 1 && server.workspace.occurrenceRescanned == 1, "应用新增声明只应重扫 app 切片")
+    assert(缓存诊断文本(server) == 缓存诊断文本(freshAppMore), "应用新增声明后诊断应与整工作区通道一致")
+    assert(缓存局部悬停含类型(server, appUri, appMore), "新增声明后局部悬停仍应正确")
+    return

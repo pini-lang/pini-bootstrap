@@ -8,6 +8,12 @@ module_loader = "../../../../packages/module-loader"
 package = "../../../../packages/package"
 semantics = "../../../../packages/semantics"
 
+; 包级诊断切片：包装配键与只含本包单元的体检查/表达式诊断结果，供未改包复用。
+(PackageDiagnosticSlice)
+key: String = ""
+packageName: String = ""
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+
 ; 造诊断：给定偏移时挂零宽主标签，无偏移只留文件头。
 wsDiagnostic|func(_file: String, _category: diagnosticsModule.Category, _severity: diagnosticsModule.Severity, _code: String, _message: String, _offset: I32,) -> (diagnosticsModule.Diagnostic,):
     var out: diagnosticsModule.Diagnostic = diagnosticsModule.makeDiagnostic(file = _file, category = _category, severity = _severity, code = _code, message = _message)
@@ -297,8 +303,38 @@ wsExprChecks|func(_state: WorkspaceState,) -> (Array<diagnosticsModule.Diagnosti
         u = u + 1
     return out
 
+; 切片查表：包名与装配键都相同才算可复用候选，未命中答 -1。
+diagSliceIndex|func(items: Array<PackageDiagnosticSlice>, packageName: String, key: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i].packageName == packageName && items[i].key == key:
+            return i
+        i = i + 1
+    return -1
+
+; 包体检查：只跑本包单元的声明体与表达式面，结果按诊断切片缓存。
+checkPackageBodies|func(_state: WorkspaceState, _pkg: String, _units: Array<module_loader.CompilationUnit>, _unitPackages: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var u: I32 = 0
+    while u < len(_units):
+        if u < len(_unitPackages) && _unitPackages[u] == _pkg:
+            let bytes: Array<U8> = module_loader.unitBytes(_units[u])
+            var d: I32 = 0
+            while d < len(_units[u].ast.items):
+                out = wsCheckDeclBodies(_state, u, _units[u].ast.items[d], bytes, out)
+                d = d + 1
+            let check: semantics.ExprCheck = semantics.checkUnitExprsGated(env = _state.env, unitIndex = u, types = _state.types, skips = [], strict = false)
+            let list: Array<diagnosticsModule.Diagnostic> = wsExprDiagnostics(check)
+            var k: I32 = 0
+            while k < len(list):
+                out = out.append(list[k])
+                k = k + 1
+        u = u + 1
+    return out
+
 ; 工作区诊断：词法语法先跑，有错即短路；其余按注册、类型、边界、体与表达式串起。
-workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan, _profile: WorkspaceProfile,) -> (Array<diagnosticsModule.Diagnostic>,):
+; 体与表达式诊断按包切片复用未改包，改动包只重查本包单元；其余全局面每次现算。
+workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan, _profile: WorkspaceProfile, _previous: Array<PackageDiagnosticSlice>,) -> (Array<diagnosticsModule.Diagnostic>,):
     var out: Array<diagnosticsModule.Diagnostic> = []
     let diagStart: I64 = nowMillis()
     let units: Array<module_loader.CompilationUnit> = _state.units
@@ -324,6 +360,9 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
             hasError = true
         i = i + 1
     if hasError:
+        _state.packageDiagnostics = _previous
+        _state.diagnosticReused = 0
+        _state.diagnosticRescanned = 0
         profileAddPhase(_profile, "诊断", profileElapsed(diagStart))
         return diagnosticsModule.sortDiagnostics(out)
     let symbols: Array<diagnosticsModule.Diagnostic> = wsSymbolDiagnostics(_state.env.table)
@@ -353,19 +392,38 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
         i = i + 1
     profileAddPhase(_profile, "诊断", profileElapsed(diagStart))
     let bodyStart: I64 = nowMillis()
-    var u: I32 = 0
-    while u < len(units):
-        let bytes: Array<U8> = module_loader.unitBytes(units[u])
-        var d: I32 = 0
-        while d < len(units[u].ast.items):
-            out = wsCheckDeclBodies(_state, u, units[u].ast.items[d], bytes, out)
-            d = d + 1
-        u = u + 1
-    let exprs: Array<diagnosticsModule.Diagnostic> = wsExprChecks(_state)
-    i = 0
-    while i < len(exprs):
-        out = out.append(exprs[i])
-        i = i + 1
+    let unitPackages: Array<String> = _state.assembly.unitPackages
+    var slices: Array<PackageDiagnosticSlice> = []
+    var reusedCount: I32 = 0
+    var rescannedCount: I32 = 0
+    var s: I32 = 0
+    while s < len(_state.assembly.segments):
+        let seg: semantics.PackageSegment = _state.assembly.segments[s]
+        let key: String = semantics.assemblyKeyOf(summary = seg.summary)
+        let prevAt: I32 = diagSliceIndex(items = _previous, packageName = seg.name, key = key)
+        var slice: PackageDiagnosticSlice = PackageDiagnosticSlice()
+        if prevAt >= 0:
+            reusedCount = reusedCount + 1
+            slice = _previous[prevAt]
+            var p: I32 = 0
+            while p < len(slice.diagnostics):
+                out = out.append(slice.diagnostics[p])
+                p = p + 1
+        else:
+            rescannedCount = rescannedCount + 1
+            let computed: Array<diagnosticsModule.Diagnostic> = checkPackageBodies(_state, seg.name, units, unitPackages)
+            slice.packageName = seg.name
+            slice.key = key
+            slice.diagnostics = computed
+            var p: I32 = 0
+            while p < len(computed):
+                out = out.append(computed[p])
+                p = p + 1
+        slices = slices.append(slice)
+        s = s + 1
+    _state.packageDiagnostics = slices
+    _state.diagnosticReused = reusedCount
+    _state.diagnosticRescanned = rescannedCount
     profileAddPhase(_profile, "体检查", profileElapsed(bodyStart))
     return diagnosticsModule.sortDiagnostics(out)
 

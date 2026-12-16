@@ -1,0 +1,46 @@
+; 进程内文件缓存：同内容同路径复用、换路径改写单元路径、容量到顶淘汰最久未用槽。
+内存槽样例一|func() -> (String,):
+    return "; 样例一\n主|func(x: I32,) -> (I32,):\n    return x + 1\n"
+
+内存槽样例二|func() -> (String,):
+    return "; 样例二\n次|func() -> (I32,):\n    return 2\n"
+
+内存槽样例三|func() -> (String,):
+    return "; 样例三\n三|func() -> (I32,):\n    return 3\n"
+
+; 命中与路径：二次装载同文本命中内存槽，记号与注释随单元带出，换路径只改路径字段。
+内存槽命中与换路径|test() -> ():
+    var memory: FileUnitCache = newFileUnitCache(2)
+    assert(memory.capacity == 2 && len(memory.identity) > 0, "缓存应有容量与身份")
+    var diskCache: UnitCache = UnitCache()
+    let first: UnitLoad = loadUnitWithMemory(path = "a.pini", text = 内存槽样例一(), diskCache = diskCache, memory = memory)
+    assert(!first.failed && !first.cached, "首轮应现解析")
+    assert(len(first.unit.tokens) > 0 && len(first.unit.comments) == 1, "单元应带记号与旁路注释")
+    let second: UnitLoad = loadUnitWithMemory(path = "a.pini", text = 内存槽样例一(), diskCache = diskCache, memory = memory)
+    assert(!second.failed && second.cached, "同文本二轮应命中内存槽")
+    assert(memory.hits == 1 && memory.misses == 1, "命中与未命中计数应各记一次")
+    assert(len(second.unit.tokens) == len(first.unit.tokens), "命中后记号条数应相等")
+    assert(len(second.unit.comments) == len(first.unit.comments), "命中后注释条数应相等")
+    let rebound: UnitLoad = loadUnitWithMemory(path = "b.pini", text = 内存槽样例一(), diskCache = diskCache, memory = memory)
+    assert(rebound.cached && rebound.unit.path == "b.pini", "同内容换路径应命中并改路径")
+    let off: FileUnitCache = newFileUnitCache(0)
+    let cold: UnitLoad = loadUnitWithMemory(path = "a.pini", text = 内存槽样例一(), diskCache = diskCache, memory = off)
+    assert(!cold.failed && len(off.keys) == 0, "容量零时不写内存槽")
+    return
+
+; 容量淘汰：容量二满载后淘汰最久未用槽，最近触达的槽保留。
+内存槽淘汰最久未用|test() -> ():
+    var memory: FileUnitCache = newFileUnitCache(2)
+    var diskCache: UnitCache = UnitCache()
+    let one: UnitLoad = loadUnitWithMemory(path = "a.pini", text = 内存槽样例一(), diskCache = diskCache, memory = memory)
+    let two: UnitLoad = loadUnitWithMemory(path = "b.pini", text = 内存槽样例二(), diskCache = diskCache, memory = memory)
+    assert(!one.failed && !two.failed && len(memory.keys) == 2, "两槽应装满")
+    let touch: UnitLoad = loadUnitWithMemory(path = "a.pini", text = 内存槽样例一(), diskCache = diskCache, memory = memory)
+    assert(touch.cached, "触达样例一应命中")
+    let three: UnitLoad = loadUnitWithMemory(path = "c.pini", text = 内存槽样例三(), diskCache = diskCache, memory = memory)
+    assert(!three.failed && len(memory.keys) == 2, "新内容应淘汰旧槽")
+    let stillOne: UnitLoad = loadUnitWithMemory(path = "a.pini", text = 内存槽样例一(), diskCache = diskCache, memory = memory)
+    assert(stillOne.cached, "最近触达的样例一应仍在槽内")
+    let reloadTwo: UnitLoad = loadUnitWithMemory(path = "b.pini", text = 内存槽样例二(), diskCache = diskCache, memory = memory)
+    assert(!reloadTwo.cached, "最久未用的样例二应已被淘汰")
+    return

@@ -8,8 +8,11 @@ package = "../../../package"
 (CompilationUnit)
 path: String = ""
 text: String = ""
+textDigest: String = ""
 bytes: Array<U8> = []
 segments: Array<syntax.Segment> = []
+tokens: Array<syntax.Token> = []
+comments: Array<syntax.Comment> = []
 ast: syntax.Ast = Ast()
 diagnostics: Array<diagnostics.Diagnostic> = []
 issues: Array<syntax.LexIssue> = []
@@ -85,8 +88,11 @@ buildUnit|func(path: String, normalized: String, bytes: Array<U8>,) -> (UnitLoad
     var unit: CompilationUnit = CompilationUnit()
     unit.path = path
     unit.text = normalized
+    unit.textDigest = package.sha256Hex(normalized)
     unit.bytes = bytes
     unit.segments = parsed.segments
+    unit.tokens = parsed.tokens
+    unit.comments = parsed.comments
     unit.ast = expanded.ast
     unit.diagnostics = parsed.diagnostics
     unit.issues = parsed.issues
@@ -118,6 +124,10 @@ loadUnitCached|func(path: String, text: String, cache: UnitCache,) -> (UnitLoad,
         return bad
     let normalized: String = normalizeNewlines(text)
     let bytes: Array<U8> = tempUtf8Bytes(normalized)
+    return loadNormalizedCached(path = path, normalized = normalized, bytes = bytes, cache = cache)
+
+; 归一化后装载：文本已检查并归一，磁盘缓存命中即反序列化，否则解析并写回。
+loadNormalizedCached|func(path: String, normalized: String, bytes: Array<U8>, cache: UnitCache,) -> (UnitLoad,):
     if len(cache.dir) == 0:
         return buildUnit(path = path, normalized = normalized, bytes = bytes)
     let key: String = unitCacheKey(cache = cache, text = normalized)
@@ -131,6 +141,49 @@ loadUnitCached|func(path: String, text: String, cache: UnitCache,) -> (UnitLoad,
     if !built.failed:
         writeUnitCache(path = unitCachePath(cache = cache, key = key), unit = built.unit)
     return built
+
+; 换路径：同内容不同路径命中同一槽时，改写单元路径与诊断文件名，其余结构原样保留。
+unitWithPath|func(unit: CompilationUnit, path: String,) -> (CompilationUnit,):
+    if unit.path == path:
+        return unit
+    var out: CompilationUnit = unit
+    let oldPath: String = unit.path
+    out.path = path
+    if len(out.diagnostics) > 0:
+        var rows: Array<diagnostics.Diagnostic> = []
+        var i: I32 = 0
+        while i < len(out.diagnostics):
+            var one: diagnostics.Diagnostic = out.diagnostics[i]
+            if one.file == oldPath:
+                one.file = path
+            rows = rows.append(one)
+            i = i + 1
+        out.diagnostics = rows
+    return out
+
+; 带内存缓存的单元构造：先按内容键查进程内槽，未命中再走磁盘缓存或解析并回填内存槽。
+loadUnitWithMemory|func(path: String, text: String, diskCache: UnitCache, memory: FileUnitCache,) -> (UnitLoad,):
+    let check: SourceCheck = checkSourceText(text)
+    if !check.passed:
+        var bad: UnitLoad = UnitLoad()
+        bad.failed = true
+        bad.error = makeSourceError(kind = check.kind, path = path, offset = check.offset)
+        return bad
+    let normalized: String = normalizeNewlines(text)
+    let bytes: Array<U8> = tempUtf8Bytes(normalized)
+    if memory.capacity <= 0:
+        return loadNormalizedCached(path = path, normalized = normalized, bytes = bytes, cache = diskCache)
+    let key: String = memCacheKey(memory, normalized)
+    let at: I32 = memCacheLookup(memory, key)
+    if at >= 0:
+        var out: UnitLoad = UnitLoad()
+        out.unit = unitWithPath(unit = memory.units[at], path = path)
+        out.cached = true
+        return out
+    let loaded: UnitLoad = loadNormalizedCached(path = path, normalized = normalized, bytes = bytes, cache = diskCache)
+    if !loaded.failed:
+        memCacheStore(memory, key, loaded.unit)
+    return loaded
 
 ; 读缓存：缺文件、读不出、格式不符都答未命中，调用方回落解析。
 readUnitCache|func(path: String,) -> (syntax.UnitPayload,):
@@ -147,7 +200,7 @@ writeUnitCache|func(path: String, unit: CompilationUnit,) -> ():
     let dir: String = parentOf(path = path)
     if len(dir) > 0:
         ensureDir(dir)
-    writeFile(path, syntax.encodeUnitPayload(ast = unit.ast, segments = unit.segments, issues = unit.issues, warnings = unit.warnings, diagnostics = unit.diagnostics))
+    writeFile(path, syntax.encodeUnitPayload(ast = unit.ast, segments = unit.segments, tokens = unit.tokens, comments = unit.comments, issues = unit.issues, warnings = unit.warnings, diagnostics = unit.diagnostics))
     return
 
 ; 从载荷组装单元：四张表与诊断直接取缓存，文本与字节用本轮读到的这一份。
@@ -155,8 +208,11 @@ unitFromPayload|func(path: String, normalized: String, bytes: Array<U8>, payload
     var unit: CompilationUnit = CompilationUnit()
     unit.path = path
     unit.text = normalized
+    unit.textDigest = package.sha256Hex(normalized)
     unit.bytes = bytes
     unit.segments = payload.segments
+    unit.tokens = payload.tokens
+    unit.comments = payload.comments
     unit.ast = payload.ast
     unit.diagnostics = payload.diagnostics
     unit.issues = payload.issues
