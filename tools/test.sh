@@ -110,10 +110,13 @@ fi
 runtime="$PINI_RUNTIME_LIB"
 runtime_dir="$(dirname "$runtime")"
 link_args=(-o "$bin" "$ll" -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir")
-if ! "$clang_bin" "${link_args[@]}"; then
+if ! "$clang_bin" "${link_args[@]}" 2>"$ll.err"; then
+    cat "$ll.err" >&2
+    rm -f "$ll.err" 2>/dev/null || true
     echo " 行不通  [测试] 链接失败；LLVM 文本留在 $ll" >&2
     exit 1
 fi
+rm -f "$ll.err" 2>/dev/null || true
 
 if [ -n "$cache_key" ]; then
     tmp_bin="$cache_dir/$cache_key.bin.$$"
