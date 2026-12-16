@@ -27,8 +27,20 @@ handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
             _server.positionEncoding = encoding
             _server.initialized = true
             _server.locale = memberString(doc, paramsNode, "locale")
+            _server.workspaceRoots = extractWorkspaceRoots(doc, paramsNode)
+            _server.snippetSupport = extractSnippetSupport(doc, paramsNode)
+            markWorkspaceDirty(_server)
             let result: String = initializeResultText(encoding, package.piniVersion())
             out = out.append(rpcResultBody(idText, result))
+        return out
+    if methodName == "$/cancelRequest":
+        if _server.initialized:
+            let cancelParams: I32 = support.jsonMemberValueOf(doc, root, "params")
+            let targetId: I32 = support.jsonMemberValueOf(doc, cancelParams, "id")
+            if targetId >= 0:
+                let key: String = idRawText(doc, targetId)
+                if !hasTextItem(_server.cancelledIds, key):
+                    _server.cancelledIds = _server.cancelledIds.append(key)
         return out
     if methodName == "exit":
         _server.exitRequested = true
@@ -52,23 +64,89 @@ handleIncomingBody|func(_server: LspServer, _body: String,) -> (Array<String>,):
         if hasId:
             out = out.append(invalidRequestBody(idText))
         return out
+    if hasId && consumeCancelled(_server, idText):
+        return out.append(rpcErrorBody(idText, -32800, "Request cancelled"))
     if methodName == "textDocument/didOpen":
         handleDidOpen(_server, doc, paramsNode)
+        markWorkspaceDirty(_server)
         out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
         return out
     if methodName == "textDocument/didChange":
         handleDidChange(_server, doc, paramsNode)
+        markWorkspaceDirty(_server)
         out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
         return out
     if methodName == "textDocument/didSave":
         handleDidSave(_server, doc, paramsNode)
+        markWorkspaceDirty(_server)
         out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
         return out
     if methodName == "textDocument/didClose":
         handleDidClose(_server, doc, paramsNode)
+        markWorkspaceDirty(_server)
         let closedUri: String = uriFromParams(doc, paramsNode)
         if len(closedUri) > 0:
             out = out.append(emptyDiagnosticsBody(closedUri))
+        return out
+    if methodName == "textDocument/hover":
+        if hasId:
+            out = out.append(rpcResultBody(idText, hoverResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/definition":
+        if hasId:
+            out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 0)))
+        return out
+    if methodName == "textDocument/declaration":
+        if hasId:
+            out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 0)))
+        return out
+    if methodName == "textDocument/typeDefinition":
+        if hasId:
+            out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 1)))
+        return out
+    if methodName == "textDocument/implementation":
+        if hasId:
+            out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 2)))
+        return out
+    if methodName == "textDocument/references":
+        if hasId:
+            out = out.append(rpcResultBody(idText, referencesResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/prepareRename":
+        if hasId:
+            out = out.append(rpcResultBody(idText, prepareRenameResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/rename":
+        if hasId:
+            let renamed: String = renameResponse(_server, doc, paramsNode, idText)
+            if hasTextPrefix(renamed, "{\"jsonrpc\""):
+                out = out.append(renamed)
+            else:
+                out = out.append(rpcResultBody(idText, renamed))
+        return out
+    if methodName == "textDocument/completion":
+        if hasId:
+            out = out.append(rpcResultBody(idText, completionResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "completionItem/resolve":
+        if hasId:
+            out = out.append(rpcResultBody(idText, completionResolveResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/signatureHelp":
+        if hasId:
+            out = out.append(rpcResultBody(idText, signatureHelpResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/inlayHint":
+        if hasId:
+            out = out.append(rpcResultBody(idText, inlayHintResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "textDocument/codeLens":
+        if hasId:
+            out = out.append(rpcResultBody(idText, codeLensResponse(_server, doc, paramsNode)))
+        return out
+    if methodName == "workspace/symbol":
+        if hasId:
+            out = out.append(rpcResultBody(idText, workspaceSymbolResponse(_server, doc, paramsNode)))
         return out
     if methodName == "textDocument/documentSymbol":
         if hasId:
@@ -103,12 +181,68 @@ uriFromParams|func(_doc: support.JsonDocument, _params: I32,) -> (String,):
     let td: I32 = memberNode(_doc, _params, "textDocument")
     return memberString(_doc, td, "uri")
 
-; 追加文档诊断推送：文档存在才发，关闭后不再补发。
+; 追加文档诊断推送：快照干净时取工作区全量诊断，否则取单文件语法快照。
 appendDocumentDiagnostics|func(_base: Array<String>, _server: LspServer, _uri: String,) -> (Array<String>,):
     let at: I32 = documentIndex(_server, _uri)
     if at < 0:
         return _base
+    if _server.workspace.ready && !_server.workspaceDirty:
+        return _base.append(workspaceDiagnosticsBody(_server, _server.documents[at]))
     return _base.append(publishDiagnosticsBody(_server.documents[at], _server.positionEncoding == 1))
+
+; 标记工作区脏：记录首次编辑时刻，多次编辑合并成一次去抖刷新。
+markWorkspaceDirty|func(_server: LspServer,) -> ():
+    if !_server.workspaceDirty:
+        _server.dirtySinceMs = nowMillis()
+    _server.workspaceDirty = true
+    _server.dirtyCount = _server.dirtyCount + 1
+    return
+
+; 取出已取消编号：命中时从待取消表移除并答真，请求据此直接回取消错误。
+consumeCancelled|func(_server: LspServer, _idText: String,) -> (Bool,):
+    var hit: Bool = false
+    var kept: Array<String> = []
+    var i: I32 = 0
+    while i < len(_server.cancelledIds):
+        if _server.cancelledIds[i] == _idText:
+            hit = true
+        else:
+            kept = kept.append(_server.cancelledIds[i])
+        i = i + 1
+    if hit:
+        _server.cancelledIds = kept
+    return hit
+
+; 工作区根提取：优先 workspaceFolders 的 uri，其次 rootUri 与 rootPath。
+extractWorkspaceRoots|func(_doc: support.JsonDocument, _params: I32,) -> (Array<String>,):
+    var roots: Array<String> = []
+    let folders: I32 = memberNode(_doc, _params, "workspaceFolders")
+    if folders >= 0 && support.jsonKindTagOf(_doc, folders) == 4:
+        let count: I32 = support.jsonChildCount(_doc, folders)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, folders, i)
+            let uri: String = memberString(_doc, item, "uri")
+            if len(uri) > 0:
+                roots = roots.append(trimTrailingSlash(uriToPath(uri)))
+            i = i + 1
+    if len(roots) == 0:
+        let rootUri: String = memberString(_doc, _params, "rootUri")
+        if len(rootUri) > 0:
+            roots = roots.append(trimTrailingSlash(uriToPath(rootUri)))
+        else:
+            let rootPath: String = memberString(_doc, _params, "rootPath")
+            if len(rootPath) > 0:
+                roots = roots.append(trimTrailingSlash(rootPath))
+    return roots
+
+; 片段能力：客户端补全条目声明 snippetSupport 才记真。
+extractSnippetSupport|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
+    let caps: I32 = memberNode(_doc, _params, "capabilities")
+    let td: I32 = memberNode(_doc, caps, "textDocument")
+    let comp: I32 = memberNode(_doc, td, "completion")
+    let item: I32 = memberNode(_doc, comp, "completionItem")
+    return memberBool(_doc, item, "snippetSupport", false)
 
 ; 文档符号响应：未打开文档答空数组。
 documentSymbolsResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):

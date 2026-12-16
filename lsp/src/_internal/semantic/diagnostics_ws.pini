@@ -1,0 +1,451 @@
+; 工作区诊断：词法、语法、注册、类型与体检查按同一张包图串起。
+; 语法阶段有错误就短路语义阶段，避免半棵树复述同一问题；结果按文件供推送查询。
+[diagnostics_ws|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+diagnosticsModule = "../../../../packages/diagnostics"
+module_loader = "../../../../packages/module-loader"
+package = "../../../../packages/package"
+semantics = "../../../../packages/semantics"
+
+; 造诊断：给定偏移时挂零宽主标签，无偏移只留文件头。
+wsDiagnostic|func(_file: String, _category: diagnosticsModule.Category, _severity: diagnosticsModule.Severity, _code: String, _message: String, _offset: I32,) -> (diagnosticsModule.Diagnostic,):
+    var out: diagnosticsModule.Diagnostic = diagnosticsModule.makeDiagnostic(file = _file, category = _category, severity = _severity, code = _code, message = _message)
+    if _offset >= 0:
+        out = out.addLabel(diagnosticsModule.makeLabel(start = _offset, end = _offset, message = "", primary = true))
+    return out
+
+; 词法诊断：组合附标与混写各取专码，其余归词法通用码，混写同名去重。
+wsLexicalDiagnostics|func(_units: Array<module_loader.CompilationUnit>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var u: I32 = 0
+    while u < len(_units):
+        let unit: module_loader.CompilationUnit = _units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var reported: Array<String> = []
+        var i: I32 = 0
+        while i < len(unit.issues):
+            let issue: syntax.LexIssue = unit.issues[i]
+            var code: String = "E1-004"
+            if syntax.isIssue(issue = issue, kind = .issueMisplacedCombiningMark):
+                code = "E1-005"
+            if syntax.isIssue(issue = issue, kind = .issueMixedScripts):
+                code = "E1-006"
+            var repeated: Bool = false
+            if code == "E1-006":
+                let name: String = semantics.decodeSpelling(bytes = bytes, start = issue.start, end = issue.end)
+                if hasTextItem(reported, name):
+                    repeated = true
+                else:
+                    reported = reported.append(name)
+            if !repeated:
+                out = out.append(wsDiagnostic(unit.path, diagnosticsModule.lexicalCategory(), diagnosticsModule.errorSeverity(), code, "词法问题：" + syntax.issueName(issue.kind), issue.start))
+            i = i + 1
+        u = u + 1
+    return out
+
+; 词法警告：双向控制字符按注释与字符串分开报，严重级取警告。
+wsLexWarnings|func(_units: Array<module_loader.CompilationUnit>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var u: I32 = 0
+    while u < len(_units):
+        let unit: module_loader.CompilationUnit = _units[u]
+        var i: I32 = 0
+        while i < len(unit.warnings):
+            let warning: syntax.LexWarning = unit.warnings[i]
+            var where: String = "注释"
+            if syntax.isTextRole(warning = warning, role = .textString):
+                where = "字符串"
+            out = out.append(wsDiagnostic(unit.path, diagnosticsModule.lexicalCategory(), diagnosticsModule.warningSeverity(), "E7-009", where + "里出现" + syntax.warningName(warning.kind), warning.start))
+            i = i + 1
+        u = u + 1
+    return out
+
+; 语法诊断：词法有问题的单元只留词法诊断，其余原样并入解析诊断。
+wsSyntaxDiagnostics|func(_units: Array<module_loader.CompilationUnit>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var u: I32 = 0
+    while u < len(_units):
+        let unit: module_loader.CompilationUnit = _units[u]
+        if len(unit.issues) == 0:
+            var i: I32 = 0
+            while i < len(unit.diagnostics):
+                out = out.append(unit.diagnostics[i])
+                i = i + 1
+        u = u + 1
+    return out
+
+; 符号错误码：注册期冲突按类别落到既有稳定码。
+wsSymbolErrorCode|func(_kind: semantics.SymbolErrorKind,) -> (String,):
+    match _kind:
+        case .symbolRedeclared:
+            return "E3-004"
+        case .symbolMemberDuplicated:
+            return "E3-004"
+        case .symbolImportAmbiguous:
+            return "E3-013"
+        case .symbolImplUnknown:
+            return "E3-003"
+        case .symbolForeignMismatch:
+            return "E3-019"
+        case .symbolForeignClash:
+            return "E3-004"
+        case .symbolForeignName:
+            return "E3-020"
+        case .symbolImplFormRejectsTarget:
+            return "E4-048"
+        case .symbolImplTargetUnknown:
+            return "E4-002"
+        case .symbolAbstractMemberWithoutTrait:
+            return "E4-049"
+    return "E3-004"
+
+; 符号诊断：注册错误带名字与细节，类别归语义。
+wsSymbolDiagnostics|func(_table: semantics.SymbolTable,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < _table.errorCount():
+        let error: semantics.SymbolError = _table.errorAt(i)
+        var message: String = semantics.symbolErrorName(error.kind)
+        if len(error.name) > 0:
+            message = message + "：" + error.name
+        if len(error.detail) > 0:
+            message = message + "（" + error.detail + "）"
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.semanticCategory(), diagnosticsModule.errorSeverity(), wsSymbolErrorCode(error.kind), message, error.offset))
+        i = i + 1
+    return out
+
+; 类型错误码：未定义与不是类型共码，其余按泛型与递归约束归码。
+wsTypeErrorCode|func(_kind: semantics.TypeErrorKind,) -> (String,):
+    match _kind:
+        case .typeErrorUnknownName:
+            return "E3-003"
+        case .typeErrorNotTypeName:
+            return "E3-003"
+        case .typeErrorArityMismatch:
+            return "E6-001"
+        case .typeErrorConstraint:
+            return "E6-001"
+        case .typeErrorSelfReference:
+            return "E6-001"
+        case .typeErrorRecursiveCycle:
+            return "E6-001"
+        case .typeErrorForeignOnlyName:
+            return "E4-035"
+    return "E3-003"
+
+; 类型诊断：标注面的错误按类型类别报，位置指向标注起点。
+wsTypeDiagnostics|func(_types: semantics.TypeTable,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < _types.errorCount():
+        let error: semantics.TypeError = _types.errorAt(i)
+        var message: String = semantics.typeErrorName(error.kind)
+        if len(error.name) > 0:
+            message = message + "：" + error.name
+        if len(error.detail) > 0:
+            message = message + "（" + error.detail + "）"
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.typeCategory(), diagnosticsModule.errorSeverity(), wsTypeErrorCode(error.kind), message, error.offset))
+        i = i + 1
+    return out
+
+; 体诊断：返回路径与参数重名，码取体面自己的表。
+wsBodyDiagnostics|func(_check: semantics.BodyCheck,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_check.errors):
+        let error: semantics.BodyError = _check.errors[i]
+        var message: String = semantics.bodyErrorName(error.kind)
+        if len(error.name) > 0:
+            message = message + "：" + error.name
+        if len(error.expected) > 0 && len(error.got) > 0:
+            message = message + "（期望 " + error.expected + "，实得 " + error.got + "）"
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.typeCategory(), diagnosticsModule.errorSeverity(), semantics.bodyErrorCode(error.kind), message, error.offset))
+        i = i + 1
+    return out
+
+; 存储诊断：声明、赋值与循环控制错误，码取存储面自己的表。
+wsStoreDiagnostics|func(_check: semantics.StoreCheck,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_check.errors):
+        let error: semantics.StoreError = _check.errors[i]
+        var message: String = semantics.storeErrorName(error.kind)
+        if len(error.name) > 0:
+            message = message + "：" + error.name
+        if len(error.expected) > 0 && len(error.got) > 0:
+            message = message + "（期望 " + error.expected + "，实得 " + error.got + "）"
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.typeCategory(), diagnosticsModule.errorSeverity(), semantics.storeErrorCode(error.kind), message, error.offset))
+        i = i + 1
+    return out
+
+; 匹配诊断：穷尽性与模式错误，文案由语义层给。
+wsMatchDiagnostics|func(_check: semantics.StoreCheck,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_check.matchCheck.errors):
+        let error: semantics.MatchError = _check.matchCheck.errors[i]
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.typeCategory(), diagnosticsModule.errorSeverity(), semantics.matchErrorCode(error.kind), semantics.matchErrorText(error = error), error.offset))
+        i = i + 1
+    return out
+
+; 表达式诊断：三类错误各带稳定码，位置取标识符、成员或调用点。
+wsExprDiagnostics|func(_check: semantics.ExprCheck,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_check.errors):
+        let error: semantics.ExprError = _check.errors[i]
+        var message: String = semantics.exprErrorName(error.kind)
+        if len(error.name) > 0:
+            message = message + "：" + error.name
+        if len(error.detail) > 0:
+            message = message + "（" + error.detail + "）"
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.semanticCategory(), diagnosticsModule.errorSeverity(), error.code, message, error.offset))
+        i = i + 1
+    return out
+
+; 边界与跨包诊断：导入边界错误与跨包可见性错误各取自带码。
+wsBoundaryDiagnostics|func(_check: semantics.BoundaryCheck,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_check.errors):
+        let error: semantics.BoundaryError = _check.errors[i]
+        let message: String = semantics.boundaryKindName(error.kind) + "：" + error.alias + " → " + error.target
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.semanticCategory(), diagnosticsModule.errorSeverity(), semantics.boundaryErrorCode(error.kind), message, error.offset))
+        i = i + 1
+    return out
+
+; 跨包诊断：非 public 与注入遮蔽各自带码，细节附在名字之后。
+wsCrossDiagnostics|func(_check: semantics.CrossRefCheck,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_check.errors):
+        let error: semantics.CrossRefError = _check.errors[i]
+        var message: String = semantics.crossKindName(error.kind)
+        if len(error.name) > 0:
+            message = message + "：" + error.name
+        if len(error.detail) > 0:
+            message = message + "（" + error.detail + "）"
+        out = out.append(wsDiagnostic(error.file, diagnosticsModule.semanticCategory(), diagnosticsModule.errorSeverity(), semantics.crossErrorCode(error.kind), message, error.offset))
+        i = i + 1
+    return out
+
+; 遵循诊断：缺失方法取 E4-007，签名不符取 E4-008。
+wsTraitDiagnostics|func(_issues: Array<semantics.TraitConformanceIssue>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_issues):
+        let issue: semantics.TraitConformanceIssue = _issues[i]
+        var code: String = "E4-007"
+        var message: String = "类型 '" + issue.typeName + "' 声明实现 trait '" + issue.traitName + "' 但未提供抽象方法 '" + issue.memberName + "'"
+        if semantics.isTraitConformanceKind(kind = issue.kind, expected = .traitSignatureMismatch):
+            code = "E4-008"
+            message = "类型 '" + issue.typeName + "' 实现 trait '" + issue.traitName + "' 的方法 '" + issue.memberName + "' 签名不符：" + issue.detail
+        out = out.append(wsDiagnostic(issue.file, diagnosticsModule.typeCategory(), diagnosticsModule.errorSeverity(), code, message, issue.offset))
+        i = i + 1
+    return out
+
+; 单函数体检查：返回路径与声明赋值各走一遍，两串诊断并成一份。
+wsCheckOneFunction|func(_state: WorkspaceState, _unitIndex: I32, _declId: I32, _bytes: Array<U8>, _out: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = _out
+    let seed: semantics.BodySeed = semantics.seedFunctionScope(env = _state.env, unitIndex = _unitIndex, declId = _declId, bytes = _bytes, selfType = -1)
+    let body: semantics.BodyCheck = semantics.checkFunctionBodyWith(env = _state.env, unitIndex = _unitIndex, declId = _declId, types = _state.types, bytes = _bytes, seed = seed, strict = false)
+    let bodyList: Array<diagnosticsModule.Diagnostic> = wsBodyDiagnostics(body)
+    var i: I32 = 0
+    while i < len(bodyList):
+        out = out.append(bodyList[i])
+        i = i + 1
+    let stores: semantics.StoreCheck = semantics.checkFunctionStoresWith(env = _state.env, unitIndex = _unitIndex, declId = _declId, types = _state.types, bytes = _bytes, seed = seed, strict = false)
+    let storeList: Array<diagnosticsModule.Diagnostic> = wsStoreDiagnostics(stores)
+    i = 0
+    while i < len(storeList):
+        out = out.append(storeList[i])
+        i = i + 1
+    let matchList: Array<diagnosticsModule.Diagnostic> = wsMatchDiagnostics(stores)
+    i = 0
+    while i < len(matchList):
+        out = out.append(matchList[i])
+        i = i + 1
+    return out
+
+; 单声明体检查：函数直接查，类型与实现块下钻到成员函数。
+wsCheckDeclBodies|func(_state: WorkspaceState, _unitIndex: I32, _declId: I32, _bytes: Array<U8>, _out: Array<diagnosticsModule.Diagnostic>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    let unit: module_loader.CompilationUnit = _state.units[_unitIndex]
+    let decl: syntax.DeclNode = unit.ast.decls[_declId]
+    if syntax.isFunctionDeclCode(decl.kind):
+        return wsCheckOneFunction(_state, _unitIndex, _declId, _bytes, _out)
+    var out: Array<diagnosticsModule.Diagnostic> = _out
+    if semantics.isTypeDecl(decl) || syntax.isImplDeclCode(decl.kind):
+        var i: I32 = 0
+        while i < len(decl.kids):
+            if syntax.isFunctionDeclCode(unit.ast.decls[decl.kids[i]].kind):
+                out = wsCheckOneFunction(_state, _unitIndex, decl.kids[i], _bytes, out)
+            i = i + 1
+    return out
+
+; 表达式检查：逐单元跑整表达式面，诊断按文件汇入。
+wsExprChecks|func(_state: WorkspaceState,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var u: I32 = 0
+    while u < len(_state.units):
+        let check: semantics.ExprCheck = semantics.checkUnitExprsGated(env = _state.env, unitIndex = u, types = _state.types, skips = [], strict = false)
+        let list: Array<diagnosticsModule.Diagnostic> = wsExprDiagnostics(check)
+        var i: I32 = 0
+        while i < len(list):
+            out = out.append(list[i])
+            i = i + 1
+        u = u + 1
+    return out
+
+; 工作区诊断：词法语法先跑，有错即短路；其余按注册、类型、边界、体与表达式串起。
+workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    let units: Array<module_loader.CompilationUnit> = _state.units
+    var pre: Array<diagnosticsModule.Diagnostic> = wsLexicalDiagnostics(units)
+    var i: I32 = 0
+    while i < len(pre):
+        out = out.append(pre[i])
+        i = i + 1
+    let syntaxList: Array<diagnosticsModule.Diagnostic> = wsSyntaxDiagnostics(units)
+    i = 0
+    while i < len(syntaxList):
+        out = out.append(syntaxList[i])
+        i = i + 1
+    let warnings: Array<diagnosticsModule.Diagnostic> = wsLexWarnings(units)
+    i = 0
+    while i < len(warnings):
+        out = out.append(warnings[i])
+        i = i + 1
+    var hasError: Bool = false
+    i = 0
+    while i < len(out):
+        if diagnosticsModule.severityRank(out[i].severity) == diagnosticsModule.severityRank(diagnosticsModule.errorSeverity()):
+            hasError = true
+        i = i + 1
+    if hasError:
+        return diagnosticsModule.sortDiagnostics(out)
+    let symbols: Array<diagnosticsModule.Diagnostic> = wsSymbolDiagnostics(_state.env.table)
+    i = 0
+    while i < len(symbols):
+        out = out.append(symbols[i])
+        i = i + 1
+    let typed: Array<diagnosticsModule.Diagnostic> = wsTypeDiagnostics(_state.env.types)
+    i = 0
+    while i < len(typed):
+        out = out.append(typed[i])
+        i = i + 1
+    let conformances: Array<diagnosticsModule.Diagnostic> = wsTraitDiagnostics(semantics.checkTraitConformances(units = units))
+    i = 0
+    while i < len(conformances):
+        out = out.append(conformances[i])
+        i = i + 1
+    let boundary: Array<diagnosticsModule.Diagnostic> = wsBoundaryDiagnostics(semantics.checkWorkspaceImports(_ws))
+    i = 0
+    while i < len(boundary):
+        out = out.append(boundary[i])
+        i = i + 1
+    let cross: Array<diagnosticsModule.Diagnostic> = wsCrossDiagnostics(semantics.checkWorkspaceCrossRefs(_ws, env = _state.env))
+    i = 0
+    while i < len(cross):
+        out = out.append(cross[i])
+        i = i + 1
+    var u: I32 = 0
+    while u < len(units):
+        let bytes: Array<U8> = module_loader.unitBytes(units[u])
+        var d: I32 = 0
+        while d < len(units[u].ast.items):
+            out = wsCheckDeclBodies(_state, u, units[u].ast.items[d], bytes, out)
+            d = d + 1
+        u = u + 1
+    let exprs: Array<diagnosticsModule.Diagnostic> = wsExprChecks(_state)
+    i = 0
+    while i < len(exprs):
+        out = out.append(exprs[i])
+        i = i + 1
+    return diagnosticsModule.sortDiagnostics(out)
+
+; 文本命中：整串相等即真，线性扫描小表。
+hasTextItem|func(_items: Array<String>, _value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(_items):
+        if _items[i] == _value:
+            return true
+        i = i + 1
+    return false
+
+; 工作区诊断转协议诊断：只取该单元路径的条目，跨度夹紧到正文长度。
+workspaceLspDiagnostics|func(_state: WorkspaceState, _unit: I32, _limit: I32,) -> (Array<LspDiagnostic>,):
+    var items: Array<LspDiagnostic> = []
+    if _unit < 0 || _unit >= len(_state.units):
+        return items
+    let path: String = _state.units[_unit].path
+    var i: I32 = 0
+    while i < len(_state.diagnostics):
+        let d: diagnosticsModule.Diagnostic = _state.diagnostics[i]
+        if d.file == path:
+            let span: DiagnosticSpan = labelSpanOf(d)
+            var item: LspDiagnostic = LspDiagnostic()
+            item.start = span.start
+            item.end = span.end
+            item.severity = severityCodeOf(d.severity)
+            item.code = d.code
+            item.message = d.message
+            items = items.append(clampedDiagnostic(item, _limit))
+        i = i + 1
+    return sortLspDiagnostics(items)
+
+; 工作区诊断数组：把条目编码成协议诊断数组文本；快照未就绪答空串。
+workspaceDiagnosticsArrayJson|func(_server: LspServer, _doc: DocumentState,) -> (String,):
+    let state: WorkspaceState = _server.workspace
+    if !state.ready:
+        return ""
+    let unitAt: I32 = documentUnitIndex(_server, state, _doc.uri)
+    if unitAt < 0:
+        return ""
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    let items: Array<LspDiagnostic> = workspaceLspDiagnostics(state, unitAt, source.byteLength())
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(items):
+        let one: LspDiagnostic = items[i]
+        let range: String = rangeJsonOf(source, one.start, one.end, _server.positionEncoding == 1)
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("range", range))
+        fields = fields.append(support.jsonMember("severity", "\(one.severity)"))
+        fields = fields.append(support.jsonMember("code", support.jsonEscapeText(one.code)))
+        fields = fields.append(support.jsonMember("source", support.jsonEscapeText("pini")))
+        fields = fields.append(support.jsonMember("message", support.jsonEscapeText(one.message)))
+        encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)
+
+; 文档诊断通知：快照可用时取工作区全量诊断，否则退回单文件语法快照。
+workspaceDiagnosticsBody|func(_server: LspServer, _doc: DocumentState,) -> (String,):
+    let full: String = workspaceDiagnosticsArrayJson(_server, _doc)
+    if len(full) == 0:
+        return publishDiagnosticsBody(_doc, _server.positionEncoding == 1)
+    var params: Array<support.JsonMember> = []
+    params = params.append(support.jsonMember("uri", support.jsonEscapeText(_doc.uri)))
+    params = params.append(support.jsonMember("version", "\(_doc.version)"))
+    params = params.append(support.jsonMember("diagnostics", full))
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("jsonrpc", support.jsonEscapeText("2.0")))
+    fields = fields.append(support.jsonMember("method", support.jsonEscapeText("textDocument/publishDiagnostics")))
+    fields = fields.append(support.jsonMember("params", support.jsonObjectText(params)))
+    return support.jsonObjectText(fields)
+
+; 去抖维护：脏标记满二百五十毫秒才重建快照，并重推所有打开文档的诊断。
+serviceWorkspaceAt|func(_server: LspServer, _nowMs: I64,) -> (Array<String>,):
+    var out: Array<String> = []
+    if !_server.workspaceDirty:
+        return out
+    if _nowMs - _server.dirtySinceMs < 250:
+        return out
+    refreshWorkspace(_server)
+    _server.workspaceDirty = false
+    _server.dirtyCount = 0
+    var i: I32 = 0
+    while i < len(_server.documents):
+        out = out.append(workspaceDiagnosticsBody(_server, _server.documents[i]))
+        i = i + 1
+    return out

@@ -1,0 +1,239 @@
+; 语义特性共用辅助：请求定位、文档注释、符号签名与协议位置拼装。
+; 特性处理器只调这里取上下文与文本，不在各文件重写字节换算。
+[semantic_support|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+diagnosticsModule = "../../../../packages/diagnostics"
+module_loader = "../../../../packages/module-loader"
+semantics = "../../../../packages/semantics"
+
+; 位置命中：文档、单元下标、字节偏移与归一文本。
+(PositionHit)
+unit: I32 = -1
+offset: I32 = 0
+text: String = ""
+uri: String = ""
+
+; 解析请求位置：取 textDocument.uri 与 position 行列，换算成字节偏移。
+semHitFromParams|func(_server: LspServer, _doc: support.JsonDocument, _params: I32, _state: WorkspaceState,) -> (PositionHit,):
+    var out: PositionHit = PositionHit()
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    out.uri = memberString(_doc, td, "uri")
+    let docAt: I32 = documentIndex(_server, out.uri)
+    if docAt < 0:
+        return out
+    out.text = _server.documents[docAt].text
+    out.unit = documentUnitIndex(_server, _state, out.uri)
+    let posNode: I32 = memberNode(_doc, _params, "position")
+    let line: I32 = memberInt(_doc, posNode, "line", 0)
+    let character: I32 = memberInt(_doc, posNode, "character", 0)
+    let source: support.SourceText = support.makeSourceText(out.text)
+    out.offset = positionOffset(source, line, character, _server.positionEncoding == 1)
+    return out
+
+; 请求文档文本：已打开文档取其正文，不取工作区快照的旧副本。
+semTextOfUri|func(_server: LspServer, _state: WorkspaceState, _uri: String,) -> (String,):
+    let docAt: I32 = documentIndex(_server, _uri)
+    if docAt >= 0:
+        return _server.documents[docAt].text
+    let unitAt: I32 = documentUnitIndex(_server, _state, _uri)
+    if unitAt >= 0:
+        return _state.units[unitAt].text
+    return ""
+
+; 文档注释：声明上方连续的 `#` 行，去掉标记与一个可选空格后按原序拼接。
+semDocComment|func(_state: WorkspaceState, _unit: I32, _offset: I32,) -> (String,):
+    if _unit < 0 || _unit >= len(_state.units):
+        return ""
+    let text: String = _state.units[_unit].text
+    let source: support.SourceText = support.makeSourceText(text)
+    let line: I32 = source.lineOf(_offset)
+    if line <= 0:
+        return ""
+    var collected: Array<String> = []
+    var row: I32 = line - 1
+    var going: Bool = true
+    while row >= 0 && going:
+        let start: I32 = source.lineStart(row)
+        let end: I32 = lineContentEnd(source, row)
+        let raw: String = utf8Decode(source.bytes, start, end)
+        let trimmed: String = trimStartSpaces(raw)
+        if !hasTextPrefix(trimmed, "#"):
+            going = false
+        else:
+            var content: String = trimmed.substring(1, len(trimmed))
+            if hasTextPrefix(content, " "):
+                content = content.substring(1, len(content))
+            collected = collected.append(content)
+            row = row - 1
+    var out: String = ""
+    var i: I32 = len(collected) - 1
+    while i >= 0:
+        if len(out) > 0:
+            out = out + "\n"
+        out = out + collected[i]
+        i = i - 1
+    return out
+
+; 声明头文本：函数取规范化签名，其余取声明所在行原文。
+semDeclHeader|func(_state: WorkspaceState, _unit: I32, _declId: I32,) -> (String,):
+    if _unit < 0 || _unit >= len(_state.units):
+        return ""
+    let unit: module_loader.CompilationUnit = _state.units[_unit]
+    if _declId < 0 || _declId >= unit.ast.declCount():
+        return ""
+    let decl: syntax.DeclNode = unit.ast.decls[_declId]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    if syntax.isFunctionDeclCode(decl.kind):
+        let line: String = semantics.signatureLine(unit = unit, bytes = bytes, decl = decl)
+        if hasTextPrefix(line, "sig "):
+            return line.substring(4, len(line))
+        return line
+    let source: support.SourceText = support.makeSourceText(unit.text)
+    let end: I32 = lineContentEnd(source, source.lineOf(decl.start))
+    return trimSpaces(utf8Decode(source.bytes, decl.start, end))
+
+; 符号声明指向：按符号下标取单元与声明下标，未命中两项为负一。
+semSymbolDeclRef|func(_state: WorkspaceState, _symbol: I32,) -> (semantics.DeclRef,):
+    var out: semantics.DeclRef = semantics.DeclRef()
+    if _symbol < 0 || _symbol >= len(_state.env.table.symbols):
+        return out
+    let sym: semantics.Symbol = _state.env.table.symbols[_symbol]
+    return semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
+
+; 符号悬停文本：种类名、声明头与文档注释合成 Markdown。
+semSymbolHover|func(_state: WorkspaceState, _symbol: I32,) -> (String,):
+    if _symbol < 0 || _symbol >= len(_state.env.table.symbols):
+        return ""
+    let sym: semantics.Symbol = _state.env.table.symbols[_symbol]
+    let ref: semantics.DeclRef = semSymbolDeclRef(_state, _symbol)
+    var header: String = sym.spelling
+    var doc: String = ""
+    if ref.unit >= 0 && ref.decl >= 0:
+        header = semDeclHeader(_state, ref.unit, ref.decl)
+        let decl: syntax.DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
+        doc = semDocComment(_state, ref.unit, decl.start)
+    var out: String = "```pini\n" + semantics.symbolKindName(sym.kind) + " " + sym.spelling + "\n" + header + "\n```"
+    if len(doc) > 0:
+        out = out + "\n\n" + doc
+    return out
+
+; 局部悬停文本：局部种类、名字与已推得的类型。
+semLocalHover|func(_state: WorkspaceState, _localAt: I32,) -> (String,):
+    if _localAt < 0 || _localAt >= len(_state.locals):
+        return ""
+    let row: LocalEntry = _state.locals[_localAt]
+    var kindText: String = "局部变量"
+    if row.kind == 1:
+        kindText = "参数"
+    elif row.kind == 2:
+        kindText = "循环变量"
+    elif row.kind == 3:
+        kindText = "模式绑定"
+    var line: String = kindText + " " + row.name
+    if row.typeId >= 0 && row.typeId < len(_state.env.types.pool.entries):
+        line = line + ": " + semantics.typeText(pool = _state.env.types.pool, id = row.typeId)
+    return "```pini\n" + line + "\n```"
+
+; 内建悬停文本：函数带形参名，成员带所有者与方法名。
+semBuiltinHover|func(_state: WorkspaceState, _target: String,) -> (String,):
+    let name: String = _target.substring(1, len(_target))
+    let at: I32 = semantics.findBuiltinFunction(functions = _state.env.functions, name = name)
+    if at >= 0:
+        let fn: semantics.BuiltinFunction = _state.env.functions[at]
+        var parts: String = ""
+        var i: I32 = 0
+        while i < len(fn.params):
+            if i > 0:
+                parts = parts + ", "
+            parts = parts + fn.params[i].name
+            i = i + 1
+        if fn.variadic:
+            if len(parts) > 0:
+                parts = parts + ", ..."
+            else:
+                parts = parts + "..."
+        return "```pini\n内建函数 " + name + "(" + parts + ")\n```"
+    let dot: I32 = name.indexOf(".")
+    if dot > 0:
+        return "```pini\n内建成员 " + name.substring(dot + 1, len(name)) + "（" + name.slice(0, dot) + "）\n```"
+    return "```pini\n内建 " + name + "\n```"
+
+; 符号种类映射：语义符号种类与声明类别转 LSP SymbolKind 数值。
+semLspKindOfSymbol|func(_state: WorkspaceState, _symbol: I32,) -> (I32,):
+    let sym: semantics.Symbol = _state.env.table.symbols[_symbol]
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolFunction):
+        if len(sym.owner) > 0:
+            return 6
+        return 12
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolVariable):
+        return 13
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolField):
+        return 8
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolVariant):
+        return 22
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolParam):
+        return 13
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolImport):
+        return 2
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolTrait):
+        return 11
+    if semantics.isSymbolKind(kind = sym.kind, expected = .symbolType):
+        let ref: semantics.DeclRef = semSymbolDeclRef(_state, _symbol)
+        if ref.unit >= 0 && ref.decl >= 0:
+            let decl: syntax.DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
+            if syntax.isEnumDeclCode(decl.kind):
+                return 10
+            if syntax.isObjectDeclCode(decl.kind):
+                return 5
+            return 23
+        return 23
+    return 13
+
+; 位置 JSON：单元内的字节区间转协议区间。
+semRangeJsonIn|func(_state: WorkspaceState, _unit: I32, _start: I32, _end: I32, _utf16: Bool,) -> (String,):
+    if _unit < 0 || _unit >= len(_state.units):
+        return "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}"
+    let source: support.SourceText = support.makeSourceText(_state.units[_unit].text)
+    return rangeJsonOf(source, _start, _end, _utf16)
+
+; 位置对象：单个单元内位置转 Location 对象文本。
+semLocationJson|func(_state: WorkspaceState, _unit: I32, _start: I32, _end: I32, _utf16: Bool,) -> (String,):
+    var members: Array<support.JsonMember> = []
+    let uriText: String = pathToUri(unitAbsPath(_state.root, _state.units[_unit].path))
+    members = members.append(support.jsonMember("uri", support.jsonEscapeText(uriText)))
+    members = members.append(support.jsonMember("range", semRangeJsonIn(_state, _unit, _start, _end, _utf16)))
+    return support.jsonObjectText(members)
+
+; 整理编辑：按单元与起点生成 TextEdit 数组并转 JSON 数组。
+semTextEditsJson|func(_state: WorkspaceState, _rows: Array<Occurrence>, _newText: String, _utf16: Bool,) -> (String,):
+    let source: support.SourceText = support.makeSourceText(_state.units[_rows[0].unit].text)
+    var encoded: Array<String> = []
+    var i: I32 = 0
+    while i < len(_rows):
+        let row: Occurrence = _rows[i]
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("range", rangeJsonOf(source, row.start, row.end, _utf16)))
+        fields = fields.append(support.jsonMember("newText", support.jsonEscapeText(_newText)))
+        encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)
+
+; JSON 值或错误：简单成员对象拼装，减少各处理器重复样板。
+semObjectJson|func(_members: Array<support.JsonMember>,) -> (String,):
+    return support.jsonObjectText(_members)
+
+; 仅取文本行：按字节区间解出源内文本，用于签名标签与诊断拼接。
+semSliceText|func(_state: WorkspaceState, _unit: I32, _start: I32, _end: I32,) -> (String,):
+    if _unit < 0 || _unit >= len(_state.units):
+        return ""
+    let source: support.SourceText = support.makeSourceText(_state.units[_unit].text)
+    var lo: I32 = _start
+    var hi: I32 = _end
+    if lo < 0:
+        lo = 0
+    if hi > source.byteLength():
+        hi = source.byteLength()
+    if hi < lo:
+        hi = lo
+    return utf8Decode(source.bytes, lo, hi)

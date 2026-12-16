@@ -1,0 +1,307 @@
+; 导航与引用：悬停、定义、声明、类型定义、实现跳转、引用、重命名与工作区符号。
+; 所有结果都从快照的出现索引与符号表派生，跨文件按身份串归并。
+[navigation|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+semantics = "../../../../packages/semantics"
+module_loader = "../../../../packages/module-loader"
+
+; 局部下标：从身份串解析单元与声明起点并回查局部表，未命中答负一。
+semLocalIndexFromTarget|func(_state: WorkspaceState, _target: String,) -> (I32,):
+    if !hasTextPrefix(_target, "L"):
+        return -1
+    let sep: I32 = _target.indexOf(":")
+    if sep <= 1:
+        return -1
+    let unitAt: I32 = parseDecimal(_target.slice(1, sep))
+    let start: I32 = parseDecimal(_target.substring(sep + 1, len(_target)))
+    var i: I32 = 0
+    while i < len(_state.locals):
+        let row: LocalEntry = _state.locals[i]
+        if row.unit == unitAt && row.declStart == start:
+            return i
+        i = i + 1
+    return -1
+
+; 成员错误解析：布尔成员取值取缺省，仅 true 才真。
+memberBool|func(_doc: support.JsonDocument, _node: I32, _key: String, _fallback: Bool,) -> (Bool,):
+    let at: I32 = memberNode(_doc, _node, _key)
+    if at < 0:
+        return _fallback
+    if support.jsonKindTagOf(_doc, at) == 1:
+        return support.jsonBoolOf(_doc, at)
+    return _fallback
+
+; 悬停响应：取光标处出现的目标身份并拼 Markdown 与区间。
+hoverResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return "null"
+    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if at < 0:
+        return "null"
+    let occ: Occurrence = state.occurrences[at]
+    var markdown: String = ""
+    if hasTextPrefix(occ.target, "S"):
+        let symbol: I32 = parseDecimal(occ.target.substring(1, len(occ.target)))
+        markdown = semSymbolHover(state, symbol)
+    elif hasTextPrefix(occ.target, "L"):
+        let localAt: I32 = semLocalIndexFromTarget(state, occ.target)
+        markdown = semLocalHover(state, localAt)
+    elif hasTextPrefix(occ.target, "B"):
+        markdown = semBuiltinHover(state, occ.target)
+    elif hasTextPrefix(occ.target, "I"):
+        let impAt: I32 = parseDecimal(occ.target.substring(1, len(occ.target)))
+        if impAt >= 0 && impAt < len(state.env.table.imports):
+            let sym: semantics.Symbol = state.env.table.imports[impAt]
+            let unitAt: I32 = unitIndexByPath(state, sym.file)
+            let ref: semantics.DeclRef = semantics.lookupDecl(index = state.env.decls, file = sym.file, offset = sym.offset)
+            var header: String = "导入别名 " + sym.spelling
+            if ref.unit >= 0 && ref.decl >= 0:
+                header = semDeclHeader(state, ref.unit, ref.decl)
+            markdown = "```pini\n" + header + "\n```"
+    if len(markdown) == 0:
+        return "null"
+    var fields: Array<support.JsonMember> = []
+    var contents: Array<support.JsonMember> = []
+    contents = contents.append(support.jsonMember("kind", support.jsonEscapeText("markdown")))
+    contents = contents.append(support.jsonMember("value", support.jsonEscapeText(markdown)))
+    fields = fields.append(support.jsonMember("contents", support.jsonObjectText(contents)))
+    fields = fields.append(support.jsonMember("range", semRangeJsonIn(state, occ.unit, occ.start, occ.end, _server.positionEncoding == 1)))
+    return support.jsonObjectText(fields)
+
+; 符号位置数组：目标声明位转单元素 Location 数组，无位答 null。
+semDeclLocationArray|func(_state: WorkspaceState, _target: String, _utf16: Bool,) -> (String,):
+    let site: Occurrence = targetDeclSite(_state, _target)
+    if site.unit < 0:
+        return "null"
+    var items: Array<String> = []
+    items = items.append(semLocationJson(_state, site.unit, site.start, site.end, _utf16))
+    return support.jsonArrayText(items)
+
+; 导航响应：模式零为定义与声明，一为类型定义，二为实现跳转。
+navResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32, _mode: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return "null"
+    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
+    let utf16: Bool = _server.positionEncoding == 1
+    if _mode == 0:
+        if at < 0:
+            return "null"
+        return semDeclLocationArray(state, state.occurrences[at].target, utf16)
+    if _mode == 1:
+        return navTypeDefinition(state, hit, at, utf16)
+    return navImplementation(state, hit, at, utf16)
+
+; 类型定义：符号为类型本身时跳到声明，否则取光标处表达式的类型名再查顶层符号。
+navTypeDefinition|func(_state: WorkspaceState, _hit: PositionHit, _occAt: I32, _utf16: Bool,) -> (String,):
+    if _occAt >= 0 && hasTextPrefix(_state.occurrences[_occAt].target, "S"):
+        let symbol: I32 = parseDecimal(_state.occurrences[_occAt].target.substring(1, len(_state.occurrences[_occAt].target)))
+        if symbol >= 0 && symbol < len(_state.env.table.symbols):
+            if semantics.isSymbolKind(kind = _state.env.table.symbols[symbol].kind, expected = .symbolType):
+                return semDeclLocationArray(_state, occSymbolTarget(symbol), _utf16)
+    if _hit.unit < 0 || _hit.unit >= len(_state.units):
+        return "null"
+    let ast: syntax.Ast = _state.units[_hit.unit].ast
+    var typeId: I32 = -1
+    var bestWidth: I32 = 1000000000
+    var e: I32 = 0
+    while e < ast.exprCount():
+        let node: ExprNode = ast.exprAt(e)
+        if node.start <= _hit.offset && _hit.offset <= node.end:
+            let width: I32 = node.end - node.start
+            if width <= bestWidth:
+                let one: I32 = semantics.exprTypeAt(table = _state.types, unit = _hit.unit, node = e)
+                if one >= 0:
+                    typeId = one
+                    bestWidth = width
+        e = e + 1
+    if typeId < 0 || typeId >= len(_state.env.types.pool.entries):
+        return "null"
+    let entry: semantics.TypeEntry = _state.env.types.pool.entries[typeId]
+    if len(entry.name) == 0:
+        return "null"
+    let symbol: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = entry.name)
+    if symbol < 0:
+        return "null"
+    return semDeclLocationArray(_state, occSymbolTarget(symbol), _utf16)
+
+; 实现跳转：特征名找实现目标同名的块，特征方法名找各实现块里的同名方法。
+navImplementation|func(_state: WorkspaceState, _hit: PositionHit, _occAt: I32, _utf16: Bool,) -> (String,):
+    if _occurrence_valid(_occAt, _state) && hasTextPrefix(_state.occurrences[_occAt].target, "S"):
+        let raw: String = _state.occurrences[_occAt].target.substring(1, len(_state.occurrences[_occAt].target))
+        let symbol: I32 = parseDecimal(raw)
+        if symbol >= 0 && symbol < len(_state.env.table.symbols):
+            let sym: semantics.Symbol = _state.env.table.symbols[symbol]
+            let owner: String = sym.owner
+            var targetName: String = sym.spelling
+            if semantics.isSymbolKind(kind = sym.kind, expected = .symbolFunction) && len(owner) > 0:
+                targetName = owner
+            var items: Array<String> = []
+            var u: I32 = 0
+            while u < len(_state.units):
+                let ast: syntax.Ast = _state.units[u].ast
+                let bytes: Array<U8> = module_loader.unitBytes(_state.units[u])
+                var i: I32 = 0
+                while i < len(ast.items):
+                    let decl: DeclNode = ast.decls[ast.items[i]]
+                    if syntax.isImplDeclCode(decl.kind) || syntax.isTraitImplCode(decl.kind):
+                        let blockName: String = semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                        if blockName == targetName:
+                            if semantics.isSymbolKind(kind = sym.kind, expected = .symbolFunction) && len(sym.owner) > 0:
+                                var k: I32 = 0
+                                while k < len(decl.kids):
+                                    let member: DeclNode = ast.decls[decl.kids[k]]
+                                    if syntax.isFunctionDeclCode(member.kind):
+                                        let memberName: String = semantics.decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+                                        if memberName == sym.spelling:
+                                            items = items.append(semLocationJson(_state, u, member.nameStart, member.nameEnd, _utf16))
+                                    k = k + 1
+                            else:
+                                items = items.append(semLocationJson(_state, u, decl.nameStart, decl.nameEnd, _utf16))
+                    i = i + 1
+                u = u + 1
+            return support.jsonArrayText(items)
+    return "null"
+
+; 出现下标有效性：越界视为无效。
+_occurrence_valid|func(_at: I32, _state: WorkspaceState,) -> (Bool,):
+    return _at >= 0 && _at < len(_state.occurrences)
+
+; 引用响应：按目标取全部出现位，按单元与起点排序，可按是否含声明过滤。
+referencesResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return "[]"
+    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if at < 0:
+        return "[]"
+    let target: String = state.occurrences[at].target
+    let ctx: I32 = memberNode(_doc, _params, "context")
+    let includeDecl: Bool = memberBool(_doc, ctx, "includeDeclaration", false)
+    let rows: Array<Occurrence> = targetOccurrences(state, target, includeDecl)
+    let sorted: Array<Occurrence> = sortOccurrences(rows)
+    var items: Array<String> = []
+    let utf16: Bool = _server.positionEncoding == 1
+    var i: I32 = 0
+    while i < len(sorted):
+        let row: Occurrence = sorted[i]
+        items = items.append(semLocationJson(state, row.unit, row.start, row.end, utf16))
+        i = i + 1
+    return support.jsonArrayText(items)
+
+; 出现排序：先按单元再按起点，稳定插入排序。
+sortOccurrences|func(_rows: Array<Occurrence>,) -> (Array<Occurrence>,):
+    var out: Array<Occurrence> = _rows
+    var i: I32 = 1
+    while i < len(out):
+        let current: Occurrence = out[i]
+        var j: I32 = i - 1
+        var going: Bool = true
+        while j >= 0 && going:
+            let prev: Occurrence = out[j]
+            var later: Bool = false
+            if prev.unit > current.unit:
+                later = true
+            elif prev.unit == current.unit && prev.start > current.start:
+                later = true
+            if !later:
+                going = false
+            else:
+                out[j + 1] = prev
+                j = j - 1
+        out[j + 1] = current
+        i = i + 1
+    return out
+
+; 准备重命名：内建与未解析位置不参与，其余回区间与占位名。
+prepareRenameResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return "null"
+    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if at < 0:
+        return "null"
+    let occ: Occurrence = state.occurrences[at]
+    if hasTextPrefix(occ.target, "B") || len(occ.target) == 0:
+        return "null"
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("range", semRangeJsonIn(state, occ.unit, occ.start, occ.end, _server.positionEncoding == 1)))
+    fields = fields.append(support.jsonMember("placeholder", support.jsonEscapeText(occ.name)))
+    return support.jsonObjectText(fields)
+
+; 名字合法判定：非空且不含空白与控制字符，首字符不能是数字。
+validRenameText|func(_text: String,) -> (Bool,):
+    if len(_text) == 0:
+        return false
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var i: I32 = 0
+    while i < len(bytes):
+        let value: I32 = tempByteToInt(bytes[i])
+        if value <= 32 || value == 46 || value == 58 || value == 40 || value == 41:
+            return false
+        i = i + 1
+    let first: I32 = tempByteToInt(bytes[0])
+    if first >= 48 && first <= 57:
+        return false
+    return true
+
+; 重命名响应：按目标收集含声明位的全部出现，按文件分组构造 edits。
+renameResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32, _idText: String,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return rpcErrorBody(_idText, -32602, "无法定位重命名目标")
+    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if at < 0:
+        return rpcErrorBody(_idText, -32602, "无法定位重命名目标")
+    let occ: Occurrence = state.occurrences[at]
+    let newName: String = memberString(_doc, _params, "newName")
+    if !validRenameText(newName) || hasTextPrefix(occ.target, "B"):
+        return rpcErrorBody(_idText, -32602, "新名字不合法或目标不可改名")
+    let rows: Array<Occurrence> = sortOccurrences(targetOccurrences(state, occ.target, true))
+    let utf16: Bool = _server.positionEncoding == 1
+    var changes: Array<support.JsonMember> = []
+    var u: I32 = 0
+    while u < len(state.units):
+        var filtered: Array<Occurrence> = []
+        var i: I32 = 0
+        while i < len(rows):
+            if rows[i].unit == u:
+                filtered = filtered.append(rows[i])
+            i = i + 1
+        if len(filtered) > 0:
+            let uriText: String = pathToUri(unitAbsPath(state.root, state.units[u].path))
+            changes = changes.append(support.jsonMember(uriText, semTextEditsJson(state, filtered, newName, utf16)))
+        u = u + 1
+    var root: Array<support.JsonMember> = []
+    root = root.append(support.jsonMember("changes", support.jsonObjectText(changes)))
+    return support.jsonObjectText(root)
+
+; 工作区符号响应：按查询串做大小写不敏感子串过滤，输出符号位置表。
+workspaceSymbolResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let query: String = asciiLower(memberString(_doc, _params, "query"))
+    let utf16: Bool = _server.positionEncoding == 1
+    var items: Array<String> = []
+    var i: I32 = 0
+    while i < len(state.env.table.symbols):
+        let sym: semantics.Symbol = state.env.table.symbols[i]
+        let lowered: String = asciiLower(sym.spelling)
+        if len(query) == 0 || lowered.indexOf(query) >= 0:
+            let site: Occurrence = targetDeclSite(state, occSymbolTarget(i))
+            if site.unit >= 0:
+                var fields: Array<support.JsonMember> = []
+                fields = fields.append(support.jsonMember("name", support.jsonEscapeText(sym.spelling)))
+                fields = fields.append(support.jsonMember("kind", "\(semLspKindOfSymbol(state, i))"))
+                fields = fields.append(support.jsonMember("location", semLocationJson(state, site.unit, site.start, site.end, utf16)))
+                if len(sym.owner) > 0:
+                    fields = fields.append(support.jsonMember("containerName", support.jsonEscapeText(sym.owner)))
+                items = items.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(items)
