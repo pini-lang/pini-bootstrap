@@ -1,0 +1,188 @@
+; 后台索引用例：进度通知、取消在让出点、期间可响应、过期结果舍弃与部分诊断流。
+[background_test|import]
+support = "../../packages/support"
+
+; 后台夹具根：多包语义工作区目录。
+后台根目录|func() -> (String,):
+    return moduleRoot() + "/../fixtures/lsp/workspaces/semantic"
+
+; 后台文档 URI：按工作区相对路径拼出。
+后台文档URI|func(_rel: String,) -> (String,):
+    return "file://" + 后台根目录() + "/" + _rel
+
+; 后台丢弃发送：通知场景只关心状态变化。
+后台发送|func(_server: LspServer, _body: String,) -> ():
+    let ignored: Array<String> = handleIncomingBody(_server, _body)
+    return
+
+; 后台开会话：初始化并打开指定文档；进度能力按开关写进 capabilities。
+后台开会话|func(_server: LspServer, _root: String, _workDone: Bool,) -> ():
+    var windowCaps: String = ""
+    if _workDone:
+        windowCaps = ",\"window\":{\"workDoneProgress\":true}"
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}" + windowCaps + "},\"rootUri\":\"file://" + _root + "\"}}"
+    后台发送(_server, initReq)
+    后台发送(_server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    return
+
+; 后台打开文档：按磁盘全文打开指定相对路径并回正文。
+后台打开|func(_server: LspServer, _rel: String,) -> (String,):
+    let text: String = normalizeLineEndings(readFile(后台根目录() + "/" + _rel))
+    let uri: String = 后台文档URI(_rel)
+    let body: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(text) + "}}}"
+    后台发送(_server, body)
+    return text
+
+; 后台改文档：整篇替换并推进版本，回该通知的输出帧。
+后台改文档|func(_server: LspServer, _uri: String, _version: I32, _text: String,) -> (Array<String>,):
+    let body: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\",\"version\":" + "\(_version)" + "},\"contentChanges\":[{\"text\":" + support.jsonEscapeText(_text) + "}]}}"
+    return handleIncomingBody(_server, body)
+
+; 后台发起重建：发送显式重建命令并取初始输出，响应延迟到任务完成。
+后台发起重建|func(_server: LspServer, _id: I32,) -> (Array<String>,):
+    return handleIncomingBody(_server, "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+
+; 后台重建完成：发命令后驱动后台任务到完成，回全部输出帧。
+后台重建完成|func(_server: LspServer, _id: I32,) -> (Array<String>,):
+    let initial: Array<String> = 后台发起重建(_server, _id)
+    let driven: Array<String> = driveIndexToCompletion(_server)
+    return appendFrameList(initial, driven)
+
+; 后台查响应：在输出帧里找带指定编号的最终回执，未找到答空串。
+后台查响应|func(_outputs: Array<String>, _id: I32,) -> (String,):
+    let marker: String = "\"id\":" + "\(_id)" + ","
+    var i: I32 = 0
+    while i < len(_outputs):
+        if _outputs[i].contains(marker):
+            return _outputs[i]
+        i = i + 1
+    return ""
+
+; 后台含帧：输出表里是否有帧同时含两个给定子串。
+后台含帧|func(_outputs: Array<String>, _first: String, _second: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(_outputs):
+        if _outputs[i].contains(_first) && _outputs[i].contains(_second):
+            return true
+        i = i + 1
+    return false
+
+; 进度与回执：声明原生进度时发创建请求与 begin/report/end，延迟响应携带完整画像。
+后台进度与最终回执|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    后台打开(server, "app/src/api/main.pini")
+    let outputs: Array<String> = 后台重建完成(server, 70)
+    assert(后台含帧(outputs, "window/workDoneProgress/create", "pini-index-"), "应发进度创建请求，输出：" + "\\(len(outputs))")
+    assert(后台含帧(outputs, "$/progress", "\"kind\":\"begin\""), "应发进度 begin")
+    assert(后台含帧(outputs, "$/progress", "\"kind\":\"report\""), "应发进度 report")
+    assert(后台含帧(outputs, "$/progress", "\"kind\":\"end\""), "应发进度 end")
+    let reply: String = 后台查响应(outputs, 70)
+    assert(reply.contains("\"profile\"") && reply.contains("\"status\":\"done\""), "最终回执应带画像与完成状态，实得：" + reply)
+    assert(reply.contains("\"name\":\"装载\"") && reply.contains("\"name\":\"释放\""), "回执应带首尾阶段")
+    assert(server.workspace.ready && !server.workspaceDirty && !server.workspace.cancelledBuild, "完成后快照应就绪且清脏")
+    assert(len(server.workspace.profile.phases) == 12, "画像应有十二个阶段")
+    return
+
+; 取消生效：取消请求命中在途任务后在检查点停下，回取消错误并保留旧状。
+后台取消在让出点生效|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    后台打开(server, "app/src/api/main.pini")
+    let initial: Array<String> = 后台发起重建(server, 60)
+    assert(len(initial) == 0, "延迟响应的命令初始不应回结果")
+    let future = bgIndexWorker(input = prepareIndexStart(server))
+    let outputs: Array<String> = beginIndexOutputs(server)
+    assert(server.indexActive, "任务起后应标记在途")
+    后台发送(server, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":60}}")
+    assert(server.indexCancelRequested, "取消请求应命中在途任务")
+    future.cancel()
+    var guard: I32 = 0
+    while !server.indexDoneMarked && guard < 5000:
+        let frames: Array<String> = serviceIndexProgress(server)
+        var fi: I32 = 0
+        while fi < len(frames):
+            outputs = outputs.append(frames[fi])
+            fi = fi + 1
+        sleep(1)
+        guard = guard + 1
+    var finished: Array<String> = []
+    match wait future:
+        case .ok(built,):
+            finished = finishIndexBuilt(server, built)
+        case .err(_reason,):
+            finished = finishIndexError(server, "已取消")
+    outputs = appendFrameList(outputs, finished)
+    let reply: String = 后台查响应(outputs, 60)
+    assert(reply.contains("-32800"), "取消应回取消错误，实得：" + reply)
+    assert(后台含帧(outputs, "$/progress", "\"kind\":\"end\""), "取消应发进度 end")
+    assert(server.indexFinishedStatus == "cancelled", "状态应为已取消，实得：" + server.indexFinishedStatus)
+    assert(!server.workspace.ready && server.workspaceDirty && !server.indexActive, "取消后保留脏状且不在途")
+    return
+
+; 期间可响应：索引在途时编辑、语法诊断、降级悬停、忙回执与部分诊断都能立即回应。
+后台索引期间可响应|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    let appText: String = 后台打开(server, "app/src/api/main.pini")
+    let appUri: String = 后台文档URI("app/src/api/main.pini")
+    let initial: Array<String> = 后台发起重建(server, 61)
+    assert(len(initial) == 0, "重建命令初始不应回结果")
+    let future = bgIndexWorker(input = prepareIndexStart(server))
+    var outputs: Array<String> = beginIndexOutputs(server)
+    assert(server.indexActive && !server.workspace.ready, "任务应在途且未就绪")
+    let badText: String = appText + "\n坏|func( -> (\n"
+    let changeOut: Array<String> = 后台改文档(server, appUri, 2, badText)
+    assert(len(changeOut) == 1 && changeOut[0].contains("textDocument/publishDiagnostics"), "在途编辑应立即推语法诊断，实得：" + "\(len(changeOut))")
+    let hoverReq: String = "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"position\":{\"line\":0,\"character\":0}}}"
+    let hoverOut: String = firstOutput(handleIncomingBody(server, hoverReq))
+    assert(hoverOut.contains("\"result\":null"), "未就绪悬停应快速降级，实得：" + hoverOut)
+    let busyOut: String = firstOutput(后台发起重建(server, 62))
+    assert(busyOut.contains("\"status\":\"busy\""), "在途重复重建应回忙回执，实得：" + busyOut)
+    let partialReq: String = "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"workspace/diagnostic\",\"params\":{\"previousResultIds\":[],\"partialResultToken\":\"live-1\"}}"
+    let partialOut: Array<String> = handleIncomingBody(server, partialReq)
+    assert(len(partialOut) >= 2, "部分诊断应在最终响应前推进度帧，实得：" + "\\(len(partialOut))")
+    assert(后台含帧(partialOut, "$/progress", "\"token\":\"live-1\""), "部分结果进度应回带请求令牌")
+    assert(len(partialOut) > 0 && partialOut[len(partialOut) - 1].contains("\"id\":63"), "部分诊断最终响应应带请求编号")
+    var guard: I32 = 0
+    while !server.indexDoneMarked && guard < 60000:
+        let frames: Array<String> = serviceIndexProgress(server)
+        var fi: I32 = 0
+        while fi < len(frames):
+            outputs = outputs.append(frames[fi])
+            fi = fi + 1
+        sleep(1)
+        guard = guard + 1
+    var finished: Array<String> = []
+    match wait future:
+        case .ok(built,):
+            finished = finishIndexBuilt(server, built)
+        case .err(_reason,):
+            finished = finishIndexError(server, "已取消")
+    outputs = appendFrameList(outputs, finished)
+    let reply: String = 后台查响应(outputs, 61)
+    assert(reply.contains("\"status\":\"stale\""), "在途编辑后旧结果应舍弃，实得：" + reply)
+    assert(server.indexFinishedStatus == "stale", "状态应为过期，实得：" + server.indexFinishedStatus)
+    assert(!server.workspace.ready && server.workspaceDirty && !server.indexActive, "过期结果不应发布或清脏")
+    return
+
+; 部分结果流：快照就绪后带 partialResultToken 拉工作区诊断，报告经进度帧分批送达。
+后台诊断部分结果流|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    后台打开(server, "app/src/api/main.pini")
+    后台打开(server, "lib/src/api/main.pini")
+    后台重建完成(server, 71)
+    assert(server.workspace.ready && !server.workspaceDirty, "重建后应就绪")
+    let pullReq: String = "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"workspace/diagnostic\",\"params\":{\"previousResultIds\":[],\"partialResultToken\":\"part-9\"}}"
+    let pullOut: Array<String> = handleIncomingBody(server, pullReq)
+    assert(len(pullOut) >= 2, "部分结果应至少一帧进度加最终响应，实得：" + "\\(len(pullOut))")
+    assert(后台含帧(pullOut, "$/progress", "\"token\":\"part-9\""), "进度帧应带请求令牌")
+    assert(后台含帧(pullOut, "$/progress", "\"items\":"), "进度帧应带报告数组")
+    let last: String = pullOut[len(pullOut) - 1]
+    assert(last.contains("\"id\":72") && last.contains("\"result\":{\"items\":[]}"), "最终响应应余空数组，实得：" + last)
+    return

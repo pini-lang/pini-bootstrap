@@ -83,8 +83,8 @@ workspaceDocReport|func(_uri: String, _resultId: String, _itemsJson: String, _pr
     fields = fields.append(support.jsonMember("items", _itemsJson))
     return support.jsonObjectText(fields)
 
-; 工作区诊断响应：先列打开文档，快照可用时再补未打开但有诊断的工作区单元。
-workspaceDiagnosticResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+; 工作区报告收集：先列打开文档，快照可用时再补未打开但有诊断的工作区单元。
+collectWorkspaceReports|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (Array<String>,):
     let state: WorkspaceState = _server.workspace
     let fresh: Bool = workspaceAvailable(_server)
     let utf16: Bool = _server.positionEncoding == 1
@@ -116,6 +116,45 @@ workspaceDiagnosticResponse|func(_server: LspServer, _doc: support.JsonDocument,
                     reports = reports.append(workspaceDocReport(uriText, resultId, itemsJson, previous))
                     seen = seen.append(uriText)
             u = u + 1
+    return reports
+
+; 工作区诊断响应：报告数组整体回一份。
+workspaceDiagnosticResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let reports: Array<String> = collectWorkspaceReports(_server, _doc, _params)
     var out: Array<support.JsonMember> = []
     out = out.append(support.jsonMember("items", support.jsonArrayText(reports)))
     return support.jsonObjectText(out)
+
+; 部分结果令牌：请求带字符串或数值令牌时回其 JSON 原文，缺席或空答空串。
+partialTokenRaw|func(_doc: support.JsonDocument, _params: I32,) -> (String,):
+    let node: I32 = memberNode(_doc, _params, "partialResultToken")
+    if node < 0:
+        return ""
+    let kind: I32 = support.jsonKindTagOf(_doc, node)
+    if kind == 3 || kind == 2:
+        return idRawText(_doc, node)
+    return ""
+
+; 部分结果进度帧：工作区报告按每四条一批经 $/progress 推送，令牌原样回带。
+workspaceDiagnosticPartialFrames|func(_server: LspServer, _doc: support.JsonDocument, _params: I32, _tokenRaw: String,) -> (Array<String>,):
+    var frames: Array<String> = []
+    let reports: Array<String> = collectWorkspaceReports(_server, _doc, _params)
+    var i: I32 = 0
+    while i < len(reports):
+        var batch: Array<String> = []
+        var n: I32 = 0
+        while n < 4 && i < len(reports):
+            batch = batch.append(reports[i])
+            i = i + 1
+            n = n + 1
+        var valueFields: Array<support.JsonMember> = []
+        valueFields = valueFields.append(support.jsonMember("items", support.jsonArrayText(batch)))
+        var paramsFields: Array<support.JsonMember> = []
+        paramsFields = paramsFields.append(support.jsonMember("token", _tokenRaw))
+        paramsFields = paramsFields.append(support.jsonMember("value", support.jsonObjectText(valueFields)))
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("jsonrpc", support.jsonEscapeText("2.0")))
+        fields = fields.append(support.jsonMember("method", support.jsonEscapeText("$/progress")))
+        fields = fields.append(support.jsonMember("params", support.jsonObjectText(paramsFields)))
+        frames = frames.append(support.jsonObjectText(fields))
+    return frames

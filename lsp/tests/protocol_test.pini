@@ -26,6 +26,17 @@ sendBody|func(_server: LspServer, _body: String,) -> ():
     let ignored: Array<String> = handleIncomingBody(_server, _body)
     return
 
+; 重建命令并驱动后台任务到完成：收齐初始输出、进度与最终回执。
+rebuildOutputs|func(_server: LspServer, _id: I32,) -> (Array<String>,):
+    let initial: Array<String> = handleIncomingBody(_server, "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    let driven: Array<String> = driveIndexToCompletion(_server)
+    return appendFrameList(initial, driven)
+
+; 发送重建命令并丢弃回执：只关心索引完成后状态变化的场景走这里。
+sendRebuild|func(_server: LspServer, _id: I32,) -> ():
+    let ignored: Array<String> = rebuildOutputs(_server, _id)
+    return
+
 ; 单条响应：取返回表的首项，空表答空串。
 firstOutput|func(_outputs: Array<String>,) -> (String,):
     if len(_outputs) == 0:
@@ -341,7 +352,7 @@ pTestOpenSemantic|func(_root: String,) -> (LspServer,):
     let openLib: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + semDocUri("lib/src/api/main.pini") + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(libText) + "}}}"
     sendBody(server, openApp)
     sendBody(server, openLib)
-    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    sendRebuild(server, 90)
     return server
 
 ; 请求体：按方法、URI 与位置拼请求 JSON。
@@ -436,7 +447,7 @@ pTestRequest|func(_id: I32, _method: String, _uri: String, _positionJson: String
     assert(len(idle) == 0 && server.workspaceDirty && !server.workspace.ready, "缺省关闭自动索引时空闲不重建")
     let pullBefore: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"}}}"))
     assert(pullBefore.contains("\"kind\":\"full\"") && !pullBefore.contains("E4-001"), "未就绪拉取只回语法结果，实得：" + pullBefore)
-    let rebuildOut: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    let rebuildOut: Array<String> = rebuildOutputs(server, 12)
     assert(len(rebuildOut) == 2, "显式索引应回响应并推一份打开文档诊断，实得 " + "\(len(rebuildOut))")
     assert(rebuildOut[0].contains("\"profile\"") && rebuildOut[0].contains("\"stages\""), "重建回执应带阶段画像，实得：" + rebuildOut[0])
     assert(len(server.workspace.profile.phases) == 12, "画像应有十二个阶段，实得 " + "\(len(server.workspace.profile.phases))")
@@ -450,8 +461,8 @@ pTestRequest|func(_id: I32, _method: String, _uri: String, _positionJson: String
     sendBody(server, change)
     assert(server.workspaceDirty, "编辑后应标脏")
     let staleHover: String = firstOutput(handleIncomingBody(server, pTestRequest(14, "textDocument/hover", appUri, usagePos)))
-    assert(staleHover.contains("\"result\":null"), "编辑后脏期间语义请求应降级，实得：" + staleHover)
-    let refreshed: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    assert(staleHover.contains("距离：库侧函数") && server.workspaceDirty, "编辑后脏期间只读语义请求应沿用已发布快照且不重建，实得：" + staleHover)
+    let refreshed: Array<String> = rebuildOutputs(server, 15)
     var found: Bool = false
     var i: I32 = 0
     while i < len(refreshed):
@@ -474,9 +485,11 @@ pTestRequest|func(_id: I32, _method: String, _uri: String, _positionJson: String
     let early: Array<String> = serviceWorkspaceAt(server, server.dirtySinceMs + 10)
     assert(len(early) == 0 && server.workspaceDirty, "自动索引未到期不应重建")
     let due: Array<String> = serviceWorkspaceAt(server, server.dirtySinceMs + 300)
-    assert(len(due) == 1 && !server.workspaceDirty && server.workspace.ready, "自动索引到期应重建并推一份诊断")
+    assert(len(due) == 0 && server.indexStartRequested, "自动索引到期应登记后台索引请求")
+    let driven: Array<String> = driveIndexToCompletion(server)
+    assert(len(driven) == 1 && !server.workspaceDirty && server.workspace.ready, "自动索引完成应推一份诊断并清脏")
     assert(len(server.workspace.profile.phases) == 0, "关闭画像时不应记录阶段表")
-    let rebuildOut: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}"))
+    let rebuildOut: String = firstOutput(rebuildOutputs(server, 2))
     assert(rebuildOut.contains("\"stages\":[]"), "关闭画像时回执阶段表应为空，实得：" + rebuildOut)
     return
 
@@ -511,7 +524,7 @@ watchRootDir|func() -> (String,):
     let otherUri: String = "file://" + otherRoot + "/other/src/api/main.pini"
     sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(appText) + "}}}")
     sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + otherUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(otherText) + "}}}")
-    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    sendRebuild(server, 91)
     let posOther: String = pTestPosJson(otherText, "甲|func", 0)
     let hoverOther: String = firstOutput(handleIncomingBody(server, pTestRequest(10, "textDocument/hover", otherUri, posOther)))
     assert(hoverOther.contains("根二函数"), "第二根文档悬停应命中，实得：" + hoverOther)
@@ -535,7 +548,7 @@ watchRootDir|func() -> (String,):
     let server: LspServer = LspServer()
     sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + watchRoot + "\"}}")
     sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
-    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    sendRebuild(server, 90)
     let before: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"旧名\"}}"))
     assert(before.contains("\"name\":\"旧名\""), "初始索引应见旧名，实得：" + before)
     writeFile(watchFile, "; 监视夹具：外部改盘后触发重建。\n新名|func() -> (I32,):\n    return 2\n")
@@ -543,7 +556,7 @@ watchRootDir|func() -> (String,):
     assert(server.workspaceDirty, "监视事件应把快照标脏")
     let tick: Array<String> = serviceWorkspaceAt(server, server.dirtySinceMs + 300)
     assert(len(tick) == 0 && server.workspaceDirty, "缺省关闭自动索引时监视事件不触发重建")
-    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    sendRebuild(server, 91)
     assert(!server.workspaceDirty, "显式索引后应完成重建")
     let after: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"新名\"}}"))
     assert(after.contains("\"name\":\"新名\""), "外部改盘重建后应见新名，实得：" + after)
@@ -581,7 +594,7 @@ watchRootDir|func() -> (String,):
     let ranged: String = firstOutput(handleIncomingBody(server, rangeReq))
     assert(pTestCount(ranged, "\"newText\"") == 1, "范围格式应只出一条编辑，实得：" + ranged)
     assert(ranged.contains("return a + 1") && !ranged.contains("另|func"), "范围格式只改区间内完整声明，实得：" + ranged)
-    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    sendRebuild(server, 92)
     let caReq: String = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"range\":{\"start\":{\"line\":19,\"character\":0},\"end\":{\"line\":21,\"character\":0}},\"context\":{\"diagnostics\":[]}}}"
     let actions: String = firstOutput(handleIncomingBody(server, caReq))
     assert(actions.contains("补全类型标注") && actions.contains(": I32"), "代码操作应给补标注快速修复，实得：" + actions)
@@ -594,12 +607,11 @@ watchRootDir|func() -> (String,):
     assert(len(applied) == 0 && server.lastApplyEditAccepted, "应用编辑回执应记为已接收")
     let testDoc: String = "file:///tmp/test-doc-lsp.pini"
     sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + testDoc + "\",\"languageId\":\"pini\",\"version\":1,\"text\":\"样例|test() -> ():\\n    assert(true, \\\"ok\\\")\\n\"}}}")
-    sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    sendRebuild(server, 93)
     let runReq: String = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.runTest\",\"arguments\":[\"" + testDoc + "\"]}}"
     let runOut: String = firstOutput(handleIncomingBody(server, runReq))
     assert(runOut.contains("样例") && runOut.contains("\"count\":1"), "单测试命令应回带名字与数量的回执，实得：" + runOut)
-    let rebuildReq: String = "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}"
-    let rebuildOut: String = firstOutput(handleIncomingBody(server, rebuildReq))
+    let rebuildOut: String = firstOutput(rebuildOutputs(server, 35))
     assert(rebuildOut.contains("\"revision\"") && rebuildOut.contains("\"units\""), "重建索引命令应回读数回执，实得：" + rebuildOut)
     let pullReq: String = "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"}}}"
     let pulled: String = firstOutput(handleIncomingBody(server, pullReq))
