@@ -50,3 +50,11 @@ vim.lsp.start({
 ## 版本
 
 `pini-lsp --version` 与 `pini version` 取同一版本来源，不单列第二套版本号。
+
+## 冒烟与验证
+
+| 脚本 | 判据 |
+| --- | --- |
+| `bash tools/lsp-smoke.sh` | 标准流握手、能力协商、文档同步与关停 |
+| `bash tools/lsp-nvim-smoke.sh` | Neovim 内置 LSP 客户端全链路：打开、诊断、悬停、补全、签名、跳转、格式化、重命名 |
+| `bash tools/selfhost.sh` | 自洽协议；`pini` 走 driver 闭包、`pini-lsp` 走 lsp 闭包，两代分别链接并同跑门禁与不动点 |

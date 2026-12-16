@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/selfhost.sh — 自洽协议：首代 -> 次代 -> 三代，次代执行同一套门禁与语料。
 # 判据：两代门禁与语料报告逐字节相同、计划文本相同；次代再发射整图，文本相同（不动点）。
-# 这是一次十分钟级的交付判据，不进合并流水线；CI 只跑语料子集与自检。
+# 产物两件都纳入：pini 走 driver 闭包、pini-lsp 走 lsp 闭包；这是一次十分钟级的交付判据，不进合并流水线。
 set -uo pipefail
 
 root="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
@@ -31,9 +31,10 @@ fi
 runtime="$PINI_RUNTIME_LIB"
 runtime_dir="$(dirname "$runtime")"
 link_args=(-o "$work/gen2" "$work/gen2.ll" -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir")
+lsp_link_args=(-o "$work/gen2-lsp" "$work/gen2-lsp.ll" -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir")
 
-# 首代发射整图；先两行读数，其后才是 LLVM 文本。
-if ! "$gen1" emit "$root" --no-stdlib > "$work/gen2.txt"; then
+# 首代发射整图；先两行读数，其后才是 LLVM 文本。工作区有多个可执行入口，按闭包分别发射。
+if ! "$gen1" emit "$root" --no-stdlib --closure=driver > "$work/gen2.txt"; then
     echo " 行不通  [自洽] 首代发射整图失败" >&2
     exit 1
 fi
@@ -43,8 +44,22 @@ if [ ! -s "$work/gen2.ll" ]; then
     exit 1
 fi
 
+if ! "$gen1" emit "$root" --no-stdlib --closure=lsp > "$work/gen2-lsp.txt"; then
+    echo " 行不通  [自洽] 首代发射语言服务失败" >&2
+    exit 1
+fi
+tail -n +3 "$work/gen2-lsp.txt" > "$work/gen2-lsp.ll"
+if [ ! -s "$work/gen2-lsp.ll" ]; then
+    echo " 行不通  [自洽] 语言服务发射文本为空" >&2
+    exit 1
+fi
+
 if ! "$clang_bin" "${link_args[@]}"; then
     echo " 行不通  [自洽] 次代链接失败；LLVM 文本留在 $work/gen2.ll" >&2
+    exit 1
+fi
+if ! "$clang_bin" "${lsp_link_args[@]}"; then
+    echo " 行不通  [自洽] 语言服务次代链接失败；LLVM 文本留在 $work/gen2-lsp.ll" >&2
     exit 1
 fi
 
@@ -55,7 +70,7 @@ if ! PINI_BOOTSTRAP_BIN="$gen1" bash "$root/tools/test-gate.sh" > "$work/gate1.t
     echo " 行不通  [自洽] 首代跑门禁自检失败；报告见 $work/gate1.txt" >&2
     exit 1
 fi
-if ! PINI_BOOTSTRAP_BIN="$work/gen2" bash "$root/tools/test-gate.sh" > "$work/gate2.txt" 2>&1; then
+if ! PINI_BOOTSTRAP_BIN="$work/gen2" PINI_BOOTSTRAP_LSP_BIN="$work/gen2-lsp" bash "$root/tools/test-gate.sh" > "$work/gate2.txt" 2>&1; then
     echo " 行不通  [自洽] 次代跑门禁自检失败；报告见 $work/gate2.txt" >&2
     exit 1
 fi
@@ -96,12 +111,13 @@ if ! cmp -s "$work/status-before.txt" "$work/status-after.txt"; then
     exit 1
 fi
 
-# 两代各跑同一份语料，报告逐字节比对。
-if ! PINI_BOOTSTRAP_BIN="$gen1" python3 tools/conformance.py > "$work/report1.txt" 2>&1; then
+# 两代各跑同一份语料，报告逐字节比对；各用一份空工作目录，免得清理上一代残留。
+conf_root="$(mktemp -d "$work/conf.XXXXXX")" || exit 1
+if ! PINI_BOOTSTRAP_BIN="$gen1" PINI_CONFORMANCE_WORK="$conf_root/gen1" python3 tools/conformance.py > "$work/report1.txt" 2>&1; then
     echo " 行不通  [自洽] 首代跑语料失败；报告见 $work/report1.txt" >&2
     exit 1
 fi
-if ! PINI_BOOTSTRAP_BIN="$work/gen2" python3 tools/conformance.py > "$work/report2.txt" 2>&1; then
+if ! PINI_BOOTSTRAP_BIN="$work/gen2" PINI_CONFORMANCE_WORK="$conf_root/gen2" python3 tools/conformance.py > "$work/report2.txt" 2>&1; then
     echo " 行不通  [自洽] 次代跑语料失败；报告见 $work/report2.txt" >&2
     exit 1
 fi
@@ -110,15 +126,23 @@ if ! cmp -s "$work/report1.txt" "$work/report2.txt"; then
     exit 1
 fi
 
-# 不动点：次代再发射同一工作区，文本与首代逐字节相同。
-if ! "$work/gen2" emit "$root" --no-stdlib > "$work/gen3.txt"; then
+# 不动点：次代再发射同一工作区，驱动与语言服务两份文本都与首代逐字节相同。
+if ! "$work/gen2" emit "$root" --no-stdlib --closure=driver > "$work/gen3.txt"; then
     echo " 行不通  [自洽] 次代发射整图失败" >&2
     exit 1
 fi
 if ! cmp -s "$work/gen2.txt" "$work/gen3.txt"; then
-    echo " 行不通  [自洽] 两代发射文本不同；差异见 $work/gen2.txt 与 $work/gen3.txt" >&2
+    echo " 行不通  [自洽] 两代驱动发射文本不同；差异见 $work/gen2.txt 与 $work/gen3.txt" >&2
+    exit 1
+fi
+if ! "$work/gen2" emit "$root" --no-stdlib --closure=lsp > "$work/gen3-lsp.txt"; then
+    echo " 行不通  [自洽] 次代发射语言服务失败" >&2
+    exit 1
+fi
+if ! cmp -s "$work/gen2-lsp.txt" "$work/gen3-lsp.txt"; then
+    echo " 行不通  [自洽] 两代语言服务发射文本不同；差异见 $work/gen2-lsp.txt 与 $work/gen3-lsp.txt" >&2
     exit 1
 fi
 
-printf '自洽通过：两代门禁与语料报告相同 · 计划文本相同 · 发射文本相同（%s 字节）\n' "$(wc -c < "$work/gen2.txt" | tr -d ' ')"
+printf '自洽通过：两代门禁与语料报告相同 · 计划文本相同 · 驱动与语言服务发射文本相同（%s / %s 字节）\n' "$(wc -c < "$work/gen2.txt" | tr -d ' ')" "$(wc -c < "$work/gen2-lsp.txt" | tr -d ' ')"
 exit 0
