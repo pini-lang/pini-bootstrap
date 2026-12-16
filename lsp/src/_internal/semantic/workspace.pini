@@ -1,0 +1,338 @@
+; 工作区快照：磁盘单元按包图装载，已打开文档的缓冲文本替换对应单元。
+; 符号、类型、表达式类型与诊断都由同一套装载与分析入口推导，刷新只改快照不改规则。
+[workspace|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+diagnosticsModule = "../../../../packages/diagnostics"
+package = "../../../../packages/package"
+module_loader = "../../../../packages/module-loader"
+semantics = "../../../../packages/semantics"
+
+; 单元附加表：每份单元旁挂记号与注释，位置换算与文档注释共用。
+(UnitExtras)
+path: String = ""
+tokens: Array<syntax.Token> = []
+comments: Array<syntax.Comment> = []
+
+; 工作区快照：单元表、成员环境、表达式类型与诊断缓存；就绪后只读。
+{WorkspaceState}
+ready: Bool = false
+root: String = ""
+revision: I32 = 0
+units: Array<module_loader.CompilationUnit> = []
+extras: Array<UnitExtras> = []
+env: semantics.MemberEnv = semantics.MemberEnv()
+types: semantics.ExprTypes = semantics.ExprTypes()
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+buildErrors: Array<diagnosticsModule.Diagnostic> = []
+locals: Array<LocalEntry> = []
+occurrences: Array<Occurrence> = []
+
+; 路径父目录：最后一个斜杠之前的部分，无斜杠答空串。
+parentDir|func(_path: String,) -> (String,):
+    var at: I32 = -1
+    var i: I32 = 0
+    while i < len(_path):
+        if _path[i] == "/":
+            at = i
+        i = i + 1
+    if at <= 0:
+        return ""
+    return _path.substring(0, at)
+
+; 路径根目录判定：以斜杠开头即绝对路径。
+isAbsolutePath|func(_path: String,) -> (Bool,):
+    return len(_path) > 0 && _path[0] == "/"
+
+; 路径归一：去掉结尾多余斜杠，保留根斜杠。
+trimTrailingSlash|func(_path: String,) -> (String,):
+    var end: I32 = len(_path)
+    while end > 1 && _path[end - 1] == "/":
+        end = end - 1
+    return _path.substring(0, end)
+
+; 最近清单目录：从起点向上找带 `pini.toml` 的目录，工作区根优先，最多八层。
+workspaceRootFrom|func(_start: String,) -> (String,):
+    var dir: String = _start
+    if len(dir) > 0 && !isDir(dir):
+        dir = parentDir(dir)
+    if len(dir) == 0:
+        return ""
+    var workspaceRoot: String = ""
+    var packageRoot: String = ""
+    var current: String = dir
+    var depth: I32 = 0
+    while depth < 8 && len(current) > 0:
+        if exists(current + "/pini.toml"):
+            if len(packageRoot) == 0:
+                packageRoot = current
+            if package.hasWorkspace(current):
+                workspaceRoot = current
+                return workspaceRoot
+        let up: String = parentDir(current)
+        if up == current:
+            return packageRoot
+        current = up
+        depth = depth + 1
+    if len(workspaceRoot) > 0:
+        return workspaceRoot
+    return packageRoot
+
+; 十六进制值：单个字符按数字或大小写字母取值，非法答负一。
+hexValueOf|func(_code: I32,) -> (I32,):
+    if _code >= 48 && _code <= 57:
+        return _code - 48
+    if _code >= 65 && _code <= 70:
+        return _code - 55
+    if _code >= 97 && _code <= 102:
+        return _code - 87
+    return -1
+
+; URI 转路径：剥 file:// 前缀并按百分号还原字节，非法序列按原文保留。
+uriToPath|func(_uri: String,) -> (String,):
+    if !hasTextPrefix(_uri, "file://"):
+        return _uri
+    let raw: Array<U8> = tempUtf8Bytes(_uri.substring(7, len(_uri)))
+    var out: Array<U8> = []
+    var i: I32 = 0
+    while i < len(raw):
+        if tempByteToInt(raw[i]) == 37 && i + 2 < len(raw):
+            let high: I32 = hexValueOf(tempByteToInt(raw[i + 1]))
+            let low: I32 = hexValueOf(tempByteToInt(raw[i + 2]))
+            if high >= 0 && low >= 0:
+                out = out.append(tempIntToByte(high * 16 + low))
+                i = i + 3
+                continue
+        out = out.append(raw[i])
+        i = i + 1
+    return utf8Decode(out, 0, len(out))
+
+; 路径转 URI：非保留字节按百分号大写编码，斜杠与无保留字符原样保留。
+pathToUri|func(_path: String,) -> (String,):
+    let raw: Array<U8> = tempUtf8Bytes(_path)
+    var out: String = "file://"
+    var i: I32 = 0
+    while i < len(raw):
+        let value: I32 = tempByteToInt(raw[i])
+        if value >= 48 && value <= 57 || value >= 65 && value <= 90 || value >= 97 && value <= 122:
+            out = out + "\(chr(value))"
+        elif value == 45 || value == 46 || value == 95 || value == 126 || value == 47:
+            out = out + "\(chr(value))"
+        else:
+            out = out + "%" + percentHex(value)
+        i = i + 1
+    return out
+
+; 百分号两位：大写十六进制拼写单字节。
+percentHex|func(_value: I32,) -> (String,):
+    let digits: String = "0123456789ABCDEF"
+    let high: I32 = _value / 16
+    let low: I32 = _value - high * 16
+    return "\(digits[high])\(digits[low])"
+
+; 根相对路径：落在根内答去掉根前缀的相对路径，根外答原路径。
+relativeToRoot|func(_root: String, _absPath: String,) -> (String,):
+    if len(_root) == 0:
+        return _absPath
+    let prefix: String = _root + "/"
+    if hasTextPrefix(_absPath, prefix):
+        return _absPath.substring(len(prefix), len(_absPath))
+    return _absPath
+
+; 单元绝对路径：相对路径按根拼接，已是绝对路径或标准库虚拟名原样答。
+unitAbsPath|func(_root: String, _path: String,) -> (String,):
+    if _path == module_loader.stdlibUnitPath():
+        return _path
+    if isAbsolutePath(_path):
+        return _path
+    if len(_root) == 0:
+        return _path
+    return _root + "/" + _path
+
+; 查单元下标：按单元路径线性查找，未命中答负一。
+unitIndexByPath|func(_state: WorkspaceState, _path: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(_state.units):
+        if _state.units[i].path == _path:
+            return i
+        i = i + 1
+    return -1
+
+; 查打开文档：打开文档的绝对路径与给定绝对路径相同即命中，未打开答负一。
+openDocPathIndex|func(_server: LspServer, _absPath: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(_server.documents):
+        let docPath: String = uriToPath(_server.documents[i].uri)
+        if docPath == _absPath:
+            return i
+        i = i + 1
+    return -1
+
+; 装载覆盖：已打开文档替换同路径单元，新开且未入图的文档另挂独立包。
+overlayUnit|func(_unit: module_loader.CompilationUnit, _doc: DocumentState,) -> (module_loader.CompilationUnit,):
+    let built: module_loader.UnitLoad = module_loader.loadUnit(path = _unit.path, text = _doc.text)
+    if built.failed:
+        return _unit
+    return built.unit
+
+; 换上新单元文本：按单元路径查打开文档，命中且成功则替换，其余返回原单元。
+applyOverlayToUnit|func(_server: LspServer, _root: String, _unit: module_loader.CompilationUnit,) -> (module_loader.CompilationUnit,):
+    let absPath: String = unitAbsPath(_root, _unit.path)
+    let at: I32 = openDocPathIndex(_server, absPath)
+    if at < 0:
+        return _unit
+    return overlayUnit(_unit, _server.documents[at])
+
+; 单元收集：按包序收齐全部单元并排序，与语义层各表共用同一序。
+collectUnits|func(_ws: module_loader.WorkspaceUnits,) -> (Array<module_loader.CompilationUnit>,):
+    var all: Array<module_loader.CompilationUnit> = []
+    var p: I32 = 0
+    while p < len(_ws.packages):
+        var u: I32 = 0
+        while u < len(_ws.packages[p].units):
+            all = all.append(_ws.packages[p].units[u])
+            u = u + 1
+        p = p + 1
+    return semantics.sortedUnits(all)
+
+; 单文件装载：无根时把打开的首份文档按独立文件通道装配并并入标准库。
+loadStandalone|func(_server: LspServer, _doc: DocumentState,) -> (module_loader.WorkspaceUnits,):
+    let absPath: String = uriToPath(_doc.uri)
+    return module_loader.loadFileGrouped(path = absPath, stdlib = module_loader.StdlibOption())
+
+; 刷新工作区快照：重装单元、套覆盖、建语义环境并重算诊断与索引。
+refreshWorkspace|func(_server: LspServer,) -> ():
+    let state: WorkspaceState = _server.workspace
+    state.ready = false
+    var root: String = ""
+    if len(_server.workspaceRoots) > 0:
+        root = trimTrailingSlash(_server.workspaceRoots[0])
+    elif len(_server.documents) > 0:
+        root = workspaceRootFrom(uriToPath(_server.documents[0].uri))
+    state.root = root
+    var ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+    var plan: package.BuildPlan = package.BuildPlan()
+    var usedPlan: Bool = false
+    if len(root) > 0 && exists(root + "/pini.toml"):
+        plan = package.planEntry(root)
+        plan.includeTests = true
+        usedPlan = true
+        if plan.isOK():
+            ws = module_loader.loadWorkspaceGrouped(plan, stdlib = module_loader.StdlibOption())
+        else:
+            state.buildErrors = planErrorDiagnostics(plan)
+    elif len(root) > 0 && isDir(root):
+        state.buildErrors = []
+    elif len(_server.documents) > 0:
+        ws = loadStandalone(_server, _server.documents[0])
+    if !usedPlan || len(root) > 0 && !exists(root + "/pini.toml") && len(ws.packages) == 0:
+        if len(root) > 0 && len(_server.documents) > 0:
+            ws = loadStandalone(_server, _server.documents[0])
+    if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(root) == 0:
+        state.units = []
+        state.extras = []
+        state.diagnostics = []
+        state.ready = true
+        return
+    ; 覆盖：逐包逐单元换文本，打开的文档若不在图中则追加独立单元。
+    var updated: module_loader.WorkspaceUnits = ws
+    var p: I32 = 0
+    var u: I32 = 0
+    while p < len(updated.packages):
+        u = 0
+        while u < len(updated.packages[p].units):
+            let replaced: module_loader.CompilationUnit = applyOverlayToUnit(_server, root, updated.packages[p].units[u])
+            updated.packages[p].units[u] = replaced
+            u = u + 1
+        p = p + 1
+    var d: I32 = 0
+    while d < len(_server.documents):
+        let absPath: String = uriToPath(_server.documents[d].uri)
+        let rel: String = relativeToRoot(root, absPath)
+        var found: Bool = false
+        p = 0
+        while p < len(updated.packages):
+            u = 0
+            while u < len(updated.packages[p].units):
+                if updated.packages[p].units[u].path == rel:
+                    found = true
+                u = u + 1
+            p = p + 1
+        if !found:
+            var group: module_loader.PackageUnits = module_loader.PackageUnits()
+            group.name = "standalone"
+            group.rootPath = "."
+            let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = rel, text = _server.documents[d].text)
+            if !loaded.failed:
+                group.units = group.units.append(loaded.unit)
+                updated.packages = updated.packages.append(group)
+        d = d + 1
+    ; 语法与词法视图：每份单元旁挂记号与注释。
+    var units: Array<module_loader.CompilationUnit> = collectUnits(updated)
+    var extras: Array<UnitExtras> = []
+    var k: I32 = 0
+    while k < len(units):
+        let lexed: syntax.LexResult = syntax.lexText(units[k].text)
+        var extra: UnitExtras = UnitExtras()
+        extra.path = units[k].path
+        extra.tokens = lexed.tokens
+        extra.comments = lexed.comments
+        extras = extras.append(extra)
+        k = k + 1
+    ; 环境装配：注册、类型标注、成员环境、深链推断四步固定顺序。
+    var env: semantics.MemberEnv = semantics.MemberEnv()
+    var types: semantics.ExprTypes = semantics.ExprTypes()
+    if len(units) > 0:
+        let table: semantics.SymbolTable = semantics.registerPackages(updated.packages)
+        let resolved: semantics.TypeTable = semantics.resolvePackage(units = units, table = table)
+        env = semantics.makeMemberEnv(units = units, table = table, types = resolved)
+        let fill: semantics.ExprFill = semantics.fillExprTypes(env = env, units = units)
+        let generics: semantics.GenericFill = semantics.instantiateGenerics(env = env, units = units, fill = fill)
+        var table2: semantics.TypeTable = env.types
+        table2.pool = generics.pool
+        env.types = table2
+        env = semantics.attachTypeInstances(env = env)
+        types = generics.types
+    state.units = units
+    state.extras = extras
+    state.env = env
+    state.types = types
+    state.ready = true
+    if usedPlan && !plan.isOK():
+        state.diagnostics = state.buildErrors
+    else:
+        state.diagnostics = workspaceDiagnostics(state, updated, plan)
+    rebuildOccurrenceIndex(state)
+    state.revision = state.revision + 1
+    return
+
+; 计划错误转诊断：清单类错误按输入输出类别落到文件头。
+planErrorDiagnostics|func(_plan: package.BuildPlan,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(_plan.errors):
+        let error: package.ManifestError = _plan.errors[i]
+        var message: String = package.manifestErrorKindName(error.kind)
+        if len(error.detail) > 0:
+            message = message + "：" + error.detail
+        var d: diagnosticsModule.Diagnostic = diagnosticsModule.makeDiagnostic(file = error.path, category = diagnosticsModule.ioCategory(), severity = diagnosticsModule.errorSeverity(), code = "E3-011", message = message)
+        out = out.append(d)
+        i = i + 1
+    return out
+
+; 确保快照可用：脏标记或未就绪时整份重建，干净时直接复用。
+ensureWorkspace|func(_server: LspServer,) -> (WorkspaceState,):
+    if !_server.workspace.ready || _server.workspaceDirty:
+        refreshWorkspace(_server)
+        _server.workspaceDirty = false
+        _server.dirtyCount = 0
+    return _server.workspace
+
+; 文档转单元下标：按打开文档的绝对路径求根相对路径再查表，未入图答负一。
+documentUnitIndex|func(_server: LspServer, _state: WorkspaceState, _uri: String,) -> (I32,):
+    let absPath: String = uriToPath(_uri)
+    let rel: String = relativeToRoot(_state.root, absPath)
+    let exact: I32 = unitIndexByPath(_state, rel)
+    if exact >= 0:
+        return exact
+    return unitIndexByPath(_state, absPath)

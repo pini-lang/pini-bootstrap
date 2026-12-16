@@ -42,6 +42,44 @@ readFrameHeader|func() -> (HeaderRead,):
         out.kind = 2
     return out
 
+; 续读一帧头部：首行已读到时从第二行继续读，规则与首行读取一致。
+readFrameHeaderFrom|func(_firstRaw: String,) -> (HeaderRead,):
+    var out: HeaderRead = HeaderRead()
+    var sawLine: Bool = false
+    var bad: Bool = false
+    var going: Bool = true
+    var raw: String = _firstRaw
+    while going:
+        let line: String = stripLineEnding(raw)
+        if len(line) == 0:
+            if sawLine:
+                going = false
+            else:
+                out.kind = 2
+                return out
+        else:
+            sawLine = true
+            let colon: I32 = line.indexOf(":")
+            if colon <= 0:
+                bad = true
+            else:
+                let key: String = trimSpaces(line.slice(0, colon))
+                let value: String = trimSpaces(line.slice(colon + 1, len(line)))
+                if asciiLower(key) == "content-length":
+                    let parsed: I32 = parseDecimal(value)
+                    if parsed < 0:
+                        bad = true
+                    else:
+                        out.length = parsed
+        if going:
+            raw = stdioReadLine(8192, -1)
+            if len(raw) == 0:
+                out.kind = 1
+                return out
+    if bad || out.length <= 0:
+        out.kind = 2
+    return out
+
 ; 写出若干帧：每条正文各拼一帧原样写标准输出。
 writeFrames|func(_items: Array<String>,) -> ():
     var i: I32 = 0
@@ -58,7 +96,16 @@ runStdioServer|func() -> (I32,):
     var code: I32 = 0
     var running: Bool = true
     while running:
-        let header: HeaderRead = readFrameHeader()
+        let first: String = stdioReadLine(8192, 25)
+        if len(first) == 0:
+            if stdioAtEof():
+                code = 0
+                running = false
+            else:
+                let notes: Array<String> = serviceWorkspaceAt(server, nowMillis())
+                writeFrames(notes)
+            continue
+        let header: HeaderRead = readFrameHeaderFrom(first)
         if header.kind == 1:
             code = 0
             running = false

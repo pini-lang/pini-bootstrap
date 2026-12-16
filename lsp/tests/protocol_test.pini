@@ -1,3 +1,6 @@
+[protocol_test|import]
+support = "../../packages/support"
+
 ; 协议骨架判据：分帧、初始化协商、文档同步、生命周期与转录夹具。
 ; 入口走内存调用，不碰标准流；标准流由脚本冒烟单独验证。
 
@@ -115,7 +118,7 @@ firstOutput|func(_outputs: Array<String>,) -> (String,):
     let early: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{}}"))
     assert(early.contains("-32002"), "未初始化应回负三二零零二，实得：" + early)
     sendBody(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
-    let unknown: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{}}"))
+    let unknown: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/不存在\",\"params\":{}}"))
     assert(unknown.contains("-32601"), "未知请求应回负三二六零一，实得：" + unknown)
     let ignored: Array<String> = handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":3}}")
     assert(len(ignored) == 0, "未知通知不回包")
@@ -260,4 +263,178 @@ replayScene|func(_name: String,) -> ():
     assert(symbols.contains("\"result\":["), "错误文件仍应答符号数组，实得：" + symbols)
     let tokens: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad.pini\"}}}"))
     assert(tokens.contains("\"data\":["), "错误文件仍应答记号数据，实得：" + tokens)
+    return
+
+; 语义夹具根：多包工作区目录的绝对路径。
+semRootDir|func() -> (String,):
+    return moduleRoot() + "/../fixtures/lsp/workspaces/semantic"
+
+; 语义文档 URI：按工作区相对路径拼出 file URI。
+semDocUri|func(_rel: String,) -> (String,):
+    return "file://" + semRootDir() + "/" + _rel
+
+; 字节查串：首次出现的字节偏移，未命中答负一。
+pTestFindBytes|func(_text: String, _needle: String,) -> (I32,):
+    let hay: Array<U8> = tempUtf8Bytes(_text)
+    let pin: Array<U8> = tempUtf8Bytes(_needle)
+    if len(pin) == 0:
+        return 0
+    var i: I32 = 0
+    while i + len(pin) <= len(hay):
+        var same: Bool = true
+        var j: I32 = 0
+        while j < len(pin):
+            if tempByteToInt(hay[i + j]) != tempByteToInt(pin[j]):
+                same = false
+                j = len(pin)
+            else:
+                j = j + 1
+        if same:
+            return i
+        i = i + 1
+    return -1
+
+; 文本位置 JSON：子串首次出现的字节偏移加额外字节，折算成协议行列对象。
+pTestPosJson|func(_text: String, _needle: String, _extraBytes: I32,) -> (String,):
+    let at: I32 = pTestFindBytes(_text, _needle) + _extraBytes
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var line: I32 = 0
+    var lastNl: I32 = -1
+    var i: I32 = 0
+    while i < at && i < len(bytes):
+        if tempByteToInt(bytes[i]) == 10:
+            line = line + 1
+            lastNl = i
+        i = i + 1
+    let col: I32 = at - lastNl - 1
+    return "{\"line\":" + "\(line)" + ",\"character\":" + "\(col)" + "}"
+    return ""
+
+; 计数子串：扫描文本里指定片段出现次数。
+pTestCount|func(_text: String, _needle: String,) -> (I32,):
+    if len(_needle) == 0:
+        return 0
+    var total: I32 = 0
+    var from: I32 = 0
+    var going: Bool = true
+    while going:
+        let at: I32 = _text.indexOf(_needle)
+        if at < 0:
+            going = false
+        else:
+            total = total + 1
+            let bytesLen: I32 = len(tempUtf8Bytes(_text))
+            let needleLen: I32 = len(tempUtf8Bytes(_needle))
+            _text = utf8Decode(tempUtf8Bytes(_text), at + needleLen, bytesLen)
+            from = from + 1
+    return total
+
+; 开语义会话：建服务器、初始化并打开夹具里的应用包与库包文档。
+pTestOpenSemantic|func(_root: String,) -> (LspServer,):
+    let server: LspServer = LspServer()
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + _root + "\"}}"
+    sendBody(server, initReq)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let appText: String = normalizeLineEndings(readFile(_root + "/app/src/api/main.pini"))
+    let libText: String = normalizeLineEndings(readFile(_root + "/lib/src/api/main.pini"))
+    let openApp: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + semDocUri("app/src/api/main.pini") + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(appText) + "}}}"
+    let openLib: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + semDocUri("lib/src/api/main.pini") + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(libText) + "}}}"
+    sendBody(server, openApp)
+    sendBody(server, openLib)
+    return server
+
+; 请求体：按方法、URI 与位置拼请求 JSON。
+pTestRequest|func(_id: I32, _method: String, _uri: String, _positionJson: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"" + _method + "\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\"},\"position\":" + _positionJson + "}}"
+
+; 跨包导航与引用：悬停带文档注释，定义跳到库包，引用跨两包，工作区符号可搜。
+跨包导航与引用|test() -> ():
+    let root: String = semRootDir()
+    let server: LspServer = pTestOpenSemantic(root)
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let libText: String = normalizeLineEndings(readFile(root + "/lib/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    let libUri: String = semDocUri("lib/src/api/main.pini")
+    let usagePos: String = pTestPosJson(appText, "辅助.距离", 7)
+    let hover: String = firstOutput(handleIncomingBody(server, pTestRequest(10, "textDocument/hover", appUri, usagePos)))
+    assert(hover.contains("距离：库侧函数"), "悬停应带库侧文档注释，实得：" + hover)
+    let def: String = firstOutput(handleIncomingBody(server, pTestRequest(11, "textDocument/definition", appUri, usagePos)))
+    assert(def.contains("lib/src/api/main.pini"), "定义应跳到库包文件，实得：" + def)
+    let libPos: String = pTestPosJson(libText, "距离|func", 0)
+    let refReq: String = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\"},\"position\":" + libPos + ",\"context\":{\"includeDeclaration\":true}}}"
+    let refs: String = firstOutput(handleIncomingBody(server, refReq))
+    assert(pTestCount(refs, "\"uri\"") == 3, "引用应为库声明加应用两处使用，实得：" + refs)
+    assert(refs.contains("app/src/api/main.pini") && refs.contains("lib/src/api/main.pini"), "引用应跨两包")
+    let symReq: String = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"距\"}}"
+    let syms: String = firstOutput(handleIncomingBody(server, symReq))
+    assert(syms.contains("\"name\":\"距离\""), "工作区符号应命中距离，实得：" + syms)
+    let wreq: String = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\"}}}"
+    let wout: Array<String> = handleIncomingBody(server, wreq)
+    assert(len(wout) > 0, "语义请求之后快照应已就绪")
+    return
+
+; 重命名与补全：同名成员只改本侧，成员与局部补全带文档与类型，签名与内联提示可用。
+重命名与补全|test() -> ():
+    let root: String = semRootDir()
+    let server: LspServer = pTestOpenSemantic(root)
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    let fieldPos: String = pTestPosJson(appText, "x: I32 = 0", 0)
+    let renameReq: String = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"position\":" + fieldPos + ",\"newName\":\"横坐标\"}}"
+    let renamed: String = firstOutput(handleIncomingBody(server, renameReq))
+    assert(pTestCount(renamed, "\"newText\":\"横坐标\"") == 3, "应用侧字段改名应编辑三处，实得：" + renamed)
+    assert(!renamed.contains("lib/src/api/main.pini"), "库侧同名成员不应被改，实得：" + renamed)
+    let memberPos: String = pTestPosJson(appText, "点值.", 7)
+    let prep: String = firstOutput(handleIncomingBody(server, pTestRequest(21, "textDocument/prepareRename", appUri, memberPos)))
+    assert(prep.contains("\"placeholder\":\"x\""), "准备重命名应给出占位名，实得：" + prep)
+    let memberComp: String = firstOutput(handleIncomingBody(server, pTestRequest(22, "textDocument/completion", appUri, memberPos)))
+    assert(memberComp.contains("\"label\":\"x\"") && memberComp.contains("\"label\":\"取横\""), "成员补全应列出字段与方法，实得：" + memberComp)
+    assert(memberComp.contains("横坐标：只属应用侧点"), "成员补全应带文档注释")
+    let localPos: String = pTestPosJson(appText, "return 差值", 7)
+    let localComp: String = firstOutput(handleIncomingBody(server, pTestRequest(23, "textDocument/completion", appUri, localPos)))
+    assert(localComp.contains("\"label\":\"差值\"") && localComp.contains("\"label\":\"甲\""), "局部补全应列出可见局部与形参，实得：" + localComp)
+    assert(localComp.contains("\"label\":\"辅助\""), "普通补全应列出导入别名")
+    let callPos: String = pTestPosJson(appText, "辅助.距离(", 14)
+    let sig0: String = firstOutput(handleIncomingBody(server, pTestRequest(24, "textDocument/signatureHelp", appUri, callPos)))
+    assert(sig0.contains("距离(a: I32, b: I32) -> I32"), "签名帮助应带形参与返回，实得：" + sig0)
+    assert(sig0.contains("\"activeParameter\":0"), "调用起点活动实参应为零，实得：" + sig0)
+    let callPos2: String = pTestPosJson(appText, "辅助.距离(", 18)
+    let sig1: String = firstOutput(handleIncomingBody(server, pTestRequest(25, "textDocument/signatureHelp", appUri, callPos2)))
+    assert(sig1.contains("\"activeParameter\":1"), "逗号后活动实参应为一，实得：" + sig1)
+    let inlayReq: String = "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":40,\"character\":0}}}}"
+    let hints: String = firstOutput(handleIncomingBody(server, inlayReq))
+    assert(hints.contains("\"label\":\"a:\"") && hints.contains("\"label\":\"b:\""), "内联提示应补实参名，实得：" + hints)
+    assert(hints.contains("\"label\":\": I32\""), "内联提示应补未标注局部类型，实得：" + hints)
+    let lensReq: String = "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"}}}"
+    let lenses: String = firstOutput(handleIncomingBody(server, lensReq))
+    assert(lenses.contains("处引用"), "代码透镜应带引用计数，实得：" + lenses)
+    return
+
+; 取消与去抖：排队取消直接回取消错误，去抖到期重建后推语义诊断。
+取消与去抖|test() -> ():
+    let root: String = semRootDir()
+    let server: LspServer = pTestOpenSemantic(root)
+    assert(server.workspaceDirty, "打开文档后工作区应标脏")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":77}}")
+    let cancelled: String = firstOutput(handleIncomingBody(server, "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + semDocUri("app/src/api/main.pini") + "\"},\"position\":{\"line\":0,\"character\":0}}}"))
+    assert(cancelled.contains("-32800"), "排队取消应回取消错误，实得：" + cancelled)
+    let early: Array<String> = serviceWorkspaceAt(server, server.dirtySinceMs + 10)
+    assert(len(early) == 0 && server.workspaceDirty, "去抖未到期不应重建")
+    let due: Array<String> = serviceWorkspaceAt(server, server.dirtySinceMs + 300)
+    assert(len(due) == 2, "到期后两份打开文档各收一次诊断推送，实得 " + "\(len(due))")
+    assert(!server.workspaceDirty && server.workspace.ready, "到期重建后快照应就绪")
+    assert(len(server.workspace.diagnostics) == 0, "合法夹具不应带诊断")
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let badText: String = appText + "\n; 错标：字符串塞进整数。\n坏|func() -> (I32,):\n    let 数: I32 = \"文本\"\n    return 数\n"
+    let change: String = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" + semDocUri("app/src/api/main.pini") + "\",\"version\":2},\"contentChanges\":[{\"text\":" + support.jsonEscapeText(badText) + "}]}}"
+    sendBody(server, change)
+    let refreshed: Array<String> = serviceWorkspaceAt(server, server.dirtySinceMs + 300)
+    assert(len(refreshed) == 2, "语义编辑后应重推两份文档诊断")
+    var found: Bool = false
+    var i: I32 = 0
+    while i < len(refreshed):
+        if refreshed[i].contains("E4-001"):
+            found = true
+        i = i + 1
+    assert(found, "语义错误应随推送送达，实得：" + refreshed[0])
     return

@@ -1,0 +1,563 @@
+; 补全、签名帮助、内联提示与代码透镜：都按快照里的作用域、成员表与类型表生成。
+; 补全区分成员、局部、导入、顶层、内建与关键字六类来源，标签按首次出现去重。
+[completion|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+semantics = "../../../../packages/semantics"
+module_loader = "../../../../packages/module-loader"
+
+; 补全收集器：标签去重表与已编码条目表，跨循环原地追加。
+{CompletionBag}
+labels: Array<String> = []
+items: Array<String> = []
+
+; 签名形参：名字与展示标签。
+(CallParamInfo)
+name: String = ""
+label: String = ""
+
+; 调用签名：名字、形参表与返回文本。
+(CallSig)
+found: Bool = false
+name: String = ""
+params: Array<CallParamInfo> = []
+returnText: String = ""
+
+; 字节是否标识符字符：ASCII 字母数字下划线或非 ASCII 字节。
+isIdentByte|func(_value: I32,) -> (Bool,):
+    if _value >= 48 && _value <= 57 || _value >= 65 && _value <= 90 || _value >= 97 && _value <= 122:
+        return true
+    if _value == 95 || _value >= 128:
+        return true
+    return false
+
+; 字节是否空白：空格、制表与回车换行。
+isSpaceByte|func(_value: I32,) -> (Bool,):
+    return _value == 32 || _value == 9 || _value == 10 || _value == 13
+
+; 补全条目 JSON：标签、种类、细节与 Markdown 文档；文档空时省略。
+completionItemJson|func(_label: String, _kind: I32, _detail: String, _doc: String,) -> (String,):
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("label", support.jsonEscapeText(_label)))
+    fields = fields.append(support.jsonMember("kind", "\(_kind)"))
+    if len(_detail) > 0:
+        fields = fields.append(support.jsonMember("detail", support.jsonEscapeText(_detail)))
+    if len(_doc) > 0:
+        var docObj: Array<support.JsonMember> = []
+        docObj = docObj.append(support.jsonMember("kind", support.jsonEscapeText("markdown")))
+        docObj = docObj.append(support.jsonMember("value", support.jsonEscapeText(_doc)))
+        fields = fields.append(support.jsonMember("documentation", support.jsonObjectText(docObj)))
+    return support.jsonObjectText(fields)
+
+; 追加补全：同名标签只留首条，空标签跳过。
+completionPush|func(_bag: CompletionBag, _label: String, _kind: I32, _detail: String, _doc: String,) -> ():
+    if len(_label) == 0:
+        return
+    var i: I32 = 0
+    while i < len(_bag.labels):
+        if _bag.labels[i] == _label:
+            return
+        i = i + 1
+    _bag.labels = _bag.labels.append(_label)
+    _bag.items = _bag.items.append(completionItemJson(_label, _kind, _detail, _doc))
+    return
+
+; 标注类型文本：取类型节点源码原文并压空白，无节点答空串。
+sigTypeText|func(_unit: module_loader.CompilationUnit, _bytes: Array<U8>, _node: I32,) -> (String,):
+    if _node < 0 || _node >= _unit.ast.typeCount():
+        return ""
+    return semantics.typeTextOf(unit = _unit, bytes = _bytes, node = _node)
+
+; 符号签名：函数按声明形参与返回类型拼标签，非函数答未命中。
+sigForSymbol|func(_state: WorkspaceState, _symbol: I32,) -> (CallSig,):
+    var out: CallSig = CallSig()
+    if _symbol < 0 || _symbol >= len(_state.env.table.symbols):
+        return out
+    let sym: semantics.Symbol = _state.env.table.symbols[_symbol]
+    if !semantics.isSymbolKind(kind = sym.kind, expected = .symbolFunction):
+        return out
+    let ref: semantics.DeclRef = semSymbolDeclRef(_state, _symbol)
+    if ref.unit < 0 || ref.decl < 0:
+        return out
+    let unit: module_loader.CompilationUnit = _state.units[ref.unit]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let decl: syntax.DeclNode = unit.ast.decls[ref.decl]
+    out.found = true
+    out.name = sym.spelling
+    var parts: String = ""
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: I32 = decl.kids[i]
+        if kid >= 0 && kid < unit.ast.declCount():
+            let param: syntax.DeclNode = unit.ast.decls[kid]
+            if syntax.isParamDeclCode(param.kind):
+                var pname: String = semantics.decodeSpelling(bytes = bytes, start = param.nameStart, end = param.nameEnd)
+                if hasTextPrefix(pname, "_"):
+                    pname = pname.substring(1, len(pname))
+                let ptype: String = sigTypeText(unit, bytes, param.typeId)
+                var info: CallParamInfo = CallParamInfo()
+                info.name = pname
+                info.label = pname
+                if len(ptype) > 0:
+                    info.label = pname + ": " + ptype
+                if len(parts) > 0:
+                    parts = parts + ", "
+                parts = parts + info.label
+                out.params = out.params.append(info)
+        i = i + 1
+    out.returnText = sigTypeText(unit, bytes, decl.typeId)
+    return out
+
+; 内建函数签名：形参只有名字，变参追加省略号。
+sigForBuiltinFunction|func(_state: WorkspaceState, _name: String,) -> (CallSig,):
+    var out: CallSig = CallSig()
+    let at: I32 = semantics.findBuiltinFunction(functions = _state.env.functions, name = _name)
+    if at < 0:
+        return out
+    let fn: semantics.BuiltinFunction = _state.env.functions[at]
+    out.found = true
+    out.name = _name
+    var parts: String = ""
+    var i: I32 = 0
+    while i < len(fn.params):
+        let pname: String = fn.params[i].name
+        var info: CallParamInfo = CallParamInfo()
+        info.name = pname
+        info.label = pname
+        if len(parts) > 0:
+            parts = parts + ", "
+        parts = parts + pname
+        out.params = out.params.append(info)
+        i = i + 1
+    if fn.variadic:
+        if len(parts) > 0:
+            parts = parts + ", ..."
+        else:
+            parts = parts + "..."
+    out.returnText = ""
+    return out
+
+; 内建成员签名：按所有者与名字在成员表找形参名。
+sigForBuiltinMember|func(_state: WorkspaceState, _owner: String, _name: String,) -> (CallSig,):
+    var out: CallSig = CallSig()
+    let at: I32 = semantics.findBuiltin(members = _state.env.builtins, owner = _owner, name = _name)
+    if at < 0:
+        return out
+    let member: semantics.BuiltinMember = _state.env.builtins[at]
+    out.found = true
+    out.name = _name
+    var parts: String = ""
+    var i: I32 = 0
+    while i < len(member.params):
+        let pname: String = member.params[i].name
+        var info: CallParamInfo = CallParamInfo()
+        info.name = pname
+        info.label = pname
+        if len(parts) > 0:
+            parts = parts + ", "
+        parts = parts + pname
+        out.params = out.params.append(info)
+        i = i + 1
+    return out
+
+; 被调签名：按被调表达式类别分派到顶层函数、内建函数或成员。
+sigOfCallee|func(_state: WorkspaceState, _unit: I32, _callee: I32,) -> (CallSig,):
+    let ast: syntax.Ast = _state.units[_unit].ast
+    let bytes: Array<U8> = module_loader.unitBytes(_state.units[_unit])
+    var out: CallSig = CallSig()
+    if _callee < 0 || _callee >= ast.exprCount():
+        return out
+    let node: syntax.ExprNode = ast.exprAt(_callee)
+    if ast.isIdentifierExpr(_callee):
+        let name: String = occExprName(bytes, node)
+        let symbol: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = name)
+        if symbol >= 0 && semantics.isSymbolKind(kind = _state.env.table.symbols[symbol].kind, expected = .symbolFunction):
+            return sigForSymbol(_state, symbol)
+        return sigForBuiltinFunction(_state, name)
+    if ast.isMemberExpr(_callee):
+        let name: String = occExprName(bytes, node)
+        let target: String = occResolveMember(_state, _unit, _state.units[_unit].path, node, name)
+        if hasTextPrefix(target, "S"):
+            let symbol: I32 = parseDecimal(target.substring(1, len(target)))
+            if symbol >= 0 && symbol < len(_state.env.table.symbols) && semantics.isSymbolKind(kind = _state.env.table.symbols[symbol].kind, expected = .symbolFunction):
+                return sigForSymbol(_state, symbol)
+        if hasTextPrefix(target, "B"):
+            let raw: String = target.substring(1, len(target))
+            let dot: I32 = raw.indexOf(".")
+            if dot > 0:
+                return sigForBuiltinMember(_state, raw.slice(0, dot), raw.substring(dot + 1, len(raw)))
+    return out
+
+; 成员补全：由点号前接收者类型取所有者，列出字段、方法、枚举项与内建成员。
+completionMemberPart|func(_state: WorkspaceState, _unit: I32, _dotPos: I32, _prefix: String, _bag: CompletionBag,) -> ():
+    let bytes: Array<U8> = tempUtf8Bytes(_state.units[_unit].text)
+    var pos: I32 = _dotPos - 1
+    while pos > 0 && isSpaceByte(tempByteToInt(bytes[pos - 1])):
+        pos = pos - 1
+    let rend: I32 = pos
+    while pos > 0 && isIdentByte(tempByteToInt(bytes[pos - 1])):
+        pos = pos - 1
+    let rstart: I32 = pos
+    let rname: String = utf8Decode(bytes, rstart, rend)
+    let ast: syntax.Ast = _state.units[_unit].ast
+    var typeId: I32 = -1
+    var isTypeName: Bool = false
+    if rname == "self":
+        let owner: String = occEnclosingOwner(_state, _unit, _dotPos)
+        typeId = semantics.nominalTypeId(env = _state.env, name = owner)
+    if typeId < 0 && len(rname) > 0:
+        let localAt: I32 = findLocalEntry(_state, _unit, rname, rstart)
+        if localAt >= 0:
+            typeId = _state.locals[localAt].typeId
+    if typeId < 0 && len(rname) > 0:
+        var e: I32 = 0
+        while e < ast.exprCount():
+            if ast.isIdentifierExpr(e):
+                let node: syntax.ExprNode = ast.exprAt(e)
+                if node.nameStart == rstart && node.nameEnd == rend:
+                    let one: I32 = semantics.exprTypeAt(table = _state.types, unit = _unit, node = e)
+                    if one >= 0:
+                        typeId = one
+            e = e + 1
+    if typeId < 0 && len(rname) > 0:
+        let symbol: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = rname)
+        if symbol >= 0 && semantics.isSymbolKind(kind = _state.env.table.symbols[symbol].kind, expected = .symbolType):
+            typeId = semantics.nominalTypeId(env = _state.env, name = rname)
+            isTypeName = true
+    if typeId < 0 || typeId >= len(_state.env.types.pool.entries):
+        return
+    let entry: semantics.TypeEntry = _state.env.types.pool.entries[typeId]
+    let ownerName: String = entry.name
+    ; 名义成员：字段、方法、本型方法与枚举项。
+    var i: I32 = 0
+    while i < len(_state.env.table.symbols):
+        let sym: semantics.Symbol = _state.env.table.symbols[i]
+        if sym.owner == ownerName && hasTextPrefix(sym.spelling, _prefix):
+            var kind: I32 = 8
+            if semantics.isSymbolKind(kind = sym.kind, expected = .symbolFunction):
+                kind = 2
+            elif semantics.isSymbolKind(kind = sym.kind, expected = .symbolVariant):
+                kind = 20
+            var detail: String = sym.spelling
+            var doc: String = ""
+            let ref: semantics.DeclRef = semSymbolDeclRef(_state, i)
+            if ref.unit >= 0 && ref.decl >= 0:
+                detail = semDeclHeader(_state, ref.unit, ref.decl)
+                doc = semDocComment(_state, ref.unit, _state.units[ref.unit].ast.decls[ref.decl].start)
+            completionPush(_bag, sym.spelling, kind, detail, doc)
+        i = i + 1
+    ; 内建成员：字符串与容器面，按记录所有者匹配。
+    var b: I32 = 0
+    while b < len(_state.env.builtins):
+        let member: semantics.BuiltinMember = _state.env.builtins[b]
+        if member.owner == ownerName && hasTextPrefix(member.name, _prefix):
+            var parts: String = ""
+            var k: I32 = 0
+            while k < len(member.params):
+                if k > 0:
+                    parts = parts + ", "
+                parts = parts + member.params[k].name
+                k = k + 1
+            completionPush(_bag, member.name, 2, member.name + "(" + parts + ")", "")
+        b = b + 1
+    return
+
+; 普通补全：局部、导入别名、顶层符号、内建函数与关键字按前缀入袋。
+completionGeneralPart|func(_state: WorkspaceState, _unit: I32, _offset: I32, _prefix: String, _bag: CompletionBag,) -> ():
+    let file: String = _state.units[_unit].path
+    var i: I32 = 0
+    while i < len(_state.locals):
+        let row: LocalEntry = _state.locals[i]
+        if row.unit == _unit && _offset >= row.visibleFrom && _offset <= row.scopeEnd && hasTextPrefix(row.name, _prefix):
+            var detail: String = ""
+            if row.typeId >= 0 && row.typeId < len(_state.env.types.pool.entries):
+                detail = semantics.typeText(pool = _state.env.types.pool, id = row.typeId)
+            completionPush(_bag, row.name, 6, detail, "")
+        i = i + 1
+    var m: I32 = 0
+    while m < len(_state.env.table.imports):
+        let sym: semantics.Symbol = _state.env.table.imports[m]
+        if sym.file == file && hasTextPrefix(sym.spelling, _prefix):
+            completionPush(_bag, sym.spelling, 9, "导入别名", "")
+        m = m + 1
+    var s: I32 = 0
+    while s < len(_state.env.table.symbols):
+        let sym: semantics.Symbol = _state.env.table.symbols[s]
+        if len(sym.owner) == 0 && hasTextPrefix(sym.spelling, _prefix):
+            var detail: String = sym.spelling
+            var doc: String = ""
+            let ref: semantics.DeclRef = semSymbolDeclRef(_state, s)
+            if ref.unit >= 0 && ref.decl >= 0:
+                detail = semDeclHeader(_state, ref.unit, ref.decl)
+                doc = semDocComment(_state, ref.unit, _state.units[ref.unit].ast.decls[ref.decl].start)
+            completionPush(_bag, sym.spelling, semLspKindOfSymbol(_state, s), detail, doc)
+        s = s + 1
+    var f: I32 = 0
+    while f < len(_state.env.functions):
+        let fn: semantics.BuiltinFunction = _state.env.functions[f]
+        if hasTextPrefix(fn.name, _prefix):
+            completionPush(_bag, fn.name, 3, "内建函数", "")
+        f = f + 1
+    let keywords: Array<String> = syntax.keywordWords(.langEnglish)
+    var kw: I32 = 0
+    while kw < len(keywords):
+        if hasTextPrefix(keywords[kw], _prefix):
+            completionPush(_bag, keywords[kw], 14, "关键字", "")
+        kw = kw + 1
+    let cnKeywords: Array<String> = syntax.keywordWords(.langChinese)
+    kw = 0
+    while kw < len(cnKeywords):
+        if hasTextPrefix(cnKeywords[kw], _prefix):
+            completionPush(_bag, cnKeywords[kw], 14, "关键字", "")
+        kw = kw + 1
+    return
+
+; 补全响应：识别成员点号与普通位置，返回补全条目数组。
+completionResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return "{\"isIncomplete\":false,\"items\":[]}"
+    let bytes: Array<U8> = tempUtf8Bytes(hit.text)
+    var start: I32 = hit.offset
+    if start > len(bytes):
+        start = len(bytes)
+    while start > 0 && isIdentByte(tempByteToInt(bytes[start - 1])):
+        start = start - 1
+    let prefix: String = utf8Decode(bytes, start, hit.offset)
+    var pos: I32 = start
+    while pos > 0 && isSpaceByte(tempByteToInt(bytes[pos - 1])):
+        pos = pos - 1
+    let isMember: Bool = pos > 0 && tempByteToInt(bytes[pos - 1]) == 46
+    let bag: CompletionBag = CompletionBag()
+    if isMember:
+        completionMemberPart(state, hit.unit, pos, prefix, bag)
+    else:
+        completionGeneralPart(state, hit.unit, hit.offset, prefix, bag)
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("isIncomplete", "false"))
+    fields = fields.append(support.jsonMember("items", support.jsonArrayText(bag.items)))
+    return support.jsonObjectText(fields)
+
+; 补全解析：按标签回查符号并补 Markdown 文档，未命中只回标签。
+completionResolveResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let label: String = memberString(_doc, _params, "label")
+    var detail: String = memberString(_doc, _params, "detail")
+    var docText: String = ""
+    var i: I32 = 0
+    while i < len(state.env.table.symbols):
+        let sym: semantics.Symbol = state.env.table.symbols[i]
+        if sym.spelling == label && len(sym.owner) == 0:
+            let ref: semantics.DeclRef = semSymbolDeclRef(state, i)
+            if ref.unit >= 0 && ref.decl >= 0:
+                detail = semDeclHeader(state, ref.unit, ref.decl)
+                docText = semDocComment(state, ref.unit, state.units[ref.unit].ast.decls[ref.decl].start)
+            i = len(state.env.table.symbols)
+        i = i + 1
+    return completionItemJson(label, 6, detail, docText)
+
+; 签名帮助响应：取光标所在最内层调用，数已写实参定活动形参。
+signatureHelpResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return "null"
+    let ast: syntax.Ast = state.units[hit.unit].ast
+    var callId: I32 = -1
+    var bestWidth: I32 = 1000000000
+    var e: I32 = 0
+    while e < ast.exprCount():
+        if ast.isCallExpr(e):
+            let node: syntax.ExprNode = ast.exprAt(e)
+            if node.start <= hit.offset && hit.offset <= node.end:
+                let width: I32 = node.end - node.start
+                if width <= bestWidth:
+                    bestWidth = width
+                    callId = e
+        e = e + 1
+    if callId < 0:
+        return "null"
+    let callNode: syntax.ExprNode = ast.exprAt(callId)
+    if len(callNode.kids) == 0:
+        return "null"
+    let sig: CallSig = sigOfCallee(state, hit.unit, callNode.kids[0])
+    if !sig.found:
+        return "null"
+    var active: I32 = 0
+    var i: I32 = 1
+    while i < len(callNode.kids):
+        let arg: syntax.ExprNode = ast.exprAt(callNode.kids[i])
+        if arg.end <= hit.offset:
+            active = active + 1
+        i = i + 1
+    if active >= len(sig.params) && len(sig.params) > 0:
+        active = len(sig.params) - 1
+    if len(sig.params) == 0:
+        active = 0
+    var parts: String = ""
+    var paramsJson: Array<String> = []
+    i = 0
+    while i < len(sig.params):
+        if i > 0:
+            parts = parts + ", "
+        parts = parts + sig.params[i].label
+        var one: Array<support.JsonMember> = []
+        one = one.append(support.jsonMember("label", support.jsonEscapeText(sig.params[i].label)))
+        paramsJson = paramsJson.append(support.jsonObjectText(one))
+        i = i + 1
+    var label: String = sig.name + "(" + parts + ")"
+    if len(sig.returnText) > 0:
+        label = label + " -> " + sig.returnText
+    var signatureFields: Array<support.JsonMember> = []
+    signatureFields = signatureFields.append(support.jsonMember("label", support.jsonEscapeText(label)))
+    signatureFields = signatureFields.append(support.jsonMember("parameters", support.jsonArrayText(paramsJson)))
+    var sigs: Array<String> = []
+    sigs = sigs.append(support.jsonObjectText(signatureFields))
+    var root: Array<support.JsonMember> = []
+    root = root.append(support.jsonMember("signatures", support.jsonArrayText(sigs)))
+    root = root.append(support.jsonMember("activeSignature", "0"))
+    root = root.append(support.jsonMember("activeParameter", "\(active)"))
+    return support.jsonObjectText(root)
+
+; 内联提示条目：字节偏移与排序用位置，编码后输出协议对象。
+(InlayRow)
+offset: I32 = 0
+label: String = ""
+kind: I32 = 1
+paddingRight: Bool = false
+
+; 内联提示响应：未标注局部变量补类型，未写标签的实参补形参名。
+inlayHintResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let uri: String = uriFromParams(_doc, _params)
+    let docAt: I32 = documentIndex(_server, uri)
+    if docAt < 0:
+        return "[]"
+    let unitAt: I32 = documentUnitIndex(_server, state, uri)
+    if unitAt < 0:
+        return "[]"
+    let source: support.SourceText = support.makeSourceText(_server.documents[docAt].text)
+    let rangeNode: I32 = memberNode(_doc, _params, "range")
+    var rangeStart: I32 = 0
+    var rangeEnd: I32 = source.byteLength()
+    if rangeNode >= 0:
+        let sNode: I32 = memberNode(_doc, rangeNode, "start")
+        let eNode: I32 = memberNode(_doc, rangeNode, "end")
+        rangeStart = positionOffset(source, memberInt(_doc, sNode, "line", 0), memberInt(_doc, sNode, "character", 0), _server.positionEncoding == 1)
+        rangeEnd = positionOffset(source, memberInt(_doc, eNode, "line", 0), memberInt(_doc, eNode, "character", 0), _server.positionEncoding == 1)
+    let ast: syntax.Ast = state.units[unitAt].ast
+    var rows: Array<InlayRow> = []
+    ; 变量声明：无标注时按推断类型补 `: 类型`。
+    var s: I32 = 0
+    while s < ast.stmtCount():
+        if ast.isVariableStmt(s):
+            let stmt: syntax.StmtNode = ast.stmtAt(s)
+            let pattern: I32 = ast.stmtChild(id = s, index = 0)
+            if stmt.typeId < 0 && pattern >= 0 && pattern < ast.exprCount() && ast.isIdentifierExpr(pattern):
+                let pnode: syntax.ExprNode = ast.exprAt(pattern)
+                if pnode.end >= rangeStart && pnode.end <= rangeEnd:
+                    var typeId: I32 = semantics.exprTypeAt(table = state.types, unit = unitAt, node = pattern)
+                    if typeId < 0:
+                        let init: I32 = ast.stmtChild(id = s, index = 1)
+                        if init >= 0:
+                            typeId = semantics.exprTypeAt(table = state.types, unit = unitAt, node = init)
+                    if typeId >= 0 && typeId < len(state.env.types.pool.entries):
+                        var row: InlayRow = InlayRow()
+                        row.offset = pnode.end
+                        row.label = ": " + semantics.typeText(pool = state.env.types.pool, id = typeId)
+                        row.kind = 1
+                        row.paddingRight = false
+                        rows = rows.append(row)
+        s = s + 1
+    ; 调用实参：位置实参前补 `形参名:`。
+    var e: I32 = 0
+    while e < ast.exprCount():
+        if ast.isCallExpr(e):
+            let node: syntax.ExprNode = ast.exprAt(e)
+            if node.start >= rangeStart && node.start <= rangeEnd && len(node.kids) > 1:
+                let sig: CallSig = sigOfCallee(state, unitAt, node.kids[0])
+                if sig.found:
+                    var k: I32 = 1
+                    while k < len(node.kids) && k - 1 < len(sig.params):
+                        let argNode: syntax.ExprNode = ast.exprAt(node.kids[k])
+                        if !ast.isLabeledArgument(node.kids[k]):
+                            let pname: String = sig.params[k - 1].name
+                            if len(pname) > 0 && pname != "_":
+                                var row: InlayRow = InlayRow()
+                                row.offset = argNode.start
+                                row.label = pname + ":"
+                                row.kind = 2
+                                row.paddingRight = true
+                                rows = rows.append(row)
+                        k = k + 1
+        e = e + 1
+    let sorted: Array<InlayRow> = sortInlayRows(rows)
+    var items: Array<String> = []
+    let utf16: Bool = _server.positionEncoding == 1
+    var i: I32 = 0
+    while i < len(sorted):
+        let row: InlayRow = sorted[i]
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("position", positionJsonOf(source, row.offset, utf16)))
+        fields = fields.append(support.jsonMember("label", support.jsonEscapeText(row.label)))
+        fields = fields.append(support.jsonMember("kind", "\(row.kind)"))
+        if row.paddingRight:
+            fields = fields.append(support.jsonMember("paddingRight", "true"))
+        items = items.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(items)
+
+; 提示排序：按偏移升序，同偏移按种类与标签定序，保证输出稳定。
+sortInlayRows|func(_rows: Array<InlayRow>,) -> (Array<InlayRow>,):
+    var out: Array<InlayRow> = _rows
+    var i: I32 = 1
+    while i < len(out):
+        let current: InlayRow = out[i]
+        var j: I32 = i - 1
+        var going: Bool = true
+        while j >= 0 && going:
+            let prev: InlayRow = out[j]
+            var later: Bool = false
+            if prev.offset > current.offset:
+                later = true
+            elif prev.offset == current.offset && support.compareText(left = prev.label, right = current.label) > 0:
+                later = true
+            if !later:
+                going = false
+            else:
+                out[j + 1] = prev
+                j = j - 1
+        out[j + 1] = current
+        i = i + 1
+    return out
+
+; 代码透镜响应：顶层函数与类型显示引用计数，声明位不计入。
+codeLensResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
+    if hit.unit < 0:
+        return "[]"
+    let unit: module_loader.CompilationUnit = state.units[hit.unit]
+    let ast: syntax.Ast = unit.ast
+    let utf16: Bool = _server.positionEncoding == 1
+    var items: Array<String> = []
+    var i: I32 = 0
+    while i < len(ast.items):
+        let decl: syntax.DeclNode = ast.decls[ast.items[i]]
+        var worth: Bool = false
+        if syntax.isFunctionDeclCode(decl.kind) || syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isEnumDeclCode(decl.kind) || syntax.isTraitDeclCode(decl.kind):
+            worth = true
+        if worth && decl.nameStart >= 0 && decl.nameEnd > decl.nameStart:
+            let symbol: I32 = occSymbolAtDecl(state, unit.path, decl.start)
+            if symbol >= 0:
+                let rows: Array<Occurrence> = targetOccurrences(state, occSymbolTarget(symbol), false)
+                var commandFields: Array<support.JsonMember> = []
+                commandFields = commandFields.append(support.jsonMember("title", support.jsonEscapeText("\(len(rows)) 处引用")))
+                commandFields = commandFields.append(support.jsonMember("command", support.jsonEscapeText("pini.showReferences")))
+                var fields: Array<support.JsonMember> = []
+                fields = fields.append(support.jsonMember("range", semRangeJsonIn(state, hit.unit, decl.nameStart, decl.nameEnd, utf16)))
+                fields = fields.append(support.jsonMember("command", support.jsonObjectText(commandFields)))
+                items = items.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(items)

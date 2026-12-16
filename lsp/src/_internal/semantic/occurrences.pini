@@ -1,0 +1,616 @@
+; 符号与引用索引：按局部作用域与语义表把每个名字位置归到声明身份。
+; 身份串前缀区分顶层/成员符号 S、局部 L、导入 I 与内建 B；重命名与引用按身份归并。
+[occurrences|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+module_loader = "../../../../packages/module-loader"
+semantics = "../../../../packages/semantics"
+
+; 局部条目：单元、名字、声明区间、可见区间与类型下标。
+(LocalEntry)
+unit: I32 = -1
+name: String = ""
+kind: I32 = 0
+declStart: I32 = 0
+declEnd: I32 = 0
+visibleFrom: I32 = 0
+scopeEnd: I32 = 0
+typeId: I32 = -1
+
+; 出现位置：目标身份串、单元、字节区间、是否声明与目标种类。
+(Occurrence)
+target: String = ""
+unit: I32 = -1
+start: I32 = 0
+end: I32 = 0
+isDecl: Bool = false
+kind: I32 = 0
+name: String = ""
+
+; 局部身份串：单元与被声明名字起点拼成唯一键。
+occLocalTarget|func(_unit: I32, _nameStart: I32,) -> (String,):
+    return "L" + "\(_unit)" + ":" + "\(_nameStart)"
+
+; 顶层或成员符号身份串：取符号表下标。
+occSymbolTarget|func(_symbol: I32,) -> (String,):
+    return "S" + "\(_symbol)"
+
+; 导入别名身份串：取导入表下标。
+occImportTarget|func(_index: I32,) -> (String,):
+    return "I" + "\(_index)"
+
+; 内建身份串：名字本身即身份。
+occBuiltinTarget|func(_name: String,) -> (String,):
+    return "B" + _name
+
+; 查局部条目：同单元、同名且位置落在可见区间内，取最靠后的声明。
+findLocalEntry|func(_state: WorkspaceState, _unit: I32, _name: String, _offset: I32,) -> (I32,):
+    var found: I32 = -1
+    var i: I32 = 0
+    while i < len(_state.locals):
+        let row: LocalEntry = _state.locals[i]
+        if row.unit == _unit && row.name == _name:
+            if _offset >= row.visibleFrom && _offset <= row.scopeEnd:
+                found = i
+        i = i + 1
+    return found
+
+; 追加局部条目：空名与下划线通配跳过，类型下标取推断表的原值。
+occAddLocal|func(_state: WorkspaceState, _unit: I32, _nameStart: I32, _nameEnd: I32, _kind: I32, _visibleFrom: I32, _scopeEnd: I32, _typeId: I32,) -> ():
+    if _nameStart < 0 || _nameEnd <= _nameStart:
+        return
+    let name: String = semantics.decodeSpelling(bytes = module_loader.unitBytes(_state.units[_unit]), start = _nameStart, end = _nameEnd)
+    if len(name) == 0 || name == "_":
+        return
+    var row: LocalEntry = LocalEntry()
+    row.unit = _unit
+    row.name = name
+    row.kind = _kind
+    row.declStart = _nameStart
+    row.declEnd = _nameEnd
+    row.visibleFrom = _visibleFrom
+    row.scopeEnd = _scopeEnd
+    row.typeId = _typeId
+    _state.locals = _state.locals.append(row)
+    return
+
+; 模式收集：变量、循环与匹配模式里的标识符登记为局部，元组逐分量下钻。
+occCollectPattern|func(_state: WorkspaceState, _unit: I32, _pattern: I32, _kind: I32, _visibleFrom: I32, _scopeEnd: I32,) -> ():
+    let ast: syntax.Ast = _state.units[_unit].ast
+    if _pattern < 0 || _pattern >= ast.exprCount():
+        return
+    if ast.isIdentifierExpr(_pattern):
+        let node: ExprNode = ast.exprAt(_pattern)
+        var typeId: I32 = semantics.exprTypeAt(table = _state.types, unit = _unit, node = _pattern)
+        occAddLocal(_state, _unit, node.nameStart, node.nameEnd, _kind, _visibleFrom, _scopeEnd, typeId)
+        return
+    let kids: Array<I32> = ast.exprAt(_pattern).kids
+    var i: I32 = 0
+    while i < len(kids):
+        occCollectPattern(_state, _unit, kids[i], _kind, _visibleFrom, _scopeEnd)
+        i = i + 1
+    return
+
+; 匹配绑定收集：用例子节点里的标识符都是绑定，限定名接收者除外。
+occCollectMatchBindings|func(_state: WorkspaceState, _unit: I32, _pattern: I32, _scopeEnd: I32,) -> ():
+    let ast: syntax.Ast = _state.units[_unit].ast
+    if _pattern < 0 || _pattern >= ast.exprCount():
+        return
+    if ast.isCaseExpr(_pattern):
+        let kids: Array<I32> = ast.exprAt(_pattern).kids
+        var i: I32 = 0
+        while i < len(kids):
+            let kid: I32 = kids[i]
+            if kid >= 0 && kid < ast.exprCount() && ast.isIdentifierExpr(kid):
+                let node: ExprNode = ast.exprAt(kid)
+                let typeId: I32 = semantics.exprTypeAt(table = _state.types, unit = _unit, node = kid)
+                occAddLocal(_state, _unit, node.nameStart, node.nameEnd, 3, node.start, _scopeEnd, typeId)
+            i = i + 1
+        return
+    if ast.isCallExpr(_pattern):
+        let kids: Array<I32> = ast.exprAt(_pattern).kids
+        if len(kids) > 0:
+            let callee: I32 = kids[0]
+            if callee >= 0 && callee < ast.exprCount() && ast.isMemberExpr(callee):
+                var i: I32 = 1
+                while i < len(kids):
+                    let kid: I32 = kids[i]
+                    if kid >= 0 && kid < ast.exprCount() && ast.isIdentifierExpr(kid):
+                        let node: ExprNode = ast.exprAt(kid)
+                        let typeId: I32 = semantics.exprTypeAt(table = _state.types, unit = _unit, node = kid)
+                        occAddLocal(_state, _unit, node.nameStart, node.nameEnd, 3, node.start, _scopeEnd, typeId)
+                    i = i + 1
+        return
+    if ast.isTupleExpr(_pattern):
+        let kids: Array<I32> = ast.exprAt(_pattern).kids
+        var i: I32 = 0
+        while i < len(kids):
+            occCollectMatchBindings(_state, _unit, kids[i], _scopeEnd)
+            i = i + 1
+    return
+
+; 块内局部收集：按语句类别登记声明并下钻子块，作用域终点取所在块末。
+occCollectBlockLocals|func(_state: WorkspaceState, _unit: I32, _blockId: I32,) -> ():
+    let ast: syntax.Ast = _state.units[_unit].ast
+    if _blockId < 0 || _blockId >= ast.stmtCount():
+        return
+    let block: StmtNode = ast.stmtAt(_blockId)
+    if !ast.isBlockStmt(_blockId):
+        return
+    let scopeEnd: I32 = block.end
+    let kids: Array<I32> = block.kids
+    var k: I32 = 0
+    while k < len(kids):
+        let stmtId: I32 = kids[k]
+        if stmtId >= 0 && stmtId < ast.stmtCount():
+            let stmt: StmtNode = ast.stmtAt(stmtId)
+            if ast.isVariableStmt(stmtId):
+                let pattern: I32 = ast.stmtChild(id = stmtId, index = 0)
+                let init: I32 = ast.stmtChild(id = stmtId, index = 1)
+                var typeId: I32 = -1
+                if pattern >= 0 && pattern < ast.exprCount():
+                    typeId = semantics.exprTypeAt(table = _state.types, unit = _unit, node = pattern)
+                if typeId < 0 && init >= 0:
+                    typeId = semantics.exprTypeAt(table = _state.types, unit = _unit, node = init)
+                if pattern >= 0 && pattern < ast.exprCount() && ast.isIdentifierExpr(pattern):
+                    let node: ExprNode = ast.exprAt(pattern)
+                    occAddLocal(_state, _unit, node.nameStart, node.nameEnd, 0, stmt.end, scopeEnd, typeId)
+                else:
+                    occCollectPattern(_state, _unit, pattern, 0, stmt.end, scopeEnd)
+            elif ast.isForStmt(stmtId):
+                let pattern: I32 = ast.stmtChild(id = stmtId, index = 0)
+                let body: I32 = ast.stmtChild(id = stmtId, index = 2)
+                let stepBlock: I32 = ast.stmtChild(id = stmtId, index = 3)
+                occCollectPattern(_state, _unit, pattern, 2, stmt.start, scopeEnd)
+                occCollectBlockLocals(_state, _unit, body)
+                occCollectBlockLocals(_state, _unit, stepBlock)
+            elif ast.isUnrollStmt(stmtId):
+                let pattern: I32 = ast.stmtChild(id = stmtId, index = 0)
+                let body: I32 = ast.stmtChild(id = stmtId, index = 2)
+                occCollectPattern(_state, _unit, pattern, 2, stmt.start, scopeEnd)
+                occCollectBlockLocals(_state, _unit, body)
+            elif ast.isMatchStmt(stmtId):
+                let total: I32 = len(stmt.kids)
+                var m: I32 = 1
+                while m + 1 < total:
+                    let pattern: I32 = stmt.kids[m]
+                    let arm: I32 = stmt.kids[m + 1]
+                    var armEnd: I32 = scopeEnd
+                    if arm >= 0 && arm < ast.stmtCount():
+                        armEnd = ast.stmtAt(arm).end
+                    occCollectMatchBindings(_state, _unit, pattern, armEnd)
+                    occCollectBlockLocals(_state, _unit, arm)
+                    m = m + 2
+            elif ast.isIfStmt(stmtId):
+                let total: I32 = len(stmt.kids)
+                if total > 1:
+                    occCollectBlockLocals(_state, _unit, stmt.kids[1])
+                var m: I32 = 2
+                while m < total:
+                    if m + 1 < total:
+                        occCollectBlockLocals(_state, _unit, stmt.kids[m + 1])
+                        m = m + 2
+                    else:
+                        occCollectBlockLocals(_state, _unit, stmt.kids[m])
+                        m = m + 1
+            elif ast.isWhileStmt(stmtId):
+                var m: I32 = 1
+                while m < len(stmt.kids):
+                    occCollectBlockLocals(_state, _unit, stmt.kids[m])
+                    m = m + 1
+            elif ast.isDeferStmt(stmtId):
+                occCollectBlockLocals(_state, _unit, ast.stmtChild(id = stmtId, index = 0))
+            elif ast.isBlockStmt(stmtId):
+                occCollectBlockLocals(_state, _unit, stmtId)
+        k = k + 1
+    return
+
+; 收集单元局部：顶层函数逐个开作用域，函数字面量另扫一遍表达式池。
+occCollectUnitLocals|func(_state: WorkspaceState, _unit: I32,) -> ():
+    let ast: syntax.Ast = _state.units[_unit].ast
+    var d: I32 = 0
+    while d < ast.declCount():
+        let decl: DeclNode = ast.decls[d]
+        if syntax.isFunctionDeclCode(decl.kind) && decl.body >= 0:
+            var visible: I32 = decl.start
+            if decl.body < ast.stmtCount():
+                visible = ast.stmtAt(decl.body).start
+            var i: I32 = 0
+            while i < len(decl.kids):
+                let kid: I32 = decl.kids[i]
+                if kid >= 0 && kid < ast.declCount() && syntax.isParamDeclCode(ast.decls[kid].kind):
+                    let param: DeclNode = ast.decls[kid]
+                    var typeId: I32 = _state.env.types.typeOf(unit = _unit, decl = kid)
+                    if typeId < 0 && param.typeId >= 0:
+                        let resolved: semantics.TypeInsert = semantics.annotationType(env = _state.env, unit = _state.units[_unit], node = param.typeId, pool = _state.env.types.pool)
+                        typeId = resolved.id
+                    occAddLocal(_state, _unit, param.nameStart, param.nameEnd, 1, visible, decl.end, typeId)
+                i = i + 1
+            occCollectBlockLocals(_state, _unit, decl.body)
+        d = d + 1
+    var e: I32 = 0
+    while e < ast.exprCount():
+        if ast.isFunctionExpr(e):
+            let node: ExprNode = ast.exprAt(e)
+            let total: I32 = len(node.kids)
+            if total > 0:
+                var bodyId: I32 = node.kids[total - 1]
+                var i: I32 = 0
+                while i < total - 1:
+                    let kid: I32 = node.kids[i]
+                    if kid >= 0 && kid < ast.declCount() && syntax.isParamDeclCode(ast.decls[kid].kind):
+                        let param: DeclNode = ast.decls[kid]
+                        var typeId: I32 = _state.env.types.typeOf(unit = _unit, decl = kid)
+                        if typeId < 0 && param.typeId >= 0:
+                            let resolved: semantics.TypeInsert = semantics.annotationType(env = _state.env, unit = _state.units[_unit], node = param.typeId, pool = _state.env.types.pool)
+                            typeId = resolved.id
+                        occAddLocal(_state, _unit, param.nameStart, param.nameEnd, 1, node.start, node.end, typeId)
+                    i = i + 1
+                occCollectBlockLocals(_state, _unit, bodyId)
+        e = e + 1
+    return
+
+; 声明符号查表：按文件与声明头偏移找符号下标，未命中答负一。
+occSymbolAtDecl|func(_state: WorkspaceState, _file: String, _offset: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(_state.env.table.symbols):
+        if _state.env.table.symbols[i].file == _file && _state.env.table.symbols[i].offset == _offset:
+            return i
+        i = i + 1
+    return -1
+
+; 导入声明查表：按文件与声明头偏移找导入下标，未命中答负一。
+occImportAtDecl|func(_state: WorkspaceState, _file: String, _offset: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(_state.env.table.imports):
+        if _state.env.table.imports[i].file == _file && _state.env.table.imports[i].offset == _offset:
+            return i
+        i = i + 1
+    return -1
+
+; 追加出现：身份为空或区间为空时跳过。
+occAppend|func(_state: WorkspaceState, _target: String, _unit: I32, _start: I32, _end: I32, _isDecl: Bool, _kind: I32, _name: String,) -> ():
+    if len(_target) == 0 || _start < 0 || _end <= _start:
+        return
+    var row: Occurrence = Occurrence()
+    row.target = _target
+    row.unit = _unit
+    row.start = _start
+    row.end = _end
+    row.isDecl = _isDecl
+    row.kind = _kind
+    row.name = _name
+    _state.occurrences = _state.occurrences.append(row)
+    return
+
+; 表达式是否作为声明模式：变量、循环与模式绑定节点不当引用统计。
+occIsDeclExpr|func(_unit: module_loader.CompilationUnit, _expr: I32,) -> (Bool,):
+    let ast: syntax.Ast = _unit.ast
+    var s: I32 = 0
+    while s < ast.stmtCount():
+        if ast.isVariableStmt(s):
+            let pattern: I32 = ast.stmtChild(id = s, index = 0)
+            if occPatternHas(ast, pattern, _expr):
+                return true
+        elif ast.isForStmt(s) || ast.isUnrollStmt(s):
+            let pattern: I32 = ast.stmtChild(id = s, index = 0)
+            if occPatternHas(ast, pattern, _expr):
+                return true
+        elif ast.isMatchStmt(s):
+            let node: StmtNode = ast.stmtAt(s)
+            var m: I32 = 1
+            while m + 1 < len(node.kids):
+                let pattern: I32 = node.kids[m]
+                if occPatternHas(ast, pattern, _expr):
+                    return true
+                m = m + 2
+        s = s + 1
+    var e: I32 = 0
+    while e < ast.exprCount():
+        if ast.isFunctionExpr(e):
+            let node: ExprNode = ast.exprAt(e)
+            var i: I32 = 0
+            while i < len(node.kids) - 1:
+                let kid: I32 = node.kids[i]
+                if kid >= 0 && kid < ast.declCount():
+                    let param: DeclNode = ast.decls[kid]
+                    if syntax.isParamDeclCode(param.kind):
+                        var k: I32 = 0
+                        while k < len(param.kids):
+                            if param.kids[k] == _expr:
+                                return true
+                            k = k + 1
+                i = i + 1
+        e = e + 1
+    return false
+
+; 模式含节点：递归比较模式树里的表达式下标。
+occPatternHas|func(_ast: syntax.Ast, _pattern: I32, _expr: I32,) -> (Bool,):
+    if _pattern < 0 || _pattern >= _ast.exprCount():
+        return false
+    if _pattern == _expr:
+        return true
+    let kids: Array<I32> = _ast.exprAt(_pattern).kids
+    var i: I32 = 0
+    while i < len(kids):
+        if occPatternHas(_ast, kids[i], _expr):
+            return true
+        i = i + 1
+    return false
+
+; 外层类型名：取包含该偏移的类型或实现块声明名，未命中答空串。
+occEnclosingOwner|func(_state: WorkspaceState, _unit: I32, _offset: I32,) -> (String,):
+    let ast: syntax.Ast = _state.units[_unit].ast
+    let bytes: Array<U8> = module_loader.unitBytes(_state.units[_unit])
+    var i: I32 = 0
+    while i < len(ast.items):
+        let decl: DeclNode = ast.decls[ast.items[i]]
+        if decl.start <= _offset && _offset <= decl.end:
+            let kind: I32 = decl.kind
+            var isOwner: Bool = false
+            if syntax.isStructDeclCode(kind) || syntax.isObjectDeclCode(kind) || syntax.isEnumDeclCode(kind) || syntax.isGivenDeclCode(kind):
+                isOwner = true
+            if syntax.isImplDeclCode(kind) || syntax.isTraitDeclCode(kind) || syntax.isTraitImplCode(kind):
+                isOwner = true
+            if isOwner:
+                return semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+        i = i + 1
+    return ""
+
+; 标识符名字：取表达式名字区间原文，空区间答空串。
+occExprName|func(_bytes: Array<U8>, _node: syntax.ExprNode,) -> (String,):
+    if _node.nameStart < 0 || _node.nameEnd <= _node.nameStart:
+        return ""
+    return semantics.decodeSpelling(bytes = _bytes, start = _node.nameStart, end = _node.nameEnd)
+
+; 类型名解析：顶层符号命中才答真，类型符号之外的名字不进类型位。
+occTypeNameSymbol|func(_state: WorkspaceState, _name: String,) -> (I32,):
+    let symbol: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = _name)
+    if symbol < 0:
+        return -1
+    return symbol
+
+; 标识符解析：局部优先，其次导入别名、顶层符号与内建函数。
+occResolveIdentifier|func(_state: WorkspaceState, _unit: I32, _file: String, _name: String, _offset: I32,) -> (String,):
+    let localAt: I32 = findLocalEntry(_state, _unit, _name, _offset)
+    if localAt >= 0:
+        let row: LocalEntry = _state.locals[localAt]
+        return occLocalTarget(_unit, row.declStart)
+    let imp: I32 = semantics.lookupImportByName(index = _state.env.symbols, file = _file, name = _name)
+    if imp >= 0:
+        return occImportTarget(imp)
+    let top: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = _name)
+    if top >= 0:
+        return occSymbolTarget(top)
+    if semantics.findBuiltinFunction(functions = _state.env.functions, name = _name) >= 0:
+        return occBuiltinTarget(_name)
+    return ""
+
+; 成员解析：按接收者类型查成员表，结果带符号下标或内建名。
+occResolveMember|func(_state: WorkspaceState, _unit: I32, _file: String, _node: syntax.ExprNode, _name: String,) -> (String,):
+    let ast: syntax.Ast = _state.units[_unit].ast
+    let bytes: Array<U8> = module_loader.unitBytes(_state.units[_unit])
+    if len(_node.kids) == 0 || len(_name) == 0:
+        return ""
+    let receiver: I32 = _node.kids[0]
+    var receiverType: I32 = semantics.exprTypeAt(table = _state.types, unit = _unit, node = receiver)
+    var isTypeName: Bool = false
+    if receiver >= 0 && receiver < ast.exprCount() && ast.isIdentifierExpr(receiver):
+        let recvNode: ExprNode = ast.exprAt(receiver)
+        let recvName: String = occExprName(bytes, recvNode)
+        if semantics.lookupImportByName(index = _state.env.symbols, file = _file, name = recvName) >= 0:
+            let imported: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = _name)
+            if imported >= 0:
+                return occSymbolTarget(imported)
+        if receiverType < 0:
+            let localAt: I32 = findLocalEntry(_state, _unit, recvName, recvNode.nameStart)
+            if localAt >= 0:
+                receiverType = _state.locals[localAt].typeId
+        if receiverType < 0:
+            let symbol: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = recvName)
+            if symbol >= 0 && semantics.isSymbolKind(kind = _state.env.table.symbols[symbol].kind, expected = .symbolType):
+                receiverType = semantics.nominalTypeId(env = _state.env, name = recvName)
+                isTypeName = true
+    if receiverType < 0:
+        return ""
+    let owner: String = occEnclosingOwner(_state, _unit, _node.start)
+    let access: semantics.MemberAccess = semantics.memberAccess(receiver = receiverType, name = _name, isTypeName = isTypeName, owner = owner, file = _file, offset = _node.start)
+    let result: semantics.MemberResult = semantics.checkMember(env = _state.env, access = access)
+    if result.failed:
+        return ""
+    if result.symbol >= 0:
+        return occSymbolTarget(result.symbol)
+    let ownerText: String = semantics.typeText(pool = result.pool, id = receiverType)
+    return occBuiltinTarget(ownerText + "." + _name)
+
+; 枚举项解析：从表达式类型或唯一用例反查所属枚举，再按成员表取符号。
+occResolveCase|func(_state: WorkspaceState, _unit: I32, _nodeId: I32, _name: String,) -> (String,):
+    let typeId: I32 = semantics.exprTypeAt(table = _state.types, unit = _unit, node = _nodeId)
+    var owner: String = ""
+    if typeId >= 0 && typeId < len(_state.env.types.pool.entries):
+        let entry: semantics.TypeEntry = _state.env.types.pool.entries[typeId]
+        if semantics.isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+            owner = entry.name
+    if len(owner) == 0:
+        owner = semantics.uniqueCaseOwner(index = _state.env.symbols, name = _name)
+    if len(owner) == 0:
+        return ""
+    let symbol: I32 = semantics.lookupMemberByName(index = _state.env.symbols, owner = owner, name = _name)
+    if symbol < 0:
+        return ""
+    return occSymbolTarget(symbol)
+
+; 扫描单元出现：声明、局部声明、类型名与表达式逐类登记。
+occScanUnit|func(_state: WorkspaceState, _unit: I32,) -> ():
+    let unit: module_loader.CompilationUnit = _state.units[_unit]
+    let ast: syntax.Ast = unit.ast
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var d: I32 = 0
+    while d < ast.declCount():
+        let decl: DeclNode = ast.decls[d]
+        if decl.nameStart >= 0 && decl.nameEnd > decl.nameStart && !syntax.isParamDeclCode(decl.kind):
+            let name: String = semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+            let symbol: I32 = occSymbolAtDecl(_state, unit.path, decl.start)
+            if symbol >= 0:
+                occAppend(_state, occSymbolTarget(symbol), _unit, decl.nameStart, decl.nameEnd, true, 1, name)
+            else:
+                let imp: I32 = occImportAtDecl(_state, unit.path, decl.start)
+                if imp >= 0:
+                    occAppend(_state, occImportTarget(imp), _unit, decl.nameStart, decl.nameEnd, true, 4, name)
+        d = d + 1
+    var l: I32 = 0
+    while l < len(_state.locals):
+        let row: LocalEntry = _state.locals[l]
+        if row.unit == _unit:
+            occAppend(_state, occLocalTarget(_unit, row.declStart), _unit, row.declStart, row.declEnd, true, 2, row.name)
+        l = l + 1
+    var t: I32 = 0
+    while t < ast.typeCount():
+        let typeNode: syntax.TypeNode = ast.typeAt(t)
+        if typeNode.nameStart >= 0 && typeNode.nameEnd > typeNode.nameStart:
+            let name: String = semantics.decodeSpelling(bytes = bytes, start = typeNode.nameStart, end = typeNode.nameEnd)
+            let symbol: I32 = semantics.lookupTopByName(index = _state.env.symbols, name = name)
+            if symbol >= 0:
+                occAppend(_state, occSymbolTarget(symbol), _unit, typeNode.nameStart, typeNode.nameEnd, false, 1, name)
+        t = t + 1
+    var e: I32 = 0
+    while e < ast.exprCount():
+        let node: ExprNode = ast.exprAt(e)
+        if ast.isIdentifierExpr(e) && !occIsDeclExpr(unit, e):
+            let name: String = occExprName(bytes, node)
+            if len(name) > 0 && name != "_" && node.nameStart >= 0:
+                let target: String = occResolveIdentifier(_state, _unit, unit.path, name, node.nameStart)
+                var kind: I32 = 1
+                if hasTextPrefix(target, "L"):
+                    kind = 2
+                elif hasTextPrefix(target, "I"):
+                    kind = 4
+                elif hasTextPrefix(target, "B"):
+                    kind = 3
+                occAppend(_state, target, _unit, node.nameStart, node.nameEnd, false, kind, name)
+        elif ast.isMemberExpr(e):
+            let name: String = occExprName(bytes, node)
+            if len(name) > 0:
+                let target: String = occResolveMember(_state, _unit, unit.path, node, name)
+                var kind: I32 = 1
+                if hasTextPrefix(target, "B"):
+                    kind = 3
+                occAppend(_state, target, _unit, node.nameStart, node.nameEnd, false, kind, name)
+        elif ast.isCaseExpr(e):
+            let name: String = occExprName(bytes, node)
+            if len(name) > 0:
+                let target: String = occResolveCase(_state, _unit, e, name)
+                occAppend(_state, target, _unit, node.nameStart, node.nameEnd, false, 1, name)
+        e = e + 1
+    return
+
+; 重建索引：清表后逐单元收集局部与出现位置。
+rebuildOccurrenceIndex|func(_state: WorkspaceState,) -> ():
+    _state.locals = []
+    _state.occurrences = []
+    var u: I32 = 0
+    while u < len(_state.units):
+        occCollectUnitLocals(_state, u)
+        u = u + 1
+    u = 0
+    while u < len(_state.units):
+        occScanUnit(_state, u)
+        u = u + 1
+    return
+
+; 目标定义区间：符号取声明名区间，局部取声明名区间，导入取别名区间。
+targetDeclSite|func(_state: WorkspaceState, _target: String,) -> (Occurrence,):
+    var out: Occurrence = Occurrence()
+    if hasTextPrefix(_target, "S"):
+        let symbolAt: I32 = parseDecimal(_target.substring(1, len(_target)))
+        if symbolAt < 0 || symbolAt >= len(_state.env.table.symbols):
+            return out
+        let sym: semantics.Symbol = _state.env.table.symbols[symbolAt]
+        let unitAt: I32 = unitIndexByPath(_state, sym.file)
+        if unitAt < 0:
+            return out
+        let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
+        var start: I32 = sym.offset
+        var end: I32 = sym.offset
+        if ref.unit >= 0 && ref.decl >= 0 && ref.unit < len(_state.units):
+            let decl: DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
+            start = decl.nameStart
+            end = decl.nameEnd
+        out.unit = unitAt
+        out.start = start
+        out.end = end
+        out.name = sym.spelling
+        out.isDecl = true
+        out.kind = 1
+        return out
+    if hasTextPrefix(_target, "L"):
+        let sep: I32 = _target.indexOf(":")
+        if sep <= 1:
+            return out
+        let unitAt: I32 = parseDecimal(_target.slice(1, sep))
+        let start: I32 = parseDecimal(_target.substring(sep + 1, len(_target)))
+        if unitAt < 0 || unitAt >= len(_state.units):
+            return out
+        var i: I32 = 0
+        while i < len(_state.locals):
+            let row: LocalEntry = _state.locals[i]
+            if row.unit == unitAt && row.declStart == start:
+                out.unit = unitAt
+                out.start = row.declStart
+                out.end = row.declEnd
+                out.name = row.name
+                out.isDecl = true
+                out.kind = 2
+                return out
+            i = i + 1
+        return out
+    if hasTextPrefix(_target, "I"):
+        let impAt: I32 = parseDecimal(_target.substring(1, len(_target)))
+        if impAt < 0 || impAt >= len(_state.env.table.imports):
+            return out
+        let sym: semantics.Symbol = _state.env.table.imports[impAt]
+        let unitAt: I32 = unitIndexByPath(_state, sym.file)
+        if unitAt < 0:
+            return out
+        let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
+        var start: I32 = sym.offset
+        var end: I32 = sym.offset
+        if ref.unit >= 0 && ref.decl >= 0 && ref.unit < len(_state.units):
+            let decl: DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
+            start = decl.nameStart
+            end = decl.nameEnd
+        out.unit = unitAt
+        out.start = start
+        out.end = end
+        out.name = sym.spelling
+        out.isDecl = true
+        out.kind = 4
+        return out
+    return out
+
+; 目标引用列表：可按 includeDeclaration 过滤声明位。
+targetOccurrences|func(_state: WorkspaceState, _target: String, _includeDecl: Bool,) -> (Array<Occurrence>,):
+    var out: Array<Occurrence> = []
+    var i: I32 = 0
+    while i < len(_state.occurrences):
+        let row: Occurrence = _state.occurrences[i]
+        if row.target == _target:
+            if _includeDecl || !row.isDecl:
+                out = out.append(row)
+        i = i + 1
+    return out
+
+; 位置命中的出现：取包含该偏移的出现位置，优先声明；未命中答负一。
+occurrenceAtOffset|func(_state: WorkspaceState, _unit: I32, _offset: I32,) -> (I32,):
+    var best: I32 = -1
+    var bestWidth: I32 = 1000000000
+    var i: I32 = 0
+    while i < len(_state.occurrences):
+        let row: Occurrence = _state.occurrences[i]
+        if row.unit == _unit && row.start <= _offset && _offset <= row.end:
+            let width: I32 = row.end - row.start
+            if width < bestWidth || width == bestWidth && row.isDecl:
+                best = i
+                bestWidth = width
+        i = i + 1
+    return best
