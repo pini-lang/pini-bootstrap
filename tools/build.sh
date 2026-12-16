@@ -7,6 +7,35 @@ set -uo pipefail
 root="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
 cd "$root" || exit 1
 
+# 源码未变且产物齐全时直接复用：构建身份与产物落盘摘要一致即跳过整树重发。
+if [ "${PINI_FORCE_BUILD:-0}" != "1" ]; then
+    unchanged="$(python3 - "$root" <<'STAMP'
+import hashlib, os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+files = sorted(path for base in (root / "packages", root / "lsp")
+               for path in base.rglob("*.pini") if "src" in path.parts)
+digest = hashlib.sha256()
+for path in files:
+    digest.update(path.relative_to(root).as_posix().encode())
+    digest.update(b"\0")
+    digest.update(path.read_bytes())
+    digest.update(b"\0")
+want = digest.hexdigest()
+stamp = root / ".build" / "release" / "sources.sha256"
+binary = root / ".build" / "release" / "bin" / "pini"
+lsp_binary = root / ".build" / "release" / "bin" / "pini-lsp"
+ok = stamp.is_file() and stamp.read_text().strip() == want
+if ok and not (binary.is_file() and lsp_binary.is_file() and os.access(binary, os.X_OK) and os.access(lsp_binary, os.X_OK)):
+    ok = False
+print("1" if ok else "0")
+STAMP
+)"
+    if [ "$unchanged" = "1" ]; then
+        echo "源码未变，跳过构建：$(cat "$root/.build/release/sources.sha256")"
+        exit 0
+    fi
+fi
+
 # 宿主来自种子：按 seed/pin.toml 的提交取回并构建，缺工件由取种脚本报错。
 . "$root/tools/seed.sh"
 seed_ensure || exit 1

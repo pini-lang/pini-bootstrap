@@ -1,0 +1,125 @@
+; 单元语法等价判定：注释与空白改写若未改 AST 节点、跨度与词法报告，语义快照可整体复用。
+[astshape|import]
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 词法报告等价：记号流、问题、警告与语法诊断逐项一致才允许复用旧语义快照。
+sameUnitReports|func(unit: module_loader.CompilationUnit, other: module_loader.CompilationUnit,) -> (Bool,):
+    if !sameUnitTokens(unit = unit, other = other):
+        return false
+    if len(unit.issues) != len(other.issues) || len(unit.warnings) != len(other.warnings):
+        return false
+    if len(unit.diagnostics) != len(other.diagnostics):
+        return false
+    var i: I32 = 0
+    while i < len(unit.issues):
+        if syntax.issueName(unit.issues[i].kind) != syntax.issueName(other.issues[i].kind):
+            return false
+        if unit.issues[i].start != other.issues[i].start || unit.issues[i].end != other.issues[i].end:
+            return false
+        i = i + 1
+    i = 0
+    while i < len(unit.warnings):
+        if syntax.warningName(unit.warnings[i].kind) != syntax.warningName(other.warnings[i].kind):
+            return false
+        if unit.warnings[i].start != other.warnings[i].start || unit.warnings[i].end != other.warnings[i].end:
+            return false
+        i = i + 1
+    i = 0
+    while i < len(unit.diagnostics):
+        if unit.diagnostics[i].file != other.diagnostics[i].file:
+            return false
+        if unit.diagnostics[i].code != other.diagnostics[i].code:
+            return false
+        if unit.diagnostics[i].message != other.diagnostics[i].message:
+            return false
+        if len(unit.diagnostics[i].labels) != len(other.diagnostics[i].labels):
+            return false
+        if len(unit.diagnostics[i].notes) != len(other.diagnostics[i].notes):
+            return false
+        i = i + 1
+    return true
+
+; 非布局记号等价：类别码、跨度与原文逐项比较；注释不入记号流，追加注释不影响结果。
+sameUnitTokens|func(unit: module_loader.CompilationUnit, other: module_loader.CompilationUnit,) -> (Bool,):
+    let a: Array<U8> = module_loader.unitBytes(unit)
+    let b: Array<U8> = module_loader.unitBytes(other)
+    let ta: Array<syntax.Token> = unit.tokens
+    let tb: Array<syntax.Token> = other.tokens
+    var i: I32 = 0
+    var j: I32 = 0
+    var going: Bool = true
+    while going:
+        while i < len(ta) && syntax.isLayoutKind(ta[i].kind):
+            i = i + 1
+        while j < len(tb) && syntax.isLayoutKind(tb[j].kind):
+            j = j + 1
+        if i >= len(ta) || j >= len(tb):
+            going = false
+            if i < len(ta) || j < len(tb):
+                return false
+        else:
+            if ta[i].tag != tb[j].tag || ta[i].start != tb[j].start || ta[i].end != tb[j].end:
+                return false
+            if decodeRange(bytes = a, start = ta[i].start, end = ta[i].end) != decodeRange(bytes = b, start = tb[j].start, end = tb[j].end):
+                return false
+            i = i + 1
+            j = j + 1
+    return i >= len(ta) && j >= len(tb)
+
+; 子表相等：整数表逐项比，长度不同即假。
+sameI32List|func(a: Array<I32>, b: Array<I32>,) -> (Bool,):
+    if len(a) != len(b):
+        return false
+    var i: I32 = 0
+    while i < len(a):
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    return true
+
+; AST 等价：类型、表达式、语句、声明与顶层项五池按字段逐项比，跨度参与比较。
+sameUnitAst|func(unit: module_loader.CompilationUnit, other: module_loader.CompilationUnit,) -> (Bool,):
+    let a: syntax.Ast = unit.ast
+    let b: syntax.Ast = other.ast
+    if len(a.types) != len(b.types) || len(a.exprs) != len(b.exprs) || len(a.stmts) != len(b.stmts) || len(a.decls) != len(b.decls) || len(a.items) != len(b.items):
+        return false
+    var i: I32 = 0
+    while i < len(a.types):
+        let x: syntax.TypeNode = a.types[i]
+        let y: syntax.TypeNode = b.types[i]
+        if x.kind != y.kind || x.ret != y.ret:
+            return false
+        if x.labels != y.labels || !sameI32List(a = x.kids, b = y.kids):
+            return false
+        i = i + 1
+    i = 0
+    while i < len(a.exprs):
+        let x: syntax.ExprNode = a.exprs[i]
+        let y: syntax.ExprNode = b.exprs[i]
+        if x.kind != y.kind || x.op != y.op || x.typeId != y.typeId || x.body != y.body || x.isAsync != y.isAsync:
+            return false
+        if !sameI32List(a = x.kids, b = y.kids):
+            return false
+        i = i + 1
+    i = 0
+    while i < len(a.stmts):
+        let x: syntax.StmtNode = a.stmts[i]
+        let y: syntax.StmtNode = b.stmts[i]
+        if x.kind != y.kind || x.op != y.op || x.typeId != y.typeId:
+            return false
+        if !sameI32List(a = x.kids, b = y.kids):
+            return false
+        i = i + 1
+    i = 0
+    while i < len(a.decls):
+        let x: syntax.DeclNode = a.decls[i]
+        let y: syntax.DeclNode = b.decls[i]
+        if x.kind != y.kind || x.typeId != y.typeId || x.body != y.body:
+            return false
+        if x.mutable != y.mutable || x.isTest != y.isTest || x.isFunc != y.isFunc || x.returnNested != y.returnNested || x.isForeign != y.isForeign || x.isUnsafe != y.isUnsafe || x.isOwn != y.isOwn || x.isUsing != y.isUsing || x.isSelf != y.isSelf || x.isAsync != y.isAsync || x.composed != y.composed || x.blockForm != y.blockForm:
+            return false
+        if !sameI32List(a = x.kids, b = y.kids) || !sameI32List(a = x.generic, b = y.generic):
+            return false
+        i = i + 1
+    return sameI32List(a = a.items, b = b.items)

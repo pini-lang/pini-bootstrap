@@ -314,14 +314,14 @@ completionGeneralPart|func(_state: WorkspaceState, _unit: I32, _offset: I32, _pr
         kw = kw + 1
     return
 
-; 补全响应：识别成员点号与普通位置，返回补全条目数组。
+; 补全响应：快照未就绪时走文档级语法补全，已就绪但脏时用上一快照语义补全不排队等待重建。
 completionResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
-    if !workspaceAvailable(_server):
-        return "{\"isIncomplete\":false,\"items\":[]}"
+    if !_server.workspace.ready:
+        return completionFallbackResponse(_server, _doc, _params)
     let state: WorkspaceState = _server.workspace
     let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
     if hit.unit < 0:
-        return "{\"isIncomplete\":false,\"items\":[]}"
+        return completionFallbackResponse(_server, _doc, _params)
     let bytes: Array<U8> = tempUtf8Bytes(hit.text)
     var start: I32 = hit.offset
     if start > len(bytes):
@@ -338,6 +338,61 @@ completionResponse|func(_server: LspServer, _doc: support.JsonDocument, _params:
         completionMemberPart(state, hit.unit, pos, prefix, bag)
     else:
         completionGeneralPart(state, hit.unit, hit.offset, prefix, bag)
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("isIncomplete", "false"))
+    fields = fields.append(support.jsonMember("items", support.jsonArrayText(bag.items)))
+    return support.jsonObjectText(fields)
+
+; 语法级补全：不依赖工作区快照，从当前文档记号收缓冲标识符与中英关键字，供未就绪时即时返回。
+completionFallbackResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    let emptyText: String = "{\"isIncomplete\":false,\"items\":[]}"
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    let uri: String = memberString(_doc, td, "uri")
+    let docAt: I32 = documentIndex(_server, uri)
+    if docAt < 0:
+        return emptyText
+    let text: String = _server.documents[docAt].text
+    let bytes: Array<U8> = tempUtf8Bytes(text)
+    let source: support.SourceText = support.makeSourceText(text)
+    let posNode: I32 = memberNode(_doc, _params, "position")
+    let line: I32 = memberInt(_doc, posNode, "line", 0)
+    let character: I32 = memberInt(_doc, posNode, "character", 0)
+    var offset: I32 = positionOffset(source, line, character, _server.positionEncoding == 1)
+    if offset < 0:
+        offset = 0
+    if offset > len(bytes):
+        offset = len(bytes)
+    var start: I32 = offset
+    while start > 0 && isIdentByte(tempByteToInt(bytes[start - 1])):
+        start = start - 1
+    let prefix: String = utf8Decode(bytes, start, offset)
+    var pos: I32 = start
+    while pos > 0 && isSpaceByte(tempByteToInt(bytes[pos - 1])):
+        pos = pos - 1
+    if pos > 0 && tempByteToInt(bytes[pos - 1]) == 46:
+        return emptyText
+    let bag: CompletionBag = CompletionBag()
+    let tokens: Array<syntax.Token> = _server.documents[docAt].snapshot.tokens
+    var i: I32 = 0
+    while i < len(tokens):
+        let tok: syntax.Token = tokens[i]
+        if syntax.isKind(token = tok, kind = .identifier) && tok.start >= 0 && tok.end <= len(bytes) && tok.end > tok.start:
+            let name: String = utf8Decode(bytes, tok.start, tok.end)
+            if hasTextPrefix(name, prefix):
+                completionPush(bag, name, 6, "标识符", "")
+        i = i + 1
+    let keywords: Array<String> = syntax.keywordWords(.langEnglish)
+    var kw: I32 = 0
+    while kw < len(keywords):
+        if hasTextPrefix(keywords[kw], prefix):
+            completionPush(bag, keywords[kw], 14, "关键字", "")
+        kw = kw + 1
+    let cnKeywords: Array<String> = syntax.keywordWords(.langChinese)
+    kw = 0
+    while kw < len(cnKeywords):
+        if hasTextPrefix(cnKeywords[kw], prefix):
+            completionPush(bag, cnKeywords[kw], 14, "关键字", "")
+        kw = kw + 1
     var fields: Array<support.JsonMember> = []
     fields = fields.append(support.jsonMember("isIncomplete", "false"))
     fields = fields.append(support.jsonMember("items", support.jsonArrayText(bag.items)))

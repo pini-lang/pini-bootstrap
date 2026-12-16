@@ -55,9 +55,53 @@ if ! mkdir -p "$out"; then
 fi
 ll="$out/workspace.ll"
 bin="$out/workspace-tests"
+cache_dir="$out/cache"
 
 # 工作目录切到工作区根：测试体里的相对路径与宿主通道同基准。
 cd "$workspace" || exit 1
+
+# 测试产物缓存：键取编译器产物、测试相关源码与夹具内容及参数；命中直接跑旧二进制，未变输入不重编译。
+cache_key=""
+if [ "${PINI_TEST_DISABLE_CACHE:-0}" != "1" ]; then
+    cache_key="$(python3 - "$pini" "$workspace" "$@" <<'CACHEPY'
+import hashlib, os, sys
+pini, workspace, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+h = hashlib.sha256()
+with open(pini, "rb") as f:
+    h.update(hashlib.sha256(f.read()).digest())
+h.update(("workspace=" + os.path.realpath(workspace) + "\nargs=" + "\x1f".join(args) + "\n").encode())
+roots = ["packages", "lsp", "stdlib", "fixtures", "tests"]
+files = []
+if os.path.isfile(os.path.join(workspace, "pini.toml")):
+    files.append("pini.toml")
+for rel in roots:
+    base = os.path.join(workspace, rel)
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".build", ".git", "__pycache__"))
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            files.append(os.path.relpath(full, workspace))
+for rel in sorted(files):
+    full = os.path.join(workspace, rel)
+    h.update(rel.encode() + b"\0")
+    try:
+        with open(full, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+    except OSError:
+        pass
+    h.update(b"\0")
+print(h.hexdigest())
+CACHEPY
+)"
+    mkdir -p "$cache_dir"
+    cached="$cache_dir/$cache_key.bin"
+    if [ -x "$cached" ]; then
+        "$cached"
+        exit $?
+    fi
+fi
+
 if ! "$pini" test "$workspace" "$@" > "$ll"; then
     echo " 行不通  [测试] 清单或发射失败；原因见上一行标准错误" >&2
     exit 1
@@ -69,6 +113,15 @@ link_args=(-o "$bin" "$ll" -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_d
 if ! "$clang_bin" "${link_args[@]}"; then
     echo " 行不通  [测试] 链接失败；LLVM 文本留在 $ll" >&2
     exit 1
+fi
+
+if [ -n "$cache_key" ]; then
+    tmp_bin="$cache_dir/$cache_key.bin.$$"
+    if cp "$bin" "$tmp_bin" && mv -f "$tmp_bin" "$cache_dir/$cache_key.bin"; then
+        chmod +x "$cache_dir/$cache_key.bin" 2>/dev/null || true
+    else
+        rm -f "$tmp_bin" 2>/dev/null || true
+    fi
 fi
 
 "$bin"
