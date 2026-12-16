@@ -1,0 +1,479 @@
+; 工作区协同：配置推拉、文件监视与文件夹变更、文件操作与导入改写、应用编辑与命令。
+; 所有会让索引失效的事件统一标脏，由去抖维护或下一次语义请求重建快照。
+[workspace_ops|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+module_loader = "../../../../packages/module-loader"
+package = "../../../../packages/package"
+semantics = "../../../../packages/semantics"
+
+; 命令回执：结果文本与需要随响应一并发出的服务器请求体。
+(CommandReply)
+isError: Bool = false
+resultJson: String = "null"
+requests: Array<String> = []
+
+; 客户端能力：配置拉取由 workspace.configuration 声明。
+clientSupportsConfig|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
+    let caps: I32 = memberNode(_doc, _params, "capabilities")
+    let ws: I32 = memberNode(_doc, caps, "workspace")
+    return memberBool(_doc, ws, "configuration", false)
+
+; 客户端能力：文件监视动态登记由 workspace.didChangeWatchedFiles.dynamicRegistration 声明。
+clientSupportsWatchDynamic|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
+    let caps: I32 = memberNode(_doc, _params, "capabilities")
+    let ws: I32 = memberNode(_doc, caps, "workspace")
+    let watch: I32 = memberNode(_doc, ws, "didChangeWatchedFiles")
+    return memberBool(_doc, watch, "dynamicRegistration", false)
+
+; 客户端能力：主动应用编辑由 workspace.applyEdit 声明。
+clientSupportsApplyEdit|func(_doc: support.JsonDocument, _params: I32,) -> (Bool,):
+    let caps: I32 = memberNode(_doc, _params, "capabilities")
+    let ws: I32 = memberNode(_doc, caps, "workspace")
+    return memberBool(_doc, ws, "applyEdit", false)
+
+; 服务器请求编号：递增序号拼出稳定字符串，回执按编号对位。
+pendingServerRequestId|func(_server: LspServer,) -> (String,):
+    _server.nextServerRequestId = _server.nextServerRequestId + 1
+    return "pini-srv-" + "\(_server.nextServerRequestId)"
+
+; 服务器请求体：方法名与已编码参数拼成 JSON-RPC 请求。
+serverRequestJson|func(_id: String, _method: String, _paramsJson: String,) -> (String,):
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("jsonrpc", support.jsonEscapeText("2.0")))
+    fields = fields.append(support.jsonMember("id", support.jsonEscapeText(_id)))
+    fields = fields.append(support.jsonMember("method", support.jsonEscapeText(_method)))
+    fields = fields.append(support.jsonMember("params", _paramsJson))
+    return support.jsonObjectText(fields)
+
+; 初始化后服务器请求：按客户端能力决定拉配置与动态登记文件监视。
+initializedServerRequests|func(_server: LspServer,) -> (Array<String>,):
+    var out: Array<String> = []
+    if _server.clientConfigSupported:
+        let id: String = pendingServerRequestId(_server)
+        _server.pendingConfigRequestId = id
+        var item: Array<support.JsonMember> = []
+        item = item.append(support.jsonMember("section", support.jsonEscapeText("pini")))
+        var items: Array<String> = []
+        items = items.append(support.jsonObjectText(item))
+        var params: Array<support.JsonMember> = []
+        params = params.append(support.jsonMember("items", support.jsonArrayText(items)))
+        out = out.append(serverRequestJson(id, "workspace/configuration", support.jsonObjectText(params)))
+    if _server.clientWatchDynamic:
+        let id: String = pendingServerRequestId(_server)
+        var trigger: Array<support.JsonMember> = []
+        trigger = trigger.append(support.jsonMember("globPattern", support.jsonEscapeText("**/*.pini")))
+        var manifestTrigger: Array<support.JsonMember> = []
+        manifestTrigger = manifestTrigger.append(support.jsonMember("globPattern", support.jsonEscapeText("**/pini.toml")))
+        var watchers: Array<String> = []
+        watchers = watchers.append(support.jsonObjectText(trigger))
+        watchers = watchers.append(support.jsonObjectText(manifestTrigger))
+        var options: Array<support.JsonMember> = []
+        options = options.append(support.jsonMember("watchers", support.jsonArrayText(watchers)))
+        var registration: Array<support.JsonMember> = []
+        registration = registration.append(support.jsonMember("id", support.jsonEscapeText("pini-watchers")))
+        registration = registration.append(support.jsonMember("method", support.jsonEscapeText("workspace/didChangeWatchedFiles")))
+        registration = registration.append(support.jsonMember("registerOptions", support.jsonObjectText(options)))
+        var registrations: Array<String> = []
+        registrations = registrations.append(support.jsonObjectText(registration))
+        var params: Array<support.JsonMember> = []
+        params = params.append(support.jsonMember("registrations", support.jsonArrayText(registrations)))
+        out = out.append(serverRequestJson(id, "client/registerCapability", support.jsonObjectText(params)))
+    return out
+
+; 配置应用：读取内联提示开关、片段开关与诊断模式；嵌套 pini 对象递归应用。
+applyConfigObject|func(_server: LspServer, _doc: support.JsonDocument, _node: I32,) -> ():
+    if _node < 0 || support.jsonKindTagOf(_doc, _node) != 5:
+        return
+    let nested: I32 = memberNode(_doc, _node, "pini")
+    if nested >= 0 && support.jsonKindTagOf(_doc, nested) == 5:
+        applyConfigObject(_server, _doc, nested)
+    let inlineNode: I32 = memberNode(_doc, _node, "inlayHints")
+    if inlineNode >= 0 && support.jsonKindTagOf(_doc, inlineNode) == 1:
+        _server.inlineHintsEnabled = support.jsonBoolOf(_doc, inlineNode)
+    let inlineAlt: I32 = memberNode(_doc, _node, "inlineHints")
+    if inlineAlt >= 0 && support.jsonKindTagOf(_doc, inlineAlt) == 1:
+        _server.inlineHintsEnabled = support.jsonBoolOf(_doc, inlineAlt)
+    let snippetNode: I32 = memberNode(_doc, _node, "snippetSupport")
+    if snippetNode >= 0 && support.jsonKindTagOf(_doc, snippetNode) == 1:
+        _server.snippetSupport = support.jsonBoolOf(_doc, snippetNode)
+    let modeNode: I32 = memberNode(_doc, _node, "diagnosticMode")
+    if modeNode >= 0 && support.jsonKindTagOf(_doc, modeNode) == 3:
+        _server.diagnosticMode = support.jsonTextOf(_doc, modeNode)
+    return
+
+; 配置通知：settings 对象就地应用，不立即重建快照。
+handleDidChangeConfiguration|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let settings: I32 = memberNode(_doc, _params, "settings")
+    applyConfigObject(_server, _doc, settings)
+    return
+
+; 服务器请求回执：配置请求回填设置，应用编辑回执记录是否接收。
+handleServerResponse|func(_server: LspServer, _doc: support.JsonDocument, _root: I32,) -> ():
+    let idNode: I32 = support.jsonMemberValueOf(_doc, _root, "id")
+    var idValue: String = ""
+    if idNode >= 0 && support.jsonKindTagOf(_doc, idNode) == 3:
+        idValue = support.jsonTextOf(_doc, idNode)
+    let resultNode: I32 = support.jsonMemberValueOf(_doc, _root, "result")
+    if len(_server.pendingConfigRequestId) > 0 && idValue == _server.pendingConfigRequestId && resultNode >= 0:
+        var configNode: I32 = resultNode
+        if support.jsonKindTagOf(_doc, configNode) == 4 && support.jsonChildCount(_doc, configNode) > 0:
+            configNode = support.jsonChildAt(_doc, configNode, 0)
+        applyConfigObject(_server, _doc, configNode)
+        _server.pendingConfigRequestId = ""
+    if resultNode >= 0 && support.jsonKindTagOf(_doc, resultNode) == 5:
+        let applied: I32 = memberNode(_doc, resultNode, "applied")
+        if applied >= 0 && support.jsonKindTagOf(_doc, applied) == 1:
+            _server.lastApplyEditAccepted = support.jsonBoolOf(_doc, applied)
+    return
+
+; 文件夹变更：增删工作区根后标脏，已打开文档保留在缓冲里。
+handleDidChangeWorkspaceFolders|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let event: I32 = memberNode(_doc, _params, "event")
+    let removed: I32 = memberNode(_doc, event, "removed")
+    var removedPaths: Array<String> = []
+    if removed >= 0 && support.jsonKindTagOf(_doc, removed) == 4:
+        let count: I32 = support.jsonChildCount(_doc, removed)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, removed, i)
+            let uri: String = memberString(_doc, item, "uri")
+            if len(uri) > 0:
+                removedPaths = removedPaths.append(trimTrailingSlash(uriToPath(uri)))
+            i = i + 1
+    var kept: Array<String> = []
+    var w: I32 = 0
+    while w < len(_server.workspaceRoots):
+        if !hasTextItem(removedPaths, _server.workspaceRoots[w]):
+            kept = kept.append(_server.workspaceRoots[w])
+        w = w + 1
+    _server.workspaceRoots = kept
+    let added: I32 = memberNode(_doc, event, "added")
+    if added >= 0 && support.jsonKindTagOf(_doc, added) == 4:
+        let count: I32 = support.jsonChildCount(_doc, added)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, added, i)
+            let uri: String = memberString(_doc, item, "uri")
+            if len(uri) > 0:
+                let path: String = trimTrailingSlash(uriToPath(uri))
+                if !hasTextItem(_server.workspaceRoots, path):
+                    _server.workspaceRoots = _server.workspaceRoots.append(path)
+            i = i + 1
+    markWorkspaceDirty(_server)
+    return
+
+; 文件监视：记录变化文件并入失效表，标脏等去抖重建。
+handleDidChangeWatchedFiles|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let changes: I32 = memberNode(_doc, _params, "changes")
+    if changes >= 0 && support.jsonKindTagOf(_doc, changes) == 4:
+        let count: I32 = support.jsonChildCount(_doc, changes)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, changes, i)
+            let uri: String = memberString(_doc, item, "uri")
+            if len(uri) > 0:
+                _server.watchedChanges = _server.watchedChanges.append(uri)
+                _server.invalidatedPaths = _server.invalidatedPaths.append(uriToPath(uri))
+            i = i + 1
+    markWorkspaceDirty(_server)
+    return
+
+; 创建文件通知：记录新文件并入失效表。
+handleDidCreateFiles|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let files: I32 = memberNode(_doc, _params, "files")
+    if files >= 0 && support.jsonKindTagOf(_doc, files) == 4:
+        let count: I32 = support.jsonChildCount(_doc, files)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, files, i)
+            let uri: String = memberString(_doc, item, "uri")
+            if len(uri) > 0:
+                _server.invalidatedPaths = _server.invalidatedPaths.append(uriToPath(uri))
+            i = i + 1
+    markWorkspaceDirty(_server)
+    return
+
+; 删除文件通知：移除同 URI 打开文档并入失效表。
+handleDidDeleteFiles|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    var deletedUris: Array<String> = []
+    let files: I32 = memberNode(_doc, _params, "files")
+    if files >= 0 && support.jsonKindTagOf(_doc, files) == 4:
+        let count: I32 = support.jsonChildCount(_doc, files)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, files, i)
+            let uri: String = memberString(_doc, item, "uri")
+            if len(uri) > 0:
+                deletedUris = deletedUris.append(uri)
+                _server.invalidatedPaths = _server.invalidatedPaths.append(uriToPath(uri))
+            i = i + 1
+    var kept: Array<DocumentState> = []
+    var d: I32 = 0
+    while d < len(_server.documents):
+        if !hasTextItem(deletedUris, _server.documents[d].uri):
+            kept = kept.append(_server.documents[d])
+        d = d + 1
+    _server.documents = kept
+    markWorkspaceDirty(_server)
+    return
+
+; 改名文件通知：打开文档换 URI，记失效路径后标脏。
+handleDidRenameFiles|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> ():
+    let files: I32 = memberNode(_doc, _params, "files")
+    if files >= 0 && support.jsonKindTagOf(_doc, files) == 4:
+        let count: I32 = support.jsonChildCount(_doc, files)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, files, i)
+            let oldUri: String = memberString(_doc, item, "oldUri")
+            let newUri: String = memberString(_doc, item, "newUri")
+            if len(oldUri) > 0 && len(newUri) > 0:
+                let docAt: I32 = documentIndex(_server, oldUri)
+                if docAt >= 0:
+                    _server.documents[docAt].uri = newUri
+                _server.invalidatedPaths = _server.invalidatedPaths.append(uriToPath(oldUri))
+                _server.invalidatedPaths = _server.invalidatedPaths.append(uriToPath(newUri))
+            i = i + 1
+    markWorkspaceDirty(_server)
+    return
+
+; 路径归一：拆段消去 `.` 与可回退的 `..`，保留绝对路径前导斜杠。
+opsNormalizePath|func(_path: String,) -> (String,):
+    let absolute: Bool = isAbsolutePath(_path)
+    let parts: Array<String> = _path.split("/")
+    var stack: Array<String> = []
+    var i: I32 = 0
+    while i < len(parts):
+        let part: String = parts[i]
+        if len(part) == 0 || part == ".":
+            i = i + 1
+            continue
+        if part == "..":
+            if len(stack) > 0 && stack[len(stack) - 1] != "..":
+                stack = stack.slice(0, len(stack) - 1).toArray()
+            elif !absolute:
+                stack = stack.append(part)
+        else:
+            stack = stack.append(part)
+        i = i + 1
+    var out: String = ""
+    if absolute:
+        out = "/"
+    var k: I32 = 0
+    while k < len(stack):
+        if k > 0:
+            out = out + "/"
+        out = out + stack[k]
+        k = k + 1
+    return out
+
+; 相对路径：从目录到目标的相对写法，用 `..` 上溯后拼目标剩余段。
+opsRelativePath|func(_fromDir: String, _toPath: String,) -> (String,):
+    let fromParts: Array<String> = opsNormalizePath(_fromDir).split("/")
+    let toParts: Array<String> = opsNormalizePath(_toPath).split("/")
+    var common: I32 = 0
+    while common < len(fromParts) && common < len(toParts) && fromParts[common] == toParts[common]:
+        common = common + 1
+    var out: String = ""
+    var i: I32 = common
+    while i < len(fromParts):
+        if len(fromParts[i]) > 0:
+            if len(out) > 0:
+                out = out + "/"
+            out = out + ".."
+        i = i + 1
+    i = common
+    while i < len(toParts):
+        if len(toParts[i]) > 0:
+            if len(out) > 0:
+                out = out + "/"
+            out = out + toParts[i]
+        i = i + 1
+    if len(out) == 0:
+        return "."
+    return out
+
+; 改路径：给定旧路径查新路径，目标落在旧目录下时按剩余段重拼；未命中答空串。
+opsMappedTarget|func(_targetAbs: String, _oldPaths: Array<String>, _newPaths: Array<String>,) -> (String,):
+    var m: I32 = 0
+    while m < len(_oldPaths):
+        let oldAbs: String = opsNormalizePath(_oldPaths[m])
+        let newAbs: String = opsNormalizePath(_newPaths[m])
+        if _targetAbs == oldAbs:
+            return newAbs
+        let prefix: String = oldAbs + "/"
+        if hasTextPrefix(_targetAbs, prefix):
+            return newAbs + _targetAbs.substring(len(oldAbs), len(_targetAbs))
+        m = m + 1
+    return ""
+
+; 导入改写：扫描全部单元的导入块，按旧到新路径映射重算相对导入串。
+opsImportRewriteEdit|func(_server: LspServer, _oldPaths: Array<String>, _newPaths: Array<String>,) -> (String,):
+    let state: WorkspaceState = ensureWorkspace(_server)
+    var changes: Array<support.JsonMember> = []
+    var u: I32 = 0
+    while u < len(state.units):
+        let unit: module_loader.CompilationUnit = state.units[u]
+        let ast: syntax.Ast = unit.ast
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        let source: support.SourceText = support.makeSourceText(unit.text)
+        let oldAbs: String = unitAbsFromState(state, unit.path)
+        let oldDir: String = parentDir(oldAbs)
+        let newAbs: String = opsMappedTarget(oldAbs, _oldPaths, _newPaths)
+        var newDir: String = oldDir
+        if len(newAbs) > 0:
+            newDir = parentDir(newAbs)
+        var edits: Array<String> = []
+        var t: I32 = 0
+        while t < len(ast.items):
+            let block: syntax.DeclNode = ast.decls[ast.items[t]]
+            if syntax.isImportBlockCode(block.kind):
+                var k: I32 = 0
+                while k < len(block.kids):
+                    let entry: syntax.DeclNode = ast.decls[block.kids[k]]
+                    if syntax.isImportEntryCode(entry.kind) && len(entry.kids) > 0:
+                        let node: syntax.ExprNode = ast.exprAt(entry.kids[0])
+                        if node.end >= node.start + 2:
+                            let rawPath: String = utf8Decode(bytes, node.start + 1, node.end - 1)
+                            let targetAbs: String = opsNormalizePath(oldDir + "/" + rawPath)
+                            let targetNew: String = opsMappedTarget(targetAbs, _oldPaths, _newPaths)
+                            if len(targetNew) > 0 && targetNew != targetAbs:
+                                let newPath: String = opsRelativePath(newDir, targetNew)
+                                if newPath != rawPath:
+                                    var fields: Array<support.JsonMember> = []
+                                    fields = fields.append(support.jsonMember("range", rangeJsonOf(source, node.start + 1, node.end - 1, _server.positionEncoding == 1)))
+                                    fields = fields.append(support.jsonMember("newText", support.jsonEscapeText(newPath)))
+                                    edits = edits.append(support.jsonObjectText(fields))
+                    k = k + 1
+            t = t + 1
+        if len(edits) > 0:
+            let uriText: String = pathToUri(oldAbs)
+            changes = changes.append(support.jsonMember(uriText, support.jsonArrayText(edits)))
+        u = u + 1
+    var out: Array<support.JsonMember> = []
+    out = out.append(support.jsonMember("changes", support.jsonObjectText(changes)))
+    return support.jsonObjectText(out)
+
+; 改名前钩子：解析 files 数组，回导入路径改写编辑。
+willRenameFilesResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    var oldPaths: Array<String> = []
+    var newPaths: Array<String> = []
+    let files: I32 = memberNode(_doc, _params, "files")
+    if files >= 0 && support.jsonKindTagOf(_doc, files) == 4:
+        let count: I32 = support.jsonChildCount(_doc, files)
+        var i: I32 = 0
+        while i < count:
+            let item: I32 = support.jsonChildAt(_doc, files, i)
+            let oldUri: String = memberString(_doc, item, "oldUri")
+            let newUri: String = memberString(_doc, item, "newUri")
+            if len(oldUri) > 0 && len(newUri) > 0:
+                oldPaths = oldPaths.append(uriToPath(oldUri))
+                newPaths = newPaths.append(uriToPath(newUri))
+            i = i + 1
+    return opsImportRewriteEdit(_server, oldPaths, newPaths)
+
+; 参数取文：按索引取 arguments 里的字符串，缺席或类型不符答空串。
+commandArgString|func(_doc: support.JsonDocument, _params: I32, _index: I32,) -> (String,):
+    let args: I32 = memberNode(_doc, _params, "arguments")
+    if args < 0 || support.jsonKindTagOf(_doc, args) != 4:
+        return ""
+    if _index < 0 || _index >= support.jsonChildCount(_doc, args):
+        return ""
+    let item: I32 = support.jsonChildAt(_doc, args, _index)
+    if support.jsonKindTagOf(_doc, item) != 3:
+        return ""
+    return support.jsonTextOf(_doc, item)
+
+; 补标注命令：对目标文档全部未标注局部计算编辑，发应用编辑请求并回回执。
+commandFillTypes|func(_server: LspServer, _uri: String,) -> (CommandReply,):
+    var reply: CommandReply = CommandReply()
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let unitAt: I32 = documentUnitIndex(_server, state, _uri)
+    if unitAt < 0:
+        reply.isError = true
+        reply.resultJson = "null"
+        return reply
+    let source: support.SourceText = support.makeSourceText(state.units[unitAt].text)
+    let filled: FillOutcome = fillTypeEdits(state, unitAt, 0, source.byteLength(), _server.positionEncoding == 1)
+    var editJson: String = "{\"changes\":{}}"
+    var requestId: String = ""
+    if filled.count > 0:
+        var changes: Array<support.JsonMember> = []
+        changes = changes.append(support.jsonMember(_uri, filled.editsJson))
+        var editObj: Array<support.JsonMember> = []
+        editObj = editObj.append(support.jsonMember("changes", support.jsonObjectText(changes)))
+        editJson = support.jsonObjectText(editObj)
+        requestId = pendingServerRequestId(_server)
+        var params: Array<support.JsonMember> = []
+        params = params.append(support.jsonMember("edit", editJson))
+        reply.requests = reply.requests.append(serverRequestJson(requestId, "workspace/applyEdit", support.jsonObjectText(params)))
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("command", support.jsonEscapeText("pini.fillTypes")))
+    fields = fields.append(support.jsonMember("edits", "\(filled.count)"))
+    fields = fields.append(support.jsonMember("uri", support.jsonEscapeText(_uri)))
+    if len(requestId) > 0:
+        fields = fields.append(support.jsonMember("applyRequestId", support.jsonEscapeText(requestId)))
+    reply.resultJson = support.jsonObjectText(fields)
+    return reply
+
+; 单测试命令：扫描目标文档里的测试函数，回带名字与数量的排队回执。
+commandRunTest|func(_server: LspServer, _uri: String, _only: String,) -> (CommandReply,):
+    var reply: CommandReply = CommandReply()
+    let state: WorkspaceState = ensureWorkspace(_server)
+    let unitAt: I32 = documentUnitIndex(_server, state, _uri)
+    var names: Array<String> = []
+    if unitAt >= 0:
+        let unit: module_loader.CompilationUnit = state.units[unitAt]
+        let ast: syntax.Ast = unit.ast
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var i: I32 = 0
+        while i < len(ast.items):
+            let decl: syntax.DeclNode = ast.decls[ast.items[i]]
+            if syntax.isFunctionDeclCode(decl.kind) && decl.isTest:
+                let name: String = semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                if len(_only) == 0 || name == _only:
+                    names = names.append(support.jsonEscapeText(name))
+            i = i + 1
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("command", support.jsonEscapeText("pini.runTest")))
+    fields = fields.append(support.jsonMember("status", support.jsonEscapeText("queued")))
+    fields = fields.append(support.jsonMember("count", "\(len(names))"))
+    fields = fields.append(support.jsonMember("tests", support.jsonArrayText(names)))
+    reply.resultJson = support.jsonObjectText(fields)
+    return reply
+
+; 重建索引命令：强制重建快照并回读数回执。
+commandRebuildIndex|func(_server: LspServer,) -> (CommandReply,):
+    refreshWorkspace(_server)
+    _server.workspaceDirty = false
+    _server.dirtyCount = 0
+    let state: WorkspaceState = _server.workspace
+    var fields: Array<support.JsonMember> = []
+    fields = fields.append(support.jsonMember("command", support.jsonEscapeText("pini.rebuildIndex")))
+    fields = fields.append(support.jsonMember("revision", "\(state.revision)"))
+    fields = fields.append(support.jsonMember("units", "\(len(state.units))"))
+    fields = fields.append(support.jsonMember("symbols", "\(len(state.env.table.symbols))"))
+    var reply: CommandReply = CommandReply()
+    reply.resultJson = support.jsonObjectText(fields)
+    return reply
+
+; 命令分派：按命令名分派到补标注、单测试、重建索引，未知命令回错。
+executeCommandReply|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (CommandReply,):
+    let command: String = memberString(_doc, _params, "command")
+    if command == "pini.rebuildIndex":
+        return commandRebuildIndex(_server)
+    if command == "pini.fillTypes":
+        var uri: String = commandArgString(_doc, _params, 0)
+        if len(uri) == 0 && len(_server.documents) > 0:
+            uri = _server.documents[0].uri
+        return commandFillTypes(_server, uri)
+    if command == "pini.runTest":
+        var uri: String = commandArgString(_doc, _params, 0)
+        if len(uri) == 0 && len(_server.documents) > 0:
+            uri = _server.documents[0].uri
+        let only: String = commandArgString(_doc, _params, 1)
+        return commandRunTest(_server, uri, only)
+    var bad: CommandReply = CommandReply()
+    bad.isError = true
+    return bad

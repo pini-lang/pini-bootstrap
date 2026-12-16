@@ -14,10 +14,16 @@ path: String = ""
 tokens: Array<syntax.Token> = []
 comments: Array<syntax.Comment> = []
 
+; 工作区根条目：实际根目录与单元路径前缀；单根前缀为空，多根按序号打前缀。
+(RootEntry)
+root: String = ""
+prefix: String = ""
+
 ; 工作区快照：单元表、成员环境、表达式类型与诊断缓存；就绪后只读。
 {WorkspaceState}
 ready: Bool = false
 root: String = ""
+rootEntries: Array<RootEntry> = []
 revision: I32 = 0
 units: Array<module_loader.CompilationUnit> = []
 extras: Array<UnitExtras> = []
@@ -149,6 +155,21 @@ unitAbsPath|func(_root: String, _path: String,) -> (String,):
         return _path
     return _root + "/" + _path
 
+; 单元实际路径：按根条目前缀剥去前缀再拼回真实根；无条目时退回根拼接。
+unitAbsFromState|func(_state: WorkspaceState, _path: String,) -> (String,):
+    if _path == module_loader.stdlibUnitPath():
+        return _path
+    var i: I32 = 0
+    while i < len(_state.rootEntries):
+        let entry: RootEntry = _state.rootEntries[i]
+        if len(entry.prefix) == 0:
+            return unitAbsPath(entry.root, _path)
+        if hasTextPrefix(_path, entry.prefix):
+            let rest: String = _path.substring(len(entry.prefix), len(_path))
+            return entry.root + "/" + rest
+        i = i + 1
+    return unitAbsPath(_state.root, _path)
+
 ; 查单元下标：按单元路径线性查找，未命中答负一。
 unitIndexByPath|func(_state: WorkspaceState, _path: String,) -> (I32,):
     var i: I32 = 0
@@ -175,13 +196,55 @@ overlayUnit|func(_unit: module_loader.CompilationUnit, _doc: DocumentState,) -> 
         return _unit
     return built.unit
 
-; 换上新单元文本：按单元路径查打开文档，命中且成功则替换，其余返回原单元。
-applyOverlayToUnit|func(_server: LspServer, _root: String, _unit: module_loader.CompilationUnit,) -> (module_loader.CompilationUnit,):
-    let absPath: String = unitAbsPath(_root, _unit.path)
+; 换上新单元文本：按单元实际路径查打开文档，命中且成功则替换，其余返回原单元。
+applyOverlayToUnit|func(_server: LspServer, _state: WorkspaceState, _unit: module_loader.CompilationUnit,) -> (module_loader.CompilationUnit,):
+    let absPath: String = unitAbsFromState(_state, _unit.path)
     let at: I32 = openDocPathIndex(_server, absPath)
     if at < 0:
         return _unit
     return overlayUnit(_unit, _server.documents[at])
+
+; 根前缀：多根时按序号生成单元路径前缀，单根不用前缀。
+rootPrefixOf|func(_index: I32,) -> (String,):
+    return "root" + "\(_index)" + "/"
+
+; 前缀化装载结果：包名、依赖名、包根与单元路径统一加同一前缀，诊断文件名随之改写。
+prefixLoadedWorkspace|func(_loaded: module_loader.WorkspaceUnits, _prefix: String, _index: I32,) -> (module_loader.WorkspaceUnits,):
+    var out: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+    out.macros = _loaded.macros
+    out.skips = _loaded.skips
+    out.cachedUnits = _loaded.cachedUnits
+    out.errors = _loaded.errors
+    let packagePrefix: String = "root" + "\(_index)" + "_"
+    var p: I32 = 0
+    while p < len(_loaded.packages):
+        var group: module_loader.PackageUnits = _loaded.packages[p]
+        group.name = packagePrefix + group.name
+        group.rootPath = _prefix + group.rootPath
+        var reqs: Array<String> = []
+        var r: I32 = 0
+        while r < len(group.requires):
+            reqs = reqs.append(packagePrefix + group.requires[r])
+            r = r + 1
+        group.requires = reqs
+        var u: I32 = 0
+        while u < len(group.units):
+            var unit: module_loader.CompilationUnit = group.units[u]
+            let newPath: String = _prefix + unit.path
+            unit.path = newPath
+            var rewritten: Array<diagnosticsModule.Diagnostic> = []
+            var d: I32 = 0
+            while d < len(unit.diagnostics):
+                var one: diagnosticsModule.Diagnostic = unit.diagnostics[d]
+                one.file = newPath
+                rewritten = rewritten.append(one)
+                d = d + 1
+            unit.diagnostics = rewritten
+            group.units[u] = unit
+            u = u + 1
+        out.packages = out.packages.append(group)
+        p = p + 1
+    return out
 
 ; 单元收集：按包序收齐全部单元并排序，与语义层各表共用同一序。
 collectUnits|func(_ws: module_loader.WorkspaceUnits,) -> (Array<module_loader.CompilationUnit>,):
@@ -204,30 +267,81 @@ loadStandalone|func(_server: LspServer, _doc: DocumentState,) -> (module_loader.
 refreshWorkspace|func(_server: LspServer,) -> ():
     let state: WorkspaceState = _server.workspace
     state.ready = false
+    state.buildErrors = []
+    state.rootEntries = []
+    var roots: Array<String> = []
+    var ri: I32 = 0
+    while ri < len(_server.workspaceRoots):
+        let cleaned: String = trimTrailingSlash(_server.workspaceRoots[ri])
+        if len(cleaned) > 0:
+            roots = roots.append(cleaned)
+        ri = ri + 1
+    if len(roots) == 0 && len(_server.documents) > 0:
+        let derived: String = workspaceRootFrom(uriToPath(_server.documents[0].uri))
+        if len(derived) > 0:
+            roots = roots.append(derived)
     var root: String = ""
-    if len(_server.workspaceRoots) > 0:
-        root = trimTrailingSlash(_server.workspaceRoots[0])
-    elif len(_server.documents) > 0:
-        root = workspaceRootFrom(uriToPath(_server.documents[0].uri))
+    if len(roots) > 0:
+        root = roots[0]
     state.root = root
     var ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
-    var plan: package.BuildPlan = package.BuildPlan()
     var usedPlan: Bool = false
-    if len(root) > 0 && exists(root + "/pini.toml"):
-        plan = package.planEntry(root)
-        plan.includeTests = true
-        usedPlan = true
-        if plan.isOK():
-            ws = module_loader.loadWorkspaceGrouped(plan, stdlib = module_loader.StdlibOption())
-        else:
-            state.buildErrors = planErrorDiagnostics(plan)
-    elif len(root) > 0 && isDir(root):
-        state.buildErrors = []
-    elif len(_server.documents) > 0:
-        ws = loadStandalone(_server, _server.documents[0])
-    if !usedPlan || len(root) > 0 && !exists(root + "/pini.toml") && len(ws.packages) == 0:
-        if len(root) > 0 && len(_server.documents) > 0:
+    var planFailed: Bool = false
+    if len(roots) == 1:
+        var entry: RootEntry = RootEntry()
+        entry.root = root
+        entry.prefix = ""
+        state.rootEntries = state.rootEntries.append(entry)
+        if len(root) > 0 && exists(root + "/pini.toml"):
+            var plan: package.BuildPlan = package.planEntry(root)
+            plan.includeTests = true
+            usedPlan = true
+            if plan.isOK():
+                ws = module_loader.loadWorkspaceGrouped(plan, stdlib = module_loader.StdlibOption())
+            else:
+                state.buildErrors = planErrorDiagnostics(plan)
+                planFailed = true
+        elif len(_server.documents) > 0:
             ws = loadStandalone(_server, _server.documents[0])
+    elif len(roots) > 1:
+        usedPlan = true
+        var combined: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+        var idx: I32 = 0
+        while idx < len(roots):
+            let oneRoot: String = roots[idx]
+            let prefix: String = rootPrefixOf(idx)
+            var entry: RootEntry = RootEntry()
+            entry.root = oneRoot
+            entry.prefix = prefix
+            state.rootEntries = state.rootEntries.append(entry)
+            if exists(oneRoot + "/pini.toml"):
+                var plan: package.BuildPlan = package.planEntry(oneRoot)
+                plan.includeTests = true
+                if !plan.isOK():
+                    planFailed = true
+                    let extra: Array<diagnosticsModule.Diagnostic> = planErrorDiagnostics(plan)
+                    var e: I32 = 0
+                    while e < len(extra):
+                        state.buildErrors = state.buildErrors.append(extra[e])
+                        e = e + 1
+                else:
+                    let loaded: module_loader.WorkspaceUnits = module_loader.loadWorkspaceGrouped(plan, stdlib = module_loader.stdlibOff())
+                    let prefixed: module_loader.WorkspaceUnits = prefixLoadedWorkspace(loaded, prefix, idx)
+                    var p: I32 = 0
+                    while p < len(prefixed.packages):
+                        combined.packages = combined.packages.append(prefixed.packages[p])
+                        p = p + 1
+                    var e: I32 = 0
+                    while e < len(prefixed.errors):
+                        combined.errors = combined.errors.append(prefixed.errors[e])
+                        e = e + 1
+            idx = idx + 1
+        if len(combined.packages) > 0:
+            let paths: Array<String> = module_loader.stdlibSourcePaths(option = module_loader.StdlibOption(), workspaceRoot = roots[0])
+            combined = module_loader.assembleStdlib(ws = combined, paths = paths)
+        ws = combined
+    if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(roots) <= 1 && len(_server.documents) > 0 && !usedPlan:
+        ws = loadStandalone(_server, _server.documents[0])
     if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(root) == 0:
         state.units = []
         state.extras = []
@@ -241,28 +355,38 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     while p < len(updated.packages):
         u = 0
         while u < len(updated.packages[p].units):
-            let replaced: module_loader.CompilationUnit = applyOverlayToUnit(_server, root, updated.packages[p].units[u])
+            let replaced: module_loader.CompilationUnit = applyOverlayToUnit(_server, state, updated.packages[p].units[u])
             updated.packages[p].units[u] = replaced
             u = u + 1
         p = p + 1
     var d: I32 = 0
     while d < len(_server.documents):
         let absPath: String = uriToPath(_server.documents[d].uri)
-        let rel: String = relativeToRoot(root, absPath)
         var found: Bool = false
         p = 0
         while p < len(updated.packages):
             u = 0
             while u < len(updated.packages[p].units):
-                if updated.packages[p].units[u].path == rel:
+                if unitAbsFromState(state, updated.packages[p].units[u].path) == absPath:
                     found = true
                 u = u + 1
             p = p + 1
         if !found:
+            var unitPath: String = absPath
+            var re: I32 = 0
+            while re < len(state.rootEntries):
+                let reEntry: RootEntry = state.rootEntries[re]
+                let rootPrefixPath: String = reEntry.root + "/"
+                if hasTextPrefix(absPath, rootPrefixPath):
+                    let rest: String = absPath.substring(len(rootPrefixPath), len(absPath))
+                    unitPath = reEntry.prefix + rest
+                    re = len(state.rootEntries)
+                else:
+                    re = re + 1
             var group: module_loader.PackageUnits = module_loader.PackageUnits()
-            group.name = "standalone"
+            group.name = "standalone_" + "\(d)"
             group.rootPath = "."
-            let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = rel, text = _server.documents[d].text)
+            let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = unitPath, text = _server.documents[d].text)
             if !loaded.failed:
                 group.units = group.units.append(loaded.unit)
                 updated.packages = updated.packages.append(group)
@@ -298,10 +422,15 @@ refreshWorkspace|func(_server: LspServer,) -> ():
     state.env = env
     state.types = types
     state.ready = true
-    if usedPlan && !plan.isOK():
+    if planFailed && len(state.buildErrors) > 0 && len(units) == 0:
         state.diagnostics = state.buildErrors
     else:
-        state.diagnostics = workspaceDiagnostics(state, updated, plan)
+        var allDiagnostics: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, updated, package.BuildPlan())
+        var be: I32 = 0
+        while be < len(state.buildErrors):
+            allDiagnostics = allDiagnostics.append(state.buildErrors[be])
+            be = be + 1
+        state.diagnostics = diagnosticsModule.sortDiagnostics(allDiagnostics)
     rebuildOccurrenceIndex(state)
     state.revision = state.revision + 1
     return
@@ -328,11 +457,12 @@ ensureWorkspace|func(_server: LspServer,) -> (WorkspaceState,):
         _server.dirtyCount = 0
     return _server.workspace
 
-; 文档转单元下标：按打开文档的绝对路径求根相对路径再查表，未入图答负一。
+; 文档转单元下标：按绝对路径逐单元比对实际路径，未入图答负一。
 documentUnitIndex|func(_server: LspServer, _state: WorkspaceState, _uri: String,) -> (I32,):
     let absPath: String = uriToPath(_uri)
-    let rel: String = relativeToRoot(_state.root, absPath)
-    let exact: I32 = unitIndexByPath(_state, rel)
-    if exact >= 0:
-        return exact
+    var i: I32 = 0
+    while i < len(_state.units):
+        if unitAbsFromState(_state, _state.units[i].path) == absPath:
+            return i
+        i = i + 1
     return unitIndexByPath(_state, absPath)

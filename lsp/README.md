@@ -25,8 +25,17 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | 签名帮助 | `textDocument/signatureHelp`（形参标签与活动实参） |
 | 内联提示 | `textDocument/inlayHint`（未标注局部类型与位置实参形参名） |
 | 代码透镜 | `textDocument/codeLens`（顶层声明引用计数） |
+| 代码操作 | `textDocument/codeAction`（补类型标注快速修复与重建索引源码动作） |
+| 格式化 | `textDocument/formatting`、`textDocument/rangeFormatting`（只重排区间内完整顶层声明）、`textDocument/onTypeFormatting` |
+| 拉取诊断 | `textDocument/diagnostic`、`workspace/diagnostic`（带结果编号，编号相同回未变报告） |
+| 工作区文件夹 | `workspace/didChangeWorkspaceFolders`（多根快照合并与增删） |
+| 配置变更 | `workspace/didChangeConfiguration`、`workspace/configuration`（服务器按客户端能力拉取，键：`inlayHints`、`snippetSupport`、`diagnosticMode`） |
+| 文件监视 | `workspace/didChangeWatchedFiles`、`client/registerCapability`（动态登记 `**/*.pini` 与 `**/pini.toml`） |
+| 文件操作 | `workspace/willCreateFiles`、`didCreateFiles`、`willRenameFiles`、`didRenameFiles`、`willDeleteFiles`、`didDeleteFiles`（目录改名重写导入路径） |
+| 应用编辑 | `workspace/applyEdit`（服务器发起，命令补标注等编辑经它落地） |
+| 执行命令 | `workspace/executeCommand`：`pini.rebuildIndex`、`pini.fillTypes`、`pini.runTest` |
 
-其余语言特性与工作区特性按批上线，能力协商只声明已经实现的方法。语义深度结果在编辑后由空闲去抖刷新重算，请求前若快照脏则同步重建。
+其余语言特性与工作区特性按批上线，能力协商只声明已经实现的方法。语义深度结果在编辑后由空闲去抖刷新重算，请求前若快照脏则同步重建；配置拉取、动态登记与应用编辑请求只在客户端声明对应能力时发出。
 
 ## Neovim 配置样例
 
