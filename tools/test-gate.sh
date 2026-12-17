@@ -357,6 +357,11 @@ if [ ! -f "$iface_fixture/.build/debug/interfaces.toml" ]; then
     fail=1
 fi
 iface_expect "记录一致时检查应通过" "workspace-ok" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
+if [ ! -f "$iface_fixture/.build/debug/check-report.cache" ]; then
+    echo " 行不通  [测试自检] 检查报告缓存未落盘" >&2
+    fail=1
+fi
+iface_expect "报告缓存命中时检查应通过" "workspace-ok" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
 cp "$iface_fixture/support/src/api.pini" "$work/iface-support.bak"
 cp "$iface_fixture/app/src/api.pini" "$work/iface-app.bak"
 cat > "$iface_fixture/support/src/api.pini" <<EOF

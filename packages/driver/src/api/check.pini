@@ -850,17 +850,41 @@ loadEntryTargetedMany|func(root: String, targets: Array<String>, stdlib: module_
     return out
 
 ; 检查入口：清单不可用时只报清单错；语法有错就短路，其余阶段按同一张包图接。
+; 非严格模式的包工作区先试全干净报告缓存：逐包输入键与诊断缓存齐备且键命中即直接返回。
 checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bool,) -> (WorkspaceReport,):
+    if !strict && isDir(root) && exists(root + "/pini.toml") && package.hasWorkspace(root):
+        let probePlan: BuildPlan = package.planEntry(root)
+        if probePlan.isOK() && probePlan.packageCount() > 0:
+            let probeStates: DirtyStates = dirtyStatesOf(root = root, plan = probePlan)
+            var keyed: Bool = probeStates.unscannable == 0 && len(probeStates.names) == probePlan.packageCount()
+            var pk: I32 = 0
+            while pk < len(probeStates.keys):
+                if len(probeStates.keys[pk]) == 0:
+                    keyed = false
+                pk = pk + 1
+            if keyed:
+                let reportKey: String = checkReportKey(root = root, plan = probePlan, stdlib = stdlib, states = probeStates)
+                let cached: CheckReportCache = readCheckReport(path = checkReportCachePath(root = root, profile = probePlan.profile))
+                if cached.ok && cached.key == reportKey:
+                    var cachedReport: WorkspaceReport = WorkspaceReport()
+                    cachedReport.root = root
+                    cachedReport.packages = cached.packages
+                    cachedReport.diagnostics = cached.diagnostics
+                    cachedReport.text = cached.text
+                    cachedReport.tsv = cached.tsv
+                    cachedReport.errorCount = cached.errorCount
+                    cachedReport.exitCode = cached.exitCode
+                    return cachedReport
     let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib, includeTests = false)
     if len(entry.plan.errors) > 0:
         return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
     if !entry.ok:
         return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, stdlib = stdlib)
 
 ; 检查主体：装载之后的全部阶段；包图由调用方给，单文件与工作区共用这一条链。
 ; `strict` 只加严格类型的缺口，其余阶段的判据与默认模式逐条相同。
-checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool,) -> (WorkspaceReport,):
+checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool, stdlib: module_loader.StdlibOption,) -> (WorkspaceReport,):
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
     let unitPackages: Array<String> = module_loader.unitPackagesOf(ws = ws, units = units)
     ; 缓存面：只有包图在、且不是严格模式才谈回放。严格模式的缺口不进缓存，两种口径混用会串档。
@@ -1026,4 +1050,7 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         finalGaps = dropMachineGaps(items = gaps, paths = machine)
     var report: WorkspaceReport = finishReport(root = root, packages = packages, diagnostics = final, units = units)
     report.gaps = finalGaps
+    if cacheable && !drifted && !strict:
+        let reportKey: String = checkReportKey(root = root, plan = plan, stdlib = stdlib, states = states)
+        writeCheckReport(root = root, profile = plan.profile, key = reportKey, packages = report.packages, errorCount = report.errorCount, exitCode = report.exitCode, text = report.text, tsv = report.tsv, diagnostics = report.diagnostics)
     return report

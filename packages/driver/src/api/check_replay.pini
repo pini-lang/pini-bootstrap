@@ -3,6 +3,7 @@
 ; 缓存下来会把一次性的旧结论重放成常驻错误。
 [check_replay|import]
 support = "../../../support"
+package = "../../../package"
 module_loader = "../../../module-loader"
 diagnosticsModule = "../../../diagnostics"
 semantics = "../../../semantics"
@@ -155,3 +156,96 @@ writeDirtyDiags|func(root: String, profile: String, states: DirtyStates, dirty: 
             writeCheckDiag(root = root, profile = profile, name = states.names[i], key = states.keys[i], items = diagsOfPackage(items = items, ws = ws, name = states.names[i]))
         i = i + 1
     return
+
+; 检查报告缓存：全包干净且来源未变时整份复用上次报告，免装载解析与全局面重算。
+(CheckReportCache)
+ok: Bool = false
+key: String = ""
+packages: I32 = 0
+errorCount: I32 = 0
+exitCode: I32 = 0
+text: String = ""
+tsv: String = ""
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+
+; 报告缓存路径：与构建台账同目录。
+checkReportCachePath|func(root: String, profile: String,) -> (String,):
+    return root + "/.build/" + profile + "/check-report.cache"
+
+; 标准库摘要：启用时逐源文件取内容摘要，禁用答 off；进报告键防库改动命中旧报告。
+checkStdlibDigest|func(root: String, stdlib: module_loader.StdlibOption,) -> (String,):
+    if !stdlib.enabled:
+        return "off"
+    let paths: Array<String> = module_loader.stdlibSourcePaths(option = stdlib, workspaceRoot = root)
+    var text: String = "on\n"
+    var i: I32 = 0
+    while i < len(paths):
+        let read = tryReadFile(paths[i])
+        match read:
+            case .ok(content,):
+                text = text + paths[i] + "=" + package.sha256Hex(content) + "\n"
+            case .err(_reason,):
+                text = text + paths[i] + "=missing\n"
+        i = i + 1
+    return package.sha256Hex(text)
+
+; 编译器摘要戳：构建产物落盘的源码摘要存在即入键，缺戳答 none；换源码即换缓存键。
+checkCompilerStamp|func(root: String,) -> (String,):
+    let stampPath: String = root + "/.build/release/sources.sha256"
+    if !exists(stampPath):
+        return "none"
+    let lines: Array<String> = readFile(stampPath).split("\n")
+    if len(lines) == 0 || len(lines[0]) == 0:
+        return "none"
+    return package.trimSpace(lines[0])
+
+; 报告缓存键：构建身份、编译器戳、计划文本、标准库摘要与逐包状态键合成；任一换新即失效。
+checkReportKey|func(root: String, plan: package.BuildPlan, stdlib: module_loader.StdlibOption, states: DirtyStates,) -> (String,):
+    var text: String = "check-report/1\n" + buildIdentity() + "\nstamp=" + checkCompilerStamp(root = root) + "\nprofile=" + plan.profile + "\nplan=" + package.sha256Hex(package.planText(plan)) + "\nstdlib=" + checkStdlibDigest(root = root, stdlib = stdlib) + "\n"
+    var i: I32 = 0
+    while i < len(states.names):
+        text = text + states.names[i] + "=" + states.states[i] + ":" + states.keys[i] + "\n"
+        i = i + 1
+    return package.sha256Hex(text)
+
+; 报告落盘：首行键与长度头，其后依次是渲染文本、TSV 与诊断编码；目录不在不写。
+writeCheckReport|func(root: String, profile: String, key: String, packages: I32, errorCount: I32, exitCode: I32, text: String, tsv: String, diagnostics: Array<diagnosticsModule.Diagnostic>,) -> ():
+    if !isDir(root + "/.build/" + profile):
+        return
+    let diagText: String = diagnosticsModule.replayEncode(items = diagnostics)
+    let header: String = "v\t1\t" + key + "\t" + support.intText(value = packages) + "\t" + support.intText(value = errorCount) + "\t" + support.intText(value = exitCode) + "\t" + support.intText(value = len(text)) + "\t" + support.intText(value = len(tsv)) + "\t" + support.intText(value = len(diagText))
+    writeFile(checkReportCachePath(root = root, profile = profile), header + "\n" + text + tsv + diagText)
+    return
+
+; 报告读回：头段或长度不符答 ok=false，调用方回落全量检查。
+readCheckReport|func(path: String,) -> (CheckReportCache,):
+    var out: CheckReportCache = CheckReportCache()
+    let read = tryReadFile(path)
+    var raw: String = ""
+    match read:
+        case .ok(value,):
+            raw = value
+        case .err(_reason,):
+            return out
+    let nl: I32 = raw.indexOf("\n")
+    if nl <= 0:
+        return out
+    let header: Array<String> = raw.substring(0, nl).split("\t")
+    if len(header) < 9 || header[0] != "v" || header[1] != "1":
+        return out
+    let body: String = raw.substring(nl + 1, len(raw))
+    let nText: I32 = support.intField(text = header[6])
+    let nTsv: I32 = support.intField(text = header[7])
+    let nDiag: I32 = support.intField(text = header[8])
+    if nText < 0 || nTsv < 0 || nDiag < 0 || nText + nTsv + nDiag > len(body):
+        return out
+    out.ok = true
+    out.key = header[2]
+    out.packages = support.intField(text = header[3])
+    out.errorCount = support.intField(text = header[4])
+    out.exitCode = support.intField(text = header[5])
+    out.text = body.substring(0, nText)
+    out.tsv = body.substring(nText, nText + nTsv)
+    let diagText: String = body.substring(nText + nTsv, nText + nTsv + nDiag)
+    out.diagnostics = diagnosticsModule.replayDecode(text = diagText)
+    return out
