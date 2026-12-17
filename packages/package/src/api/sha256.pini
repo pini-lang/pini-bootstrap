@@ -6,13 +6,12 @@
 shaMask|func() -> (I64,):
     return (65535 as I64) * 65536 + 65535
 
-; 十六进制字：八位进制数按 I64 累加；常量表用它绕开超界的十进制字面量。
+; 十六进制字：八位进制数按 I64 累加；测试与兼容用途保留。
 hexWord|func(text: String,) -> (I64,):
-    let pieces: Array<Char> = chars(text)
     var out: I64 = 0
     var i: I32 = 0
-    while i < len(pieces):
-        let code: I32 = ord(pieces[i])
+    while i < len(text):
+        let code: I32 = ord(text[i])
         var digit: I64 = 0
         if code >= 48 && code <= 57:
             digit = code - 48
@@ -28,32 +27,33 @@ hexWord|func(text: String,) -> (I64,):
 sha256Hex|func(_text: String,) -> (String,):
     return sha256HexOfBytes(tempUtf8Bytes(_text))
 
-; 字节哈希：补位、分块、压缩、小写十六进制，四步各自独立。
+; 字节哈希：整块直接压缩，尾部只补最后一两个块，不复制整份输入。
 sha256HexOfBytes|func(_bytes: Array<U8>,) -> (String,):
-    let padded: Array<U8> = shaPad(bytes = _bytes)
     let k: Array<I64> = shaConstants()
-    var state: Array<I64> = []
-    state = state.append(hexWord(text = "6A09E667"))
-    state = state.append(hexWord(text = "BB67AE85"))
-    state = state.append(hexWord(text = "3C6EF372"))
-    state = state.append(hexWord(text = "A54FF53A"))
-    state = state.append(hexWord(text = "510E527F"))
-    state = state.append(hexWord(text = "9B05688C"))
-    state = state.append(hexWord(text = "1F83D9AB"))
-    state = state.append(hexWord(text = "5BE0CD19"))
+    var state: Array<I64> = [1779033703 as I64, 3144134277 as I64, 1013904242 as I64, 2773480762 as I64, 1359893119 as I64, 2600822924 as I64, 528734635 as I64, 1541459225 as I64]
+    let n: I32 = len(_bytes)
     var offset: I32 = 0
-    while offset < len(padded):
-        state = shaCompress(state = state, w = shaSchedule(bytes = padded, offset = offset), k = k)
+    while offset + 64 <= n:
+        state = shaCompress(state = state, w = shaSchedule(bytes = _bytes, offset = offset), k = k)
         offset = offset + 64
+    let tail: Array<U8> = shaTail(bytes = _bytes, offset = offset)
+    var t: I32 = 0
+    while t < len(tail):
+        state = shaCompress(state = state, w = shaSchedule(bytes = tail, offset = t), k = k)
+        t = t + 64
     return shaHexOf(state = state)
 
-; 补位：先补 0x80，再补零到 56 (mod 64)，最后写八字节大端位长。
-shaPad|func(bytes: Array<U8>,) -> (Array<U8>,):
-    var out: Array<U8> = bytes
+; 尾部补位：余下字节后补 0x80 与零，到 56 (mod 64) 再写八字节大端位长。
+shaTail|func(bytes: Array<U8>, offset: I32,) -> (Array<U8>,):
+    var out: Array<U8> = []
+    var i: I32 = offset
+    while i < len(bytes):
+        out = out.append(bytes[i])
+        i = i + 1
     out = out.append(tempIntToByte(128))
     while len(out) % 64 != 56:
         out = out.append(tempIntToByte(0))
-    let bytesLen: I64 = len(bytes)
+    let bytesLen: I64 = len(bytes) as I64
     let bits: I64 = bytesLen * 8
     var shift: I32 = 56
     while shift >= 0:
@@ -110,16 +110,16 @@ shaCompress|func(state: Array<I64>, w: Array<I64>, k: Array<I64>,) -> (Array<I64
         b = a
         a = shaAdd(t1, t2)
         i = i + 1
-    var out: Array<I64> = state
-    out[0] = shaAdd(state[0], a)
-    out[1] = shaAdd(state[1], b)
-    out[2] = shaAdd(state[2], c)
-    out[3] = shaAdd(state[3], d)
-    out[4] = shaAdd(state[4], e)
-    out[5] = shaAdd(state[5], f)
-    out[6] = shaAdd(state[6], g)
-    out[7] = shaAdd(state[7], h)
-    return out
+    return [
+        shaAdd(state[0], a),
+        shaAdd(state[1], b),
+        shaAdd(state[2], c),
+        shaAdd(state[3], d),
+        shaAdd(state[4], e),
+        shaAdd(state[5], f),
+        shaAdd(state[6], g),
+        shaAdd(state[7], h),
+    ]
 
 ; 输出：八个字各出八位小写十六进制，顺序即摘要字节序。
 shaHexOf|func(state: Array<I64>,) -> (String,):
@@ -133,26 +133,47 @@ shaHexOf|func(state: Array<I64>,) -> (String,):
         i = i + 1
     return text
 
-; 十六进制位：0 到 9 走数字，10 到 15 走小写字母。
+; 十六进制位：固定字面量直出，避免逐位插值分配。
 shaHexDigit|func(value: I64,) -> (String,):
-    if value < 10:
-        return "\(chr(48 + value as I32))"
-    return "\(chr(87 + value as I32))"
+    if value == 0:
+        return "0"
+    elif value == 1:
+        return "1"
+    elif value == 2:
+        return "2"
+    elif value == 3:
+        return "3"
+    elif value == 4:
+        return "4"
+    elif value == 5:
+        return "5"
+    elif value == 6:
+        return "6"
+    elif value == 7:
+        return "7"
+    elif value == 8:
+        return "8"
+    elif value == 9:
+        return "9"
+    elif value == 10:
+        return "a"
+    elif value == 11:
+        return "b"
+    elif value == 12:
+        return "c"
+    elif value == 13:
+        return "d"
+    elif value == 14:
+        return "e"
+    elif value == 15:
+        return "f"
+    return "0"
 
-; 循环右移：右移按逻辑取，左移靠乘 2^n 再截断，避免依赖有符号移位。
+; 循环右移：右移取逻辑位，左移用移位并按上界截断。
 shaRotr|func(x: I64, n: I32,) -> (I64,):
-    let right: I64 = x >> n
-    let left: I64 = x * shaPow2(n = 32 - n) & shaMask()
-    return right | left & shaMask()
-
-; 2 的幂：n 在 0 到 31 之间，逐个乘二即可，不依赖移位。
-shaPow2|func(n: I32,) -> (I64,):
-    var out: I64 = 1
-    var i: I32 = 0
-    while i < n:
-        out = out * 2
-        i = i + 1
-    return out
+    let right: I64 = x >> n & shaMask()
+    let left: I64 = x << 32 - n & shaMask()
+    return right | left
 
 ; 三十二位加法：超出上界由掩码截断，等价于模 2^32。
 shaAdd|func(_x: I64, _y: I64,) -> (I64,):
@@ -162,71 +183,71 @@ shaAdd|func(_x: I64, _y: I64,) -> (I64,):
 shaNot|func(_x: I64,) -> (I64,):
     return _x ^ shaMask()
 
-; 轮常量：FIPS 180-4 的六十四项，按前六十四位素数立方根取前 32 位。
+; 轮常量：FIPS 180-4 六十四项，直接写十进制字面量，省去每次解析十六进制。
 shaConstants|func() -> (Array<I64>,):
-    var out: Array<I64> = []
-    out = out.append(hexWord(text = "428A2F98"))
-    out = out.append(hexWord(text = "71374491"))
-    out = out.append(hexWord(text = "B5C0FBCF"))
-    out = out.append(hexWord(text = "E9B5DBA5"))
-    out = out.append(hexWord(text = "3956C25B"))
-    out = out.append(hexWord(text = "59F111F1"))
-    out = out.append(hexWord(text = "923F82A4"))
-    out = out.append(hexWord(text = "AB1C5ED5"))
-    out = out.append(hexWord(text = "D807AA98"))
-    out = out.append(hexWord(text = "12835B01"))
-    out = out.append(hexWord(text = "243185BE"))
-    out = out.append(hexWord(text = "550C7DC3"))
-    out = out.append(hexWord(text = "72BE5D74"))
-    out = out.append(hexWord(text = "80DEB1FE"))
-    out = out.append(hexWord(text = "9BDC06A7"))
-    out = out.append(hexWord(text = "C19BF174"))
-    out = out.append(hexWord(text = "E49B69C1"))
-    out = out.append(hexWord(text = "EFBE4786"))
-    out = out.append(hexWord(text = "0FC19DC6"))
-    out = out.append(hexWord(text = "240CA1CC"))
-    out = out.append(hexWord(text = "2DE92C6F"))
-    out = out.append(hexWord(text = "4A7484AA"))
-    out = out.append(hexWord(text = "5CB0A9DC"))
-    out = out.append(hexWord(text = "76F988DA"))
-    out = out.append(hexWord(text = "983E5152"))
-    out = out.append(hexWord(text = "A831C66D"))
-    out = out.append(hexWord(text = "B00327C8"))
-    out = out.append(hexWord(text = "BF597FC7"))
-    out = out.append(hexWord(text = "C6E00BF3"))
-    out = out.append(hexWord(text = "D5A79147"))
-    out = out.append(hexWord(text = "06CA6351"))
-    out = out.append(hexWord(text = "14292967"))
-    out = out.append(hexWord(text = "27B70A85"))
-    out = out.append(hexWord(text = "2E1B2138"))
-    out = out.append(hexWord(text = "4D2C6DFC"))
-    out = out.append(hexWord(text = "53380D13"))
-    out = out.append(hexWord(text = "650A7354"))
-    out = out.append(hexWord(text = "766A0ABB"))
-    out = out.append(hexWord(text = "81C2C92E"))
-    out = out.append(hexWord(text = "92722C85"))
-    out = out.append(hexWord(text = "A2BFE8A1"))
-    out = out.append(hexWord(text = "A81A664B"))
-    out = out.append(hexWord(text = "C24B8B70"))
-    out = out.append(hexWord(text = "C76C51A3"))
-    out = out.append(hexWord(text = "D192E819"))
-    out = out.append(hexWord(text = "D6990624"))
-    out = out.append(hexWord(text = "F40E3585"))
-    out = out.append(hexWord(text = "106AA070"))
-    out = out.append(hexWord(text = "19A4C116"))
-    out = out.append(hexWord(text = "1E376C08"))
-    out = out.append(hexWord(text = "2748774C"))
-    out = out.append(hexWord(text = "34B0BCB5"))
-    out = out.append(hexWord(text = "391C0CB3"))
-    out = out.append(hexWord(text = "4ED8AA4A"))
-    out = out.append(hexWord(text = "5B9CCA4F"))
-    out = out.append(hexWord(text = "682E6FF3"))
-    out = out.append(hexWord(text = "748F82EE"))
-    out = out.append(hexWord(text = "78A5636F"))
-    out = out.append(hexWord(text = "84C87814"))
-    out = out.append(hexWord(text = "8CC70208"))
-    out = out.append(hexWord(text = "90BEFFFA"))
-    out = out.append(hexWord(text = "A4506CEB"))
-    out = out.append(hexWord(text = "BEF9A3F7"))
-    out = out.append(hexWord(text = "C67178F2"))
-    return out
+    return [
+        1116352408 as I64,
+        1899447441 as I64,
+        3049323471 as I64,
+        3921009573 as I64,
+        961987163 as I64,
+        1508970993 as I64,
+        2453635748 as I64,
+        2870763221 as I64,
+        3624381080 as I64,
+        310598401 as I64,
+        607225278 as I64,
+        1426881987 as I64,
+        1925078388 as I64,
+        2162078206 as I64,
+        2614888103 as I64,
+        3248222580 as I64,
+        3835390401 as I64,
+        4022224774 as I64,
+        264347078 as I64,
+        604807628 as I64,
+        770255983 as I64,
+        1249150122 as I64,
+        1555081692 as I64,
+        1996064986 as I64,
+        2554220882 as I64,
+        2821834349 as I64,
+        2952996808 as I64,
+        3210313671 as I64,
+        3336571891 as I64,
+        3584528711 as I64,
+        113926993 as I64,
+        338241895 as I64,
+        666307205 as I64,
+        773529912 as I64,
+        1294757372 as I64,
+        1396182291 as I64,
+        1695183700 as I64,
+        1986661051 as I64,
+        2177026350 as I64,
+        2456956037 as I64,
+        2730485921 as I64,
+        2820302411 as I64,
+        3259730800 as I64,
+        3345764771 as I64,
+        3516065817 as I64,
+        3600352804 as I64,
+        4094571909 as I64,
+        275423344 as I64,
+        430227734 as I64,
+        506948616 as I64,
+        659060556 as I64,
+        883997877 as I64,
+        958139571 as I64,
+        1322822218 as I64,
+        1537002063 as I64,
+        1747873779 as I64,
+        1955562222 as I64,
+        2024104815 as I64,
+        2227730452 as I64,
+        2361852424 as I64,
+        2428436474 as I64,
+        2756734187 as I64,
+        3204031479 as I64,
+        3329325298 as I64,
+    ]

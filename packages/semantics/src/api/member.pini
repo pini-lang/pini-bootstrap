@@ -1,6 +1,7 @@
 ; 成员判定：先算接收者类型，再按类型类别分流到字段、方法、枚举项、元组与内建成员。
 ; 环境把单元、符号表、类型表与两张索引装在一起，建一次可查多次；池在建环境时补齐名义类型。
 [member|import]
+support = "../../../support"
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
 
@@ -64,6 +65,8 @@ builtins: Array<BuiltinMember> = []
 functions: Array<BuiltinFunction> = []
 genericBindings: Array<GenericBinding> = []
 compositions: Array<TypeComposition> = []
+nominalNames: Array<String> = []
+nominalIds: Array<I32> = []
 
 ; 成员类别名：诊断、测试与回执共用一份拼写。
 memberKindName|func(_kind: MemberKind,) -> (String,):
@@ -172,6 +175,33 @@ internNominalTypes|func(units: Array<module_loader.CompilationUnit>, pool: TypeP
         u = u + 1
     return working
 
+; 绑定名义索引：把排序好的名义条目名与下标写回环境，其后查找走二分。
+attachNominalIndex|func(env: MemberEnv,) -> (MemberEnv,):
+    var out: MemberEnv = env
+    var names: Array<String> = []
+    var ids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(env.types.pool.entries):
+        if isNominalClass(env.types.pool.entries[i].kind):
+            names = names.append(env.types.pool.entries[i].name)
+            ids = ids.append(i)
+        i = i + 1
+    var a: I32 = 1
+    while a < len(names):
+        let nv: String = names[a]
+        let iv: I32 = ids[a]
+        var j: I32 = a - 1
+        while j >= 0 && support.compareText(left = names[j], right = nv) > 0:
+            names[j + 1] = names[j]
+            ids[j + 1] = ids[j]
+            j = j - 1
+        names[j + 1] = nv
+        ids[j + 1] = iv
+        a = a + 1
+    out.nominalNames = names
+    out.nominalIds = ids
+    return out
+
 ; 建环境：索引与内建表建一次，池补齐全部名义类型；调用方先 sortedUnits，与其他表共用同一序。
 makeMemberEnv|func(units: Array<module_loader.CompilationUnit>, table: SymbolTable, types: TypeTable,) -> (MemberEnv,):
     var out: MemberEnv = MemberEnv()
@@ -187,7 +217,7 @@ makeMemberEnv|func(units: Array<module_loader.CompilationUnit>, table: SymbolTab
     out = attachTypeParams(env = out)
     out = preinternTypeInstances(env = out)
     out = attachTypeInstances(env = out)
-    return ensureCollectionScalars(env = out)
+    return attachNominalIndex(env = ensureCollectionScalars(env = out))
 
 ; 类型形参绑定：泛型声明的每个形参名驻留成不透明类型，模板体因此有型可解。
 ; 与签名解析共用同一张收集表：同名形参解析到同一条条目，签名与体不会各认一型。
@@ -198,12 +228,24 @@ attachTypeParams|func(env: MemberEnv,) -> (MemberEnv,):
     out.genericBindings = params.bindings
     return out
 
-; 名义类型查找：按名字在池里找结构、对象或枚举；未驻留答 -1。
+; 名义类型查找：按名字在池里找结构、对象或枚举；先走排序索引，缺索引时退回线性扫描。
 nominalTypeId|func(env: MemberEnv, name: String,) -> (I32,):
+    if len(env.nominalNames) > 0:
+        var lo: I32 = 0
+        var hi: I32 = len(env.nominalNames)
+        while lo < hi:
+            let mid: I32 = (lo + hi) / 2
+            let order: I32 = support.compareText(left = env.nominalNames[mid], right = name)
+            if order == 0:
+                return env.nominalIds[mid]
+            if order < 0:
+                lo = mid + 1
+            else:
+                hi = mid
+        return -1
     var i: I32 = 0
     while i < len(env.types.pool.entries):
-        let entry: TypeEntry = env.types.pool.entries[i]
-        if isNominalClass(entry.kind) && entry.name == name:
+        if isNominalClass(env.types.pool.entries[i].kind) && env.types.pool.entries[i].name == name:
             return i
         i = i + 1
     return -1

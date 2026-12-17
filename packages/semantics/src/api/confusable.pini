@@ -22,66 +22,93 @@ skeleton: Array<U8> = []
 firstKey: Array<U8> = []
 firstSpelling: String = ""
 
-; 单步入参：警告表与已见桶一起回，避免两次遍历重复算骨架。
-(ConfusableStep)
-check: ConfusableCheck = ConfusableCheck()
-seen: Array<ConfusableSeen> = []
-
-; 同桶查找：作用域与骨架都相同才算；找不到答 -1。
-findSeen|func(seen: Array<ConfusableSeen>, owner: String, skeleton: Array<U8>,) -> (I32,):
+; 骨架哈希：作用域与骨架字节滚成 30 位整数，开地址桶按它定位。
+confusableHash|func(owner: String, skeleton: Array<U8>,) -> (I32,):
+    var h: I32 = 17
     var i: I32 = 0
-    while i < len(seen):
-        if seen[i].owner == owner && sameKey(first = seen[i].skeleton, second = skeleton):
-            return i
-        i = i + 1
-    return -1
-
-; 一个符号入桶：先算骨架，再看同桶里有没有编码不同的先到者；返回警告表与更新后的桶。
-checkSymbol|func(out: ConfusableCheck, seen: Array<ConfusableSeen>, symbol: Symbol,) -> (ConfusableStep,):
-    var walk: ConfusableStep = ConfusableStep()
-    walk.check = out
-    walk.seen = seen
-    if len(symbol.spelling) == 0 || len(symbol.key) == 0:
-        return walk
-    let skeleton: Array<U8> = unicode.confusableSkeletonBytes(tempUtf8Bytes(symbol.spelling))
-    let at: I32 = findSeen(seen = walk.seen, owner = symbol.owner, skeleton = skeleton)
-    if at < 0:
-        var one: ConfusableSeen = ConfusableSeen()
-        one.owner = symbol.owner
-        one.skeleton = skeleton
-        one.firstKey = symbol.key
-        one.firstSpelling = symbol.spelling
-        walk.seen = walk.seen.append(one)
-        return walk
-    var entry: ConfusableSeen = walk.seen[at]
-    if len(entry.firstKey) > 0 && !sameKey(first = entry.firstKey, second = symbol.key):
-        var warning: ConfusableWarning = ConfusableWarning()
-        warning.file = symbol.file
-        warning.offset = symbol.offset
-        warning.name = symbol.spelling
-        warning.existing = entry.firstSpelling
-        var warnings: Array<ConfusableWarning> = walk.check.warnings
-        warnings = warnings.append(warning)
-        walk.check.warnings = warnings
-        var emptyKey: Array<U8> = []
-        entry.firstKey = emptyKey
-        walk.seen[at] = entry
-    return walk
-
-; 入口：顶层与导入别名两表都过一遍；成员按 owner 分桶，跨类型同名不互报。
-checkConfusables|func(table: SymbolTable,) -> (ConfusableCheck,):
-    var out: ConfusableCheck = ConfusableCheck()
-    var seen: Array<ConfusableSeen> = []
-    var i: I32 = 0
-    while i < table.symbolCount():
-        let walk: ConfusableStep = checkSymbol(out = out, seen = seen, symbol = table.symbolAt(i))
-        out = walk.check
-        seen = walk.seen
+    while i < len(owner):
+        h = h * 31 + ord(owner[i]) & 1073741823
         i = i + 1
     i = 0
-    while i < table.importCount():
-        let walk: ConfusableStep = checkSymbol(out = out, seen = seen, symbol = table.importAt(i))
-        out = walk.check
-        seen = walk.seen
+    while i < len(skeleton):
+        h = h * 33 + tempByteToInt(skeleton[i]) + 1 & 1073741823
         i = i + 1
+    return h
+
+; 入口：顶层与导入别名两表都过一遍；成员按 owner 分桶，跨类型同名不互报。
+; 桶表按符号总数取 2 的幂开地址表，每条名字 O(1) 均摊，不逐个扫已见表。
+checkConfusables|func(table: SymbolTable,) -> (ConfusableCheck,):
+    var out: ConfusableCheck = ConfusableCheck()
+    let total: I32 = table.symbolCount() + table.importCount()
+    if total <= 0:
+        return out
+    var size: I32 = 16
+    while size < total * 2:
+        size = size * 2
+    let mask: I32 = size - 1
+    var buckets: Array<I32> = []
+    var b: I32 = 0
+    while b < size:
+        buckets = buckets.append(0)
+        b = b + 1
+    var seen: Array<ConfusableSeen> = []
+    var warnings: Array<ConfusableWarning> = []
+    var phase: I32 = 0
+    while phase < 2:
+        let count: I32 = symbolCountTable(table = table, phase = phase)
+        var i: I32 = 0
+        while i < count:
+            let symbol: Symbol = symbolAtTable(table = table, phase = phase, index = i)
+            if len(symbol.spelling) > 0 && len(symbol.key) > 0:
+                let skeleton: Array<U8> = unicode.confusableSkeletonBytes(tempUtf8Bytes(symbol.spelling))
+                var slot: I32 = confusableHash(owner = symbol.owner, skeleton = skeleton) & mask
+                var found: I32 = -1
+                var scanning: Bool = true
+                while scanning:
+                    let value: I32 = buckets[slot]
+                    if value == 0:
+                        scanning = false
+                    else:
+                        let at: I32 = value - 1
+                        if seen[at].owner == symbol.owner && sameKey(first = seen[at].skeleton, second = skeleton):
+                            found = at
+                            scanning = false
+                        else:
+                            slot = slot + 1 & mask
+                if found < 0:
+                    var one: ConfusableSeen = ConfusableSeen()
+                    one.owner = symbol.owner
+                    one.skeleton = skeleton
+                    one.firstKey = symbol.key
+                    one.firstSpelling = symbol.spelling
+                    seen = seen.append(one)
+                    buckets[slot] = len(seen)
+                else:
+                    let entry: ConfusableSeen = seen[found]
+                    if len(entry.firstKey) > 0 && !sameKey(first = entry.firstKey, second = symbol.key):
+                        var warning: ConfusableWarning = ConfusableWarning()
+                        warning.file = symbol.file
+                        warning.offset = symbol.offset
+                        warning.name = symbol.spelling
+                        warning.existing = entry.firstSpelling
+                        warnings = warnings.append(warning)
+                        var updated: ConfusableSeen = entry
+                        var emptyKey: Array<U8> = []
+                        updated.firstKey = emptyKey
+                        seen[found] = updated
+            i = i + 1
+        phase = phase + 1
+    out.warnings = warnings
     return out
+
+; 两表计数：phase 零数顶层符号，phase 一数导入别名。
+symbolCountTable|func(table: SymbolTable, phase: I32,) -> (I32,):
+    if phase == 0:
+        return table.symbolCount()
+    return table.importCount()
+
+; 两表统一取值：phase 零取顶层符号，phase 一取导入别名。
+symbolAtTable|func(table: SymbolTable, phase: I32, index: I32,) -> (Symbol,):
+    if phase == 0:
+        return table.symbolAt(index)
+    return table.importAt(index)
