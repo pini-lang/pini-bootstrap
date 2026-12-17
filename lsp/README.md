@@ -8,7 +8,7 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 
 | 类别 | 方法 |
 | --- | --- |
-| 生命周期 | `initialize`、`initialized`、`shutdown`、`exit` |
+| 生命周期 | `initialize`、`initialized`、`shutdown`、`exit`、`$/cancelRequest`（命中在途索引命令时在检查点取消） |
 | 文档同步 | `textDocument/didOpen`、`textDocument/didChange`（增量与全量）、`textDocument/didSave`、`textDocument/didClose` |
 | 符号 | `textDocument/documentSymbol` |
 | 语义高亮 | `textDocument/semanticTokens/full`、`textDocument/semanticTokens/range` |
@@ -28,8 +28,9 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | 代码操作 | `textDocument/codeAction`（补类型标注快速修复与重建索引源码动作） |
 | 格式化 | `textDocument/formatting`、`textDocument/rangeFormatting`（只重排区间内完整顶层声明）、`textDocument/onTypeFormatting` |
 | 拉取诊断 | `textDocument/diagnostic`、`workspace/diagnostic`（带结果编号，编号相同回未变报告） |
+| 进度 | `window/workDoneProgress/create`、`$/progress`（`pini.rebuildIndex` 后台索引期间发 begin/report/end；`workspace/diagnostic` 带 `partialResultToken` 时流式回报告） |
 | 工作区文件夹 | `workspace/didChangeWorkspaceFolders`（多根快照合并与增删） |
-| 配置变更 | `workspace/didChangeConfiguration`、`workspace/configuration`（服务器按客户端能力拉取，键：`inlayHints`、`snippetSupport`、`diagnosticMode`） |
+| 配置变更 | `workspace/didChangeConfiguration`、`workspace/configuration`（服务器按客户端能力拉取，键：`autoIndex`、`profile`、`cache`、`cacheDir`、`inlayHints`、`snippetSupport`、`diagnosticMode`） |
 | 文件监视 | `workspace/didChangeWatchedFiles`、`client/registerCapability`（动态登记 `**/*.pini` 与 `**/pini.toml`） |
 | 文件操作 | `workspace/willCreateFiles`、`didCreateFiles`、`willRenameFiles`、`didRenameFiles`、`willDeleteFiles`、`didDeleteFiles`（目录改名重写导入路径） |
 | 应用编辑 | `workspace/applyEdit`（服务器发起，命令补标注等编辑经它落地） |
@@ -37,7 +38,27 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 
 其余语言特性与工作区特性按批上线，能力协商只声明已经实现的方法。配置拉取、动态登记与应用编辑请求只在客户端声明对应能力时发出。
 
-语义快照不随打开、编辑或空闲自动重建：打开、变更、保存、关闭、文件监视与文件操作事件只标脏并推单文件语法诊断；全量索引是显式任务，由 `workspace/executeCommand` 的 `pini.rebuildIndex` 触发，完成后回执带阶段耗时画像并向打开文档推语义诊断。配置节 `pini` 支持 `autoIndex`（缺省 `false`：置真时空闲去抖到期自动运行索引任务）与 `profile`（缺省 `true`：记录刷新十二个阶段的耗时）。快照未就绪或脏期间，语义请求（悬停、跳转、引用、重命名、补全、签名、内联提示、代码透镜、代码操作修复、工作区符号、命令补标注与测试扫描）快速降级为空结果，不阻塞消息循环；拉取式诊断在此时只回语法快照结果并更新结果编号；语法层能力（文档符号、折叠、选区、文档链接、语义记号、格式化）与打开文档的语法诊断不依赖快照。
+语义快照不随打开、编辑或空闲自动重建：打开、变更、保存、关闭、文件监视与文件操作事件只标脏并推单文件语法诊断；全量索引是显式任务，由 `workspace/executeCommand` 的 `pini.rebuildIndex` 触发，完成后回执带阶段耗时画像并向打开文档推语义诊断。索引在进程内后台任务执行：主循环持续读输入并处理其它请求，命令响应延迟到任务完成后发出；客户端声明 `window.workDoneProgress` 时发创建请求与 `$/progress` 的 begin/report/end；`$/cancelRequest` 命中在途命令编号时在检查点取消并保留旧快照；在途编辑导致输入代次变化时舍弃过期结果、保留脏标记（`autoIndex` 为真时自动再排一轮）。置真 `autoIndex` 时另在空闲去抖到期自动登记索引任务。
+
+配置节 `pini` 的键：
+
+| 键 | 缺省 | 说明 |
+| --- | --- | --- |
+| `autoIndex` | `false` | 置真时空闲去抖到期自动运行索引任务；缺省只显式触发 |
+| `profile` | `true` | 记录刷新十二个阶段耗时并在重建命令回执返回 |
+| `cache` | `true` | 索引完成时写磁盘索引缓存，二次启动在重建前服务索引类查询 |
+| `cacheDir` | `""` | 空则落工作区 `.build/lsp-cache/`；相对路径按工作区根拼接，绝对路径直用 |
+| `inlayHints`、`snippetSupport`、`diagnosticMode` | 各自缺省 | 内联提示、补全片段与拉取诊断模式开关 |
+
+快照未就绪或脏期间，语义请求（悬停、跳转、引用、重命名、补全、签名、内联提示、代码透镜、代码操作修复、工作区符号、命令补标注与测试扫描）快速降级为空结果，不阻塞消息循环；补全在未就绪时回退文档记号与关键字；脏期间只读语义读上一份已发布快照；拉取式诊断在此时只回语法快照结果并更新结果编号，`workspace/diagnostic` 带 `partialResultToken` 时按批经 `$/progress` 流式回报部分结果；语法层能力（文档符号、折叠、选区、文档链接、语义记号、格式化）与打开文档的语法诊断不依赖快照。
+
+### 磁盘索引缓存
+
+- 目录布局：`<cacheRoot>/v<格式号>-<身份16>/manifest-<根键>.idx` 与代数目录 `gen-<根键>-<代>/`（`t-` 单元文本、`u-` 单元出现、`b-` 目标桶出现文件）。身份为格式号、编译器版本与源码摘要的摘要；源码摘要由构建/安装产物落 `sources.sha256` 并在运行时从可执行目录邻位读取，读不到退回版本号身份。
+- 原子切换：代数文件写新版目录后，清单先写同目录 `.tmp` 再经 `renameFile` 改名替换；改名后清理同根旧代、过期版本目录与残留临时文件。
+- 校验与自愈：读取核对格式、身份、根键、单元/符号/桶计数与尾标记，逐单元比对磁盘文本与缓存文本，未改单元有效、改动单元剔除；任一不符即整份弃用，下次索引重建覆盖。
+- 查询：二次启动在整工作区重建前用清单符号表与按需读取的单元/目标桶出现文件服务 `workspace/symbol`、`textDocument/definition`、`textDocument/references`，与整工作区快照响应逐字一致；悬停、补全与类型语义仍需整工作区快照。
+- 保存时机：冷构建、大比例重算或清单尚不存在时重写缓存；小改增量沿用旧代，改包由下次启动校验剔除、索引补齐。
 
 ## Neovim 配置样例
 
@@ -57,7 +78,10 @@ vim.lsp.start({
 
 | 脚本 | 判据 |
 | --- | --- |
-| `bash tools/lsp-smoke.sh` | 标准流握手、能力协商、文档同步与关停 |
-| `bash tools/lsp-nvim-smoke.sh` | Neovim 内置 LSP 客户端全链路：降级悬停、显式重建索引、诊断、悬停、补全、签名、跳转、格式化、重命名 |
+| `bash tools/lsp-smoke.sh` | 标准流握手、能力协商、文档同步与关停；`tools/test-gate.sh` 用安装前缀产物回归 |
+| `bash tools/lsp-nvim-smoke.sh` | Neovim 内置 LSP 客户端夹具全链路：降级悬停、显式重建索引、诊断、悬停、补全、签名、跳转、格式化、重命名；`tools/test-gate.sh` 在有 nvim 时回归 |
+| `bash tools/lsp-nvim-self-smoke.sh` | Neovim 在自举仓代表文件（`server.pini`、`assembly.pini`、`bodies.pini`、`text.pini`）上全链路：语法诊断、降级、后台进度与主循环响应、语义能力、格式、重命名与错误推送，再以新进程验磁盘缓存命中符号/定义/引用 |
 | `python3 tools/lsp-profile.py --rebuilds 2` | 自举仓显式索引画像：阶段耗时表、降级响应耗时与索引峰谷 RSS；`--rebuilds 2` 追加编辑后重建 |
+| `python3 tools/lsp-acceptance.py --check` | 验收读数与硬判据：冷索引、热请求中位、非等价体编辑语义诊断、二次启动磁盘缓存命中，成对记录墙钟/服务端报告与峰值/常驻 RSS、写盘目录大小 |
+| `bash tools/lsp-acceptance-gate.sh` | 验收门禁：依次运行读数硬判据、Neovim 夹具全链路与自举仓代表文件冒烟 |
 | `bash tools/selfhost.sh` | 自洽协议；`pini` 走 driver 闭包、`pini-lsp` 走 lsp 闭包，两代分别链接并同跑门禁与不动点 |

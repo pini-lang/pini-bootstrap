@@ -71,6 +71,15 @@ if ! PINI_LSP_BIN="$install_prefix/bin/pini-lsp" PINI_BOOTSTRAP_BIN="$install_pr
     exit 1
 fi
 
+# Neovim 全链路：环境中装有 nvim 时回归夹具工作区，缺 nvim 的容器档跳过并保持原有判据。
+if command -v nvim > /dev/null 2>&1; then
+    if ! PINI_LSP_BIN="$install_prefix/bin/pini-lsp" \
+        bash "$root/tools/lsp-nvim-smoke.sh" > /dev/null 2>&1; then
+        echo " 行不通  [测试自检] Neovim 全链路冒烟未过" >&2
+        exit 1
+    fi
+fi
+
 fixture="$root/fixtures/test-basic"
 work="$root/.build/release/tests/gate"
 mkdir -p "$work" || exit 1
