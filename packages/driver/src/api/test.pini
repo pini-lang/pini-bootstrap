@@ -6,6 +6,7 @@ diagnosticsModule = "../../../diagnostics"
 package = "../../../package"
 module_loader = "../../../module-loader"
 semantics = "../../../semantics"
+syntax = "../../../syntax"
 ir = "../../../ir"
 backend_kit = "../../../backend-kit"
 backend_llvm = "../../../backend-llvm"
@@ -29,6 +30,46 @@ testTargetsOf|func(plan: package.BuildPlan,) -> (Array<testkit.TestTarget>,):
                 out = out.append(row)
             t = t + 1
         i = i + 1
+    return out
+
+; 筛选候选包：测试源码里含 `|test` 的文件才解析，声明名为测试且含筛选片段即记该包。
+; 只在文件干净（无装载错、无语法诊断与词法问题）时采信；扫到坏文件答空表，调用方回落整树。
+packagesMatchingFilter|func(root: String, plan: package.BuildPlan, filter: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var none: Array<String> = []
+    if len(filter) == 0:
+        return none
+    let base: String = plan.rootPath
+    var p: I32 = 0
+    while p < len(plan.packages):
+        let pkg: PackagePlan = plan.packages[p]
+        let dir: String = entryPathOf(raw = base + "/" + pkg.rootPath)
+        let files: Array<String> = module_loader.sourceFilesAt(roots = [dir])
+        var matched: Bool = false
+        var clean: Bool = true
+        var i: I32 = 0
+        while i < len(files) && !matched && clean:
+            let text: String = readFile(files[i])
+            if text.indexOf("|test") >= 0:
+                let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = files[i], text = text)
+                if loaded.failed || len(loaded.unit.diagnostics) > 0 || len(loaded.unit.issues) > 0:
+                    clean = false
+                else:
+                    let unit = loaded.unit
+                    var d: I32 = 0
+                    while d < len(unit.ast.items) && !matched:
+                        let decl: syntax.DeclNode = unit.ast.decls[unit.ast.items[d]]
+                        if decl.isTest:
+                            let name: String = semantics.decodeSpelling(bytes = unit.bytes, start = decl.nameStart, end = decl.nameEnd)
+                            if name.indexOf(filter) >= 0:
+                                matched = true
+                        d = d + 1
+            i = i + 1
+        if matched:
+            out = out.append(pkg.name)
+        elif !clean:
+            return none
+        p = p + 1
     return out
 
 ; 单元源文本：按路径精确命中，未命中答空文本 —— 该文件的语句就不带位置。
@@ -362,9 +403,12 @@ prepareTestEmit|func(root: String, anchor: String, filter: String, skips: Array<
         print("workspace-plan-failed", plan.errorCount())
         assert(false, "工作区清单未通过")
         return ""
+    var closureTargets: Array<String> = targetPackages
+    if len(anchorAt) == 0 && len(closureTargets) == 0 && len(filter) > 0 && package.hasWorkspace(assemblyRoot):
+        closureTargets = packagesMatchingFilter(root = assemblyRoot, plan = plan, filter = filter)
     var lowered: LowerOutcome = LowerOutcome()
-    if len(anchorAt) == 0 && len(targetPackages) == 1 && package.hasWorkspace(assemblyRoot):
-        lowered = assembleWorkspaceClosure(root = assemblyRoot, stdlib = stdlib, includeTests = true, closureName = targetPackages[0])
+    if len(anchorAt) == 0 && len(closureTargets) > 0 && package.hasWorkspace(assemblyRoot):
+        lowered = assembleWorkspaceClosureMany(root = assemblyRoot, stdlib = stdlib, includeTests = true, closureNames = closureTargets)
     else:
         lowered = assembleWorkspace(root = assemblyRoot, stdlib = stdlib, includeTests = true)
     if lowered.packages == 0:
@@ -378,7 +422,7 @@ prepareTestEmit|func(root: String, anchor: String, filter: String, skips: Array<
         print("test-blocked-gaps", len(lowered.module.errors))
         assert(false, "降载有缺口")
         return ""
-    let targets: Array<TestTarget> = filterByAnchor(targets = filterTargets(targets = testTargetsOf(plan = plan), want = targetPackages), anchor = anchorAt)
+    let targets: Array<TestTarget> = filterByAnchor(targets = filterTargets(targets = testTargetsOf(plan = lowered.plan), want = targetPackages), anchor = anchorAt)
     if len(anchorAt) > 0 && len(targets) == 0:
         print("test-error", "锚点 '" + anchorAt + "' 不在任何测试目标里")
         assert(false, "锚点不在任何测试目标里")
