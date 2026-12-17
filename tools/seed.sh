@@ -71,6 +71,8 @@ seed_ensure() {
             echo " 行不通  [种子] 构建失败；先在该目录手工 swift build 看报错" >&2
             return 1
         fi
+        # 检出会刷新源码时间戳；产物内容没变时 Swift 不重链，把产物的时间戳对齐到本轮构建。
+        touch "$dir/.build/release/pini" || return 1
         mkdir -p "$dir/.build" && printf '%s\n' "$rev" > "$stamp" || return 1
     fi
 
