@@ -107,6 +107,7 @@ typeEnvOf|func(env: MemberEnv,) -> (TypeEnv,):
     out.units = env.units
     out.table = env.table
     out.interfaceDecls = env.interfaceDecls
+    out.genericBindings = env.genericBindings
     return out
 
 ; 实例类型表：只给目标单元铺槽，其余单元留空；读别的单元一律未写。
@@ -136,7 +137,25 @@ instanceEnv|func(env: MemberEnv, table: TypeTable, binds: Array<GenericBinding>,
     out.decls = env.decls
     out.builtins = env.builtins
     out.functions = env.functions
-    out.genericBindings = binds
+    out.interfaceDecls = env.interfaceDecls
+    var merged: Array<GenericBinding> = []
+    var bi: I32 = 0
+    while bi < len(binds):
+        merged = merged.append(binds[bi])
+        bi = bi + 1
+    bi = 0
+    while bi < len(env.genericBindings):
+        let existing: GenericBinding = env.genericBindings[bi]
+        var shadowed: Bool = false
+        var bj: I32 = 0
+        while bj < len(binds):
+            if binds[bj].name == existing.name:
+                shadowed = true
+            bj = bj + 1
+        if !shadowed:
+            merged = merged.append(existing)
+        bi = bi + 1
+    out.genericBindings = merged
     return out
 
 ; 建实例：解析模板签名得实例绑定，环境换成实例表，再推模板体类型。
@@ -204,6 +223,49 @@ buildInstance|func(env: MemberEnv, name: String, ref: DeclRef, decl: syntax.Decl
     out = scanDefaultCalls(env = iw, unit = template, unitIndex = ref.unit, types = inferred.types, work = out)
     return out
 
+; 接口模板实例：按接口条目的形参名表与已物化签名替换出实例，不读模板单元 AST。
+; 返回与各形参类型逐个按实参替换；实例服务类型检查与调用点定型。
+buildInterfaceInstance|func(env: MemberEnv, row: InterfaceDecl, declIndex: I32, name: String, argIds: Array<I32>, argTexts: Array<String>, key: String, work: GenericFill,) -> (GenericFill,):
+    var out: GenericFill = work
+    var binds: Array<GenericBinding> = []
+    var g: I32 = 0
+    while g < len(row.genericNames) && g < len(argIds):
+        var bind: GenericBinding = GenericBinding()
+        bind.name = row.genericNames[g]
+        bind.typeId = argIds[g]
+        binds = binds.append(bind)
+        g = g + 1
+    var retId: I32 = -1
+    if row.typeId >= 0:
+        let ret: TypeInsert = substituteType(pool = out.pool, id = row.typeId, binds = binds)
+        out.pool = ret.pool
+        retId = ret.id
+    var params: Array<I32> = []
+    var p: I32 = 0
+    while p < len(row.params):
+        if row.params[p].typeId >= 0:
+            let one: TypeInsert = substituteType(pool = out.pool, id = row.params[p].typeId, binds = binds)
+            out.pool = one.pool
+            params = params.append(one.id)
+        else:
+            params = params.append(-1)
+        p = p + 1
+    var table: TypeTable = env.types
+    table.pool = out.pool
+    var emptyOverrides: Array<TypeBinding> = []
+    table.overrides = emptyOverrides
+    var iw: MemberEnv = instanceEnv(env = env, table = table, binds = binds)
+    var inst: GenericInstance = GenericInstance()
+    inst.name = instanceSymbol(instances = out.instances, functionName = name, argTexts = argTexts, unitPath = row.file)
+    inst.key = key
+    inst.decl = declIndex
+    inst.argTexts = argTexts
+    inst.returnType = retId
+    inst.paramTypes = params
+    inst.env = iw
+    out.instances = out.instances.append(inst)
+    return out
+
 ; 调用点绑定：泛型应用节点按名找到泛型函数，解析显式类型实参、建或复用实例，写回结果类型。
 ; 名字解析不到泛型函数时原样返回，`LazyRef<T>` 构造等形状仍走原路。
 bindGenericCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, callId: I32, work: GenericFill,) -> (GenericFill,):
@@ -221,6 +283,43 @@ bindGenericCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
         return out
     let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
+        if ref.decl < 0 || ref.decl >= len(env.interfaceDecls):
+            return out
+        let ifRow: InterfaceDecl = env.interfaceDecls[ref.decl]
+        if !syntax.isFunctionDeclCode(ifRow.kind) || ifRow.genericArity == 0:
+            return out
+        if len(node.kids) != ifRow.genericArity:
+            return out
+        var ifCursor: TypeCursor = TypeCursor()
+        ifCursor.env = typeEnvOf(env = env)
+        ifCursor.file = unit.path
+        ifCursor.ast = unit.ast
+        ifCursor.bytes = bytes
+        var ifArgIds: Array<I32> = []
+        var ifArgTexts: Array<String> = []
+        var ifK: I32 = 0
+        while ifK < len(node.kids):
+            let ifResolved: TypeInsert = resolveAnnotationIn(cursor = ifCursor, pool = out.pool, node = node.kids[ifK])
+            out.pool = ifResolved.pool
+            if ifResolved.id < 0:
+                return out
+            ifArgIds = ifArgIds.append(ifResolved.id)
+            ifArgTexts = ifArgTexts.append(typeText(pool = out.pool, id = ifResolved.id))
+            ifK = ifK + 1
+        let ifKey: String = unit.path + "#" + name + "#" + joinArgTexts(parts = ifArgTexts)
+        var ifAt: I32 = findInstanceIndex(instances = out.instances, key = ifKey)
+        if ifAt < 0:
+            out = buildInterfaceInstance(env = env, row = ifRow, declIndex = ref.decl, name = name, argIds = ifArgIds, argTexts = ifArgTexts, key = ifKey, work = out)
+        let ifResolvedAt: I32 = findInstanceIndex(instances = out.instances, key = ifKey)
+        if ifResolvedAt < 0:
+            return out
+        let ifInst: GenericInstance = out.instances[ifResolvedAt]
+        var ifCall: GenericCall = GenericCall()
+        ifCall.unit = unitIndex
+        ifCall.node = callId
+        ifCall.instance = ifResolvedAt
+        out.calls = out.calls.append(ifCall)
+        out.types = writeExprType(table = out.types, unit = unitIndex, node = callId, typeId = ifInst.returnType)
         return out
     let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !syntax.isFunctionDeclCode(decl.kind) || len(decl.generic) == 0:
@@ -472,6 +571,8 @@ buildMethodsOfBlock|func(env: MemberEnv, typeInst: TypeInstance, instName: Strin
 ; 单个类型实例：扫全部实现块，同名块下的方法各建一条实例。
 buildInstancesOfType|func(env: MemberEnv, typeInst: TypeInstance, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
+    if typeInst.unit < 0:
+        return out
     if typeInst.typeId < 0 || typeInst.typeId >= len(out.pool.entries):
         return out
     let entry: TypeEntry = out.pool.entries[typeInst.typeId]
