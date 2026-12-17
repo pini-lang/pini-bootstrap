@@ -254,6 +254,42 @@ makeDeclIndex|func(_units: Array<module_loader.CompilationUnit>,) -> (DeclIndex,
     out.slots = sortDeclSlots(slots)
     return out
 
+; 增量声明索引：未改单元槽位原样保留，只刷新改动单元的声明偏移；声明数变化则整建。
+patchDeclIndex|func(previous: DeclIndex, units: Array<module_loader.CompilationUnit>, changedUnits: Array<String>,) -> (DeclIndex,):
+    var isChanged: Array<I32> = []
+    var seen: Array<I32> = []
+    var u0: I32 = 0
+    while u0 < len(units):
+        isChanged = isChanged.append(0)
+        seen = seen.append(0)
+        u0 = u0 + 1
+    u0 = 0
+    while u0 < len(units):
+        if isNameIn(items = changedUnits, value = units[u0].path):
+            isChanged[u0] = 1
+        u0 = u0 + 1
+    var outSlots: Array<DeclSlot> = []
+    var i: I32 = 0
+    while i < len(previous.slots):
+        var ns: DeclSlot = previous.slots[i]
+        if ns.unit >= 0 && ns.unit < len(units):
+            if isChanged[ns.unit] == 1:
+                if ns.decl < 0 || ns.decl >= units[ns.unit].ast.declCount():
+                    return makeDeclIndex(units)
+                ns.offset = units[ns.unit].ast.decls[ns.decl].start
+                seen[ns.unit] = seen[ns.unit] + 1
+        outSlots = outSlots.append(ns)
+        i = i + 1
+    u0 = 0
+    while u0 < len(units):
+        if isChanged[u0] == 1:
+            if seen[u0] != units[u0].ast.declCount():
+                return makeDeclIndex(units)
+        u0 = u0 + 1
+    var out: DeclIndex = DeclIndex()
+    out.slots = outSlots
+    return out
+
 ; 符号下界：第一个不小于给定（所有者, 键）的槽位。
 lowerBoundSymbol|func(slots: Array<SymbolSlot>, ownerKey: Array<U8>, key: Array<U8>,) -> (I32,):
     var lo: I32 = 0
@@ -330,6 +366,39 @@ lookupImport|func(index: SymbolIndex, file: String, key: Array<U8>,) -> (I32,):
         if sameKey(first = slot.fileKey, second = fileKey) && sameKey(first = slot.key, second = key):
             return slot.symbol
     return -1
+
+; 刷新符号偏移：改动单元内符号按旧声明索引对应到新 AST 的重定位偏移；其余槽原样。
+refreshSymbolOffsets|func(table: SymbolTable, previousIndex: DeclIndex, units: Array<module_loader.CompilationUnit>, changedUnits: Array<String>,) -> (SymbolTable,):
+    var out: SymbolTable = table
+    var symbols: Array<Symbol> = []
+    var touched: Bool = false
+    var i: I32 = 0
+    while i < len(table.symbols):
+        var sym: Symbol = table.symbols[i]
+        if isNameIn(items = changedUnits, value = sym.file):
+            let ref: DeclRef = lookupDecl(index = previousIndex, file = sym.file, offset = sym.offset)
+            if ref.unit >= 0 && ref.unit < len(units) && ref.decl >= 0 && ref.decl < units[ref.unit].ast.declCount():
+                sym.offset = units[ref.unit].ast.decls[ref.decl].start
+                touched = true
+        symbols = symbols.append(sym)
+        i = i + 1
+    if touched:
+        out.symbols = symbols
+    var imports: Array<Symbol> = []
+    var importTouched: Bool = false
+    i = 0
+    while i < len(table.imports):
+        var sym: Symbol = table.imports[i]
+        if isNameIn(items = changedUnits, value = sym.file):
+            let ref: DeclRef = lookupDecl(index = previousIndex, file = sym.file, offset = sym.offset)
+            if ref.unit >= 0 && ref.unit < len(units) && ref.decl >= 0 && ref.decl < units[ref.unit].ast.declCount():
+                sym.offset = units[ref.unit].ast.decls[ref.decl].start
+                importTouched = true
+        imports = imports.append(sym)
+        i = i + 1
+    if importTouched:
+        out.imports = imports
+    return out
 
 ; 声明下界：第一个不小于给定（文件, 偏移）的槽位。
 lowerBoundDecl|func(slots: Array<DeclSlot>, fileKey: Array<U8>, offset: I32,) -> (I32,):

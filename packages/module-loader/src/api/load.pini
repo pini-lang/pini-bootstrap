@@ -428,8 +428,36 @@ findPreviousUnitByPath|func(units: Array<CompilationUnit>, path: String,) -> (I3
         i = i + 1
     return -1
 
+; 包根是否被失效路径命中：绝对路径或工作区相对路径落在包根前缀下即真。
+packagePathTouched|func(invalidated: Array<String>, rootAbs: String, rootRel: String,) -> (Bool,):
+    let absPrefix: String = rootAbs + "/"
+    let relPrefix: String = rootRel + "/"
+    var i: I32 = 0
+    while i < len(invalidated):
+        let path: String = invalidated[i]
+        if len(path) >= len(absPrefix) && path.substring(0, len(absPrefix)) == absPrefix:
+            return true
+        if len(path) >= len(relPrefix) && path.substring(0, len(relPrefix)) == relPrefix:
+            return true
+        if path == rootAbs || path == rootRel:
+            return true
+        i = i + 1
+    return false
+
+; 包内上轮单元：按包根前缀收拢，保持原路径升序。
+previousUnitsOfPackage|func(previousUnits: Array<CompilationUnit>, rootRel: String,) -> (Array<CompilationUnit>,):
+    var out: Array<CompilationUnit> = []
+    let prefix: String = rootRel + "/"
+    var i: I32 = 0
+    while i < len(previousUnits):
+        let path: String = previousUnits[i].path
+        if len(path) > len(prefix) && path.substring(0, len(prefix)) == prefix:
+            out = out.append(previousUnits[i])
+        i = i + 1
+    return out
+
 ; 带路径失效名单的增量工作区装载：未失效且上轮存在的单元直接复用，改动文件才读盘装载。
-; 目录与源集仍重新收集，新增与删除文件按当前盘面进出；生成模块照常按脚本步骤附着。
+; 未受失效路径影响的包直接沿用上轮单元，不再扫目录；受影响包重扫按当前盘面进出；生成模块照常附着。
 loadWorkspaceGroupedReusing|func(_plan: BuildPlan, stdlib: StdlibOption, previousUnits: Array<CompilationUnit>, invalidated: Array<String>, memory: FileUnitCache,) -> (WorkspaceUnits,):
     var out: WorkspaceUnits = WorkspaceUnits()
     if !_plan.isOK():
@@ -442,30 +470,34 @@ loadWorkspaceGroupedReusing|func(_plan: BuildPlan, stdlib: StdlibOption, previou
     while i < len(_plan.packages):
         let planned: PackagePlan = _plan.packages[i]
         let packageAbs: String = _plan.rootPath + "/" + planned.rootPath
-        let set: SourceSet = collectPackage(packageAbs = packageAbs, plan = planned, includeTests = _plan.includeTests)
         var loaded: LoadResult = LoadResult()
-        loaded.errors = set.errors
-        var fi: I32 = 0
-        while fi < len(set.files):
-            let absPath: String = set.files[fi].absPath
-            let unitPath: String = set.files[fi].unitPath
-            var reused: Bool = false
-            if !pathInListBasic(items = invalidated, value = absPath):
-                let prevAt: I32 = findPreviousUnitByPath(units = previousUnits, path = unitPath)
-                if prevAt >= 0:
-                    loaded.units = loaded.units.append(previousUnits[prevAt])
-                    loaded.cachedUnits = loaded.cachedUnits + 1
-                    reused = true
-            if !reused:
-                let one: UnitLoad = loadUnitFileWithMemory(absPath = absPath, unitPath = unitPath, diskCache = cache, memory = memory)
-                if one.failed:
-                    loaded.errors = loaded.errors.append(one.error)
-                else:
-                    loaded.units = loaded.units.append(one.unit)
-                    loaded.parseMs = loaded.parseMs + one.parseMs
-                    if one.cached:
+        if len(previousUnits) > 0 && !packagePathTouched(invalidated = invalidated, rootAbs = packageAbs, rootRel = planned.rootPath):
+            loaded.units = previousUnitsOfPackage(previousUnits = previousUnits, rootRel = planned.rootPath)
+            loaded.cachedUnits = len(loaded.units)
+        else:
+            let set: SourceSet = collectPackage(packageAbs = packageAbs, plan = planned, includeTests = _plan.includeTests)
+            loaded.errors = set.errors
+            var fi: I32 = 0
+            while fi < len(set.files):
+                let absPath: String = set.files[fi].absPath
+                let unitPath: String = set.files[fi].unitPath
+                var reused: Bool = false
+                if !pathInListBasic(items = invalidated, value = absPath):
+                    let prevAt: I32 = findPreviousUnitByPath(units = previousUnits, path = unitPath)
+                    if prevAt >= 0:
+                        loaded.units = loaded.units.append(previousUnits[prevAt])
                         loaded.cachedUnits = loaded.cachedUnits + 1
-            fi = fi + 1
+                        reused = true
+                if !reused:
+                    let one: UnitLoad = loadUnitFileWithMemory(absPath = absPath, unitPath = unitPath, diskCache = cache, memory = memory)
+                    if one.failed:
+                        loaded.errors = loaded.errors.append(one.error)
+                    else:
+                        loaded.units = loaded.units.append(one.unit)
+                        loaded.parseMs = loaded.parseMs + one.parseMs
+                        if one.cached:
+                            loaded.cachedUnits = loaded.cachedUnits + 1
+                fi = fi + 1
         out.cachedUnits = out.cachedUnits + loaded.cachedUnits
         out.parseMs = out.parseMs + loaded.parseMs
         var group: PackageUnits = PackageUnits()

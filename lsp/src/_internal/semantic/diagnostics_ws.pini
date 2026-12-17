@@ -362,7 +362,7 @@ checkPackageBodies|func(_state: WorkspaceState, _pkg: String, _units: Array<modu
 
 ; 工作区诊断：词法语法先跑，有错即短路；其余按注册、类型、边界、体与表达式串起。
 ; 体与表达式诊断按包切片复用未改包，改动包只重查本包单元；其余全局面每次现算。
-workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan, _profile: WorkspaceProfile, _previous: Array<PackageDiagnosticSlice>, _previousUnits: Array<UnitDiagnosticSlice>,) -> (Array<diagnosticsModule.Diagnostic>,):
+workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUnits, _plan: package.BuildPlan, _profile: WorkspaceProfile, _previous: Array<PackageDiagnosticSlice>, _previousUnits: Array<UnitDiagnosticSlice>, _previousGlobal: Array<diagnosticsModule.Diagnostic>, _previousGlobalKey: String,) -> (Array<diagnosticsModule.Diagnostic>,):
     var out: Array<diagnosticsModule.Diagnostic> = []
     let diagStart: I64 = nowMillis()
     let units: Array<module_loader.CompilationUnit> = _state.units
@@ -390,37 +390,77 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
     if hasError:
         _state.packageDiagnostics = _previous
         _state.unitDiagnostics = _previousUnits
+        _state.globalDiagnostics = _previousGlobal
+        _state.globalDiagKey = _previousGlobalKey
         _state.diagnosticReused = 0
         _state.diagnosticRescanned = 0
         _state.unitDiagnosticReused = 0
         _state.unitDiagnosticRescanned = 0
         profileAddPhase(_profile, "诊断", profileElapsed(diagStart))
         return diagnosticsModule.sortDiagnostics(out)
-    let symbols: Array<diagnosticsModule.Diagnostic> = wsSymbolDiagnostics(_state.env.table)
-    i = 0
-    while i < len(symbols):
-        out = out.append(symbols[i])
-        i = i + 1
-    let typed: Array<diagnosticsModule.Diagnostic> = wsTypeDiagnostics(_state.env.types)
-    i = 0
-    while i < len(typed):
-        out = out.append(typed[i])
-        i = i + 1
-    let conformances: Array<diagnosticsModule.Diagnostic> = wsTraitDiagnostics(semantics.checkTraitConformances(units = units))
-    i = 0
-    while i < len(conformances):
-        out = out.append(conformances[i])
-        i = i + 1
-    let boundary: Array<diagnosticsModule.Diagnostic> = wsBoundaryDiagnostics(semantics.checkWorkspaceImports(_ws))
-    i = 0
-    while i < len(boundary):
-        out = out.append(boundary[i])
-        i = i + 1
-    let cross: Array<diagnosticsModule.Diagnostic> = wsCrossDiagnostics(semantics.checkWorkspaceCrossRefs(_ws, env = _state.env))
-    i = 0
-    while i < len(cross):
-        out = out.append(cross[i])
-        i = i + 1
+    var keyText: String = ""
+    var ks: I32 = 0
+    while ks < len(_state.assembly.segments):
+        let kseg: semantics.PackageSegment = _state.assembly.segments[ks]
+        keyText = keyText + kseg.name + "=" + semantics.packageEnvKeyOf(summary = kseg.summary) + "\n"
+        ks = ks + 1
+    let globalKey: String = package.sha256Hex(keyText)
+    if globalKey == _previousGlobalKey && len(_previousGlobalKey) > 0:
+        i = 0
+        while i < len(_previousGlobal):
+            out = out.append(_previousGlobal[i])
+            i = i + 1
+        _state.globalDiagnostics = _previousGlobal
+        _state.globalDiagKey = _previousGlobalKey
+    else:
+        let symbols: Array<diagnosticsModule.Diagnostic> = wsSymbolDiagnostics(_state.env.table)
+        i = 0
+        while i < len(symbols):
+            out = out.append(symbols[i])
+            i = i + 1
+        let typed: Array<diagnosticsModule.Diagnostic> = wsTypeDiagnostics(_state.env.types)
+        i = 0
+        while i < len(typed):
+            out = out.append(typed[i])
+            i = i + 1
+        let conformances: Array<diagnosticsModule.Diagnostic> = wsTraitDiagnostics(semantics.checkTraitConformances(units = units))
+        i = 0
+        while i < len(conformances):
+            out = out.append(conformances[i])
+            i = i + 1
+        let boundary: Array<diagnosticsModule.Diagnostic> = wsBoundaryDiagnostics(semantics.checkWorkspaceImports(_ws))
+        i = 0
+        while i < len(boundary):
+            out = out.append(boundary[i])
+            i = i + 1
+        let cross: Array<diagnosticsModule.Diagnostic> = wsCrossDiagnostics(semantics.checkWorkspaceCrossRefs(_ws, env = _state.env))
+        i = 0
+        while i < len(cross):
+            out = out.append(cross[i])
+            i = i + 1
+        var globals: Array<diagnosticsModule.Diagnostic> = []
+        var g: I32 = 0
+        while g < len(symbols):
+            globals = globals.append(symbols[g])
+            g = g + 1
+        g = 0
+        while g < len(typed):
+            globals = globals.append(typed[g])
+            g = g + 1
+        g = 0
+        while g < len(conformances):
+            globals = globals.append(conformances[g])
+            g = g + 1
+        g = 0
+        while g < len(boundary):
+            globals = globals.append(boundary[g])
+            g = g + 1
+        g = 0
+        while g < len(cross):
+            globals = globals.append(cross[g])
+            g = g + 1
+        _state.globalDiagnostics = globals
+        _state.globalDiagKey = globalKey
     profileAddPhase(_profile, "诊断", profileElapsed(diagStart))
     let bodyStart: I64 = nowMillis()
     let unitPackages: Array<String> = _state.assembly.unitPackages
