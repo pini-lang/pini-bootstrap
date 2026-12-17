@@ -436,10 +436,19 @@ walkInferDecls|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInd
 
 ; 函数返回类型：按声明上的类型节点解析；顶层函数才有这一位。
 ; 异步函数的调用方看到的是任务句柄 `Future<T>`，体里要交的却是 `Result<T>`。
+; 接口引用直接取条目里的返回类型与异步标志，不再解析依赖单元的标注。
 returnTypeOf|func(env: MemberEnv, symbol: I32, pool: TypePool,) -> (TypeInsert,):
     let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
-        return hitType(pool = pool, id = -1)
+        if ref.decl < 0 || ref.decl >= len(env.interfaceDecls):
+            return hitType(pool = pool, id = -1)
+        let row: InterfaceDecl = env.interfaceDecls[ref.decl]
+        if row.typeId < 0:
+            return hitType(pool = pool, id = -1)
+        if !row.isAsync:
+            return hitType(pool = pool, id = row.typeId)
+        let wrapped: TypeInsert = futureType(pool = pool, payload = row.typeId)
+        return hitType(pool = wrapped.pool, id = wrapped.id)
     let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !syntax.isFunctionDeclCode(decl.kind):
         return hitType(pool = pool, id = -1)
@@ -1086,6 +1095,16 @@ inferMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
                         done.typeId = ret.id
                         done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = ret.id)
                     return done
+                elif ref.decl >= 0 && ref.decl < len(env.interfaceDecls):
+                    let row: InterfaceDecl = env.interfaceDecls[ref.decl]
+                    if syntax.isFunctionDeclCode(row.kind):
+                        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = declParams(env = env, ref = ref), names = names, out = done, bytes = bytes)
+                        let ret: TypeInsert = returnTypeOf(env = env, symbol = symbol, pool = done.pool)
+                        done.pool = ret.pool
+                        if ret.id >= 0:
+                            done.typeId = ret.id
+                            done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = ret.id)
+                        return done
             ; 别名限定的用例构造 `别名.圆(1.0)`：用例不是顶层符号，按归属取父枚举。
             let caseOwner: String = uniqueCaseOwner(index = env.symbols, name = qualified)
             if len(caseOwner) > 0:
@@ -1119,7 +1138,7 @@ inferMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
         return inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
     if isMemberKind(kind = result.kind, expected = .memberMethod) || isMemberKind(kind = result.kind, expected = .memberOwnMethod):
         let ref: DeclRef = symbolDecl(env = env, symbol = result.symbol)
-        if ref.unit < 0:
+        if ref.unit < 0 && ref.decl < 0:
             return inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
         let params: Array<CallParam> = substitutedParams(env = env, ref = ref, signatureId = result.typeId, pool = done.pool)
         done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = params, names = names, out = done, bytes = bytes)
@@ -1130,7 +1149,7 @@ inferMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
             if isTypeClass(kind = sig.kind, expected = .typeClassFunction):
                 ret = sig.ret
         if ret < 0:
-            ret = env.types.typeOf(unit = ref.unit, decl = ref.decl)
+            ret = declTypeOf(env = env, ref = ref)
         if ret >= 0:
             done.typeId = ret
             done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
@@ -1367,6 +1386,7 @@ fillDeclaredTypes|func(env: MemberEnv, units: Array<module_loader.CompilationUni
     var types: TypeEnv = TypeEnv()
     types.units = env.units
     types.table = env.table
+    types.interfaceDecls = env.interfaceDecls
     var cursor: TypeCursor = TypeCursor()
     cursor.env = types
     var u: I32 = 0

@@ -55,6 +55,7 @@ name: String = ""
 parents: Array<String> = []
 
 ; 成员环境：单元、符号表、类型表、两张索引、内建与函数表、组合表；池内含全部名义类型。
+; `interfaceDecls` 是已译到本池的依赖接口声明条目，供跨包签名与成员查询。
 (MemberEnv)
 units: Array<module_loader.CompilationUnit> = []
 table: SymbolTable = SymbolTable()
@@ -67,6 +68,7 @@ genericBindings: Array<GenericBinding> = []
 compositions: Array<TypeComposition> = []
 nominalNames: Array<String> = []
 nominalIds: Array<I32> = []
+interfaceDecls: Array<InterfaceDecl> = []
 
 ; 成员类别名：诊断、测试与回执共用一份拼写。
 memberKindName|func(_kind: MemberKind,) -> (String,):
@@ -335,7 +337,22 @@ deferMember|func(out: MemberResult, receiver: I32, using et: TypeIds,) -> (Membe
     return done
 
 ; 成员类型：形参逐个回表，返回类型单列；任一缺项答 -1 交给待定收尾。
+; 接口引用从条目形参表与返回类型直接拼函数类型，不再读依赖单元。
 methodType|func(env: MemberEnv, ref: DeclRef,) -> (TypeInsert,):
+    if ref.unit < 0:
+        if ref.decl < 0 || ref.decl >= len(env.interfaceDecls):
+            return hitType(pool = env.types.pool, id = -1)
+        let row: InterfaceDecl = env.interfaceDecls[ref.decl]
+        var ifaceParams: Array<I32> = []
+        var pi: I32 = 0
+        while pi < len(row.params):
+            if row.params[pi].typeId < 0:
+                return hitType(pool = env.types.pool, id = -1)
+            ifaceParams = ifaceParams.append(row.params[pi].typeId)
+            pi = pi + 1
+        if row.typeId < 0:
+            return hitType(pool = env.types.pool, id = -1)
+        return intern(pool = env.types.pool, kind = .typeClassFunction, name = "", kids = ifaceParams, ret = row.typeId)
     let unit: CompilationUnit = env.units[ref.unit]
     let decl: DeclNode = unit.ast.decls[ref.decl]
     var params: Array<I32> = []
@@ -477,21 +494,26 @@ checkNominalMember|func(env: MemberEnv, out: MemberResult, entry: TypeEntry, acc
         if instAt >= 0:
             ownerEnv = envWithOverrides(env = env, overrides = env.types.instances[instAt].overrides)
     let symbol: Symbol = env.table.symbolAt(at)
-    let ref: DeclRef = lookupDecl(index = env.decls, file = symbol.file, offset = symbol.offset)
-    if ref.unit < 0:
+    let ref: DeclRef = symbolDecl(env = env, symbol = at)
+    let declKind: I32 = declKindOfRef(env = env, ref = ref)
+    if declKind < 0:
         return deferMember(out = out, receiver = access.receiver)
-    let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if isVisibility(level = symbol.visibility, expected = .visibilityPrivate) && access.owner != symbol.owner:
-        if syntax.isFieldDeclCode(decl.kind):
+        if syntax.isFieldDeclCode(declKind):
             return failMember(out = out, access = access, kind = .memberPrivate, typeName = owner)
         return failMember(out = out, access = access, kind = .memberInaccessible, typeName = owner)
     if isVisibility(level = symbol.visibility, expected = .visibilityInternal) && access.file != symbol.file:
         return failMember(out = out, access = access, kind = .memberInaccessible, typeName = owner)
-    if syntax.isFieldDeclCode(decl.kind):
+    if syntax.isFieldDeclCode(declKind):
         return checkFieldMember(env = ownerEnv, out = out, owner = owner, ref = ref, symbol = at, access = access)
-    if syntax.isFunctionDeclCode(decl.kind):
-        return checkMethodMember(env = ownerEnv, out = out, owner = owner, ref = ref, symbol = at, decl = decl, access = access)
-    if syntax.isVariantDeclCode(decl.kind):
+    if syntax.isFunctionDeclCode(declKind):
+        var isOwnDecl: Bool = false
+        if ref.unit >= 0:
+            isOwnDecl = env.units[ref.unit].ast.decls[ref.decl].isOwn
+        elif ref.decl >= 0 && ref.decl < len(env.interfaceDecls):
+            isOwnDecl = env.interfaceDecls[ref.decl].isOwn
+        return checkMethodMember(env = ownerEnv, out = out, owner = owner, ref = ref, symbol = at, isOwnDecl = isOwnDecl, access = access)
+    if syntax.isVariantDeclCode(declKind):
         return checkVariantMember(env = ownerEnv, out = out, owner = owner, ref = ref, symbol = at, access = access)
     return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
 
@@ -499,7 +521,7 @@ checkNominalMember|func(env: MemberEnv, out: MemberResult, entry: TypeEntry, acc
 checkFieldMember|func(env: MemberEnv, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, access: MemberAccess,) -> (MemberResult,):
     if access.isTypeName:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
-    let typeId: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
+    let typeId: I32 = declTypeOf(env = env, ref = ref)
     if typeId < 0:
         return deferMember(out = out, receiver = access.receiver)
     var done: MemberResult = out
@@ -509,15 +531,15 @@ checkFieldMember|func(env: MemberEnv, out: MemberResult, owner: String, ref: Dec
     return done
 
 ; 方法成员：类型名位只认本型方法，值位两种都认。
-checkMethodMember|func(env: MemberEnv, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, decl: syntax.DeclNode, access: MemberAccess,) -> (MemberResult,):
-    if access.isTypeName && !decl.isOwn:
+checkMethodMember|func(env: MemberEnv, out: MemberResult, owner: String, ref: DeclRef, symbol: I32, isOwnDecl: Bool, access: MemberAccess,) -> (MemberResult,):
+    if access.isTypeName && !isOwnDecl:
         return failMember(out = out, access = access, kind = .memberUnknown, typeName = owner)
     let typed: TypeInsert = methodType(env = env, ref = ref)
     if typed.id < 0:
         return deferMember(out = out, receiver = access.receiver)
     var done: MemberResult = out
     done.pool = typed.pool
-    if decl.isOwn:
+    if isOwnDecl:
         done.kind = .memberOwnMethod
     else:
         done.kind = .memberMethod

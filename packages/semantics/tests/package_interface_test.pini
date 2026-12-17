@@ -1,5 +1,6 @@
 ; 包接口摘要与单包独立装配：接口抽取、依赖注入与整工作区分段装配口径一致。
 [package_interface_test|import]
+syntax = "../../syntax"
 module_loader = "../../module-loader"
 
 ; 接口造包组：单单元包，路径决定可见性推导输入，依赖名进 requires。
@@ -19,11 +20,15 @@ module_loader = "../../module-loader"
 
 ; 接口中间源：导入基础包，签名带依赖类型注解并调用基础函数，另留一个只用内建类型的函数。
 接口中间源|func(extra: String,) -> (String,):
-    return "[base|import]\nbase = \"../../../base\"\n\n读横|func(p: 点,) -> (I32,):\n    return base.甲(p.x)\n\n中值|func(x: I32,) -> (I32,):\n    return x + 2" + extra + "\n"
+    return "[base|import]\nbase = \"../../../base\"\n\n读横|func(p: 点,) -> (I32,):\n    return base.甲(x = p.x)\n\n中值|func(x: I32,) -> (I32,):\n    return x + 2" + extra + "\n"
 
 ; 接口应用源：导入中间包，签名只用内建类型。
 接口应用源|func() -> (String,):
     return "[mid|import]\nmid = \"../../../mid\"\n\n入口|func(x: I32,) -> (I32,):\n    return mid.中值(x)\n"
+
+; 错误中间源：跨包调用把字符串实参塞进 I32 形参，供两通道诊断对拍。
+接口错误中间源|func() -> (String,):
+    return "[base|import]\nbase = \"../../../base\"\n\n错读|func() -> (I32,):\n    return base.甲(x = \"错\")\n"
 
 ; 接口造三包：base、mid 依赖 base，app 依赖 mid。
 接口造三包|func(midSrc: String,) -> (Array<module_loader.PackageUnits>,):
@@ -161,4 +166,128 @@ module_loader = "../../module-loader"
     assert(packageEnvKeyOf(summary = 独段.summary) != packageEnvKeyOf(summary = 全段.summary), "缺接口环境键应与整工作区不同")
     assert(len(独段.summary.dependencyDigests) == 1 && len(全段.summary.dependencyDigests) == 1, "两侧依赖条数应相同")
     assert(len(全段.summary.dependencyDigests[0].digest) > 0, "整工作区的依赖摘要应非空")
+    return
+
+; 接口签名：函数条目带形参表与返回类型，异步与本型标志随条目；注入后下标译到本池。
+接口签名带形参与返回|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    var 甲条: InterfaceDecl = InterfaceDecl()
+    var 有甲: Bool = false
+    var i: I32 = 0
+    while i < len(接口.decls):
+        if 接口.decls[i].name == "甲":
+            甲条 = 接口.decls[i]
+            有甲 = true
+        i = i + 1
+    assert(有甲, "接口应有甲函数的声明条目")
+    assert(syntax.isFunctionDeclCode(甲条.kind), "甲条目类别应为函数")
+    assert(甲条.typeId >= 0 && 甲条.typeId < len(接口.closure.entries), "甲返回类型应在闭包内")
+    assert(len(甲条.params) == 1, "甲应有一个形参")
+    assert(甲条.params[0].name == "x", "形参名应为 x")
+    assert(甲条.params[0].typeId >= 0 && 甲条.params[0].typeId < len(接口.closure.entries), "形参类型应在闭包内")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(接口)
+    let 独中: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    assert(len(独中.env.interfaceDecls) == len(接口.decls), "独立环境应带全量接口声明条目")
+    i = 0
+    while i < len(独中.env.interfaceDecls):
+        assert(独中.env.interfaceDecls[i].typeId < len(独中.env.types.pool.entries), "译后类型下标应落在本池")
+        i = i + 1
+    return
+
+; 追加行表：把 add 逐项接到 out 尾部。
+接口追加行|func(out: Array<String>, add: Array<String>,) -> (Array<String>,):
+    var merged: Array<String> = out
+    var i: I32 = 0
+    while i < len(add):
+        merged = merged.append(add[i])
+        i = i + 1
+    return merged
+
+; 单函数诊断行：体检查、存储检查与匹配检查的错各记一行，格式 类别|文件|偏移|码。
+接口函数诊断行|func(env: MemberEnv, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>,) -> (Array<String>,):
+    var out: Array<String> = []
+    let seed: BodySeed = seedFunctionScope(env = env, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1)
+    let body: BodyCheck = checkFunctionBodyWith(env = env, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed, strict = false)
+    var i: I32 = 0
+    while i < len(body.errors):
+        let e: BodyError = body.errors[i]
+        out = out.append("body|" + e.file + "|" + "\(e.offset)" + "|" + bodyErrorCode(e.kind))
+        i = i + 1
+    let stores: StoreCheck = checkFunctionStoresWith(env = env, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed, strict = false)
+    i = 0
+    while i < len(stores.errors):
+        let e: StoreError = stores.errors[i]
+        out = out.append("store|" + e.file + "|" + "\(e.offset)" + "|" + storeErrorCode(e.kind))
+        i = i + 1
+    i = 0
+    while i < len(stores.matchCheck.errors):
+        let e: MatchError = stores.matchCheck.errors[i]
+        out = out.append("match|" + e.file + "|" + "\(e.offset)" + "|" + matchErrorCode(e.kind))
+        i = i + 1
+    return out
+
+; 单元诊断行：函数与类型/实现块内函数的体诊断行，再加表达式检查错误行（expr|文件|偏移|码）。
+接口单元诊断行|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Array<String>,):
+    var out: Array<String> = []
+    let unit: CompilationUnit = env.units[unitIndex]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var d: I32 = 0
+    while d < len(unit.ast.items):
+        let decl: DeclNode = unit.ast.decls[unit.ast.items[d]]
+        if syntax.isFunctionDeclCode(decl.kind):
+            out = 接口追加行(out = out, add = 接口函数诊断行(env = env, unitIndex = unitIndex, declId = unit.ast.items[d], types = types, bytes = bytes))
+        elif isTypeDecl(decl) || syntax.isImplDeclCode(decl.kind):
+            var k: I32 = 0
+            while k < len(decl.kids):
+                if syntax.isFunctionDeclCode(unit.ast.decls[decl.kids[k]].kind):
+                    out = 接口追加行(out = out, add = 接口函数诊断行(env = env, unitIndex = unitIndex, declId = decl.kids[k], types = types, bytes = bytes))
+                k = k + 1
+        d = d + 1
+    let check: ExprCheck = checkUnitExprsGated(env = env, unitIndex = unitIndex, types = types, skips = [], strict = false)
+    var i: I32 = 0
+    while i < len(check.errors):
+        let e: ExprError = check.errors[i]
+        out = out.append("expr|" + e.file + "|" + "\(e.offset)" + "|" + e.code)
+        i = i + 1
+    return out
+
+; 全链正例：跨包调用与依赖字段读，两通道的体/表达式诊断与逐节点类型指纹都一致。
+全链检查与整工作区一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 基础接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(基础接口)
+    let 独: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    let 全下标: I32 = unitIndexInPaths(paths = 全.unitPaths, path = "mid/src/api/main.pini")
+    assert(全下标 >= 0, "整工作区应有 mid 单元")
+    let 全行: Array<String> = 接口单元诊断行(env = 全.env, unitIndex = 全下标, types = 全.exprTypes)
+    let 独行: Array<String> = 接口单元诊断行(env = 独.env, unitIndex = 0, types = 独.exprTypes)
+    assert(sameTextList(first = 全行, second = 独行), "单包全链诊断应与整工作区逐条一致")
+    assert(len(独行) == 0, "正例不应产生诊断，实得 " + "\(len(独行))")
+    let 全型: Array<I32> = 全.exprTypes.units[全下标].types
+    let 独型: Array<I32> = 独.exprTypes.units[0].types
+    assert(len(全型) == len(独型), "表达式类型槽数应一致")
+    var i: I32 = 0
+    while i < len(全型):
+        assert(typeFingerprint(pool = 全.env.types.pool, id = 全型[i]) == typeFingerprint(pool = 独.env.types.pool, id = 独型[i]), "节点类型指纹应一致")
+        i = i + 1
+    return
+
+; 全链错例：跨包调用的实参类型错，两通道诊断行逐条一致且非空。
+全链检查错误口径一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口错误中间源())
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 基础接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(基础接口)
+    let 独: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    let 全下标: I32 = unitIndexInPaths(paths = 全.unitPaths, path = "mid/src/api/main.pini")
+    let 全行: Array<String> = 接口单元诊断行(env = 全.env, unitIndex = 全下标, types = 全.exprTypes)
+    let 独行: Array<String> = 接口单元诊断行(env = 独.env, unitIndex = 0, types = 独.exprTypes)
+    assert(sameTextList(first = 全行, second = 独行), "错误样例两通道诊断应逐条一致")
+    assert(len(全行) > 0, "错误样例应产生诊断")
     return

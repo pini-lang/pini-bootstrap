@@ -488,6 +488,7 @@ fillDeclaredTypesForDirty|func(env: MemberEnv, units: Array<module_loader.Compil
     var typeEnv: TypeEnv = TypeEnv()
     typeEnv.units = env.units
     typeEnv.table = env.table
+    typeEnv.interfaceDecls = env.interfaceDecls
     var cursor: TypeCursor = TypeCursor()
     cursor.env = typeEnv
     var u: I32 = 0
@@ -671,6 +672,7 @@ fillDeclaredTypesForUnits|func(env: MemberEnv, units: Array<module_loader.Compil
     var typeEnv: TypeEnv = TypeEnv()
     typeEnv.units = env.units
     typeEnv.table = env.table
+    typeEnv.interfaceDecls = env.interfaceDecls
     var cursor: TypeCursor = TypeCursor()
     cursor.env = typeEnv
     var u: I32 = 0
@@ -1273,6 +1275,8 @@ assembleIndependent|func(group: module_loader.PackageUnits, interfaces: Array<Pa
     plan.registerMs = (module_loader.loadClockMillis() - registerStart) as I32
     var lookupTable: SymbolTable = plan.table
     var pool: TypePool = TypePool()
+    var ifaceDecls: Array<InterfaceDecl> = []
+    var ifaceMembers: Array<TypeMember> = []
     var depRows: Array<DependencyDigest> = []
     var d: I32 = 0
     while d < len(plan.requires):
@@ -1285,6 +1289,16 @@ assembleIndependent|func(group: module_loader.PackageUnits, interfaces: Array<Pa
             let materialized: TypeMaterialize = materializeInterface(pool = pool, iface = iface)
             pool = materialized.pool
             lookupTable = mergeInterfaceSymbols(table = lookupTable, iface = iface)
+            let translatedDecls: Array<InterfaceDecl> = translateInterfaceDecls(iface = iface, mapping = materialized.map)
+            var td: I32 = 0
+            while td < len(translatedDecls):
+                ifaceDecls = ifaceDecls.append(translatedDecls[td])
+                td = td + 1
+            let translatedMembers: Array<TypeMember> = translateInterfaceMembers(iface = iface, mapping = materialized.map)
+            td = 0
+            while td < len(translatedMembers):
+                ifaceMembers = ifaceMembers.append(translatedMembers[td])
+                td = td + 1
         depRows = depRows.append(row)
         d = d + 1
     let deps: Array<DependencyDigest> = sortedDependencyDigests(items = depRows)
@@ -1294,7 +1308,7 @@ assembleIndependent|func(group: module_loader.PackageUnits, interfaces: Array<Pa
     resolveEnv.units = units
     resolveEnv.table = lookupTable
     resolveEnv.genericBindings = params.bindings
-    resolveEnv.interfaces = interfaces
+    resolveEnv.interfaceDecls = ifaceDecls
     var stage: TypePass = TypePass()
     stage.pool = pool
     let errFrom: I32 = len(pool.errors)
@@ -1356,5 +1370,32 @@ assembleIndependent|func(group: module_loader.PackageUnits, interfaces: Array<Pa
     state.types = mergedTypes
     state.registerMs = plan.registerMs
     state.resolveMs = resolveMs
-    state.env = makeMemberEnv(units = units, table = lookupTable, types = mergedTypes)
+    var envMembers: Array<TypeMember> = []
+    var mi: I32 = 0
+    while mi < len(mergedTypes.members):
+        envMembers = envMembers.append(mergedTypes.members[mi])
+        mi = mi + 1
+    mi = 0
+    while mi < len(ifaceMembers):
+        envMembers = envMembers.append(ifaceMembers[mi])
+        mi = mi + 1
+    var envTypes: TypeTable = mergedTypes
+    envTypes.members = envMembers
+    var env: MemberEnv = makeMemberEnv(units = units, table = lookupTable, types = envTypes)
+    env.interfaceDecls = ifaceDecls
+    state.env = env
+    if len(units) > 0:
+        let fillStart: I64 = module_loader.loadClockMillis()
+        let fill: ExprFill = fillExprTypes(env = env, units = units)
+        state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+        let genStart: I64 = module_loader.loadClockMillis()
+        var generics: GenericFill = instantiateGenerics(env = env, units = units, fill = fill)
+        var tableEnv: TypeTable = env.types
+        tableEnv.pool = generics.pool
+        env.types = tableEnv
+        env = attachTypeInstances(env = env)
+        state.env = env
+        state.exprTypes = generics.types
+        state.generics = generics
+        state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
     return state

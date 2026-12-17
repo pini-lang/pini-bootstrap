@@ -291,8 +291,18 @@ declaredTypeName|func(unit: module_loader.CompilationUnit, typeId: I32,) -> (Str
     return decodeRange(bytes = module_loader.unitBytes(unit), start = node.nameStart, end = node.nameEnd)
 
 ; 声明形参：从函数声明的子节点读出名字、类型与默认值/取用位。
+; 接口引用（unit 为负、decl 为接口条目下标）直接取条目里已译好的形参表。
 declParams|func(env: MemberEnv, ref: DeclRef,) -> (Array<CallParam>,):
     var out: Array<CallParam> = []
+    if ref.unit < 0:
+        if ref.decl < 0 || ref.decl >= len(env.interfaceDecls):
+            return out
+        let row: InterfaceDecl = env.interfaceDecls[ref.decl]
+        var p: I32 = 0
+        while p < len(row.params):
+            out = out.append(row.params[p])
+            p = p + 1
+        return out
     let unit: CompilationUnit = env.units[ref.unit]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     let decl: DeclNode = unit.ast.decls[ref.decl]
@@ -315,12 +325,39 @@ declParams|func(env: MemberEnv, ref: DeclRef,) -> (Array<CallParam>,):
         i = i + 1
     return out
 
-; 符号取声明：按符号的文件与偏移在声明索引里定位；未命中两项为 -1。
+; 符号取声明：先按文件与偏移定位本包声明；本包没有则查接口声明条目。
+; 接口命中时 decl 记接口条目下标、unit 留 -1；两处都未命中两项为 -1。
 symbolDecl|func(env: MemberEnv, symbol: I32,) -> (DeclRef,):
     if symbol < 0 || symbol >= env.table.symbolCount():
         return DeclRef()
     let entry: Symbol = env.table.symbolAt(symbol)
-    return lookupDecl(index = env.decls, file = entry.file, offset = entry.offset)
+    let local: DeclRef = lookupDecl(index = env.decls, file = entry.file, offset = entry.offset)
+    if local.unit >= 0:
+        return local
+    var i: I32 = 0
+    while i < len(env.interfaceDecls):
+        if env.interfaceDecls[i].file == entry.file && env.interfaceDecls[i].offset == entry.offset:
+            var out: DeclRef = DeclRef()
+            out.decl = i
+            return out
+        i = i + 1
+    return local
+
+; 声明类型查询：本包声明走绑定表，接口条目取已译到本池的绑定类型。
+declTypeOf|func(env: MemberEnv, ref: DeclRef,) -> (I32,):
+    if ref.unit >= 0 && ref.decl >= 0:
+        return env.types.typeOf(unit = ref.unit, decl = ref.decl)
+    if ref.unit < 0 && ref.decl >= 0 && ref.decl < len(env.interfaceDecls):
+        return env.interfaceDecls[ref.decl].typeId
+    return -1
+
+; 声明类别查询：本包声明读 AST 类别码，接口条目读条目类别码；未命中答 -1。
+declKindOfRef|func(env: MemberEnv, ref: DeclRef,) -> (I32,):
+    if ref.unit >= 0 && ref.unit < len(env.units) && ref.decl >= 0 && ref.decl < len(env.units[ref.unit].ast.decls):
+        return env.units[ref.unit].ast.decls[ref.decl].kind
+    if ref.unit < 0 && ref.decl >= 0 && ref.decl < len(env.interfaceDecls):
+        return env.interfaceDecls[ref.decl].kind
+    return -1
 
 ; 实参形参表：标签、默认值与取用位取声明，类型取已替换的方法签名。
 ; 泛型默认方法的声明形参仍是模板名，实参比对与回调推断要用替换后的函数类型。
@@ -342,7 +379,7 @@ substitutedParams|func(env: MemberEnv, ref: DeclRef, signatureId: I32, pool: Typ
 
 ; 命名调用：形参来自声明，返回类型取绑定；签名已替换时形参类型与返回取替换后的函数类型。
 checkNamedCall|func(env: MemberEnv, out: CallResult, site: CallSite, ref: DeclRef,) -> (CallResult,):
-    let declaredRet: I32 = env.types.typeOf(unit = ref.unit, decl = ref.decl)
+    let declaredRet: I32 = declTypeOf(env = env, ref = ref)
     if declaredRet < 0:
         return deferCall(out)
     let params: Array<CallParam> = substitutedParams(env = env, ref = ref, signatureId = site.signature, pool = out.pool)
@@ -491,12 +528,11 @@ checkCall|func(env: MemberEnv, site: CallSite,) -> (CallResult,):
     out.pool = env.types.pool
     if site.symbol >= 0:
         let ref: DeclRef = symbolDecl(env = env, symbol = site.symbol)
-        if ref.unit >= 0:
-            let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
-            if syntax.isForeignSymbolCode(decl.kind):
-                return checkForeignCall(env = env, out = out, site = site, ref = ref)
-            if syntax.isFunctionDeclCode(decl.kind):
-                return checkNamedCall(env = env, out = out, site = site, ref = ref)
+        let refKind: I32 = declKindOfRef(env = env, ref = ref)
+        if syntax.isForeignSymbolCode(refKind) && ref.unit >= 0:
+            return checkForeignCall(env = env, out = out, site = site, ref = ref)
+        if syntax.isFunctionDeclCode(refKind):
+            return checkNamedCall(env = env, out = out, site = site, ref = ref)
     if site.builtin >= 0:
         return checkBuiltinCall(env = env, out = out, site = site)
     return checkValueCall(env = env, out = out, site = site)

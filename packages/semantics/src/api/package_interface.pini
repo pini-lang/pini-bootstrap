@@ -2,8 +2,10 @@
 ; 摘要按包段取，类型下标一律译成闭包局部下标；注入时经类型闭包回填翻译。
 [package_interface|import]
 module_loader = "../../../module-loader"
+syntax = "../../../syntax"
 
 ; 接口声明条目：声明名、文件与偏移、类别码、泛型形参个数与绑定类型（闭包局部下标）。
+; 函数类条目另带异步与本型标志以及形参表，供依赖方免 AST 查签名。
 (InterfaceDecl)
 name: String = ""
 file: String = ""
@@ -11,6 +13,9 @@ offset: I32 = 0
 kind: I32 = -1
 genericArity: I32 = 0
 typeId: I32 = -1
+isAsync: Bool = false
+isOwn: Bool = false
+params: Array<CallParam> = []
 
 ; 包接口摘要：包名、接口摘要、依赖摘要表、符号切片、成员切片、声明条目与类型闭包。
 (PackageInterface)
@@ -32,18 +37,14 @@ interfaceIndexByName|func(interfaces: Array<PackageInterface>, name: String,) ->
         i = i + 1
     return -1
 
-; 接口名查声明：按名在接口声明条目里找首个命中，空名或未命中答空条目。
-interfaceDeclOfName|func(interfaces: Array<PackageInterface>, name: String,) -> (InterfaceDecl,):
+; 接口名查声明：按名在已译接口声明条目里找首个命中，空名或未命中答空条目。
+interfaceDeclOfName|func(decls: Array<InterfaceDecl>, name: String,) -> (InterfaceDecl,):
     if len(name) == 0:
         return InterfaceDecl()
     var i: I32 = 0
-    while i < len(interfaces):
-        let rows: Array<InterfaceDecl> = interfaces[i].decls
-        var j: I32 = 0
-        while j < len(rows):
-            if rows[j].name == name && rows[j].kind >= 0:
-                return rows[j]
-            j = j + 1
+    while i < len(decls):
+        if decls[i].name == name && decls[i].kind >= 0:
+            return decls[i]
         i = i + 1
     return InterfaceDecl()
 
@@ -109,6 +110,28 @@ packageInterfaceOf|func(state: AssemblyState, packageName: String,) -> (PackageI
             row.kind = decl.kind
             row.genericArity = len(decl.generic)
             row.typeId = remapTypeId(map = sourceToLocal, id = env.types.typeOf(unit = ref.unit, decl = ref.decl))
+            row.isAsync = decl.isAsync
+            row.isOwn = decl.isOwn
+            if syntax.isFunctionDeclCode(decl.kind):
+                let unit: CompilationUnit = env.units[ref.unit]
+                let bytes: Array<U8> = module_loader.unitBytes(unit)
+                var k: I32 = 0
+                while k < len(decl.kids):
+                    let kid: I32 = decl.kids[k]
+                    let node: DeclNode = unit.ast.decls[kid]
+                    if syntax.isParamDeclCode(node.kind):
+                        var param: CallParam = CallParam()
+                        let pname: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+                        param.name = pname
+                        param.hasDefault = len(node.kids) > 0
+                        param.isUsing = node.isUsing
+                        param.given = isGivenTypeName(env = env, name = declaredTypeName(unit = unit, typeId = node.typeId))
+                        param.takesLabel = true
+                        if len(pname) > 0 && pname.indexOf("_") == 0:
+                            param.takesLabel = false
+                        param.typeId = remapTypeId(map = sourceToLocal, id = env.types.typeOf(unit = ref.unit, decl = kid))
+                        row.params = row.params.append(param)
+                    k = k + 1
         else:
             row.offset = symbol.offset
         decls = decls.append(row)
@@ -119,6 +142,34 @@ packageInterfaceOf|func(state: AssemblyState, packageName: String,) -> (PackageI
 ; 接口物化：把接口类型闭包驻留进目标池，回填结果给出闭包局部下标到目标池的映射。
 materializeInterface|func(pool: TypePool, iface: PackageInterface,) -> (TypeMaterialize,):
     return materializeTypeClosure(pool = pool, closure = iface.closure)
+
+; 接口声明翻译：按物化映射把声明条目与形参的闭包局部类型下标译到目标池。
+translateInterfaceDecls|func(iface: PackageInterface, mapping: Array<I32>,) -> (Array<InterfaceDecl>,):
+    var out: Array<InterfaceDecl> = []
+    var i: I32 = 0
+    while i < len(iface.decls):
+        var row: InterfaceDecl = iface.decls[i]
+        row.typeId = remapTypeId(map = mapping, id = row.typeId)
+        var p: I32 = 0
+        while p < len(row.params):
+            var param: CallParam = row.params[p]
+            param.typeId = remapTypeId(map = mapping, id = param.typeId)
+            row.params[p] = param
+            p = p + 1
+        out = out.append(row)
+        i = i + 1
+    return out
+
+; 接口成员翻译：按物化映射把成员类型下标译到目标池，供本包环境查依赖类型字段。
+translateInterfaceMembers|func(iface: PackageInterface, mapping: Array<I32>,) -> (Array<TypeMember>,):
+    var out: Array<TypeMember> = []
+    var i: I32 = 0
+    while i < len(iface.members):
+        var member: TypeMember = iface.members[i]
+        member.types = remapTypeIds(map = mapping, ids = member.types)
+        out = out.append(member)
+        i = i + 1
+    return out
 
 ; 接口符号并入：逐条追加到查找表并重建顶层索引，不改原表其余字段。
 ; 依赖包符号只服务名字查找，不进本包符号切片与包摘要表面。
