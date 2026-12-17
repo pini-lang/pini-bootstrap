@@ -47,6 +47,40 @@ parallelSeedClear|func() -> ():
     slot.captured = false
     return
 
+; 按需发布计划：单次后台任务内由工作线程设置，全量并行波次完成闭包包段后先发布闭包快照。
+{OnDemandPlan}
+active: Bool = false
+published: Bool = false
+targetPackage: String = ""
+job: I32 = 0
+generation: I32 = 0
+revision: I32 = 0
+root: String = ""
+
+[OnDemandPlanHolder|given]
+plan: OnDemandPlan = OnDemandPlan()
+
+onDemandPlanOf|func(using holder: OnDemandPlanHolder,) -> (OnDemandPlan,):
+    return holder.plan
+
+onDemandPlanBegin|func(targetPackage: String, job: I32, generation: I32, revision: I32, root: String,) -> ():
+    let od: OnDemandPlan = onDemandPlanOf()
+    od.active = true
+    od.published = false
+    od.targetPackage = targetPackage
+    od.job = job
+    od.generation = generation
+    od.revision = revision
+    od.root = root
+    return
+
+onDemandPlanClear|func() -> ():
+    let od: OnDemandPlan = onDemandPlanOf()
+    od.active = false
+    od.published = false
+    od.targetPackage = ""
+    return
+
 ; 并行构建结果：合并后的装配态、诊断与出现切片；失败或取消由标志交回调用方。
 (ParallelBuildOut)
 fallback: Bool = false
@@ -644,6 +678,203 @@ workspaceGlobalDiagKey|func(segments: Array<semantics.PackageSegment>,) -> (Stri
         i = i + 1
     return package.sha256Hex(keyText)
 
+; 闭包包名：从目标包沿 requires 在组表内逐层收，按收得次序。
+closureNamesOf|func(groups: Array<module_loader.PackageUnits>, target: String,) -> (Array<String>,):
+    var keep: Array<String> = [target]
+    var cursor: I32 = 0
+    while cursor < len(keep):
+        let name: String = keep[cursor]
+        var i: I32 = 0
+        while i < len(groups):
+            if groups[i].name == name:
+                var r: I32 = 0
+                while r < len(groups[i].requires):
+                    let dep: String = groups[i].requires[r]
+                    if !hasTextName(items = keep, value = dep):
+                        keep = keep.append(dep)
+                    r = r + 1
+            i = i + 1
+        cursor = cursor + 1
+    return keep
+
+; 名单命中：整串比，空名不命中。
+hasTextName|func(items: Array<String>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 闭包快照发布：按目标包闭包子集合并、回写出现/诊断切片与稳定键，写入发布槽供主循环先接管。
+publishEarlyClosure|func(groups: Array<module_loader.PackageUnits>, ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>, perGroup: Array<PackageParallelOut>, preRows: Array<diagnosticsModule.Diagnostic>, hasError: Bool, closure: Array<String>, od: OnDemandPlan,) -> (Bool,):
+    var subGroups: Array<module_loader.PackageUnits> = []
+    var subStates: Array<semantics.AssemblyState> = []
+    var subPer: Array<PackageParallelOut> = []
+    var closureIdx: Array<I32> = []
+    var allReady: Bool = true
+    var gi: I32 = 0
+    while gi < len(groups):
+        if hasTextName(items = closure, value = groups[gi].name):
+            if len(perGroup[gi].name) == 0:
+                allReady = false
+            subGroups = subGroups.append(groups[gi])
+            subStates = subStates.append(perGroup[gi].assembly)
+            subPer = subPer.append(perGroup[gi])
+            closureIdx = closureIdx.append(gi)
+        gi = gi + 1
+    if len(subGroups) == 0 || len(subGroups) != len(closure) || !allReady:
+        return false
+    let merged: semantics.MergedAssemblies = semantics.mergeIndependentAssemblies(states = subStates, groups = subGroups, previous = semantics.AssemblyState())
+    var pstate: semantics.AssemblyState = merged.state
+    var allSubUnits: Array<module_loader.CompilationUnit> = []
+    var si: I32 = 0
+    while si < len(subGroups):
+        var u: I32 = 0
+        while u < len(subGroups[si].units):
+            allSubUnits = allSubUnits.append(subGroups[si].units[u])
+            u = u + 1
+        si = si + 1
+    let sortedSubUnits: Array<module_loader.CompilationUnit> = semantics.sortedUnits(allSubUnits)
+    var subState: WorkspaceState = WorkspaceState()
+    subState.ready = true
+    subState.root = od.root
+    var rEntry: RootEntry = RootEntry()
+    rEntry.root = od.root
+    rEntry.prefix = ""
+    subState.rootEntries = subState.rootEntries.append(rEntry)
+    subState.revision = od.revision
+    subState.memberReadyRevision = od.revision
+    subState.diagnosticReadyRevision = od.revision
+    subState.occurrenceReadyRevision = od.revision
+    subState.units = sortedSubUnits
+    subState.assembly = pstate
+    subState.env = pstate.env
+    subState.types = pstate.exprTypes
+    var extras: Array<UnitExtras> = []
+    var ui: I32 = 0
+    while ui < len(sortedSubUnits):
+        var extra: UnitExtras = UnitExtras()
+        extra.path = sortedSubUnits[ui].path
+        extra.tokens = sortedSubUnits[ui].tokens
+        extra.comments = sortedSubUnits[ui].comments
+        extras = extras.append(extra)
+        ui = ui + 1
+    subState.extras = extras
+    var pkgOcc: Array<PackageOccurrenceSlice> = []
+    var pkgDiags: Array<PackageDiagnosticSlice> = []
+    var unitDiagsOut: Array<UnitDiagnosticSlice> = []
+    var bodyRows: Array<diagnosticsModule.Diagnostic> = []
+    var si2: I32 = 0
+    while si2 < len(subPer):
+        let res: PackageParallelOut = subPer[si2]
+        let seg: semantics.PackageSegment = pstate.segments[si2]
+        let envKey: String = semantics.packageEnvKeyOf(summary = seg.summary)
+        let poolMap: Array<I32> = merged.poolMaps[si2]
+        let unitMap: Array<I32> = semantics.unitMapOfPaths(localPaths = res.assembly.unitPaths, globalPaths = pstate.unitPaths)
+        let sourceIdx: I32 = closureIdx[si2]
+        pstate.segments[si2].bodyMs = perGroup[sourceIdx].bodyMs
+        pstate.segments[si2].occurrenceMs = perGroup[sourceIdx].occurrenceMs
+        var pkgSlice: PackageOccurrenceSlice = PackageOccurrenceSlice()
+        pkgSlice.key = envKey
+        pkgSlice.packageName = seg.name
+        var us: I32 = 0
+        while us < len(res.unitOccurrences):
+            let src: UnitOccurrenceSlice = res.unitOccurrences[us]
+            var dst: UnitOccurrenceSlice = UnitOccurrenceSlice()
+            var sliceKey: String = src.key
+            let keyAt: I32 = semantics.unitIndexInPaths(paths = pstate.unitPaths, path = src.unitPath)
+            if keyAt >= 0 && keyAt < len(pstate.unitDigests):
+                sliceKey = envKey + "|" + pstate.unitDigests[keyAt]
+            dst.key = sliceKey
+            dst.unitPath = src.unitPath
+            dst.snapshotUnitPaths = pstate.unitPaths
+            var locs: Array<LocalEntry> = []
+            var li: I32 = 0
+            while li < len(src.locals):
+                var lr: LocalEntry = src.locals[li]
+                lr.unit = semantics.remapTypeId(map = unitMap, id = lr.unit)
+                lr.typeId = semantics.remapTypeId(map = poolMap, id = lr.typeId)
+                locs = locs.append(lr)
+                li = li + 1
+            dst.locals = locs
+            var occs: Array<Occurrence> = []
+            li = 0
+            while li < len(src.occurrences):
+                var oc: Occurrence = src.occurrences[li]
+                oc.unit = semantics.remapTypeId(map = unitMap, id = oc.unit)
+                oc.target = remapLocalTarget(target = oc.target, unitMap = unitMap)
+                occs = occs.append(oc)
+                li = li + 1
+            dst.occurrences = occs
+            pkgSlice.units = pkgSlice.units.append(dst)
+            us = us + 1
+        pkgOcc = pkgOcc.append(pkgSlice)
+        if !hasError:
+            let pkgKey: String = semantics.assemblyKeyOf(summary = seg.summary)
+            var pd: PackageDiagnosticSlice = PackageDiagnosticSlice()
+            pd.packageName = seg.name
+            pd.key = pkgKey
+            var rows: Array<diagnosticsModule.Diagnostic> = []
+            var ud: I32 = 0
+            while ud < len(res.unitDiagnostics):
+                let one: UnitDiagnosticSlice = res.unitDiagnostics[ud]
+                var fixed: UnitDiagnosticSlice = one
+                let unitAt: I32 = semantics.unitIndexInPaths(paths = pstate.unitPaths, path = one.unitPath)
+                if unitAt >= 0 && unitAt < len(pstate.unitDigests):
+                    fixed.key = envKey + "|" + pstate.unitDigests[unitAt]
+                unitDiagsOut = unitDiagsOut.append(fixed)
+                var di: I32 = 0
+                while di < len(fixed.diagnostics):
+                    rows = rows.append(fixed.diagnostics[di])
+                    bodyRows = bodyRows.append(fixed.diagnostics[di])
+                    di = di + 1
+                ud = ud + 1
+            pd.diagnostics = rows
+            pkgDiags = pkgDiags.append(pd)
+        si2 = si2 + 1
+    subState.packageOccurrences = pkgOcc
+    subState.packageDiagnostics = pkgDiags
+    subState.unitDiagnostics = unitDiagsOut
+    buildWorkspaceStableIds(subState)
+    var diagRows: Array<diagnosticsModule.Diagnostic> = []
+    var pi: I32 = 0
+    while pi < len(preRows):
+        if semantics.unitIndexInPaths(paths = pstate.unitPaths, path = preRows[pi].file) >= 0:
+            diagRows = diagRows.append(preRows[pi])
+        pi = pi + 1
+    if !hasError:
+        let symRows = wsSymbolDiagnostics(pstate.env.table)
+        pi = 0
+        while pi < len(symRows):
+            diagRows = diagRows.append(symRows[pi])
+            pi = pi + 1
+        let typRows = wsTypeDiagnostics(pstate.env.types)
+        pi = 0
+        while pi < len(typRows):
+            diagRows = diagRows.append(typRows[pi])
+            pi = pi + 1
+        let traitRows = wsTraitDiagnostics(semantics.checkTraitConformances(units = sortedSubUnits))
+        pi = 0
+        while pi < len(traitRows):
+            diagRows = diagRows.append(traitRows[pi])
+            pi = pi + 1
+        pi = 0
+        while pi < len(bodyRows):
+            diagRows = diagRows.append(bodyRows[pi])
+            pi = pi + 1
+    subState.diagnostics = diagnosticsModule.sortDiagnostics(diagRows)
+    subState.globalDiagnostics = []
+    subState.globalDiagKey = ""
+    subState.diagnosticReused = 0
+    subState.diagnosticRescanned = len(subGroups)
+    subState.occurrenceReused = 0
+    subState.occurrenceRescanned = len(subGroups)
+    subState.unitDiagnosticReused = 0
+    subState.unitDiagnosticRescanned = len(sortedSubUnits)
+    publishJobState(job = od.job, generation = od.generation, member = subState)
+    return true
+
 ; 并行构建：按包依赖逐层派发任务，合并后补全局面诊断与切片改写；失败交回调用方回退串行。
 parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>, previous: semantics.AssemblyState, prof: WorkspaceProfile, seedMode: I32,) -> (ParallelBuildOut,):
     var out: ParallelBuildOut = ParallelBuildOut()
@@ -739,6 +970,12 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
             asmKept.env = envKept
             perGroup[idx].assembly = asmKept
             doneIdx = doneIdx + 1
+        let odNow: OnDemandPlan = onDemandPlanOf()
+        if odNow.active && !odNow.published:
+            let closure: Array<String> = closureNamesOf(groups = groups, target = odNow.targetPackage)
+            let doneEarly: Bool = publishEarlyClosure(groups = groups, ws = ws, units = units, perGroup = perGroup, preRows = preRows, hasError = hasError, closure = closure, od = odNow)
+            if doneEarly:
+                odNow.published = true
         wi = wi + 1
     if bgCancelled():
         out.cancelled = true
@@ -929,4 +1166,6 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
     profileSetPhase(prof, "出现表索引", totalOccMs + remapMs)
     if seedMode == 2:
         parallelSeedClear()
+    if seedMode == 0:
+        onDemandPlanClear()
     return out

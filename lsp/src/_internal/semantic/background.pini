@@ -42,6 +42,19 @@ publishClear|func() -> ():
     let unlocked: I32 = unsafe pini_mutex_unlock(lock)
     return
 
+; 按任务号发布：并行波次内闭包快照就绪时直接按任务号/代次写槽，不经 WorkspaceBuildInput。
+publishJobState|func(job: I32, generation: I32, member: WorkspaceState,) -> ():
+    if job <= 0:
+        return
+    let slot: PublishSlot = publishSlot()
+    let lock: I64 = slot.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    slot.job = job
+    slot.generation = generation
+    slot.state = member
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return
+
 ; 发布成员面：锁内写任务号、代次与快照对象，主循环取用时先比任务号与代次。
 publishMemberState|func(input: WorkspaceBuildInput, member: WorkspaceState,) -> ():
     if input.publishJob <= 0:
@@ -215,11 +228,12 @@ onDemandClosureWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
 ; 冷启动先做打开文档所在包的闭包（发布成员/诊断/出现快照并留下逐包种子），再做全量并接管种子。
 bgIndexWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
     parallelSeedClear()
-    if input.publishJob > 0:
-        let closureInput: WorkspaceBuildInput = onDemandInputOf(input = input)
-        if len(closureInput.onDemandPackage) > 0:
-            let closureBuilt: WorkspaceState = buildWorkspaceSnapshot(input = closureInput)
-            let closureReady: I32 = len(closureBuilt.units)
+    onDemandPlanClear()
+    if input.publishJob > 0 && len(input.roots) == 1 && len(input.docs) > 0:
+        let root: String = trimTrailingSlash(input.roots[0])
+        let target: String = onDemandPackageForInput(root = root, docs = input.docs)
+        if len(target) > 0:
+            onDemandPlanBegin(targetPackage = target, job = input.publishJob, generation = input.publishGeneration, revision = input.prevRevision + 1, root = root)
     let built: WorkspaceState = buildWorkspaceSnapshot(input = input)
     if bgCancelled():
         bgReport(input = input, stage = 7, percent = 100, status = 2)
