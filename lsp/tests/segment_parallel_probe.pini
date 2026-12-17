@@ -1,0 +1,265 @@
+; 两包并行装配原型：真实工作区取 lsp 与 driver 两包，量串行、共享接口并行、私有副本并行的墙钟。
+; 仅作一次性原型读数，指纹与串行及整工作区通道对拍；默认不带测试标记，不进门禁。
+; 复现时把「段并行原型」与「分配并行探针」的函数标记改回 |test，再跑 tools/test.sh . --target lsp --filter 段并行原型。
+[segment_parallel_probe|import]
+module_loader = "../../packages/module-loader"
+package = "../../packages/package"
+semantics = "../../packages/semantics"
+
+; 装配指纹：包接口摘要与表、成员、符号、类型池、表达式类型单元数拼成一行。
+装配指纹|func(_asm: semantics.AssemblyState,) -> (String,):
+    let seg: semantics.PackageSegment = _asm.segments[0]
+    return seg.interfaceDigest + "|" + countText(len(seg.bindings)) + "|" + countText(len(seg.members)) + "|" + countText(len(_asm.env.table.symbols)) + "|" + countText(len(_asm.env.types.pool.entries)) + "|" + countText(len(_asm.exprTypes.units))
+
+; 找包：按名在工作区包组里线性找，未命中答空组。
+找包|func(_ws: module_loader.WorkspaceUnits, _name: String,) -> (module_loader.PackageUnits,):
+    var i: I32 = 0
+    while i < len(_ws.packages):
+        if _ws.packages[i].name == _name:
+            return _ws.packages[i]
+        i = i + 1
+    return module_loader.PackageUnits()
+
+; 包接口表：按本包直接依赖名逐个从整工作区装配提取接口摘要。
+包接口表|func(_whole: semantics.AssemblyState, _group: module_loader.PackageUnits,) -> (Array<semantics.PackageInterface>,):
+    var out: Array<semantics.PackageInterface> = []
+    var i: I32 = 0
+    while i < len(_group.requires):
+        out = out.append(semantics.packageInterfaceOf(state = _whole, packageName = _group.requires[i]))
+        i = i + 1
+    return out
+
+; 接口规模：接口条数、缺失条数、符号与类型闭包总条目，读数用。
+接口规模|func(_ifs: Array<semantics.PackageInterface>,) -> (String,):
+    var syms: I32 = 0
+    var cl: I32 = 0
+    var miss: I32 = 0
+    var i: I32 = 0
+    while i < len(_ifs):
+        if len(_ifs[i].name) == 0:
+            miss = miss + 1
+        syms = syms + len(_ifs[i].symbols)
+        cl = cl + len(_ifs[i].closure.entries)
+        i = i + 1
+    return countText(len(_ifs)) + " deps; symbols=" + countText(syms) + "; closure=" + countText(cl) + "; missing=" + countText(miss)
+
+; 深拷接口：逐层重建数组（符号键与标志、成员键与类型、声明形参、闭包条目与映射），免共享数组盒。
+深拷接口|func(_if: semantics.PackageInterface,) -> (semantics.PackageInterface,):
+    var out: semantics.PackageInterface = _if
+    var deps: Array<semantics.DependencyDigest> = []
+    var i: I32 = 0
+    while i < len(_if.dependencyDigests):
+        deps = deps.append(_if.dependencyDigests[i])
+        i = i + 1
+    out.dependencyDigests = deps
+    var syms: Array<semantics.Symbol> = []
+    i = 0
+    while i < len(_if.symbols):
+        var sym: semantics.Symbol = _if.symbols[i]
+        var key: Array<U8> = []
+        var k: I32 = 0
+        while k < len(sym.key):
+            key = key.append(sym.key[k])
+            k = k + 1
+        sym.key = key
+        var flags: Array<String> = []
+        k = 0
+        while k < len(sym.foreignFlags):
+            flags = flags.append(sym.foreignFlags[k])
+            k = k + 1
+        sym.foreignFlags = flags
+        syms = syms.append(sym)
+        i = i + 1
+    out.symbols = syms
+    var mems: Array<semantics.TypeMember> = []
+    i = 0
+    while i < len(_if.members):
+        var mem: semantics.TypeMember = _if.members[i]
+        var ownerKey: Array<U8> = []
+        var k: I32 = 0
+        while k < len(mem.ownerKey):
+            ownerKey = ownerKey.append(mem.ownerKey[k])
+            k = k + 1
+        mem.ownerKey = ownerKey
+        var types: Array<I32> = []
+        k = 0
+        while k < len(mem.types):
+            types = types.append(mem.types[k])
+            k = k + 1
+        mem.types = types
+        mems = mems.append(mem)
+        i = i + 1
+    out.members = mems
+    var decls: Array<semantics.InterfaceDecl> = []
+    i = 0
+    while i < len(_if.decls):
+        var row: semantics.InterfaceDecl = _if.decls[i]
+        var params: Array<semantics.CallParam> = []
+        var p: I32 = 0
+        while p < len(row.params):
+            params = params.append(row.params[p])
+            p = p + 1
+        row.params = params
+        decls = decls.append(row)
+        i = i + 1
+    out.decls = decls
+    var entries: Array<semantics.TypeEntry> = []
+    i = 0
+    while i < len(_if.closure.entries):
+        var entry: semantics.TypeEntry = _if.closure.entries[i]
+        var kids: Array<I32> = []
+        var k: I32 = 0
+        while k < len(entry.kids):
+            kids = kids.append(entry.kids[k])
+            k = k + 1
+        entry.kids = kids
+        var ekey: Array<U8> = []
+        k = 0
+        while k < len(entry.key):
+            ekey = ekey.append(entry.key[k])
+            k = k + 1
+        entry.key = ekey
+        entries = entries.append(entry)
+        i = i + 1
+    var origins: Array<I32> = []
+    i = 0
+    while i < len(_if.closure.origins):
+        origins = origins.append(_if.closure.origins[i])
+        i = i + 1
+    var roots: Array<I32> = []
+    i = 0
+    while i < len(_if.closure.roots):
+        roots = roots.append(_if.closure.roots[i])
+        i = i + 1
+    var closure: semantics.TypeClosure = _if.closure
+    closure.entries = entries
+    closure.origins = origins
+    closure.roots = roots
+    out.closure = closure
+    return out
+
+; 深拷接口表：逐个接口深拷成新数组。
+深拷接口表|func(_ifs: Array<semantics.PackageInterface>,) -> (Array<semantics.PackageInterface>,):
+    var out: Array<semantics.PackageInterface> = []
+    var i: I32 = 0
+    while i < len(_ifs):
+        out = out.append(深拷接口(_ifs[i]))
+        i = i + 1
+    return out
+
+; 并行装配一包：任务内独立装配并只回传耗时与指纹，避免大状态跨任务搬运。
+并行装配一包|func(_group: module_loader.PackageUnits, _ifs: Array<semantics.PackageInterface>, _digest: String,) => (String,):
+    let t0: I64 = nowMillis()
+    let asm: semantics.AssemblyState = semantics.assembleIndependent(group = _group, interfaces = _ifs, stdlibDigest = _digest)
+    let ms: I64 = nowMillis() - t0
+    return ok("ms=" + countText(ms as I32) + ";fp=" + 装配指纹(asm))
+
+; 段并行原型：整装配取接口，测串行、共享接口并行与私有副本并行的墙钟并断言指纹一致。
+段并行原型|func() -> ():
+    let root: String = moduleRoot() + "/.."
+    let tPrep: I64 = nowMillis()
+    let plan: package.BuildPlan = package.planEntry(root)
+    assert(plan.isOK(), "工作区计划应成立")
+    let ws: module_loader.WorkspaceUnits = module_loader.loadWorkspaceGrouped(plan, stdlib = module_loader.stdlibOff())
+    let loadMs: I64 = nowMillis() - tPrep
+    let tWhole: I64 = nowMillis()
+    let whole: semantics.AssemblyState = semantics.assembleFresh(groups = ws.packages)
+    let wholeMs: I64 = nowMillis() - tWhole
+    print("PROBE prep load_ms=", countText(loadMs as I32), " whole_ms=", countText(wholeMs as I32), " packages=", countText(len(ws.packages)), " units=", countText(len(whole.env.units)))
+    let digest: String = semantics.stdlibDigestOfUnits(units = whole.env.units)
+    let gLsp: module_loader.PackageUnits = 找包(_ws = ws, _name = "lsp")
+    let gDriver: module_loader.PackageUnits = 找包(_ws = ws, _name = "driver")
+    assert(len(gLsp.name) > 0 && len(gDriver.name) > 0, "应找到 lsp 与 driver 包")
+    let ifLsp: Array<semantics.PackageInterface> = 包接口表(_whole = whole, _group = gLsp)
+    let ifDriver: Array<semantics.PackageInterface> = 包接口表(_whole = whole, _group = gDriver)
+    print("PROBE groups lsp_units=", countText(len(gLsp.units)), " lsp_req=", countText(len(gLsp.requires)), " driver_units=", countText(len(gDriver.units)), " driver_req=", countText(len(gDriver.requires)))
+    print("PROBE iface lsp ", 接口规模(_ifs = ifLsp))
+    print("PROBE iface driver ", 接口规模(_ifs = ifDriver))
+    let gSupport: module_loader.PackageUnits = 找包(_ws = ws, _name = "support")
+    var noIface: Array<semantics.PackageInterface> = []
+    let warm: semantics.AssemblyState = semantics.assembleIndependent(group = gSupport, interfaces = noIface, stdlibDigest = digest)
+    print("PROBE warm support fp=", 装配指纹(_asm = warm))
+    let wholeLsp: semantics.PackageInterface = semantics.packageInterfaceOf(state = whole, packageName = "lsp")
+    let wholeDriver: semantics.PackageInterface = semantics.packageInterfaceOf(state = whole, packageName = "driver")
+    let tS0: I64 = nowMillis()
+    let asmS1: semantics.AssemblyState = semantics.assembleIndependent(group = gLsp, interfaces = ifLsp, stdlibDigest = digest)
+    let a1: I64 = nowMillis() - tS0
+    let tS1: I64 = nowMillis()
+    let asmS2: semantics.AssemblyState = semantics.assembleIndependent(group = gDriver, interfaces = ifDriver, stdlibDigest = digest)
+    let b1: I64 = nowMillis() - tS1
+    let sTotal: I64 = nowMillis() - tS0
+    let fpS1: String = 装配指纹(_asm = asmS1)
+    let fpS2: String = 装配指纹(_asm = asmS2)
+    assert(asmS1.segments[0].interfaceDigest == wholeLsp.interfaceDigest, "lsp 独立装配摘要应与整工作区一致")
+    assert(asmS2.segments[0].interfaceDigest == wholeDriver.interfaceDigest, "driver 独立装配摘要应与整工作区一致")
+    print("PROBE serial wall_ms=", countText(sTotal as I32), " lsp_ms=", countText(a1 as I32), " driver_ms=", countText(b1 as I32))
+    print("PROBE serial fp_lsp=", fpS1)
+    print("PROBE serial fp_driver=", fpS2)
+    let tP0: I64 = nowMillis()
+    var fa = 并行装配一包(_group = gLsp, _ifs = ifLsp, _digest = digest)
+    var fb = 并行装配一包(_group = gDriver, _ifs = ifDriver, _digest = digest)
+    let rShare = wait joinAll([fa, fb])
+    let shareWall: I64 = nowMillis() - tP0
+    match rShare:
+        case .ok(v,):
+            print("PROBE parallel_share wall_ms=", countText(shareWall as I32))
+            print("PROBE parallel_share task_lsp=", v[0])
+            print("PROBE parallel_share task_driver=", v[1])
+            assert(v[0].indexOf(fpS1) >= 0, "共享接口并行 lsp 指纹应与串行一致")
+            assert(v[1].indexOf(fpS2) >= 0, "共享接口并行 driver 指纹应与串行一致")
+        case .err(e,):
+            assert(false, "共享接口并行装配应结算 ok")
+    let tC0: I64 = nowMillis()
+    let copyLsp: Array<semantics.PackageInterface> = 深拷接口表(_ifs = ifLsp)
+    let copyDriver: Array<semantics.PackageInterface> = 深拷接口表(_ifs = ifDriver)
+    let copyMs: I64 = nowMillis() - tC0
+    print("PROBE copy_ms=", countText(copyMs as I32))
+    let tQ0: I64 = nowMillis()
+    var fc = 并行装配一包(_group = gLsp, _ifs = copyLsp, _digest = digest)
+    var fd = 并行装配一包(_group = gDriver, _ifs = copyDriver, _digest = digest)
+    let rCopy = wait joinAll([fc, fd])
+    let copyWall: I64 = nowMillis() - tQ0
+    match rCopy:
+        case .ok(v,):
+            print("PROBE parallel_private wall_ms=", countText(copyWall as I32))
+            print("PROBE parallel_private task_lsp=", v[0])
+            print("PROBE parallel_private task_driver=", v[1])
+            assert(v[0].indexOf(fpS1) >= 0, "私有副本并行 lsp 指纹应与串行一致")
+            assert(v[1].indexOf(fpS2) >= 0, "私有副本并行 driver 指纹应与串行一致")
+        case .err(e,):
+            assert(false, "私有副本并行装配应结算 ok")
+    return
+
+; 分配工：每轮新建并释放一个小数组，量分配与句柄登记的并行争用。
+分配工|func(_n: I32,) => (String,):
+    let t0: I64 = nowMillis()
+    var i: I32 = 0
+    var acc: I64 = 0
+    while i < _n:
+        var a: Array<I32> = []
+        a = a.append(i)
+        a = a.append(i + 1)
+        acc = acc + a[1] as I64
+        i = i + 1
+    let ms: I64 = nowMillis() - t0
+    return ok(countText(ms as I32) + ":" + countText(acc as I32))
+
+; 分配并行探针：两任务各做 N 轮小数组建销，对照串行两轮与并行两任务墙钟。
+分配并行探针|func() -> ():
+    let n: I32 = 2000000
+    let tS0: I64 = nowMillis()
+    let r1 = wait 分配工(n)
+    let r2 = wait 分配工(n)
+    let sWall: I64 = nowMillis() - tS0
+    print("PROBE alloc serial wall_ms=", countText(sWall as I32), " t1=", r1, " t2=", r2)
+    let tP0: I64 = nowMillis()
+    var fa = 分配工(n)
+    var fb = 分配工(n)
+    let r = wait joinAll([fa, fb])
+    let pWall: I64 = nowMillis() - tP0
+    match r:
+        case .ok(v,):
+            print("PROBE alloc parallel wall_ms=", countText(pWall as I32), " t1=", v[0], " t2=", v[1])
+        case .err(e,):
+            assert(false, "分配并行应结算 ok")
+    return
