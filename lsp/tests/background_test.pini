@@ -1,6 +1,7 @@
 ; 后台索引用例：进度通知、取消在让出点、期间可响应、过期结果舍弃与部分诊断流。
 [background_test|import]
 support = "../../packages/support"
+diagnosticsModule = "../../packages/diagnostics"
 
 ; 后台夹具根：多包语义工作区目录。
 后台根目录|func() -> (String,):
@@ -169,15 +170,28 @@ support = "../../packages/support"
     assert(!server.workspace.ready && server.workspaceDirty && !server.indexActive, "过期结果不应发布或清脏")
     return
 
-; 按需包段：冷索引在闭包包段完成时先发布闭包快照，全量构建随后接管并清种子。
+; 诊断行：文件、码与消息拼成一行，供闭包快照与整快照逐条对拍。
+后台诊断行|func(items: Array<diagnosticsModule.Diagnostic>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(items):
+        let d: diagnosticsModule.Diagnostic = items[i]
+        out = out.append(d.file + "|" + d.code + "|" + d.message)
+        i = i + 1
+    return out
+
+; 按需包段：多打开文档取闭包并集，闭包快照的诊断与全局面同整快照逐条一致。
 按需包段闭包先行|test() -> ():
     let root: String = 后台根目录()
     let server: LspServer = LspServer()
     后台开会话(server, root, true)
     后台打开(server, "app/src/api/main.pini")
+    后台打开(server, "lib/src/api/main.pini")
     let input: WorkspaceBuildInput = prepareIndexStart(server)
     let pkgName: String = onDemandPackageForInput(root = root, docs = input.docs)
     assert(pkgName == "app", "打开文档应归到 app 包，实得：" + pkgName)
+    let packages: Array<String> = onDemandPackagesForInput(root = root, docs = input.docs)
+    assert(len(packages) == 2 && packages[0] == "app" && packages[1] == "lib", "多打开文档应取去重包名并集，实得 " + "\(len(packages))")
     let future = bgIndexWorker(input = input)
     match wait future:
         case .ok(built,):
@@ -186,6 +200,21 @@ support = "../../packages/support"
             let slot: PublishSlot = publishSlot()
             assert(slot.job == input.publishJob, "闭包波次应先写入发布槽")
             assert(slot.state.ready && len(slot.state.assembly.segments) == 2, "发布槽应持闭包快照")
+            let earlyRows: Array<String> = 后台诊断行(items = slot.state.diagnostics)
+            let fullRows: Array<String> = 后台诊断行(items = built.diagnostics)
+            assert(len(earlyRows) == len(fullRows), "闭包与整快照诊断条数应一致")
+            var k: I32 = 0
+            while k < len(earlyRows):
+                assert(earlyRows[k] == fullRows[k], "闭包诊断应与整快照逐条一致")
+                k = k + 1
+            let earlyGlobal: Array<String> = 后台诊断行(items = slot.state.globalDiagnostics)
+            let fullGlobal: Array<String> = 后台诊断行(items = built.globalDiagnostics)
+            assert(len(earlyGlobal) == len(fullGlobal), "闭包与整快照全局诊断条数应一致")
+            k = 0
+            while k < len(earlyGlobal):
+                assert(earlyGlobal[k] == fullGlobal[k], "闭包全局诊断应与整快照逐条一致")
+                k = k + 1
+            assert(slot.state.globalDiagKey == built.globalDiagKey, "闭包与整快照全局诊断键应一致")
         case .err(_reason,):
             assert(false, "后台构建不应失败")
     publishClear()

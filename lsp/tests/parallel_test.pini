@@ -209,6 +209,65 @@ semantics = "../../packages/semantics"
         i = i + 1
     return
 
+; 闭包提前发布对拍：多目标闭包并集含边界与跨包诊断，快照诊断与并行整快照逐条一致。
+闭包提前发布诊断补齐|test() -> ():
+    var groups: Array<module_loader.PackageUnits> = []
+    var 无依赖: Array<String> = []
+    let baseSrc: String = "_内部|func() -> ():\n    pass\n\n公开|func() -> ():\n    pass\n"
+    groups = groups.append(并行造包(name = "base", rootPath = "base", requires = 无依赖, unitPath = "base/src/api/base.pini", source = baseSrc))
+    let appSrc: String = "[app|import]\nb = \"../../../base\"\n\nf|func() -> ():\n    b._内部()\n"
+    var 库依赖: Array<String> = ["base"]
+    groups = groups.append(并行造包(name = "app", rootPath = "app", requires = 库依赖, unitPath = "app/src/api/app.pini", source = appSrc))
+    let otherSrc: String = "别|func() -> ():\n    pass\n"
+    groups = groups.append(并行造包(name = "other", rootPath = "other", requires = 无依赖, unitPath = "other/src/api/main.pini", source = otherSrc))
+    var ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+    ws.packages = groups
+    let whole: semantics.AssemblyState = semantics.assembleFresh(groups = groups)
+    let serial: WorkspaceState = 并行串行态(ws = ws, whole = whole)
+    publishClear()
+    onDemandPlanClear()
+    var targets: Array<String> = ["app"]
+    onDemandPlanBegin(targetPackages = targets, job = 9, generation = 3, revision = 1, root = "")
+    let pout: ParallelBuildOut = parallelBuildWorkspace(groups = groups, ws = ws, units = serial.units, previous = semantics.AssemblyState(), prof = WorkspaceProfile(), seedMode = 0)
+    assert(!pout.fallback && !pout.cancelled, "闭包并行构建不应回退或取消")
+    let slot: PublishSlot = publishSlot()
+    assert(slot.job == 9 && slot.state.ready, "闭包快照应先写入发布槽")
+    assert(len(slot.state.assembly.segments) == 2, "app 闭包应只含 app 与 base 两段")
+    let earlyRows: Array<String> = 并行诊断行(items = slot.state.diagnostics)
+    let fullRows: Array<String> = 并行诊断行(items = pout.diagnostics)
+    assert(len(earlyRows) == len(fullRows), "闭包子集诊断条数应与整快照一致")
+    var i: I32 = 0
+    while i < len(earlyRows):
+        assert(earlyRows[i] == fullRows[i], "闭包诊断应与整快照逐条一致")
+        i = i + 1
+    let earlyGlobal: Array<String> = 并行诊断行(items = slot.state.globalDiagnostics)
+    let fullGlobal: Array<String> = 并行诊断行(items = pout.globalDiagnostics)
+    assert(len(earlyGlobal) == len(fullGlobal), "闭包全局诊断条数应一致")
+    i = 0
+    while i < len(earlyGlobal):
+        assert(earlyGlobal[i] == fullGlobal[i], "闭包全局诊断应与整快照逐条一致")
+        i = i + 1
+    var sawCross: Bool = false
+    i = 0
+    while i < len(slot.state.globalDiagnostics):
+        if slot.state.globalDiagnostics[i].code == "E3-012":
+            sawCross = true
+        i = i + 1
+    assert(sawCross, "跨包非公开诊断应进闭包全局诊断")
+    publishClear()
+    onDemandPlanClear()
+    var both: Array<String> = ["app", "other"]
+    onDemandPlanBegin(targetPackages = both, job = 10, generation = 4, revision = 2, root = "")
+    let pout2: ParallelBuildOut = parallelBuildWorkspace(groups = groups, ws = ws, units = serial.units, previous = semantics.AssemblyState(), prof = WorkspaceProfile(), seedMode = 0)
+    assert(!pout2.fallback && !pout2.cancelled, "多目标闭包并行构建不应回退")
+    let slot2: PublishSlot = publishSlot()
+    assert(slot2.job == 10 && slot2.state.ready, "多目标闭包快照应写入发布槽")
+    assert(len(slot2.state.assembly.segments) == 3, "多目标闭包并集应含三包")
+    assert(slot2.state.globalDiagKey == pout2.globalDiagKey, "多目标闭包全局诊断键应与整快照一致")
+    publishClear()
+    onDemandPlanClear()
+    return
+
 ; 语法错短路对拍：词法语法有错时两通道诊断一致，且并行不做体检查。
 包段并行语法短路对拍|test() -> ():
     var groups: Array<module_loader.PackageUnits> = []

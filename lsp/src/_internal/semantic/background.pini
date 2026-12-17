@@ -170,28 +170,41 @@ prepareIndexStart|func(_server: LspServer,) -> (WorkspaceBuildInput,):
     input.publishGeneration = _server.dirtyCount
     return input
 
-; 按需目标包：取首个打开文档路径落在的成员包（最长前缀）；无文档、非多包工作区或无匹配答空串。
-onDemandPackageForInput|func(root: String, docs: Array<DocOverlay>,) -> (String,):
+; 按需目标包：逐个打开文档取路径落在的成员包（最长前缀），按文档序去重；无文档、非多包工作区或无匹配答空表。
+onDemandPackagesForInput|func(root: String, docs: Array<DocOverlay>,) -> (Array<String>,):
+    var out: Array<String> = []
     if len(docs) == 0 || len(root) == 0 || !exists(root + "/pini.toml"):
-        return ""
+        return out
     let plan: package.BuildPlan = package.planEntry(root)
     if !plan.isOK() || plan.packageCount() <= 1:
+        return out
+    var d: I32 = 0
+    while d < len(docs):
+        let absPath: String = uriToPath(docs[d].uri)
+        var bestName: String = ""
+        var bestLen: I32 = -1
+        var i: I32 = 0
+        while i < len(plan.packages):
+            let pkg: package.PackagePlan = plan.packages[i]
+            var prefix: String = root + "/" + pkg.rootPath
+            if len(pkg.rootPath) == 0 || pkg.rootPath == ".":
+                prefix = root
+            let hit: Bool = absPath == prefix || hasTextPrefix(absPath, prefix + "/")
+            if hit && len(prefix) > bestLen:
+                bestName = pkg.name
+                bestLen = len(prefix)
+            i = i + 1
+        if len(bestName) > 0 && !hasTextName(items = out, value = bestName):
+            out = out.append(bestName)
+        d = d + 1
+    return out
+
+; 按需首个目标包：兼容旧调用，取文档序首个归包结果；无匹配答空串。
+onDemandPackageForInput|func(root: String, docs: Array<DocOverlay>,) -> (String,):
+    let targets: Array<String> = onDemandPackagesForInput(root = root, docs = docs)
+    if len(targets) == 0:
         return ""
-    let absPath: String = uriToPath(docs[0].uri)
-    var bestName: String = ""
-    var bestLen: I32 = -1
-    var i: I32 = 0
-    while i < len(plan.packages):
-        let pkg: package.PackagePlan = plan.packages[i]
-        var prefix: String = root + "/" + pkg.rootPath
-        if len(pkg.rootPath) == 0 || pkg.rootPath == ".":
-            prefix = root
-        let hit: Bool = absPath == prefix || hasTextPrefix(absPath, prefix + "/")
-        if hit && len(prefix) > bestLen:
-            bestName = pkg.name
-            bestLen = len(prefix)
-        i = i + 1
-    return bestName
+    return targets[0]
 
 ; 按需闭包输入：只带首个打开文档与目标包名，不带上一版快照与进度路径，构建不污染主任务进度。
 onDemandInputOf|func(input: WorkspaceBuildInput,) -> (WorkspaceBuildInput,):
@@ -231,9 +244,9 @@ bgIndexWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
     onDemandPlanClear()
     if input.publishJob > 0 && len(input.roots) == 1 && len(input.docs) > 0:
         let root: String = trimTrailingSlash(input.roots[0])
-        let target: String = onDemandPackageForInput(root = root, docs = input.docs)
-        if len(target) > 0:
-            onDemandPlanBegin(targetPackage = target, job = input.publishJob, generation = input.publishGeneration, revision = input.prevRevision + 1, root = root)
+        let targets: Array<String> = onDemandPackagesForInput(root = root, docs = input.docs)
+        if len(targets) > 0:
+            onDemandPlanBegin(targetPackages = targets, job = input.publishJob, generation = input.publishGeneration, revision = input.prevRevision + 1, root = root)
     let built: WorkspaceState = buildWorkspaceSnapshot(input = input)
     if bgCancelled():
         bgReport(input = input, stage = 7, percent = 100, status = 2)

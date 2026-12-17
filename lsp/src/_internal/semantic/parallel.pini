@@ -51,7 +51,7 @@ parallelSeedClear|func() -> ():
 {OnDemandPlan}
 active: Bool = false
 published: Bool = false
-targetPackage: String = ""
+targetPackages: Array<String> = []
 job: I32 = 0
 generation: I32 = 0
 revision: I32 = 0
@@ -63,11 +63,11 @@ plan: OnDemandPlan = OnDemandPlan()
 onDemandPlanOf|func(using holder: OnDemandPlanHolder,) -> (OnDemandPlan,):
     return holder.plan
 
-onDemandPlanBegin|func(targetPackage: String, job: I32, generation: I32, revision: I32, root: String,) -> ():
+onDemandPlanBegin|func(targetPackages: Array<String>, job: I32, generation: I32, revision: I32, root: String,) -> ():
     let od: OnDemandPlan = onDemandPlanOf()
     od.active = true
     od.published = false
-    od.targetPackage = targetPackage
+    od.targetPackages = targetPackages
     od.job = job
     od.generation = generation
     od.revision = revision
@@ -76,9 +76,10 @@ onDemandPlanBegin|func(targetPackage: String, job: I32, generation: I32, revisio
 
 onDemandPlanClear|func() -> ():
     let od: OnDemandPlan = onDemandPlanOf()
+    var none: Array<String> = []
     od.active = false
     od.published = false
-    od.targetPackage = ""
+    od.targetPackages = none
     return
 
 ; 并行构建结果：合并后的装配态、诊断与出现切片；失败或取消由标志交回调用方。
@@ -678,9 +679,14 @@ workspaceGlobalDiagKey|func(segments: Array<semantics.PackageSegment>,) -> (Stri
         i = i + 1
     return package.sha256Hex(keyText)
 
-; 闭包包名：从目标包沿 requires 在组表内逐层收，按收得次序。
-closureNamesOf|func(groups: Array<module_loader.PackageUnits>, target: String,) -> (Array<String>,):
-    var keep: Array<String> = [target]
+; 闭包包名：从全部目标包沿 requires 在组表内逐层收并集，按收得次序去重。
+closureNamesOf|func(groups: Array<module_loader.PackageUnits>, targets: Array<String>,) -> (Array<String>,):
+    var keep: Array<String> = []
+    var t: I32 = 0
+    while t < len(targets):
+        if !hasTextName(items = keep, value = targets[t]):
+            keep = keep.append(targets[t])
+        t = t + 1
     var cursor: I32 = 0
     while cursor < len(keep):
         let name: String = keep[cursor]
@@ -837,7 +843,14 @@ publishEarlyClosure|func(groups: Array<module_loader.PackageUnits>, ws: module_l
     subState.packageDiagnostics = pkgDiags
     subState.unitDiagnostics = unitDiagsOut
     buildWorkspaceStableIds(subState)
+    var closurePaths: Array<String> = []
+    var cp: I32 = 0
+    while cp < len(sortedSubUnits):
+        closurePaths = closurePaths.append(sortedSubUnits[cp].path)
+        cp = cp + 1
     var diagRows: Array<diagnosticsModule.Diagnostic> = []
+    var globalRows: Array<diagnosticsModule.Diagnostic> = []
+    var globalKey: String = ""
     var pi: I32 = 0
     while pi < len(preRows):
         if semantics.unitIndexInPaths(paths = pstate.unitPaths, path = preRows[pi].file) >= 0:
@@ -847,25 +860,40 @@ publishEarlyClosure|func(groups: Array<module_loader.PackageUnits>, ws: module_l
         let symRows = wsSymbolDiagnostics(pstate.env.table)
         pi = 0
         while pi < len(symRows):
-            diagRows = diagRows.append(symRows[pi])
+            globalRows = globalRows.append(symRows[pi])
             pi = pi + 1
         let typRows = wsTypeDiagnostics(pstate.env.types)
         pi = 0
         while pi < len(typRows):
-            diagRows = diagRows.append(typRows[pi])
+            globalRows = globalRows.append(typRows[pi])
             pi = pi + 1
         let traitRows = wsTraitDiagnostics(semantics.checkTraitConformances(units = sortedSubUnits))
         pi = 0
         while pi < len(traitRows):
-            diagRows = diagRows.append(traitRows[pi])
+            globalRows = globalRows.append(traitRows[pi])
+            pi = pi + 1
+        let boundaryRows = packageScopedDiagnostics(items = wsBoundaryDiagnostics(semantics.checkWorkspaceImports(_ws = ws)), paths = closurePaths)
+        pi = 0
+        while pi < len(boundaryRows):
+            globalRows = globalRows.append(boundaryRows[pi])
+            pi = pi + 1
+        let crossRows = packageScopedDiagnostics(items = wsCrossDiagnostics(semantics.checkWorkspaceCrossRefs(_ws = ws, env = pstate.env)), paths = closurePaths)
+        pi = 0
+        while pi < len(crossRows):
+            globalRows = globalRows.append(crossRows[pi])
+            pi = pi + 1
+        globalKey = workspaceGlobalDiagKey(segments = pstate.segments)
+        pi = 0
+        while pi < len(globalRows):
+            diagRows = diagRows.append(globalRows[pi])
             pi = pi + 1
         pi = 0
         while pi < len(bodyRows):
             diagRows = diagRows.append(bodyRows[pi])
             pi = pi + 1
     subState.diagnostics = diagnosticsModule.sortDiagnostics(diagRows)
-    subState.globalDiagnostics = []
-    subState.globalDiagKey = ""
+    subState.globalDiagnostics = globalRows
+    subState.globalDiagKey = globalKey
     subState.diagnosticReused = 0
     subState.diagnosticRescanned = len(subGroups)
     subState.occurrenceReused = 0
@@ -972,7 +1000,7 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
             doneIdx = doneIdx + 1
         let odNow: OnDemandPlan = onDemandPlanOf()
         if odNow.active && !odNow.published:
-            let closure: Array<String> = closureNamesOf(groups = groups, target = odNow.targetPackage)
+            let closure: Array<String> = closureNamesOf(groups = groups, targets = odNow.targetPackages)
             let doneEarly: Bool = publishEarlyClosure(groups = groups, ws = ws, units = units, perGroup = perGroup, preRows = preRows, hasError = hasError, closure = closure, od = odNow)
             if doneEarly:
                 odNow.published = true
