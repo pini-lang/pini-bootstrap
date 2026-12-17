@@ -1,0 +1,884 @@
+; 磁盘索引缓存：按工作区根与编译器身份分版本落盘，供二次启动先服务索引类能力。
+; 布局：<cacheRoot>/v<fmt>-<身份16>/manifest-<根键>.idx 与同根代数目录 gen-<根键>-<代>/（t-/u-/b- 文件）。
+; 清单原子改名切换代；格式、身份、计数、文本或文件缺失任一不符即判无效，下次索引重建覆盖。
+[diskcache|import]
+support = "../../../../packages/support"
+syntax = "../../../../packages/syntax"
+package = "../../../../packages/package"
+module_loader = "../../../../packages/module-loader"
+semantics = "../../../../packages/semantics"
+hostproc = "../../../../packages/hostproc"
+
+; 缓存格式版本：字段序、行记号或桶函数一改即升；旧目录按版本清理。
+lspCacheFormatVersion|func() -> (I32,):
+    return 1
+
+; 缓存单元：清单里的单元路径、文本摘要、所属包与按需读取文本；valid 由启动校验置位。
+(CachedUnit)
+path: String = ""
+digest: String = ""
+packageName: String = ""
+valid: Bool = false
+text: String = ""
+
+; 缓存符号：工作区符号响应所需的名字、种类、所有者与声明区间；unit 为缓存单元下标。
+(CachedSymbol)
+name: String = ""
+owner: String = ""
+kind: I32 = 13
+unit: I32 = -1
+start: I32 = 0
+end: I32 = 0
+
+; 缓存索引状态：清单解析结果、校验后的单元文本与按需加载的源文本快照。
+{CachedIndex}
+valid: Bool = false
+rootKey: String = ""
+genDir: String = ""
+versionDir: String = ""
+units: Array<CachedUnit> = []
+unitOccCounts: Array<I32> = []
+bucketCounts: Array<I32> = []
+symbols: Array<CachedSymbol> = []
+rootEntries: Array<RootEntry> = []
+sources: Array<support.SourceText> = []
+sourceReady: Array<I32> = []
+lastOccUnit: I32 = -1
+lastOccRows: Array<Occurrence> = []
+
+; 根名归一：去尾斜杠，保持当前工作区根顺序。
+cacheRootsOf|func(_server: LspServer,) -> (Array<String>,):
+    var roots: Array<String> = []
+    var i: I32 = 0
+    while i < len(_server.workspaceRoots):
+        let cleaned: String = trimTrailingSlash(_server.workspaceRoots[i])
+        if len(cleaned) > 0:
+            roots = roots.append(cleaned)
+        i = i + 1
+    if len(roots) == 0 && len(_server.documents) > 0:
+        let derived: String = workspaceRootFrom(uriToPath(_server.documents[0].uri))
+        if len(derived) > 0:
+            roots = roots.append(derived)
+    return roots
+
+; 根条目：单根不带前缀，多根按序号加 rootN/ 前缀，与工作区快照同规。
+cacheRootEntriesOf|func(_roots: Array<String>,) -> (Array<RootEntry>,):
+    var out: Array<RootEntry> = []
+    var i: I32 = 0
+    while i < len(_roots):
+        var entry: RootEntry = RootEntry()
+        entry.root = _roots[i]
+        if len(_roots) > 1:
+            entry.prefix = rootPrefixOf(i)
+        out = out.append(entry)
+        i = i + 1
+    return out
+
+; 根键：按根列表取摘要前十六位，作清单文件名与代数目录名的一段。
+lspCacheRootsKey|func(_roots: Array<String>,) -> (String,):
+    var text: String = ""
+    var i: I32 = 0
+    while i < len(_roots):
+        text = text + _roots[i] + "\n"
+        i = i + 1
+    let digest: String = package.sha256Hex(text)
+    if len(digest) < 16:
+        return digest
+    return digest.slice(0, 16)
+
+; 编译器身份来源：构建树与安装树各自落源码摘要文件，读不到时退回版本号身份。
+lspCacheSourceDigest|func() -> (String,):
+    var candidates: Array<String> = []
+    let exeDir: String = hostproc.executableDir()
+    if len(exeDir) > 0:
+        candidates = candidates.append(exeDir + "/../sources.sha256")
+        candidates = candidates.append(exeDir + "/../lib/pini/sources.sha256")
+    let rootDir: String = moduleRoot()
+    if len(rootDir) > 0:
+        candidates = candidates.append(rootDir + "/.build/release/sources.sha256")
+    var i: I32 = 0
+    while i < len(candidates):
+        let path: String = candidates[i]
+        if exists(path):
+            let raw = tryReadFile(path)
+            match raw:
+                case .ok(text,):
+                    let trimmed: String = trimSpaces(text)
+                    if len(trimmed) == 64:
+                        return trimmed
+                case .err(_reason,):
+                    i = i + 0
+        i = i + 1
+    return "version-" + package.piniVersion()
+
+; 缓存目录基：配置优先（绝对直用、相对拼根），否则工作区 .build/lsp-cache。
+lspCacheBaseDir|func(_server: LspServer, _roots: Array<String>,) -> (String,):
+    if len(_roots) == 0:
+        return ""
+    if len(_server.cacheDir) > 0:
+        if isAbsolutePath(_server.cacheDir):
+            return trimTrailingSlash(_server.cacheDir)
+        return trimTrailingSlash(_roots[0] + "/" + _server.cacheDir)
+    return trimTrailingSlash(_roots[0] + "/.build/lsp-cache")
+
+; 缓存身份：编译器版本、源码摘要与格式号合成完整摘要；目录名只取前十六位。
+lspCacheIdentity|func() -> (String,):
+    let material: String = "pini-lsp-index|fmt=" + support.intText(value = lspCacheFormatVersion()) + "|compiler=" + package.piniVersion() + "|src=" + lspCacheSourceDigest()
+    return package.sha256Hex(material)
+
+lspCacheVersionDir|func(_server: LspServer, _roots: Array<String>,) -> (String,):
+    let base: String = lspCacheBaseDir(_server, _roots)
+    if len(base) == 0:
+        return ""
+    let id: String = lspCacheIdentity()
+    var shortId: String = id
+    if len(shortId) > 16:
+        shortId = shortId.slice(0, 16)
+    return base + "/v" + support.intText(value = lspCacheFormatVersion()) + "-" + shortId
+
+lspCacheManifestPath|func(_server: LspServer, _roots: Array<String>,) -> (String,):
+    let dir: String = lspCacheVersionDir(_server, _roots)
+    if len(dir) == 0:
+        return ""
+    return dir + "/manifest-" + lspCacheRootsKey(_roots) + ".idx"
+
+; 根条目解析绝对路径：与工作区快照同一套前缀规则，虚拟标准库路径原样。
+cacheUnitAbsOf|func(_entries: Array<RootEntry>, _root: String, _path: String,) -> (String,):
+    if _path == module_loader.stdlibUnitPath():
+        return _path
+    var i: I32 = 0
+    while i < len(_entries):
+        let entry: RootEntry = _entries[i]
+        if len(entry.prefix) == 0:
+            return unitAbsPath(entry.root, _path)
+        if hasTextPrefix(_path, entry.prefix):
+            let rest: String = _path.substring(len(entry.prefix), len(_path))
+            return entry.root + "/" + rest
+        i = i + 1
+    return unitAbsPath(_root, _path)
+
+; 窗口校验：源与缓存文本逐字节相等即真；含回车者按换行归一后再比。
+cacheSameText|func(_disk: String, _cached: String,) -> (Bool,):
+    if _disk == _cached:
+        return true
+    if _disk.indexOf("\r") >= 0:
+        return normalizeLineEndings(_disk) == _cached
+    return false
+
+; 目标分桶：按目标前十二字与末字混合成 0..255，保存与查询共用同一函数。
+cacheBucketOf|func(_target: String,) -> (I32,):
+    let n: I32 = len(_target)
+    if n == 0:
+        return 0
+    var h: I32 = 17
+    var i: I32 = 0
+    while i < n && i < 12:
+        h = h * 31 + ord(_target[i]) & 255
+        i = i + 1
+    h = h * 33 + ord(_target[n - 1]) + n * 7 & 255
+    return h
+
+; 空字段占位：split 会丢掉空子段，故空串一律写占位标记，解析时还原为空串。
+cacheFieldEncode|func(_text: String,) -> (String,):
+    if len(_text) == 0:
+        return "~"
+    return _text
+
+cacheFieldDecode|func(_text: String,) -> (String,):
+    if _text == "~":
+        return ""
+    return _text
+
+; 出现行编码：单元文件省单元列，桶文件带单元列；两处字段解析函数共用一份。
+cacheOccLineOf|func(_row: Occurrence, _withUnit: Bool,) -> (String,):
+    var text: String = "o\t" + cacheFieldEncode(_row.target) + "\t"
+    if _withUnit:
+        text = text + support.intText(value = _row.unit) + "\t"
+    text = text + support.intText(value = _row.start) + "\t" + support.intText(value = _row.end) + "\t"
+    if _row.isDecl:
+        text = text + "1"
+    else:
+        text = text + "0"
+    text = text + "\t" + support.intText(value = _row.kind) + "\t" + cacheFieldEncode(_row.name)
+    return text
+
+; 单行出现解析：字段不足或十进制非法时答 has 假，调用方据此判清单损坏。
+(OccParse)
+ok: Bool = true
+row: Occurrence = Occurrence()
+
+cacheParseOccLine|func(_line: String, _withUnit: Bool, _fixedUnit: I32,) -> (OccParse,):
+    var out: OccParse = OccParse()
+    let fields: Array<String> = _line.split("\t")
+    var need: I32 = 7
+    if _withUnit:
+        need = 8
+    if len(fields) < need:
+        out.ok = false
+        return out
+    if fields[0] != "o":
+        out.ok = false
+        return out
+    var row: Occurrence = Occurrence()
+    if _withUnit:
+        row.target = cacheFieldDecode(fields[1])
+        row.unit = support.intField(text = fields[2])
+        row.start = support.intField(text = fields[3])
+        row.end = support.intField(text = fields[4])
+        row.isDecl = fields[5] == "1"
+        row.kind = support.intField(text = fields[6])
+        row.name = cacheFieldDecode(fields[7])
+    else:
+        row.target = cacheFieldDecode(fields[1])
+        row.unit = _fixedUnit
+        row.start = support.intField(text = fields[2])
+        row.end = support.intField(text = fields[3])
+        row.isDecl = fields[4] == "1"
+        row.kind = support.intField(text = fields[5])
+        row.name = cacheFieldDecode(fields[6])
+    if row.unit < 0 || row.start < 0 || row.end < row.start:
+        out.ok = false
+        return out
+    out.row = row
+    return out
+
+; 原子写：同目录临时文件写完整再改名；改名成功后目标只可能是完整旧文或完整新文。
+atomicWriteText|func(_path: String, _text: String,) -> ():
+    let temp: String = _path + ".tmp"
+    writeFile(temp, _text)
+    renameFile(temp, _path)
+    return
+
+; 保存时机：冷构建或大比例重算才重写缓存；小改增量沿用旧代，改包由下次启动的逐单元校验剔除。
+cacheShouldSave|func(_server: LspServer, _state: WorkspaceState,) -> (Bool,):
+    if len(_state.assembly.reused) == 0:
+        return true
+    if len(_state.assembly.recomputed) * 4 >= len(_state.assembly.segments):
+        return true
+    let roots: Array<String> = cacheRootsOf(_server)
+    let manifestPath: String = lspCacheManifestPath(_server, roots)
+    if len(manifestPath) == 0:
+        return false
+    return !exists(manifestPath)
+
+; 保存索引缓存：写文本、单元出现、目标桶与清单，改名切换清单后清理旧代与过期版本。
+cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
+    if !_server.cacheEnabled:
+        return
+    if !_state.ready || len(_state.units) == 0:
+        return
+    if !cacheShouldSave(_server, _state):
+        return
+    let roots: Array<String> = cacheRootsOf(_server)
+    if len(roots) == 0:
+        return
+    let versionDir: String = lspCacheVersionDir(_server, roots)
+    let manifestPath: String = lspCacheManifestPath(_server, roots)
+    if len(versionDir) == 0 || len(manifestPath) == 0:
+        return
+    ensureDir(versionDir)
+    let rootKey: String = lspCacheRootsKey(roots)
+    let stamp: I32 = (nowMillis() % 1000000000) as I32
+    var gen: String = "g" + "\(stamp)" + "-" + "\(_state.revision)" + "-" + "\(len(_state.units))"
+    var genDir: String = versionDir + "/gen-" + rootKey + "-" + gen
+    var bump: I32 = 0
+    while exists(genDir) && bump < 1000:
+        gen = gen + "x"
+        genDir = versionDir + "/gen-" + rootKey + "-" + gen
+        bump = bump + 1
+    ensureDir(genDir)
+    ; 单元文本：按文本摘要命名，先于清单落盘；旧清单仍指旧代数目录，不受影响。
+    let unitCount: I32 = len(_state.units)
+    var ui: I32 = 0
+    while ui < unitCount:
+        let unit: module_loader.CompilationUnit = _state.units[ui]
+        var digest: String = unit.textDigest
+        if len(digest) == 0:
+            digest = package.sha256Hex(unit.text)
+        writeFile(genDir + "/t-" + digest + ".txt", unit.text)
+        ui = ui + 1
+    ; 单元出现文件：从包出现切片按单元写，行内省略单元列；目标重映射已由切片带出。
+    var unitOccCounts: Array<I32> = []
+    ui = 0
+    while ui < unitCount:
+        unitOccCounts = unitOccCounts.append(0)
+        ui = ui + 1
+    var s: I32 = 0
+    while s < len(_state.packageOccurrences):
+        let slice: PackageOccurrenceSlice = _state.packageOccurrences[s]
+        var us: I32 = 0
+        while us < len(slice.units):
+            let one: UnitOccurrenceSlice = slice.units[us]
+            let unitAt: I32 = unitIndexByPath(_state, one.unitPath)
+            if unitAt >= 0 && unitAt < unitCount:
+                var lines: Array<String> = []
+                var ri: I32 = 0
+                while ri < len(one.occurrences):
+                    lines = lines.append(cacheOccLineOf(one.occurrences[ri], false))
+                    ri = ri + 1
+                unitOccCounts[unitAt] = len(lines)
+                if len(lines) > 0:
+                    writeFile(genDir + "/u-" + support.intText(value = unitAt) + ".idx", lines.join("\n"))
+            us = us + 1
+        s = s + 1
+    ; 目标桶：按桶计数排序全局出现行，再逐桶写文件；桶数固定 256，清单记每桶行数。
+    let occCount: I32 = len(_state.occurrences)
+    var counts: Array<I32> = []
+    var b: I32 = 0
+    while b < 256:
+        counts = counts.append(0)
+        b = b + 1
+    var rowBuckets: Array<I32> = []
+    var ri: I32 = 0
+    while ri < occCount:
+        let bucket: I32 = cacheBucketOf(_state.occurrences[ri].target)
+        rowBuckets = rowBuckets.append(bucket)
+        counts[bucket] = counts[bucket] + 1
+        ri = ri + 1
+    var starts: Array<I32> = []
+    var cursor: Array<I32> = []
+    var acc: I32 = 0
+    b = 0
+    while b < 256:
+        starts = starts.append(acc)
+        cursor = cursor.append(acc)
+        acc = acc + counts[b]
+        b = b + 1
+    var order: Array<I32> = []
+    ri = 0
+    while ri < occCount:
+        order = order.append(0)
+        ri = ri + 1
+    ri = 0
+    while ri < occCount:
+        let bucket: I32 = rowBuckets[ri]
+        order[cursor[bucket]] = ri
+        cursor[bucket] = cursor[bucket] + 1
+        ri = ri + 1
+    b = 0
+    while b < 256:
+        let n: I32 = counts[b]
+        if n > 0:
+            var lines: Array<String> = []
+            var k: I32 = starts[b]
+            let end: I32 = starts[b] + n
+            while k < end:
+                let row: Occurrence = _state.occurrences[order[k]]
+                lines = lines.append(cacheOccLineOf(row, true))
+                k = k + 1
+            writeFile(genDir + "/b-" + support.intText(value = b) + ".idx", lines.join("\n"))
+        b = b + 1
+    ; 符号表：按全局符号序取声明名区间与 LSP 种类，只收单元能定位的符号。
+    var symLines: Array<String> = []
+    var symCount: I32 = 0
+    var si: I32 = 0
+    while si < len(_state.env.table.symbols):
+        let sym: semantics.Symbol = _state.env.table.symbols[si]
+        let unitAt: I32 = unitIndexByPath(_state, sym.file)
+        if unitAt >= 0 && unitAt < unitCount:
+            let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
+            var start: I32 = sym.offset
+            var end: I32 = sym.offset
+            if ref.unit >= 0 && ref.decl >= 0 && ref.unit < len(_state.units):
+                let decl: syntax.DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
+                start = decl.nameStart
+                end = decl.nameEnd
+            let kind: I32 = semLspKindOfSymbol(_state, si)
+            symLines = symLines.append("s\t" + support.intText(value = unitAt) + "\t" + support.intText(value = start) + "\t" + support.intText(value = end) + "\t" + support.intText(value = kind) + "\t" + cacheFieldEncode(sym.owner) + "\t" + cacheFieldEncode(sym.spelling))
+            symCount = symCount + 1
+        si = si + 1
+    ; 清单：头、根、单元、桶计数、符号与尾；尾计数与解析计数逐项相符才算完整。
+    var lines: Array<String> = []
+    let identity: String = lspCacheIdentity()
+    lines = lines.append("h\t" + support.intText(value = lspCacheFormatVersion()) + "\t" + identity + "\t" + rootKey + "\t" + gen + "\t" + support.intText(value = unitCount) + "\t" + support.intText(value = symCount))
+    var rline: I32 = 0
+    while rline < len(roots):
+        lines = lines.append("r\t" + roots[rline])
+        rline = rline + 1
+    ui = 0
+    while ui < unitCount:
+        let unit: module_loader.CompilationUnit = _state.units[ui]
+        var digest: String = unit.textDigest
+        if len(digest) == 0:
+            digest = package.sha256Hex(unit.text)
+        var pkg: String = ""
+        if ui < len(_state.assembly.unitPackages):
+            pkg = _state.assembly.unitPackages[ui]
+        lines = lines.append("u\t" + support.intText(value = ui) + "\t" + unit.path + "\t" + digest + "\t" + cacheFieldEncode(pkg) + "\t" + support.intText(value = unitOccCounts[ui]))
+        ui = ui + 1
+    var bucketText: String = "b"
+    b = 0
+    while b < 256:
+        bucketText = bucketText + "\t" + support.intText(value = counts[b])
+        b = b + 1
+    lines = lines.append(bucketText)
+    si = 0
+    while si < len(symLines):
+        lines = lines.append(symLines[si])
+        si = si + 1
+    lines = lines.append("z\t" + support.intText(value = unitCount) + "\t" + support.intText(value = symCount))
+    atomicWriteText(manifestPath, lines.join("\n"))
+    ; 清理：改名后旧代数目录不再被任何清单指向，批量删除；过期版本目录同删。
+    let genBase: String = "gen-" + rootKey + "-" + gen
+    let entries: Array<String> = listDir(versionDir)
+    var argv: Array<String> = ["/bin/rm", "-rf"]
+    var argCount: I32 = 2
+    var ei: I32 = 0
+    while ei < len(entries):
+        let name: String = entries[ei]
+        let full: String = versionDir + "/" + name
+        if hasTextPrefix(name, "gen-" + rootKey + "-") && name != genBase:
+            argv = argv.append(full)
+            argCount = argCount + 1
+        elif name.indexOf(".tmp") >= 0:
+            argv = argv.append(full)
+            argCount = argCount + 1
+        ei = ei + 1
+    if argCount > 2:
+        hostproc.runProcess(argv = argv, keepOutput = false)
+    let baseDir: String = lspCacheBaseDir(_server, roots)
+    if len(baseDir) > 0 && exists(baseDir):
+        var baseArgv: Array<String> = ["/bin/rm", "-rf"]
+        var baseArgCount: I32 = 2
+        let currentName: String = versionDir.substring(len(baseDir) + 1, len(versionDir))
+        let versions: Array<String> = listDir(baseDir)
+        var vi: I32 = 0
+        while vi < len(versions):
+            let name: String = versions[vi]
+            if hasTextPrefix(name, "v") && name != currentName && name.indexOf("-") > 0:
+                baseArgv = baseArgv.append(baseDir + "/" + name)
+                baseArgCount = baseArgCount + 1
+            vi = vi + 1
+        if baseArgCount > 2:
+            hostproc.runProcess(argv = baseArgv, keepOutput = false)
+    return
+
+; 清理已加载缓存状态：保存后释放内存副本，后续查询仍走工作区快照。
+cacheClearState|func(_server: LspServer,) -> ():
+    _server.cacheState = CachedIndex()
+    _server.cacheRootKey = lspCacheRootsKey(cacheRootsOf(_server))
+    _server.cacheLoaded = true
+    return
+
+; 校验并载入缓存：清单不符即弃用；逐单元比磁盘与缓存文本，未改单元有效、改动单元剔除。
+cacheLoadState|func(_server: LspServer, _roots: Array<String>, _versionDir: String, _rootKey: String, _manifestPath: String,) -> (CachedIndex,):
+    var idx: CachedIndex = CachedIndex()
+    let read = tryReadFile(_manifestPath)
+    var text: String = ""
+    match read:
+        case .ok(body,):
+            text = body
+        case .err(_reason,):
+            return idx
+    let lines: Array<String> = text.split("\n")
+    if len(lines) < 2:
+        return idx
+    var headFields: Array<String> = lines[0].split("\t")
+    if len(headFields) < 7 || headFields[0] != "h":
+        return idx
+    let format: String = support.intText(value = lspCacheFormatVersion())
+    let identity: String = lspCacheIdentity()
+    if headFields[1] != format || headFields[2] != identity || headFields[3] != _rootKey:
+        return idx
+    let gen: String = headFields[4]
+    let wantUnits: I32 = support.intField(text = headFields[5])
+    let wantSymbols: I32 = support.intField(text = headFields[6])
+    if wantUnits < 0 || wantSymbols < 0:
+        return idx
+    var units: Array<CachedUnit> = []
+    var unitOccCounts: Array<I32> = []
+    var bucketCounts: Array<I32> = []
+    var symbols: Array<CachedSymbol> = []
+    var sawFooter: Bool = false
+    var i: I32 = 1
+    while i < len(lines):
+        let line: String = lines[i]
+        if len(line) > 0:
+            let fields: Array<String> = line.split("\t")
+            let tag: String = fields[0]
+            if tag == "u":
+                if len(fields) < 6:
+                    return idx
+                var u: CachedUnit = CachedUnit()
+                let indexAt: I32 = support.intField(text = fields[1])
+                if indexAt != len(units):
+                    return idx
+                u.path = fields[2]
+                u.digest = fields[3]
+                u.packageName = cacheFieldDecode(fields[4])
+                units = units.append(u)
+                unitOccCounts = unitOccCounts.append(support.intField(text = fields[5]))
+            elif tag == "b":
+                var bi: I32 = 1
+                while bi < len(fields):
+                    bucketCounts = bucketCounts.append(support.intField(text = fields[bi]))
+                    bi = bi + 1
+            elif tag == "s":
+                if len(fields) < 7:
+                    return idx
+                var sym: CachedSymbol = CachedSymbol()
+                sym.unit = support.intField(text = fields[1])
+                sym.start = support.intField(text = fields[2])
+                sym.end = support.intField(text = fields[3])
+                sym.kind = support.intField(text = fields[4])
+                sym.owner = cacheFieldDecode(fields[5])
+                sym.name = cacheFieldDecode(fields[6])
+                if sym.unit < 0 || sym.start < 0 || sym.end < sym.start:
+                    return idx
+                symbols = symbols.append(sym)
+            elif tag == "z":
+                sawFooter = true
+            elif tag == "h" || tag == "r":
+                i = i + 0
+            else:
+                return idx
+        i = i + 1
+    if !sawFooter || len(units) != wantUnits || len(symbols) != wantSymbols || len(bucketCounts) != 256:
+        return idx
+    let rootEntries: Array<RootEntry> = cacheRootEntriesOf(_roots)
+    let root: String = _roots[0]
+    let genDir: String = _versionDir + "/gen-" + _rootKey + "-" + gen
+    var ui: I32 = 0
+    while ui < len(units):
+        var u: CachedUnit = units[ui]
+        var usable: Bool = false
+        let absPath: String = cacheUnitAbsOf(rootEntries, root, u.path)
+        let cacheTextPath: String = genDir + "/t-" + u.digest + ".txt"
+        if u.path == module_loader.stdlibUnitPath():
+            if exists(cacheTextPath):
+                let cachedRead = tryReadFile(cacheTextPath)
+                match cachedRead:
+                    case .ok(cached,):
+                        u.text = cached
+                        usable = true
+                    case .err(_reason,):
+                        usable = false
+            if usable:
+                u.valid = true
+        elif exists(absPath) && exists(cacheTextPath):
+            let diskRead = tryReadFile(absPath)
+            let cachedRead = tryReadFile(cacheTextPath)
+            match diskRead:
+                case .ok(diskText,):
+                    match cachedRead:
+                        case .ok(cached,):
+                            if cacheSameText(diskText, cached):
+                                var stored: String = diskText
+                                if diskText.indexOf("\r") >= 0:
+                                    stored = normalizeLineEndings(diskText)
+                                u.text = stored
+                                u.valid = true
+                                usable = true
+                        case .err(_reason,):
+                            usable = false
+                case .err(_reason,):
+                    usable = false
+        units[ui] = u
+        ui = ui + 1
+    var keptSymbols: Array<CachedSymbol> = []
+    var si: I32 = 0
+    while si < len(symbols):
+        let sym: CachedSymbol = symbols[si]
+        if sym.unit >= 0 && sym.unit < len(units) && units[sym.unit].valid:
+            keptSymbols = keptSymbols.append(sym)
+        si = si + 1
+    var sources: Array<support.SourceText> = []
+    var sourceReady: Array<I32> = []
+    ui = 0
+    while ui < len(units):
+        sources = sources.append(support.SourceText())
+        sourceReady = sourceReady.append(0)
+        ui = ui + 1
+    idx.valid = true
+    idx.rootKey = _rootKey
+    idx.genDir = genDir
+    idx.versionDir = _versionDir
+    idx.units = units
+    idx.unitOccCounts = unitOccCounts
+    idx.bucketCounts = bucketCounts
+    idx.symbols = keptSymbols
+    idx.rootEntries = rootEntries
+    idx.sources = sources
+    idx.sourceReady = sourceReady
+    return idx
+
+; 惰性载入：首次索引类查询或缓存相关时机调用；根变化或配置变动后重新载入。
+cacheEnsureLoaded|func(_server: LspServer,) -> ():
+    let roots: Array<String> = cacheRootsOf(_server)
+    let rk: String = lspCacheRootsKey(roots)
+    if _server.cacheLoaded && _server.cacheRootKey == rk:
+        return
+    _server.cacheState = CachedIndex()
+    _server.cacheRootKey = rk
+    _server.cacheLoaded = true
+    if !_server.cacheEnabled || len(roots) == 0:
+        return
+    let versionDir: String = lspCacheVersionDir(_server, roots)
+    let manifestPath: String = lspCacheManifestPath(_server, roots)
+    if len(versionDir) == 0 || len(manifestPath) == 0 || !exists(manifestPath):
+        return
+    let loaded: CachedIndex = cacheLoadState(_server, roots, versionDir, rk, manifestPath)
+    if loaded.valid:
+        _server.cacheState = loaded
+    return
+
+; 源文本快照：按需构建行表并缓存，避免启动时对全部单元重扫；无效单元答空源。
+cacheSourceOf|func(_idx: CachedIndex, _unit: I32,) -> (support.SourceText,):
+    if _unit < 0 || _unit >= len(_idx.units):
+        return support.SourceText()
+    if !_idx.units[_unit].valid:
+        return support.SourceText()
+    if _idx.sourceReady[_unit] == 1:
+        return _idx.sources[_unit]
+    let built: support.SourceText = support.makeSourceText(_idx.units[_unit].text)
+    _idx.sources[_unit] = built
+    _idx.sourceReady[_unit] = 1
+    return built
+
+; 位置 JSON：按缓存单元的源文本快照与协商编码转协议区间。
+cacheRangeJsonIn|func(_idx: CachedIndex, _unit: I32, _start: I32, _end: I32, _utf16: Bool,) -> (String,):
+    if _unit < 0 || _unit >= len(_idx.units):
+        return "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}"
+    let source: support.SourceText = cacheSourceOf(_idx, _unit)
+    return rangeJsonOf(source, _start, _end, _utf16)
+
+; 位置对象：缓存单元路径转 URI，再拼区间。
+cacheLocationJson|func(_idx: CachedIndex, _unit: I32, _start: I32, _end: I32, _utf16: Bool,) -> (String,):
+    if _unit < 0 || _unit >= len(_idx.units):
+        return "null"
+    var root: String = ""
+    if len(_idx.rootEntries) > 0:
+        root = _idx.rootEntries[0].root
+    let absPath: String = cacheUnitAbsOf(_idx.rootEntries, root, _idx.units[_unit].path)
+    var members: Array<support.JsonMember> = []
+    members = members.append(support.jsonMember("uri", support.jsonEscapeText(pathToUri(absPath))))
+    members = members.append(support.jsonMember("range", cacheRangeJsonIn(_idx, _unit, _start, _end, _utf16)))
+    return support.jsonObjectText(members)
+
+; 单元出现加载：按清单记的条数核对文件，缺失、截断或坏行都置无效并答空。
+cacheUnitOccurrences|func(_server: LspServer, _idx: CachedIndex, _unit: I32,) -> (Array<Occurrence>,):
+    var empty: Array<Occurrence> = []
+    if !_idx.valid || _unit < 0 || _unit >= len(_idx.units) || !_idx.units[_unit].valid:
+        return empty
+    if _idx.lastOccUnit == _unit:
+        return _idx.lastOccRows
+    if _unit >= len(_idx.unitOccCounts):
+        _idx.valid = false
+        return empty
+    let expected: I32 = _idx.unitOccCounts[_unit]
+    if expected <= 0:
+        _idx.lastOccUnit = _unit
+        _idx.lastOccRows = empty
+        return empty
+    let path: String = _idx.genDir + "/u-" + support.intText(value = _unit) + ".idx"
+    if !exists(path):
+        _idx.valid = false
+        return empty
+    let read = tryReadFile(path)
+    var text: String = ""
+    match read:
+        case .ok(body,):
+            text = body
+        case .err(_reason,):
+            _idx.valid = false
+            return empty
+    let lines: Array<String> = text.split("\n")
+    if len(lines) != expected:
+        _idx.valid = false
+        return empty
+    var rows: Array<Occurrence> = []
+    var i: I32 = 0
+    while i < len(lines):
+        let parsed: OccParse = cacheParseOccLine(lines[i], false, _unit)
+        if !parsed.ok:
+            _idx.valid = false
+            return empty
+        rows = rows.append(parsed.row)
+        i = i + 1
+    _idx.lastOccUnit = _unit
+    _idx.lastOccRows = rows
+    return rows
+
+; 桶行过滤：按目标分桶读文件，只收同目标且所在单元有效的出现行。
+cacheBucketRows|func(_server: LspServer, _idx: CachedIndex, _target: String,) -> (Array<Occurrence>,):
+    var empty: Array<Occurrence> = []
+    if !_idx.valid || len(_target) == 0:
+        return empty
+    let bucket: I32 = cacheBucketOf(_target)
+    if bucket < 0 || bucket >= len(_idx.bucketCounts):
+        _idx.valid = false
+        return empty
+    let expected: I32 = _idx.bucketCounts[bucket]
+    if expected <= 0:
+        return empty
+    let path: String = _idx.genDir + "/b-" + support.intText(value = bucket) + ".idx"
+    if !exists(path):
+        _idx.valid = false
+        return empty
+    let read = tryReadFile(path)
+    var text: String = ""
+    match read:
+        case .ok(body,):
+            text = body
+        case .err(_reason,):
+            _idx.valid = false
+            return empty
+    let lines: Array<String> = text.split("\n")
+    if len(lines) != expected:
+        _idx.valid = false
+        return empty
+    var rows: Array<Occurrence> = []
+    var i: I32 = 0
+    while i < len(lines):
+        let parsed: OccParse = cacheParseOccLine(lines[i], true, -1)
+        if !parsed.ok:
+            _idx.valid = false
+            return empty
+        let row: Occurrence = parsed.row
+        if row.target == _target && row.unit >= 0 && row.unit < len(_idx.units) && _idx.units[row.unit].valid:
+            rows = rows.append(row)
+        i = i + 1
+    return rows
+
+; 位置命中：取包含该偏移的最窄出现，等宽优先声明位；未命中答负一。
+cacheOccAtOffset|func(_rows: Array<Occurrence>, _offset: I32,) -> (I32,):
+    var best: I32 = -1
+    var bestWidth: I32 = 1000000000
+    var i: I32 = 0
+    while i < len(_rows):
+        let row: Occurrence = _rows[i]
+        if row.start <= _offset && _offset <= row.end:
+            let width: I32 = row.end - row.start
+            if width < bestWidth || width == bestWidth && row.isDecl:
+                best = i
+                bestWidth = width
+        i = i + 1
+    return best
+
+; 文档定位命中：按协议位置取打开文档正文偏移，再在缓存单元里找出现。
+(CacheHit)
+unit: I32 = -1
+offset: I32 = 0
+occIndex: I32 = -1
+
+cacheHitFromParams|func(_server: LspServer, _doc: support.JsonDocument, _params: I32, _idx: CachedIndex,) -> (CacheHit,):
+    var out: CacheHit = CacheHit()
+    let td: I32 = memberNode(_doc, _params, "textDocument")
+    let uri: String = memberString(_doc, td, "uri")
+    let docAt: I32 = documentIndex(_server, uri)
+    if docAt < 0:
+        return out
+    let absPath: String = uriToPath(uri)
+    var unitAt: I32 = -1
+    var i: I32 = 0
+    while i < len(_idx.units):
+        if _idx.units[i].valid:
+            let root: String = _idx.rootEntries[0].root
+            if cacheUnitAbsOf(_idx.rootEntries, root, _idx.units[i].path) == absPath:
+                unitAt = i
+                i = len(_idx.units)
+            else:
+                i = i + 1
+        else:
+            i = i + 1
+    if unitAt < 0:
+        return out
+    let posNode: I32 = memberNode(_doc, _params, "position")
+    let line: I32 = memberInt(_doc, posNode, "line", 0)
+    let character: I32 = memberInt(_doc, posNode, "character", 0)
+    let source: support.SourceText = support.makeSourceText(_server.documents[docAt].text)
+    let offset: I32 = positionOffset(source, line, character, _server.positionEncoding == 1)
+    let rows: Array<Occurrence> = cacheUnitOccurrences(_server, _idx, unitAt)
+    out.unit = unitAt
+    out.offset = offset
+    out.occIndex = cacheOccAtOffset(rows, offset)
+    return out
+
+; 工作区符号缓存响应：与快照通道同字段与过滤口径，输入取清单符号表。
+cacheWorkspaceSymbolResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    cacheEnsureLoaded(_server)
+    let idx: CachedIndex = _server.cacheState
+    if !idx.valid:
+        return "[]"
+    let query: String = asciiLower(memberString(_doc, _params, "query"))
+    let utf16: Bool = _server.positionEncoding == 1
+    var items: Array<String> = []
+    var i: I32 = 0
+    while i < len(idx.symbols):
+        let sym: CachedSymbol = idx.symbols[i]
+        let lowered: String = asciiLower(sym.name)
+        if len(query) == 0 || lowered.indexOf(query) >= 0:
+            if sym.unit >= 0 && sym.unit < len(idx.units) && idx.units[sym.unit].valid:
+                var fields: Array<support.JsonMember> = []
+                fields = fields.append(support.jsonMember("name", support.jsonEscapeText(sym.name)))
+                fields = fields.append(support.jsonMember("kind", "\(sym.kind)"))
+                let loc: String = cacheLocationJson(idx, sym.unit, sym.start, sym.end, utf16)
+                if loc != "null":
+                    fields = fields.append(support.jsonMember("location", loc))
+                    if len(sym.owner) > 0:
+                        fields = fields.append(support.jsonMember("containerName", support.jsonEscapeText(sym.owner)))
+                    items = items.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(items)
+
+; 引用缓存响应：定位目标后从目标桶取全部出现，按单元与起点排序并过声明过滤。
+cacheReferencesResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    cacheEnsureLoaded(_server)
+    let idx: CachedIndex = _server.cacheState
+    if !idx.valid:
+        return "[]"
+    let hit: CacheHit = cacheHitFromParams(_server, _doc, _params, idx)
+    if hit.unit < 0 || hit.occIndex < 0:
+        return "[]"
+    let rows: Array<Occurrence> = cacheUnitOccurrences(_server, idx, hit.unit)
+    if hit.occIndex >= len(rows):
+        return "[]"
+    let target: String = rows[hit.occIndex].target
+    let ctx: I32 = memberNode(_doc, _params, "context")
+    let includeDecl: Bool = memberBool(_doc, ctx, "includeDeclaration", false)
+    let all: Array<Occurrence> = cacheBucketRows(_server, idx, target)
+    var kept: Array<Occurrence> = []
+    var i: I32 = 0
+    while i < len(all):
+        if includeDecl || !all[i].isDecl:
+            kept = kept.append(all[i])
+        i = i + 1
+    let sorted: Array<Occurrence> = sortOccurrences(kept)
+    let utf16: Bool = _server.positionEncoding == 1
+    var items: Array<String> = []
+    i = 0
+    while i < len(sorted):
+        let row: Occurrence = sorted[i]
+        items = items.append(cacheLocationJson(idx, row.unit, row.start, row.end, utf16))
+        i = i + 1
+    return support.jsonArrayText(items)
+
+; 定义缓存响应：从目标桶找声明位回单元素 Location 数组；未找到答 null。
+cacheDefinitionResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
+    cacheEnsureLoaded(_server)
+    let idx: CachedIndex = _server.cacheState
+    if !idx.valid:
+        return "null"
+    let hit: CacheHit = cacheHitFromParams(_server, _doc, _params, idx)
+    if hit.unit < 0 || hit.occIndex < 0:
+        return "null"
+    let rows: Array<Occurrence> = cacheUnitOccurrences(_server, idx, hit.unit)
+    if hit.occIndex >= len(rows):
+        return "null"
+    let target: String = rows[hit.occIndex].target
+    let all: Array<Occurrence> = cacheBucketRows(_server, idx, target)
+    var site: Occurrence = Occurrence()
+    var found: Bool = false
+    var i: I32 = 0
+    while i < len(all):
+        let row: Occurrence = all[i]
+        if row.isDecl && !found:
+            site = row
+            found = true
+        i = i + 1
+    if !found:
+        return "null"
+    let utf16: Bool = _server.positionEncoding == 1
+    var items: Array<String> = []
+    items = items.append(cacheLocationJson(idx, site.unit, site.start, site.end, utf16))
+    return support.jsonArrayText(items)

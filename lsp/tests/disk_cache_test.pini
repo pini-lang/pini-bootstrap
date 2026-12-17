@@ -1,0 +1,212 @@
+; 磁盘缓存用例：二次启动命中缓存提供符号/定义/引用、改动包剔除后重建补齐、损坏自愈、配置关闭与目录切换。
+; 夹具根一律落在 /tmp 的独立目录，测试开头整目录清理，不往仓库或共享夹具里留缓存。
+[disk_cache_test|import]
+support = "../../packages/support"
+hostproc = "../../packages/hostproc"
+
+磁盘清理目录|func(_path: String,) -> ():
+    let ignored: hostproc.ProcessOutcome = hostproc.runProcess(argv = ["/bin/rm", "-rf", _path], keepOutput = false)
+    return
+
+磁盘发|func(_server: LspServer, _body: String,) -> ():
+    let ignored: Array<String> = handleIncomingBody(_server, _body)
+    return
+
+磁盘重建|func(_server: LspServer,) -> (Array<String>,):
+    let initial: Array<String> = handleIncomingBody(_server, "{\"jsonrpc\":\"2.0\",\"id\":95,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    let driven: Array<String> = driveIndexToCompletion(_server)
+    return appendFrameList(initial, driven)
+
+磁盘首条|func(_outputs: Array<String>,) -> (String,):
+    if len(_outputs) == 0:
+        return ""
+    return _outputs[0]
+
+磁盘查字节|func(_text: String, _needle: String,) -> (I32,):
+    let hay: Array<U8> = tempUtf8Bytes(_text)
+    let pin: Array<U8> = tempUtf8Bytes(_needle)
+    if len(pin) == 0:
+        return 0
+    var i: I32 = 0
+    while i + len(pin) <= len(hay):
+        var same: Bool = true
+        var j: I32 = 0
+        while j < len(pin):
+            if tempByteToInt(hay[i + j]) != tempByteToInt(pin[j]):
+                same = false
+                j = len(pin)
+            else:
+                j = j + 1
+        if same:
+            return i
+        i = i + 1
+    return -1
+
+磁盘位置Json|func(_text: String, _needle: String, _extraBytes: I32,) -> (String,):
+    let at: I32 = 磁盘查字节(_text, _needle) + _extraBytes
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    var line: I32 = 0
+    var lastNl: I32 = -1
+    var i: I32 = 0
+    while i < at && i < len(bytes):
+        if tempByteToInt(bytes[i]) == 10:
+            line = line + 1
+            lastNl = i
+        i = i + 1
+    let col: I32 = at - lastNl - 1
+    return "{\"line\":" + "\(line)" + ",\"character\":" + "\(col)" + "}"
+
+磁盘请求|func(_id: I32, _method: String, _uri: String, _posJson: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"" + _method + "\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\"},\"position\":" + _posJson + "}}"
+
+磁盘引用请求|func(_id: I32, _uri: String, _posJson: String, _includeDecl: Bool,) -> (String,):
+    var flag: String = "false"
+    if _includeDecl:
+        flag = "true"
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\"},\"position\":" + _posJson + ",\"context\":{\"includeDeclaration\":" + flag + "}}}"
+
+磁盘符号请求|func(_id: I32, _query: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"workspace/symbol\",\"params\":{\"query\":" + support.jsonEscapeText(_query) + "}}"
+
+磁盘库文本|func() -> (String,):
+    return "距离|func(_a: I32, _b: I32,) -> (I32,):\n    return _a - _b\n"
+
+磁盘应用文本|func() -> (String,):
+    return "[main|import]\n辅助 = \"../../../lib\"\n\n入口|func(甲: I32, 乙: I32,) -> (I32,):\n    let 差值: I32 = 辅助.距离(甲, 乙)\n    return 差值\n"
+
+; 造双包工作区：lib 提供 距离，app 跨包调用；返回根目录。
+磁盘造工作区|func(_root: String,) -> ():
+    磁盘清理目录(_root)
+    ensureDir(_root + "/lib/src/api")
+    ensureDir(_root + "/app/src/api")
+    writeFile(_root + "/pini.toml", "[workspace]\nmembers = [\"lib\", \"app\"]\nprofile = \"debug\"\n")
+    writeFile(_root + "/lib/pini.toml", "[package]\nname = \"lib\"\n\n[lib]\nname = \"lib\"\nentry = \"src/api/main.pini\"\n")
+    writeFile(_root + "/app/pini.toml", "[package]\nname = \"app\"\n\n[require]\nlib = \"*\"\n\n[lib]\nname = \"app\"\nentry = \"src/api/main.pini\"\n")
+    writeFile(_root + "/lib/src/api/main.pini", 磁盘库文本())
+    writeFile(_root + "/app/src/api/main.pini", 磁盘应用文本())
+    return
+
+; 开缓存会话：初始化、发配置（cache 开关与目录）、按需打开 app 文档；不触发索引。
+磁盘记会话|func(_root: String, _cacheDir: String, _cacheOn: Bool, _openApp: Bool, _appText: String,) -> (LspServer,):
+    let server: LspServer = LspServer()
+    磁盘发(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + _root + "\"}}")
+    磁盘发(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    var cacheFlag: String = "false"
+    if _cacheOn:
+        cacheFlag = "true"
+    let settings: String = "{\"settings\":{\"pini\":{\"cache\":" + cacheFlag + ",\"cacheDir\":" + support.jsonEscapeText(_cacheDir) + "}}}"
+    磁盘发(server, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":" + settings + "}")
+    if _openApp:
+        let appUri: String = "file://" + _root + "/app/src/api/main.pini"
+        磁盘发(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(_appText) + "}}}")
+    return server
+
+; 二次启动：首次会话重建写缓存，新会话未重建时由缓存直接回符号、定义与引用。
+磁盘二次启动索引能力|test() -> ():
+    let root: String = "/tmp/pini-disk-cache-symbols/root"
+    let cacheDir: String = root + "/custom-cache"
+    磁盘造工作区(root)
+    let appText: String = 磁盘应用文本()
+    let first: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    let rebuilt: Array<String> = 磁盘重建(first)
+    assert(len(rebuilt) >= 1 && first.workspace.ready, "首轮重建应就绪")
+    let manifest: String = lspCacheManifestPath(first, cacheRootsOf(first))
+    assert(len(manifest) > 0 && exists(manifest), "重建后应写出缓存清单：" + manifest)
+    assert(exists(cacheDir), "缓存应落在配置目录")
+    let second: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    assert(!second.workspace.ready, "新会话未重建前不应就绪")
+    let syms: String = 磁盘首条(handleIncomingBody(second, 磁盘符号请求(11, "距离")))
+    assert(syms.contains("距离") && syms.contains("lib/src/api/main.pini"), "缓存应回工作区符号，实得：" + syms)
+    let appUri: String = "file://" + root + "/app/src/api/main.pini"
+    let usagePos: String = 磁盘位置Json(appText, "辅助.距离", 7)
+    let def: String = 磁盘首条(handleIncomingBody(second, 磁盘请求(12, "textDocument/definition", appUri, usagePos)))
+    assert(def.contains("lib/src/api/main.pini"), "缓存应回定义位置，实得：" + def)
+    let refs: String = 磁盘首条(handleIncomingBody(second, 磁盘引用请求(13, appUri, usagePos, true)))
+    assert(refs.contains("app/src/api/main.pini") && refs.contains("lib/src/api/main.pini"), "缓存应回跨包引用，实得：" + refs)
+    assert(!second.workspace.ready, "缓存查询不应触发整轮语义重建")
+    let full: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    磁盘重建(full)
+    let fullSyms: String = 磁盘首条(handleIncomingBody(full, 磁盘符号请求(11, "距离")))
+    let fullDef: String = 磁盘首条(handleIncomingBody(full, 磁盘请求(12, "textDocument/definition", appUri, usagePos)))
+    let fullRefs: String = 磁盘首条(handleIncomingBody(full, 磁盘引用请求(13, appUri, usagePos, true)))
+    assert(syms == fullSyms, "缓存符号应与整工作区快照逐字一致，缓存：" + syms + " 快照：" + fullSyms)
+    assert(def == fullDef, "缓存定义应与整工作区快照逐字一致，缓存：" + def + " 快照：" + fullDef)
+    assert(refs == fullRefs, "缓存引用应与整工作区快照逐字一致，缓存：" + refs + " 快照：" + fullRefs)
+    return
+
+; 改动包剔除：离线改 lib 后二次启动不采信旧 lib 单元，重建补齐并重写缓存。
+磁盘改动包剔除后补齐|test() -> ():
+    let root: String = "/tmp/pini-disk-cache-stale/root"
+    let cacheDir: String = root + "/custom-cache"
+    磁盘造工作区(root)
+    let appText: String = 磁盘应用文本()
+    let first: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    磁盘重建(first)
+    let changedLib: String = 磁盘库文本() + "\n新增|func() -> (I32,):\n    return 9\n"
+    writeFile(root + "/lib/src/api/main.pini", changedLib)
+    let second: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    let staleSyms: String = 磁盘首条(handleIncomingBody(second, 磁盘符号请求(21, "距离")))
+    assert(!staleSyms.contains("距离"), "改动包应被缓存剔除，实得：" + staleSyms)
+    let appSyms: String = 磁盘首条(handleIncomingBody(second, 磁盘符号请求(22, "入口")))
+    assert(appSyms.contains("入口"), "未改包仍应由缓存提供，实得：" + appSyms)
+    磁盘重建(second)
+    let freshSyms: String = 磁盘首条(handleIncomingBody(second, 磁盘符号请求(23, "新增")))
+    assert(freshSyms.contains("新增"), "重建后应补齐改动包符号，实得：" + freshSyms)
+    let third: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    let reloaded: String = 磁盘首条(handleIncomingBody(third, 磁盘符号请求(24, "新增")))
+    assert(reloaded.contains("新增"), "重写后的缓存应在下次启动命中，实得：" + reloaded)
+    return
+
+; 损坏自愈：清单被截断与残留临时文件都不被采信；重建覆盖后新会话恢复可用。
+磁盘损坏自愈|test() -> ():
+    let root: String = "/tmp/pini-disk-cache-corrupt/root"
+    let cacheDir: String = root + "/custom-cache"
+    磁盘造工作区(root)
+    let appText: String = 磁盘应用文本()
+    let first: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    磁盘重建(first)
+    let manifest: String = lspCacheManifestPath(first, cacheRootsOf(first))
+    writeFile(manifest, "h\t1\tbroken\n")
+    writeFile(manifest + ".tmp", "半截临时清单")
+    let second: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    let broken: String = 磁盘首条(handleIncomingBody(second, 磁盘符号请求(31, "距离")))
+    assert(!broken.contains("距离"), "损坏清单应被弃用，实得：" + broken)
+    磁盘重建(second)
+    let healedSyms: String = 磁盘首条(handleIncomingBody(second, 磁盘符号请求(32, "距离")))
+    assert(healedSyms.contains("距离"), "重建后应恢复符号，实得：" + healedSyms)
+    let third: LspServer = 磁盘记会话(root, cacheDir, true, true, appText)
+    let reloaded: String = 磁盘首条(handleIncomingBody(third, 磁盘符号请求(33, "距离")))
+    assert(reloaded.contains("距离"), "自愈后的缓存应可再次命中，实得：" + reloaded)
+    assert(!exists(manifest + ".tmp"), "保存清理应移除残留临时清单")
+    return
+
+; 配置开关与默认目录：关闭时不写缓存；缺省目录落根下 .build/lsp-cache 并可被新会话命中。
+磁盘配置关闭与默认目录|test() -> ():
+    let root: String = "/tmp/pini-disk-cache-config/root"
+    let offCache: String = root + "/off-cache"
+    磁盘造工作区(root)
+    let appText: String = 磁盘应用文本()
+    let offServer: LspServer = 磁盘记会话(root, offCache, false, true, appText)
+    磁盘重建(offServer)
+    assert(!exists(offCache), "关闭缓存时不应建缓存目录")
+    let defaultRoot: String = "/tmp/pini-disk-cache-config/default-root"
+    磁盘造工作区(defaultRoot)
+    let onServer: LspServer = 磁盘记会话(defaultRoot, "", true, true, appText)
+    磁盘重建(onServer)
+    assert(exists(defaultRoot + "/.build/lsp-cache"), "缺省缓存应落工作区 .build/lsp-cache")
+    let fresh: LspServer = 磁盘记会话(defaultRoot, "", true, true, appText)
+    let syms: String = 磁盘首条(handleIncomingBody(fresh, 磁盘符号请求(41, "距离")))
+    assert(syms.contains("距离"), "默认目录缓存应可被新会话读取，实得：" + syms)
+    return
+
+; 原子改名原语：覆盖已有目标并移除临时名；缺失源按陷阱退出由专用用例覆盖。
+磁盘原子重命名|test() -> ():
+    let dir: String = "/tmp/pini-disk-cache-rename"
+    磁盘清理目录(dir)
+    ensureDir(dir)
+    writeFile(dir + "/target.txt", "old")
+    writeFile(dir + "/tmp.txt", "new")
+    renameFile(dir + "/tmp.txt", dir + "/target.txt")
+    assert(readFile(dir + "/target.txt") == "new", "改名应替换目标内容")
+    assert(!exists(dir + "/tmp.txt"), "改名后临时名不应存在")
+    return
