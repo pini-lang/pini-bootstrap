@@ -10,6 +10,7 @@ name: String = ""
 rootPath: String = ""
 requires: Array<String> = []
 sourceDigest: String = ""
+declSurface: String = ""
 table: SymbolTable = SymbolTable()
 
 ; 包段：一个包的摘要、注册切片与解析切片；解析切片按本状态的单元下标与池下标记账。
@@ -19,6 +20,7 @@ rootPath: String = ""
 requires: Array<String> = []
 unitPaths: Array<String> = []
 sourceDigest: String = ""
+declSurface: String = ""
 stdlibDigest: String = ""
 dependencyDigests: Array<DependencyDigest> = []
 summary: PackageSummary = PackageSummary()
@@ -35,6 +37,7 @@ recomputed: Bool = false
 revision: I32 = 0
 unitPaths: Array<String> = []
 unitPackages: Array<String> = []
+unitDigests: Array<String> = []
 segments: Array<PackageSegment> = []
 recomputed: Array<String> = []
 reused: Array<String> = []
@@ -503,8 +506,8 @@ fillDeclaredTypesForDirty|func(env: MemberEnv, units: Array<module_loader.Compil
         u = u + 1
     return out
 
-; 分段实例化：复用包的实参与实例按映射重基，改动包只重扫、重推与补默认方法实例。
-instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, exprTypes: ExprTypes, pool: TypePool, previous: AssemblyState, dirty: Array<String>, reused: Array<String>, unitPackages: Array<String>, oldToNew: Array<I32>, unitPaths: Array<String>,) -> (GenericOutcome,):
+; 分段实例化：解析保留包的实例按映射重基，只对改动单元重新扫描、推断与补默认方法实例。
+instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, exprTypes: ExprTypes, pool: TypePool, previous: AssemblyState, resolveRecomputed: Array<String>, resolveKept: Array<String>, changedUnits: Array<String>, unitPackages: Array<String>, oldToNew: Array<I32>, unitPaths: Array<String>,) -> (GenericOutcome,):
     var out: GenericFill = GenericFill()
     out.types = exprTypes
     out.pool = pool
@@ -516,7 +519,9 @@ instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.Com
     var i: I32 = 0
     while i < len(previous.generics.instances):
         let inst: GenericInstance = previous.generics.instances[i]
-        var keep: Bool = !instanceOwnedByDirty(inst = inst, state = previous, dirty = dirty)
+        var keep: Bool = !isNameIn(items = resolveRecomputed, value = instanceOwnerPackage(inst = inst, state = previous))
+        if keep:
+            keep = !instanceUnitChanged(inst = inst, state = previous, changedUnits = changedUnits)
         if keep && startsWithText(text = inst.key, prefix = "method#"):
             let instName: String = methodInstanceTypeName(key = inst.key)
             keep = containsExactText(items = previewNames, value = instName)
@@ -534,7 +539,7 @@ instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.Com
         let row: GenericCall = previous.generics.calls[i]
         if row.unit >= 0 && row.unit < len(previous.unitPaths):
             let newAt: I32 = unitIndexInPaths(paths = unitPaths, path = previous.unitPaths[row.unit])
-            if newAt >= 0 && isNameIn(items = reused, value = unitPackages[newAt]):
+            if newAt >= 0 && unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[newAt], path = unitPaths[newAt]):
                 if row.instance >= 0 && row.instance < len(oldToNewInst):
                     if oldToNewInst[row.instance] >= 0:
                         var nc: GenericCall = GenericCall()
@@ -546,7 +551,7 @@ instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.Com
     out.calls = calls
     var u: I32 = 0
     while u < len(units):
-        if !isNameIn(items = reused, value = unitPackages[u]):
+        if !unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[u], path = unitPaths[u]):
             out = scanGenericCalls(env = probeEnv(env = preview, pool = out.pool), unit = units[u], unitIndex = u, work = out)
         u = u + 1
     var withInstances: MemberEnv = probeEnv(env = preview, pool = out.pool)
@@ -554,17 +559,17 @@ instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.Com
     out.pool = withInstances.types.pool
     u = 0
     while u < len(units):
-        if !isNameIn(items = reused, value = unitPackages[u]):
+        if !unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[u], path = unitPaths[u]):
             let one: InferUnit = inferUnitExprs(env = probeEnv(env = withInstances, pool = out.pool), unitIndex = u, types = out.types)
             out.pool = one.pool
             out.types = one.types
         u = u + 1
     u = 0
     while u < len(units):
-        if !isNameIn(items = reused, value = unitPackages[u]):
+        if !unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[u], path = unitPaths[u]):
             out = scanDefaultCalls(env = probeEnv(env = withInstances, pool = out.pool), unit = units[u], unitIndex = u, types = out.types, work = out)
         u = u + 1
-    out = buildMethodInstancesSegmented(env = withInstances, units = units, work = out, reused = reused, unitPackages = unitPackages, baseline = previewNames)
+    out = buildMethodInstancesSegmented(env = withInstances, units = units, work = out, resolveKept = resolveKept, changedUnits = changedUnits, unitPackages = unitPackages, baseline = previewNames)
     out = rebindInstanceEnvPools(generics = out, pool = out.pool)
     var finalEnv: MemberEnv = withInstances
     var finalTable: TypeTable = finalEnv.types
@@ -575,8 +580,8 @@ instantiateGenericsSegmented|func(env: MemberEnv, units: Array<module_loader.Com
     result.generics = out
     return result
 
-; 方法实例补建：新类型实例扫全单元，改动包实现块对既有实例只重建本包块。
-buildMethodInstancesSegmented|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, work: GenericFill, reused: Array<String>, unitPackages: Array<String>, baseline: Array<String>,) -> (GenericFill,):
+; 方法实例补建：新类型实例扫全单元，既有实例只重建改动单元的块。
+buildMethodInstancesSegmented|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, work: GenericFill, resolveKept: Array<String>, changedUnits: Array<String>, unitPackages: Array<String>, baseline: Array<String>,) -> (GenericFill,):
     var out: GenericFill = work
     var currentEnv: MemberEnv = probeEnv(env = env, pool = out.pool)
     let freshNames: Array<String> = typeInstanceNamesWithPool(instances = currentEnv.types.instances, pool = out.pool)
@@ -603,7 +608,7 @@ buildMethodInstancesSegmented|func(env: MemberEnv, units: Array<module_loader.Co
                 let ownerName: String = out.pool.entries[typeInst.typeId].name
                 var u: I32 = 0
                 while u < len(units):
-                    if !isNameIn(items = reused, value = unitPackages[u]):
+                    if !unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[u], path = units[u].path):
                         let unit: CompilationUnit = units[u]
                         let bytes: Array<U8> = module_loader.unitBytes(unit)
                         var d: I32 = 0
@@ -641,6 +646,174 @@ requiresAreEarlier|func(requires: Array<String>, names: Array<String>, at: I32,)
         i = i + 1
     return true
 
+; 池映射是否恒等：快路沿用旧池，下标不变，复用切片无需重映射。
+isIdentityTypeMap|func(map: Array<I32>,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(map):
+        if map[i] != i:
+            return false
+        i = i + 1
+    return true
+
+; 单元级声明标注补齐：只对改动单元补变量声明标注，口径同整工作区补齐。
+fillDeclaredTypesForUnits|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, dirtyUnits: Array<String>, types: ExprTypes, pool: TypePool,) -> (DeclaredPatch,):
+    var out: DeclaredPatch = DeclaredPatch()
+    out.types = types
+    out.pool = pool
+    var typeEnv: TypeEnv = TypeEnv()
+    typeEnv.units = env.units
+    typeEnv.table = env.table
+    var cursor: TypeCursor = TypeCursor()
+    cursor.env = typeEnv
+    var u: I32 = 0
+    while u < len(units):
+        if isNameIn(items = dirtyUnits, value = units[u].path):
+            let unit: CompilationUnit = units[u]
+            cursor.file = unit.path
+            cursor.ast = unit.ast
+            cursor.bytes = module_loader.unitBytes(unit)
+            var s: I32 = 0
+            while s < unit.ast.stmtCount():
+                if unit.ast.isVariableStmt(s):
+                    let stmt: StmtNode = unit.ast.stmtAt(s)
+                    let pattern: I32 = unit.ast.stmtChild(id = s, index = 0)
+                    var needed: Bool = stmt.typeId >= 0 && pattern >= 0 && unit.ast.isIdentifierExpr(pattern)
+                    if needed && exprTypeAt(table = out.types, unit = u, node = pattern) >= 0:
+                        needed = false
+                    if needed:
+                        let resolved: TypeInsert = resolveAnnotationIn(cursor = cursor, pool = out.pool, node = stmt.typeId)
+                        out.pool = resolved.pool
+                        if resolved.id >= 0:
+                            out.types = writeExprType(table = out.types, unit = u, node = pattern, typeId = resolved.id)
+                s = s + 1
+        u = u + 1
+    return out
+
+; 实例是否落在改动单元：模板单元或调用点单元在改动名单内即真。
+instanceUnitChanged|func(inst: GenericInstance, state: AssemblyState, changedUnits: Array<String>,) -> (Bool,):
+    if inst.unit >= 0 && inst.unit < len(state.unitPaths):
+        if isNameIn(items = changedUnits, value = state.unitPaths[inst.unit]):
+            return true
+    let hashAt: I32 = inst.key.indexOf("#")
+    if hashAt > 0:
+        let path: String = inst.key.substring(0, hashAt)
+        if isNameIn(items = changedUnits, value = path):
+            return true
+    return false
+
+; 单元是否原样复用：所在包解析切片保留且单元文本摘要未变。
+unitKeptIn|func(resolveKept: Array<String>, changedUnits: Array<String>, pkg: String, path: String,) -> (Bool,):
+    if !isNameIn(items = resolveKept, value = pkg):
+        return false
+    return !isNameIn(items = changedUnits, value = path)
+
+; 体改写快路：声明面与依赖接口全未变，解析切片、类型表与成员环境整段沿用，只补改动单元的体面。
+assembleBodyEdit|func(previous: AssemblyState, groups: Array<module_loader.PackageUnits>, plans: Array<GroupPlan>, globalTable: SymbolTable, units: Array<CompilationUnit>, unitPaths: Array<String>, unitPackages: Array<String>, unitDigests: Array<String>, changedUnits: Array<String>,) -> (AssemblyState,):
+    let resolveStart: I64 = module_loader.loadClockMillis()
+    var state: AssemblyState = AssemblyState()
+    state.revision = previous.revision + 1
+    state.unitPaths = unitPaths
+    state.unitPackages = unitPackages
+    state.unitDigests = unitDigests
+    var segments: Array<PackageSegment> = []
+    var recomputed: Array<String> = []
+    var reused: Array<String> = []
+    var resolveKept: Array<String> = []
+    var p: I32 = 0
+    while p < len(groups):
+        let plan: GroupPlan = plans[p]
+        let prevAt: I32 = segmentIndexByName(segments = previous.segments, name = plan.name)
+        var seg: PackageSegment = PackageSegment()
+        if prevAt >= 0:
+            seg = previous.segments[prevAt]
+        seg.declSurface = plan.declSurface
+        seg.recomputed = false
+        seg.symbolsTable = plan.table
+        resolveKept = resolveKept.append(plan.name)
+        if prevAt >= 0 && seg.sourceDigest == plan.sourceDigest:
+            reused = reused.append(plan.name)
+        else:
+            seg.sourceDigest = plan.sourceDigest
+            var nextSummary: PackageSummary = seg.summary
+            nextSummary.sourceDigest = plan.sourceDigest
+            seg.summary = nextSummary
+            recomputed = recomputed.append(plan.name)
+        segments = segments.append(seg)
+        p = p + 1
+    var sp: I32 = 0
+    while sp < len(segments):
+        segments[sp].symbolsTable = refreshSymbolOffsets(table = segments[sp].symbolsTable, previousIndex = previous.env.decls, units = units, changedUnits = changedUnits)
+        sp = sp + 1
+    state.segments = segments
+    state.recomputed = recomputed
+    state.reused = reused
+    var fixedTable: SymbolTable = refreshSymbolOffsets(table = globalTable, previousIndex = previous.env.decls, units = units, changedUnits = changedUnits)
+    state.table = fixedTable
+    state.types = previous.types
+    let prevPoolSize: I32 = len(previous.env.types.pool.entries)
+    var identityMap: Array<I32> = []
+    var im: I32 = 0
+    while im < prevPoolSize:
+        identityMap = identityMap.append(im)
+        im = im + 1
+    state.typeMapFromPrevious = identityMap
+    let envStart: I64 = module_loader.loadClockMillis()
+    var env: MemberEnv = previous.env
+    env.units = units
+    env.table = fixedTable
+    env.symbols = previous.env.symbols
+    env.decls = patchDeclIndex(previous = previous.env.decls, units = units, changedUnits = changedUnits)
+    var envTypes: TypeTable = previous.types
+    envTypes.pool = previous.env.types.pool
+    env.types = envTypes
+    state.memberMs = (module_loader.loadClockMillis() - envStart) as I32
+    state.resolveMs = (envStart - resolveStart) as I32
+    let fillStart: I64 = module_loader.loadClockMillis()
+    var exprTypes: ExprTypes = previous.exprTypes
+    var cu: I32 = 0
+    while cu < len(units):
+        if isNameIn(items = changedUnits, value = unitPaths[cu]):
+            var freshRow: Array<I32> = []
+            let rowCount: I32 = units[cu].ast.exprCount()
+            var ri: I32 = 0
+            while ri < rowCount:
+                freshRow = freshRow.append(-1)
+                ri = ri + 1
+            exprTypes.units[cu].types = freshRow
+        cu = cu + 1
+    var poolCur: TypePool = env.types.pool
+    var du: I32 = 0
+    while du < len(units):
+        if isNameIn(items = changedUnits, value = unitPaths[du]):
+            let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = poolCur), unitIndex = du, types = exprTypes)
+            poolCur = one.pool
+            exprTypes = one.types
+        du = du + 1
+    let patched: DeclaredPatch = fillDeclaredTypesForUnits(env = env, units = units, dirtyUnits = changedUnits, types = exprTypes, pool = poolCur)
+    exprTypes = patched.types
+    poolCur = patched.pool
+    var tableCur: TypeTable = env.types
+    tableCur.pool = poolCur
+    env.types = tableCur
+    state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+    let genStart: I64 = module_loader.loadClockMillis()
+    let outcome: GenericOutcome = instantiateGenericsSegmented(env = env, units = units, exprTypes = exprTypes, pool = poolCur, previous = previous, resolveRecomputed = [], resolveKept = resolveKept, changedUnits = changedUnits, unitPackages = unitPackages, oldToNew = identityMap, unitPaths = unitPaths)
+    var generics: GenericFill = outcome.generics
+    var finalEnv: MemberEnv = outcome.env
+    var tableEnv: TypeTable = finalEnv.types
+    tableEnv.pool = outcome.generics.pool
+    finalEnv.types = tableEnv
+    finalEnv = attachTypeInstances(env = finalEnv)
+    env = finalEnv
+    generics = outcome.generics
+    generics.pool = env.types.pool
+    exprTypes = generics.types
+    state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
+    state.env = env
+    state.exprTypes = exprTypes
+    state.generics = generics
+    return state
+
 ; 分段装配入口：输入包组与本轮之前的装配状态，返回本快照的合并状态与重算/复用名单。
 assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (AssemblyState,):
     var state: AssemblyState = AssemblyState()
@@ -658,10 +831,12 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
     let units: Array<CompilationUnit> = sortedUnits(allUnits)
     var unitPaths: Array<String> = []
     var unitPackages: Array<String> = []
+    var unitDigests: Array<String> = []
     var i: I32 = 0
     while i < len(units):
         unitPaths = unitPaths.append(units[i].path)
         unitPackages = unitPackages.append("")
+        unitDigests = unitDigests.append(units[i].textDigest)
         i = i + 1
     p = 0
     while p < len(groups):
@@ -674,11 +849,21 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         p = p + 1
     state.unitPaths = unitPaths
     state.unitPackages = unitPackages
+    state.unitDigests = unitDigests
+    var changedUnits: Array<String> = []
+    i = 0
+    while i < len(units):
+        let oldAt: I32 = unitIndexInPaths(paths = previous.unitPaths, path = unitPaths[i])
+        var sameUnit: Bool = false
+        if oldAt >= 0 && oldAt < len(previous.unitDigests):
+            sameUnit = previous.unitDigests[oldAt] == unitDigests[i]
+        if !sameUnit:
+            changedUnits = changedUnits.append(unitPaths[i])
+        i = i + 1
     let stdlibDigest: String = stdlibDigestOfUnits(units = units)
     ; 阶段一：按包复用或重算注册切片，再按包序并成全局符号表。
     let regStart: I64 = module_loader.loadClockMillis()
     var plans: Array<GroupPlan> = []
-    var globalTable: SymbolTable = SymbolTable()
     p = 0
     while p < len(groups):
         let group: module_loader.PackageUnits = groups[p]
@@ -689,14 +874,60 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         plan.sourceDigest = packageSourceDigest(units = group.units)
         let prevAt: I32 = segmentIndexByName(segments = previous.segments, name = group.name)
         if prevAt >= 0 && previous.segments[prevAt].sourceDigest == plan.sourceDigest:
+            plan.declSurface = previous.segments[prevAt].declSurface
             plan.table = previous.segments[prevAt].symbolsTable
         else:
-            plan.table = registerPackage(group.units)
-        globalTable = appendSymbolTableRows(base = globalTable, one = plan.table)
+            plan.declSurface = packageDeclSurfaceDigest(units = group.units)
+            if prevAt >= 0 && previous.segments[prevAt].declSurface == plan.declSurface:
+                plan.table = previous.segments[prevAt].symbolsTable
+            else:
+                plan.table = registerPackage(group.units)
         plans = plans.append(plan)
         p = p + 1
-    globalTable = rebuildTopIndex(table = globalTable)
     state.registerMs = (module_loader.loadClockMillis() - regStart) as I32
+    var bodyOnly: Bool = len(previous.segments) > 0 && len(previous.segments) == len(groups)
+    if bodyOnly:
+        if !sameTextList(first = previous.unitPaths, second = unitPaths) || !sameTextList(first = previous.unitPackages, second = unitPackages):
+            bodyOnly = false
+    if bodyOnly:
+        p = 0
+        while p < len(groups):
+            let plan: GroupPlan = plans[p]
+            let prevSeg: PackageSegment = previous.segments[p]
+            if prevSeg.name != plan.name:
+                bodyOnly = false
+            if prevSeg.stdlibDigest != stdlibDigest:
+                bodyOnly = false
+            if bodyOnly:
+                if !sameTextList(first = prevSeg.requires, second = plan.requires):
+                    bodyOnly = false
+            if bodyOnly:
+                if prevSeg.sourceDigest != plan.sourceDigest:
+                    if prevSeg.declSurface != plan.declSurface:
+                        bodyOnly = false
+            p = p + 1
+    if bodyOnly:
+        var fastState: AssemblyState = assembleBodyEdit(previous = previous, groups = groups, plans = plans, globalTable = previous.table, units = units, unitPaths = unitPaths, unitPackages = unitPackages, unitDigests = unitDigests, changedUnits = changedUnits)
+        fastState.registerMs = state.registerMs
+        return fastState
+    var globalTable: SymbolTable = SymbolTable()
+    p = 0
+    while p < len(groups):
+        let plan: GroupPlan = plans[p]
+        var si: I32 = 0
+        while si < len(plan.table.symbols):
+            globalTable.symbols = globalTable.symbols.append(plan.table.symbols[si])
+            si = si + 1
+        si = 0
+        while si < len(plan.table.imports):
+            globalTable.imports = globalTable.imports.append(plan.table.imports[si])
+            si = si + 1
+        si = 0
+        while si < len(plan.table.errors):
+            globalTable.errors = globalTable.errors.append(plan.table.errors[si])
+            si = si + 1
+        p = p + 1
+    globalTable = rebuildTopIndex(table = globalTable)
     ; 阶段二：逐包判定复用或重算；重算包只解析本包标注并现算包摘要。
     let resolveStart: I64 = module_loader.loadClockMillis()
     let params: TypeParams = collectTypeParams(units = units, pool = TypePool())
@@ -708,6 +939,8 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
     var segments: Array<PackageSegment> = []
     var recomputed: Array<String> = []
     var reused: Array<String> = []
+    var resolveKept: Array<String> = []
+    var resolveRecomputed: Array<String> = []
     var tainted: Array<String> = []
     var digests: Array<DependencyDigest> = []
     p = 0
@@ -719,23 +952,40 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         var prevSeg: PackageSegment = PackageSegment()
         if prevAt >= 0:
             prevSeg = previous.segments[prevAt]
-        var canReuse: Bool = false
+        var sameShape: Bool = false
         if prevAt >= 0:
-            canReuse = prevSeg.sourceDigest == plan.sourceDigest && prevSeg.stdlibDigest == stdlibDigest
-            if canReuse:
-                canReuse = sameTextList(first = prevSeg.requires, second = plan.requires)
-            if canReuse:
-                canReuse = sameDependencyDigests(first = prevSeg.dependencyDigests, second = currentDeps)
-            if canReuse:
-                canReuse = !requiresTainted(requires = plan.requires, tainted = tainted)
-            if canReuse:
-                canReuse = requiresAreEarlier(requires = plan.requires, names = groupNames, at = p)
+            sameShape = prevSeg.stdlibDigest == stdlibDigest
+            if sameShape:
+                sameShape = sameTextList(first = prevSeg.requires, second = plan.requires)
+            if sameShape:
+                sameShape = sameDependencyDigests(first = prevSeg.dependencyDigests, second = currentDeps)
+            if sameShape:
+                sameShape = !requiresTainted(requires = plan.requires, tainted = tainted)
+            if sameShape:
+                sameShape = requiresAreEarlier(requires = plan.requires, names = groupNames, at = p)
+        var canReuse: Bool = false
+        if sameShape && prevAt >= 0:
+            canReuse = prevSeg.sourceDigest == plan.sourceDigest
+        var canReuseResolve: Bool = canReuse
+        if !canReuseResolve && sameShape && prevAt >= 0:
+            canReuseResolve = prevSeg.declSurface == plan.declSurface
         var seg: PackageSegment = PackageSegment()
         var unitIdx: Array<I32> = []
-        if canReuse:
+        if canReuseResolve:
             seg = previous.segments[prevAt]
+            seg.declSurface = plan.declSurface
             seg.recomputed = false
-            reused = reused.append(plan.name)
+            resolveKept = resolveKept.append(plan.name)
+            if canReuse:
+                reused = reused.append(plan.name)
+            else:
+                seg.sourceDigest = plan.sourceDigest
+                var nextSummary: PackageSummary = seg.summary
+                nextSummary.sourceDigest = plan.sourceDigest
+                nextSummary.dependencyDigests = currentDeps
+                seg.summary = nextSummary
+                seg.dependencyDigests = currentDeps
+                recomputed = recomputed.append(plan.name)
         else:
             var stage: TypePass = TypePass()
             stage.pool = pool
@@ -756,6 +1006,7 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
             seg.requires = plan.requires
             seg.unitPaths = unitPathsOf(units = group.units)
             seg.sourceDigest = plan.sourceDigest
+            seg.declSurface = plan.declSurface
             seg.stdlibDigest = stdlibDigest
             seg.symbolsTable = plan.table
             seg.bindings = stage.bindings
@@ -763,14 +1014,15 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
             seg.resolveErrors = errorSlice(items = pool.errors, from = errFrom, to = len(pool.errors))
             seg.recomputed = true
             recomputed = recomputed.append(plan.name)
-        if canReuse:
+            resolveRecomputed = resolveRecomputed.append(plan.name)
+        if canReuseResolve:
             seg.dependencyDigests = currentDeps
         else:
             let summary: PackageSummary = packageSummary(name = plan.name, rootPath = plan.rootPath, units = group.units, allUnits = units, unitIndices = unitIdx, bindings = seg.bindings, pool = pool, table = seg.symbolsTable, stdlibDigest = stdlibDigest, dependencyDigests = currentDeps)
             seg.summary = summary
             seg.interfaceDigest = summary.interfaceDigest
             seg.dependencyDigests = currentDeps
-        if !canReuse:
+        if !canReuseResolve:
             var taintOut: Bool = requiresTainted(requires = plan.requires, tainted = tainted)
             if prevAt < 0:
                 taintOut = true
@@ -787,27 +1039,78 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         p = p + 1
     ; 阶段三：把复用段的绑定、成员、表达式类型与实例引用的类型收进闭包并回填到本池。
     var oldToNew: Array<I32> = []
-    if len(reused) > 0:
+    if len(resolveKept) > 0:
         let prevPool: TypePool = previous.env.types.pool
         var roots: Array<I32> = []
         var s: I32 = 0
         while s < len(segments):
-            if isNameIn(items = reused, value = segments[s].name):
-                roots = appendBindingRoots(roots = roots, bindings = segments[s].bindings)
-                roots = appendMemberRoots(roots = roots, members = segments[s].members)
+            if isNameIn(items = resolveKept, value = segments[s].name):
+                let segBindings: Array<TypeBinding> = segments[s].bindings
+                var bi: I32 = 0
+                while bi < len(segBindings):
+                    if segBindings[bi].typeId >= 0:
+                        roots = roots.append(segBindings[bi].typeId)
+                    bi = bi + 1
+                let segMembers: Array<TypeMember> = segments[s].members
+                bi = 0
+                while bi < len(segMembers):
+                    var ti: I32 = 0
+                    while ti < len(segMembers[bi].types):
+                        if segMembers[bi].types[ti] >= 0:
+                            roots = roots.append(segMembers[bi].types[ti])
+                        ti = ti + 1
+                    bi = bi + 1
             s = s + 1
         var u4: I32 = 0
         while u4 < len(units):
-            if isNameIn(items = reused, value = unitPackages[u4]):
+            if unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[u4], path = unitPaths[u4]):
                 let oldAt: I32 = unitIndexInPaths(paths = previous.unitPaths, path = unitPaths[u4])
                 if oldAt >= 0 && oldAt < len(previous.exprTypes.units):
-                    roots = appendRowRoots(roots = roots, row = previous.exprTypes.units[oldAt].types)
+                    let oldRow: Array<I32> = previous.exprTypes.units[oldAt].types
+                    var ri: I32 = 0
+                    while ri < len(oldRow):
+                        if oldRow[ri] >= 0:
+                            roots = roots.append(oldRow[ri])
+                        ri = ri + 1
             u4 = u4 + 1
         var g: I32 = 0
         while g < len(previous.generics.instances):
             let inst: GenericInstance = previous.generics.instances[g]
-            if !instanceOwnedByDirty(inst = inst, state = previous, dirty = recomputed):
-                roots = appendInstanceRoots(roots = roots, inst = inst)
+            var keepInst: Bool = !isNameIn(items = resolveRecomputed, value = instanceOwnerPackage(inst = inst, state = previous))
+            if keepInst:
+                keepInst = !instanceUnitChanged(inst = inst, state = previous, changedUnits = changedUnits)
+            if keepInst:
+                if inst.returnType >= 0:
+                    roots = roots.append(inst.returnType)
+                if inst.selfType >= 0:
+                    roots = roots.append(inst.selfType)
+                var ii: I32 = 0
+                while ii < len(inst.paramTypes):
+                    if inst.paramTypes[ii] >= 0:
+                        roots = roots.append(inst.paramTypes[ii])
+                    ii = ii + 1
+                ii = 0
+                while ii < len(inst.overrides):
+                    if inst.overrides[ii].typeId >= 0:
+                        roots = roots.append(inst.overrides[ii].typeId)
+                    ii = ii + 1
+                ii = 0
+                while ii < len(inst.env.genericBindings):
+                    if inst.env.genericBindings[ii].typeId >= 0:
+                        roots = roots.append(inst.env.genericBindings[ii].typeId)
+                    ii = ii + 1
+                ii = 0
+                while ii < len(inst.env.types.overrides):
+                    if inst.env.types.overrides[ii].typeId >= 0:
+                        roots = roots.append(inst.env.types.overrides[ii].typeId)
+                    ii = ii + 1
+                if inst.unit >= 0 && inst.unit < len(inst.types.units):
+                    let instRow: Array<I32> = inst.types.units[inst.unit].types
+                    ii = 0
+                    while ii < len(instRow):
+                        if instRow[ii] >= 0:
+                            roots = roots.append(instRow[ii])
+                        ii = ii + 1
             g = g + 1
         let closure: TypeClosure = typeClosure(pool = prevPool, roots = roots)
         let materialized: TypeMaterialize = materializeTypeClosure(pool = pool, closure = closure)
@@ -815,7 +1118,7 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         oldToNew = fullPoolMap(size = len(prevPool.entries), origins = closure.origins, mapped = materialized.map)
         s = 0
         while s < len(segments):
-            if isNameIn(items = reused, value = segments[s].name):
+            if isNameIn(items = resolveKept, value = segments[s].name):
                 segments[s] = remapSegment(seg = segments[s], previous = previous, oldToNew = oldToNew, unitPaths = unitPaths)
             s = s + 1
     ; 阶段四：并表并判类型环，装配结果的本快照解析面就在这里定型。
@@ -863,7 +1166,7 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         exprTypes = makeExprTypes(units)
         var cu: I32 = 0
         while cu < len(units):
-            if isNameIn(items = reused, value = unitPackages[cu]):
+            if unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[cu], path = unitPaths[cu]):
                 let oldAt: I32 = unitIndexInPaths(paths = previous.unitPaths, path = unitPaths[cu])
                 if oldAt >= 0 && oldAt < len(previous.exprTypes.units):
                     let oldRow: Array<I32> = previous.exprTypes.units[oldAt].types
@@ -872,7 +1175,7 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         var poolCur: TypePool = env.types.pool
         var du: I32 = 0
         while du < len(units):
-            if !isNameIn(items = reused, value = unitPackages[du]):
+            if !unitKeptIn(resolveKept = resolveKept, changedUnits = changedUnits, pkg = unitPackages[du], path = unitPaths[du]):
                 let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = poolCur), unitIndex = du, types = exprTypes)
                 poolCur = one.pool
                 exprTypes = one.types
@@ -885,7 +1188,7 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         env.types = tableCur
         state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
         let genStart: I64 = module_loader.loadClockMillis()
-        let outcome: GenericOutcome = instantiateGenericsSegmented(env = env, units = units, exprTypes = exprTypes, pool = poolCur, previous = previous, dirty = recomputed, reused = reused, unitPackages = unitPackages, oldToNew = oldToNew, unitPaths = unitPaths)
+        let outcome: GenericOutcome = instantiateGenericsSegmented(env = env, units = units, exprTypes = exprTypes, pool = poolCur, previous = previous, resolveRecomputed = resolveRecomputed, resolveKept = resolveKept, changedUnits = changedUnits, unitPackages = unitPackages, oldToNew = oldToNew, unitPaths = unitPaths)
         var finalEnv: MemberEnv = outcome.env
         var tableEnv: TypeTable = finalEnv.types
         tableEnv.pool = outcome.generics.pool

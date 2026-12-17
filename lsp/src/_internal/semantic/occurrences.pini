@@ -27,14 +27,20 @@ isDecl: Bool = false
 kind: I32 = 0
 name: String = ""
 
-; 包级出现切片：包装配键、生成时的快照单元路径表与包内局部/出现行，供未改包复用。
+; 单元出现切片：单元路径、环境键与文本摘要合成的键、生成时快照单元路径表与单元局部/出现行。
 ; 行内 unit 与 L 目标按生成时的快照单元下标记，复用时按路径表重映射；S/I 目标本就是稳定键。
-(PackageOccurrenceSlice)
+(UnitOccurrenceSlice)
 key: String = ""
-packageName: String = ""
+unitPath: String = ""
 snapshotUnitPaths: Array<String> = []
 locals: Array<LocalEntry> = []
 occurrences: Array<Occurrence> = []
+
+; 包级出现切片：包名、环境键与逐单元切片；包内未改单元可单独复用。
+(PackageOccurrenceSlice)
+key: String = ""
+packageName: String = ""
+units: Array<UnitOccurrenceSlice> = []
 
 ; 出现复用结果：重映射成功时带出可装入快照的行与当前单元路径表，任一索引失效即拒复用。
 (OccurrenceMaterial)
@@ -682,8 +688,8 @@ occRemapOccurrences|func(rows: Array<Occurrence>, unitMap: Array<I32>, needsUnit
         i = i + 1
     return out
 
-; 复用切片：校验单元与类型映射后重映射行；任一索引失效即答 ok 假，由调用方重扫本包。
-occMaterializeSlice|func(_state: WorkspaceState, _slice: PackageOccurrenceSlice, _unitPaths: Array<String>,) -> (OccurrenceMaterial,):
+; 复用单元切片：校验单元与类型映射后重映射行；任一索引失效即答 ok 假，由调用方重扫该单元。
+occMaterializeUnit|func(_state: WorkspaceState, _slice: UnitOccurrenceSlice, _unitPaths: Array<String>,) -> (OccurrenceMaterial,):
     var out: OccurrenceMaterial = OccurrenceMaterial()
     let sameUnits: Bool = semantics.sameTextList(first = _slice.snapshotUnitPaths, second = _unitPaths)
     var unitMap: Array<I32> = []
@@ -708,38 +714,34 @@ occMaterializeSlice|func(_state: WorkspaceState, _slice: PackageOccurrenceSlice,
     out.occurrences = occurrences
     return out
 
-; 重扫包：按全局单元序收本包局部与出现位置，切成新切片返回。
-occScanPackage|func(_state: WorkspaceState, _packageName: String, _unitPaths: Array<String>,) -> (PackageOccurrenceSlice,):
-    var slice: PackageOccurrenceSlice = PackageOccurrenceSlice()
-    slice.packageName = _packageName
+; 扫描单个单元：只收本单元的局部与出现行，临时占用快照局部槽位后抽出切片。
+occScanOneUnit|func(_state: WorkspaceState, _unit: I32, _unitPaths: Array<String>,) -> (UnitOccurrenceSlice,):
+    var slice: UnitOccurrenceSlice = UnitOccurrenceSlice()
+    slice.unitPath = _state.units[_unit].path
     slice.snapshotUnitPaths = _unitPaths
-    var indices: Array<I32> = []
-    var u: I32 = 0
-    while u < len(_state.units):
-        if u < len(_state.assembly.unitPackages) && _state.assembly.unitPackages[u] == _packageName:
-            indices = indices.append(u)
-        u = u + 1
-    let localFrom: I32 = len(_state.locals)
-    let occFrom: I32 = len(_state.occurrences)
-    var k: I32 = 0
-    while k < len(indices):
-        let unitFrom: I32 = len(_state.locals)
-        occCollectUnitLocals(_state, indices[k])
-        let unit: I32 = indices[k]
-        if unit >= 0 && unit < len(_state.localUnitFrom):
-            _state.localUnitFrom[unit] = unitFrom
-            _state.localUnitCount[unit] = len(_state.locals) - unitFrom
-        k = k + 1
-    k = 0
-    while k < len(indices):
-        occScanUnit(_state, indices[k])
-        k = k + 1
-    slice.locals = _state.locals.slice(localFrom, len(_state.locals)).toArray()
-    slice.occurrences = _state.occurrences.slice(occFrom, len(_state.occurrences)).toArray()
+    _state.locals = []
+    _state.occurrences = []
+    _state.localUnitFrom[_unit] = 0
+    _state.localUnitCount[_unit] = 0
+    occCollectUnitLocals(_state, _unit)
+    _state.localUnitFrom[_unit] = 0
+    _state.localUnitCount[_unit] = len(_state.locals)
+    occScanUnit(_state, _unit)
+    slice.locals = _state.locals
+    slice.occurrences = _state.occurrences
     return slice
 
-; 重建索引：按包段复用未改包切片，只重扫改动包，并汇总成全局局部表与出现表。
-; 切片键为装配键；出现目标用稳定键，跨包与跨快照都不随下标漂移。
+; 单元切片查表：单元路径与键都相同才算可复用候选，未命中答 -1。
+occUnitSliceIndex|func(items: Array<UnitOccurrenceSlice>, unitPath: String, key: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i].unitPath == unitPath && items[i].key == key:
+            return i
+        i = i + 1
+    return -1
+
+; 重建索引：按包环境键与单元键复用未改单元切片，只重扫改动单元，并汇总成全局局部表与出现表。
+; 切片键为环境键加单元文本摘要；出现目标用稳定键，跨包与跨快照都不随下标漂移。
 rebuildOccurrenceIndex|func(_state: WorkspaceState, _previousSlices: Array<PackageOccurrenceSlice>,) -> ():
     _state.locals = []
     _state.occurrences = []
@@ -753,6 +755,7 @@ rebuildOccurrenceIndex|func(_state: WorkspaceState, _previousSlices: Array<Packa
     _state.localUnitFrom = scanFroms
     _state.localUnitCount = scanCounts
     let unitPaths: Array<String> = occUnitPaths(_state)
+    let identityTypes: Bool = semantics.isIdentityTypeMap(map = _state.assembly.typeMapFromPrevious)
     var slices: Array<PackageOccurrenceSlice> = []
     var reusedCount: I32 = 0
     var rescannedCount: I32 = 0
@@ -764,25 +767,48 @@ rebuildOccurrenceIndex|func(_state: WorkspaceState, _previousSlices: Array<Packa
             _state.packageOccurrences = slices
             return
         let seg: PackageSegment = _state.assembly.segments[s]
-        let key: String = semantics.assemblyKeyOf(summary = seg.summary)
-        let prevAt: I32 = occSliceIndex(items = _previousSlices, packageName = seg.name, key = key)
-        var slice: PackageOccurrenceSlice = PackageOccurrenceSlice()
-        var reused: Bool = false
-        if prevAt >= 0:
-            let material: OccurrenceMaterial = occMaterializeSlice(_state, _previousSlices[prevAt], unitPaths)
-            if material.ok:
-                slice = _previousSlices[prevAt]
-                slice.snapshotUnitPaths = unitPaths
-                slice.locals = material.locals
-                slice.occurrences = material.occurrences
-                reused = true
-        if reused:
-            reusedCount = reusedCount + 1
-        else:
+        let envKey: String = semantics.packageEnvKeyOf(summary = seg.summary)
+        let prevAt: I32 = occSliceIndex(items = _previousSlices, packageName = seg.name, key = envKey)
+        var pkgSlice: PackageOccurrenceSlice = PackageOccurrenceSlice()
+        pkgSlice.key = envKey
+        pkgSlice.packageName = seg.name
+        var pkgRescanned: Bool = false
+        var u: I32 = 0
+        while u < len(_state.units):
+            if u < len(_state.assembly.unitPackages) && _state.assembly.unitPackages[u] == seg.name:
+                let unitPath: String = _state.units[u].path
+                let unitKey: String = envKey + "|" + _state.units[u].textDigest
+                var unitSlice: UnitOccurrenceSlice = UnitOccurrenceSlice()
+                var reused: Bool = false
+                if prevAt >= 0:
+                    let prevUnit: I32 = occUnitSliceIndex(items = _previousSlices[prevAt].units, unitPath = unitPath, key = unitKey)
+                    if prevUnit >= 0:
+                        let prevSlice: UnitOccurrenceSlice = _previousSlices[prevAt].units[prevUnit]
+                        if identityTypes && semantics.sameTextList(first = prevSlice.snapshotUnitPaths, second = unitPaths):
+                            unitSlice.unitPath = unitPath
+                            unitSlice.snapshotUnitPaths = unitPaths
+                            unitSlice.locals = prevSlice.locals
+                            unitSlice.occurrences = prevSlice.occurrences
+                            reused = true
+                        else:
+                            let material: OccurrenceMaterial = occMaterializeUnit(_state, prevSlice, unitPaths)
+                            if material.ok:
+                                unitSlice.unitPath = unitPath
+                                unitSlice.snapshotUnitPaths = unitPaths
+                                unitSlice.locals = material.locals
+                                unitSlice.occurrences = material.occurrences
+                                reused = true
+                if !reused:
+                    unitSlice = occScanOneUnit(_state, u, unitPaths)
+                    pkgRescanned = true
+                unitSlice.key = unitKey
+                pkgSlice.units = pkgSlice.units.append(unitSlice)
+            u = u + 1
+        if pkgRescanned:
             rescannedCount = rescannedCount + 1
-            slice = occScanPackage(_state, seg.name, unitPaths)
-        slice.key = key
-        slices = slices.append(slice)
+        else:
+            reusedCount = reusedCount + 1
+        slices = slices.append(pkgSlice)
         s = s + 1
     var locals: Array<LocalEntry> = []
     var occurrences: Array<Occurrence> = []
@@ -795,19 +821,23 @@ rebuildOccurrenceIndex|func(_state: WorkspaceState, _previousSlices: Array<Packa
         ui = ui + 1
     s = 0
     while s < len(slices):
-        var i: I32 = 0
-        while i < len(slices[s].locals):
-            let row: LocalEntry = slices[s].locals[i]
-            if row.unit >= 0 && row.unit < len(localFroms):
-                if localFroms[row.unit] < 0:
-                    localFroms[row.unit] = len(locals)
-                localCounts[row.unit] = localCounts[row.unit] + 1
-            locals = locals.append(row)
-            i = i + 1
-        i = 0
-        while i < len(slices[s].occurrences):
-            occurrences = occurrences.append(slices[s].occurrences[i])
-            i = i + 1
+        var us: I32 = 0
+        while us < len(slices[s].units):
+            let one: UnitOccurrenceSlice = slices[s].units[us]
+            var i: I32 = 0
+            while i < len(one.locals):
+                let row: LocalEntry = one.locals[i]
+                if row.unit >= 0 && row.unit < len(localFroms):
+                    if localFroms[row.unit] < 0:
+                        localFroms[row.unit] = len(locals)
+                    localCounts[row.unit] = localCounts[row.unit] + 1
+                locals = locals.append(row)
+                i = i + 1
+            i = 0
+            while i < len(one.occurrences):
+                occurrences = occurrences.append(one.occurrences[i])
+                i = i + 1
+            us = us + 1
         s = s + 1
     _state.locals = locals
     _state.occurrences = occurrences
