@@ -6,24 +6,26 @@ syntax = "../../../../packages/syntax"
 semantics = "../../../../packages/semantics"
 module_loader = "../../../../packages/module-loader"
 
-; 局部下标：从身份串解析单元与声明起点并回查局部表，未命中答负一。
-semLocalIndexFromTarget|func(_state: WorkspaceState, _target: String,) -> (I32,):
+; 局部条目定位：从身份串解析单元与声明起点，在所在单元的局部切片里回查，未命中答 found 假。
+semLocalFromTarget|func(_state: WorkspaceState, _target: String,) -> (LocalLookup,):
+    var out: LocalLookup = LocalLookup()
     if !hasTextPrefix(_target, "L"):
-        return -1
+        return out
     let sep: I32 = _target.indexOf(":")
     if sep <= 1:
-        return -1
+        return out
     let unitAt: I32 = parseDecimal(_target.slice(1, sep))
     let start: I32 = parseDecimal(_target.substring(sep + 1, len(_target)))
-    let lrange: LocalEntryRange = localEntryRange(_state, unitAt)
-    var i: I32 = lrange.from
-    let end: I32 = lrange.from + lrange.count
-    while i < end:
-        let row: LocalEntry = _state.locals[i]
+    let rows: Array<LocalEntry> = unitLocalEntries(_state, unitAt)
+    var i: I32 = 0
+    while i < len(rows):
+        let row: LocalEntry = rows[i]
         if row.unit == unitAt && row.declStart == start:
-            return i
+            out.found = true
+            out.row = row
+            return out
         i = i + 1
-    return -1
+    return out
 
 ; 成员错误解析：布尔成员取值取缺省，仅 true 才真。
 memberBool|func(_doc: support.JsonDocument, _node: I32, _key: String, _fallback: Bool,) -> (Bool,):
@@ -42,17 +44,17 @@ hoverResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,
     let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
     if hit.unit < 0:
         return "null"
-    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
-    if at < 0:
+    let occ: Occurrence = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if len(occ.target) == 0:
         return "null"
-    let occ: Occurrence = state.occurrences[at]
     var markdown: String = ""
     if hasTextPrefix(occ.target, "S"):
         let symbol: I32 = semantics.stableIndexOf(ids = state.stableSymbols, id = occ.target.substring(1, len(occ.target)))
         markdown = semSymbolHover(state, symbol)
     elif hasTextPrefix(occ.target, "L"):
-        let localAt: I32 = semLocalIndexFromTarget(state, occ.target)
-        markdown = semLocalHover(state, localAt)
+        let foundLocal: LocalLookup = semLocalFromTarget(state, occ.target)
+        if foundLocal.found:
+            markdown = semLocalHover(state, foundLocal.row)
     elif hasTextPrefix(occ.target, "B"):
         markdown = semBuiltinHover(state, occ.target)
     elif hasTextPrefix(occ.target, "I"):
@@ -94,20 +96,20 @@ navResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32, _
     let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
     if hit.unit < 0:
         return "null"
-    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
+    let occ: Occurrence = occurrenceAtOffset(state, hit.unit, hit.offset)
     let utf16: Bool = _server.positionEncoding == 1
     if _mode == 0:
-        if at < 0:
+        if len(occ.target) == 0:
             return "null"
-        return semDeclLocationArray(state, state.occurrences[at].target, utf16)
+        return semDeclLocationArray(state, occ.target, utf16)
     if _mode == 1:
-        return navTypeDefinition(state, hit, at, utf16)
-    return navImplementation(state, hit, at, utf16)
+        return navTypeDefinition(state, hit, occ, utf16)
+    return navImplementation(state, hit, occ, utf16)
 
 ; 类型定义：符号为类型本身时跳到声明，否则取光标处表达式的类型名再查顶层符号。
-navTypeDefinition|func(_state: WorkspaceState, _hit: PositionHit, _occAt: I32, _utf16: Bool,) -> (String,):
-    if _occAt >= 0 && hasTextPrefix(_state.occurrences[_occAt].target, "S"):
-        let symbol: I32 = semantics.stableIndexOf(ids = _state.stableSymbols, id = _state.occurrences[_occAt].target.substring(1, len(_state.occurrences[_occAt].target)))
+navTypeDefinition|func(_state: WorkspaceState, _hit: PositionHit, _occ: Occurrence, _utf16: Bool,) -> (String,):
+    if len(_occ.target) > 0 && hasTextPrefix(_occ.target, "S"):
+        let symbol: I32 = semantics.stableIndexOf(ids = _state.stableSymbols, id = _occ.target.substring(1, len(_occ.target)))
         if symbol >= 0 && symbol < len(_state.env.table.symbols):
             if semantics.isSymbolKind(kind = _state.env.table.symbols[symbol].kind, expected = .symbolType):
                 return semDeclLocationArray(_state, occSymbolTarget(_state, symbol), _utf16)
@@ -138,9 +140,9 @@ navTypeDefinition|func(_state: WorkspaceState, _hit: PositionHit, _occAt: I32, _
     return semDeclLocationArray(_state, occSymbolTarget(_state, symbol), _utf16)
 
 ; 实现跳转：特征名找实现目标同名的块，特征方法名找各实现块里的同名方法。
-navImplementation|func(_state: WorkspaceState, _hit: PositionHit, _occAt: I32, _utf16: Bool,) -> (String,):
-    if _occurrence_valid(_occAt, _state) && hasTextPrefix(_state.occurrences[_occAt].target, "S"):
-        let raw: String = _state.occurrences[_occAt].target.substring(1, len(_state.occurrences[_occAt].target))
+navImplementation|func(_state: WorkspaceState, _hit: PositionHit, _occ: Occurrence, _utf16: Bool,) -> (String,):
+    if len(_occ.target) > 0 && hasTextPrefix(_occ.target, "S"):
+        let raw: String = _occ.target.substring(1, len(_occ.target))
         let symbol: I32 = semantics.stableIndexOf(ids = _state.stableSymbols, id = raw)
         if symbol >= 0 && symbol < len(_state.env.table.symbols):
             let sym: semantics.Symbol = _state.env.table.symbols[symbol]
@@ -175,10 +177,6 @@ navImplementation|func(_state: WorkspaceState, _hit: PositionHit, _occAt: I32, _
             return support.jsonArrayText(items)
     return "null"
 
-; 出现下标有效性：越界视为无效。
-_occurrence_valid|func(_at: I32, _state: WorkspaceState,) -> (Bool,):
-    return _at >= 0 && _at < len(_state.occurrences)
-
 ; 引用响应：按目标取全部出现位，按单元与起点排序，可按是否含声明过滤。
 referencesResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32,) -> (String,):
     if !snapshotReadable(_server):
@@ -189,10 +187,10 @@ referencesResponse|func(_server: LspServer, _doc: support.JsonDocument, _params:
     let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
     if hit.unit < 0:
         return "[]"
-    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
-    if at < 0:
+    let occHit: Occurrence = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if len(occHit.target) == 0:
         return "[]"
-    let target: String = state.occurrences[at].target
+    let target: String = occHit.target
     let ctx: I32 = memberNode(_doc, _params, "context")
     let includeDecl: Bool = memberBool(_doc, ctx, "includeDeclaration", false)
     let rows: Array<Occurrence> = targetOccurrences(state, target, includeDecl)
@@ -238,11 +236,8 @@ prepareRenameResponse|func(_server: LspServer, _doc: support.JsonDocument, _para
     let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
     if hit.unit < 0:
         return "null"
-    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
-    if at < 0:
-        return "null"
-    let occ: Occurrence = state.occurrences[at]
-    if hasTextPrefix(occ.target, "B") || len(occ.target) == 0:
+    let occ: Occurrence = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if len(occ.target) == 0 || hasTextPrefix(occ.target, "B"):
         return "null"
     var fields: Array<support.JsonMember> = []
     fields = fields.append(support.jsonMember("range", semRangeJsonIn(state, occ.unit, occ.start, occ.end, _server.positionEncoding == 1)))
@@ -273,10 +268,9 @@ renameResponse|func(_server: LspServer, _doc: support.JsonDocument, _params: I32
     let hit: PositionHit = semHitFromParams(_server, _doc, _params, state)
     if hit.unit < 0:
         return rpcErrorBody(_idText, -32602, "无法定位重命名目标")
-    let at: I32 = occurrenceAtOffset(state, hit.unit, hit.offset)
-    if at < 0:
+    let occ: Occurrence = occurrenceAtOffset(state, hit.unit, hit.offset)
+    if len(occ.target) == 0:
         return rpcErrorBody(_idText, -32602, "无法定位重命名目标")
-    let occ: Occurrence = state.occurrences[at]
     let newName: String = memberString(_doc, _params, "newName")
     if !validRenameText(newName) || hasTextPrefix(occ.target, "B"):
         return rpcErrorBody(_idText, -32602, "新名字不合法或目标不可改名")

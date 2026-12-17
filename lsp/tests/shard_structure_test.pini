@@ -1,0 +1,58 @@
+; 分片结构：包段持有分片与出现切片，画像逐包给出分片、出现与诊断的常驻字节归因。
+[shard_structure_test|import]
+support = "../../packages/support"
+
+; 分片夹具根：多包语义工作区目录。
+分片结构根目录|func() -> (String,):
+    return moduleRoot() + "/../fixtures/lsp/workspaces/semantic"
+
+; 分片开会话：初始化并握手夹具工作区。
+分片结构开会话|func(_server: LspServer, _root: String,) -> ():
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + _root + "\"}}"
+    let ignoredA: Array<String> = handleIncomingBody(_server, initReq)
+    let ignoredB: Array<String> = handleIncomingBody(_server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    return
+
+; 分片重建：发显式重建并驱动后台任务到完成。
+分片结构重建|func(_server: LspServer,) -> (Array<String>,):
+    let initial: Array<String> = handleIncomingBody(_server, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    let driven: Array<String> = driveIndexToCompletion(_server)
+    return appendFrameList(initial, driven)
+
+; 分片结构包字节归因：重建后每包有分片、出现与诊断字节，合计与画像总计一致，扁平出现表已清空。
+分片结构包字节归因|test() -> ():
+    let root: String = 分片结构根目录()
+    let server: LspServer = LspServer()
+    分片结构开会话(server, root)
+    let outputs: Array<String> = 分片结构重建(server)
+    assert(len(outputs) > 0, "重建应输出帧")
+    let state: WorkspaceState = server.workspace
+    assert(state.ready, "重建后快照应就绪")
+    assert(len(state.locals) == 0 && len(state.occurrences) == 0, "扫描缓冲应已清空，扁平出现表不再常驻")
+    assert(len(state.packageOccurrences) > 0, "出现表应由包切片持有")
+    var unitSliceCount: I32 = 0
+    var s: I32 = 0
+    while s < len(state.packageOccurrences):
+        let pkg: PackageOccurrenceSlice = state.packageOccurrences[s]
+        assert(len(pkg.packageName) > 0 && len(pkg.units) > 0, "包出现切片应有包名与单元切片")
+        unitSliceCount = unitSliceCount + len(pkg.units)
+        s = s + 1
+    assert(unitSliceCount > 0, "单元出现切片应非空")
+    let pkgs: Array<PackageTiming> = state.profile.packages
+    let segs: Array<semantics.PackageSegment> = state.assembly.segments
+    assert(len(pkgs) == len(segs), "画像包行数应与包段数一致")
+    var total: I32 = 0
+    var i: I32 = 0
+    while i < len(pkgs):
+        let row: PackageTiming = pkgs[i]
+        let seg: semantics.PackageSegment = segs[i]
+        assert(len(row.name) > 0 && row.name == seg.name, "包行名字应与包段一致")
+        assert(seg.shard.name == seg.name, "包段应持有同名分片")
+        assert(row.shardBytes == seg.shard.residentBytes, "画像分片字节应等于包段分片常驻估算")
+        assert(row.shardBytes > 0, "分片字节应为正：" + row.name)
+        assert(row.occurrenceBytes > 0, "出现字节应为正：" + row.name)
+        assert(row.residentBytes == row.shardBytes + row.occurrenceBytes + row.diagnosticBytes, "归因合计应等于三项之和")
+        total = total + row.residentBytes
+        i = i + 1
+    assert(total > 0 && total == state.profile.totalResidentBytes, "包段字节合计应与画像总计一致")
+    return
