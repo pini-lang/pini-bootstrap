@@ -30,10 +30,10 @@ path: String = ""
 (GivenCycleCheck)
 cycles: Array<GivenCycle> = []
 
-; 声明收集结果：区间表与给定块名表一起回，调用方只维护一份。
-(ScopeCollect)
-scopes: Array<GivenScope> = []
-givenNames: Array<String> = []
+; 名字槽：按名字排序的索引项，供环检测按名字查作用域。
+(ScopeNameSlot)
+name: String = ""
+index: I32 = 0
 
 ; 名字查表：小表线性扫，调用点不多。
 hasCycleName|func(items: Array<String>, value: String,) -> (Bool,):
@@ -44,28 +44,79 @@ hasCycleName|func(items: Array<String>, value: String,) -> (Bool,):
         i = i + 1
     return false
 
-; 区间归属：包含该偏移且区间最小者胜；方法嵌在类型体里，故必须比区间大小。
-ownerOfOffset|func(scopes: Array<GivenScope>, offset: I32,) -> (I32,):
+; 区间归属：包含该偏移且区间最小者胜；只在给定单元区间内找，方法嵌在类型体里故必须比区间大小。
+ownerOfOffset|func(scopes: Array<GivenScope>, from: I32, count: I32, offset: I32,) -> (I32,):
     var best: I32 = -1
     var bestSpan: I32 = 0
-    var i: I32 = 0
-    while i < len(scopes):
-        let scope: GivenScope = scopes[i]
-        if offset >= scope.start && offset < scope.end:
-            let span: I32 = scope.end - scope.start
+    let end: I32 = from + count
+    var i: I32 = from
+    while i < end:
+        if offset >= scopes[i].start && offset < scopes[i].end:
+            let span: I32 = scopes[i].end - scopes[i].start
             if best < 0 || span < bestSpan:
                 best = i
                 bestSpan = span
         i = i + 1
     return best
 
-; 按名字找声明：重名时取先登记者，与符号表口径一致。
-scopeByName|func(scopes: Array<GivenScope>, name: String,) -> (I32,):
+; 按名字查作用域：先建排序槽表，再二分；重名取先登记者。
+scopeNameSlots|func(scopes: Array<GivenScope>,) -> (Array<ScopeNameSlot>,):
+    var out: Array<ScopeNameSlot> = []
     var i: I32 = 0
     while i < len(scopes):
-        if scopes[i].name == name:
-            return i
+        var one: ScopeNameSlot = ScopeNameSlot()
+        one.name = scopes[i].name
+        one.index = i
+        out = out.append(one)
         i = i + 1
+    return sortScopeSlots(items = out)
+
+sortScopeSlots|func(items: Array<ScopeNameSlot>,) -> (Array<ScopeNameSlot>,):
+    let n: I32 = len(items)
+    if n <= 1:
+        return items
+    let mid: I32 = n / 2
+    var left: Array<ScopeNameSlot> = []
+    var right: Array<ScopeNameSlot> = []
+    var i: I32 = 0
+    while i < mid:
+        left = left.append(items[i])
+        i = i + 1
+    while i < n:
+        right = right.append(items[i])
+        i = i + 1
+    left = sortScopeSlots(items = left)
+    right = sortScopeSlots(items = right)
+    var out: Array<ScopeNameSlot> = []
+    var a: I32 = 0
+    var b: I32 = 0
+    while a < len(left) && b < len(right):
+        if support.compareText(left = left[a].name, right = right[b].name) <= 0:
+            out = out.append(left[a])
+            a = a + 1
+        else:
+            out = out.append(right[b])
+            b = b + 1
+    while a < len(left):
+        out = out.append(left[a])
+        a = a + 1
+    while b < len(right):
+        out = out.append(right[b])
+        b = b + 1
+    return out
+
+scopeByName|func(slots: Array<ScopeNameSlot>, name: String,) -> (I32,):
+    var lo: I32 = 0
+    var hi: I32 = len(slots)
+    while lo < hi:
+        let mid: I32 = (lo + hi) / 2
+        let order: I32 = support.compareText(left = slots[mid].name, right = name)
+        if order == 0:
+            return slots[mid].index
+        if order < 0:
+            lo = mid + 1
+        else:
+            hi = mid
     return -1
 
 ; 声明末位：类型与给定块的 end 停在块头，成员带的初值要往后取到最后一个子节点。
@@ -79,47 +130,45 @@ scopeEndOf|func(unit: module_loader.CompilationUnit, decl: syntax.DeclNode,) -> 
         i = i + 1
     return end
 
-; 声明收集：给定块、顶层函数、类型与实现块里的方法；嵌套函数按方法名进去。
-collectScope|func(scopes: Array<GivenScope>, givenNames: Array<String>, unit: module_loader.CompilationUnit, bytes: Array<U8>, unitIndex: I32, declId: I32,) -> (ScopeCollect,):
-    var out: ScopeCollect = ScopeCollect()
-    out.scopes = scopes
-    out.givenNames = givenNames
-    let decl: DeclNode = unit.ast.decls[declId]
-    let name: String = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
-    if syntax.isGivenDeclCode(decl.kind):
-        var one: GivenScope = GivenScope()
-        one.name = name
-        one.start = decl.start
-        one.end = scopeEndOf(unit = unit, decl = decl)
-        one.isGiven = true
-        one.unit = unitIndex
-        one.decl = declId
-        out.scopes = out.scopes.append(one)
-        out.givenNames = out.givenNames.append(name)
-        return out
-    if syntax.isFunctionDeclCode(decl.kind):
-        var one: GivenScope = GivenScope()
-        one.name = name
-        one.start = decl.start
-        one.end = decl.end
-        one.unit = unitIndex
-        one.decl = declId
-        out.scopes = out.scopes.append(one)
-        return out
-    if isTypeDecl(decl) || syntax.isImplDeclCode(decl.kind):
-        var i: I32 = 0
-        while i < len(decl.kids):
-            let member: DeclNode = unit.ast.decls[decl.kids[i]]
-            if syntax.isFunctionDeclCode(member.kind):
-                let memberName: String = decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
-                var one: GivenScope = GivenScope()
-                one.name = name + "." + memberName
-                one.start = member.start
-                one.end = member.end
-                one.unit = unitIndex
-                one.decl = decl.kids[i]
-                out.scopes = out.scopes.append(one)
-            i = i + 1
+; 单单元声明收集：给定块、顶层函数、类型与实现块里的方法；调用方在一次合并进全局表。
+collectUnitScopes|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, unitIndex: I32,) -> (Array<GivenScope>,):
+    var out: Array<GivenScope> = []
+    var i: I32 = 0
+    while i < len(unit.ast.items):
+        let decl: DeclNode = unit.ast.decls[unit.ast.items[i]]
+        let name: String = decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+        if syntax.isGivenDeclCode(decl.kind):
+            var one: GivenScope = GivenScope()
+            one.name = name
+            one.start = decl.start
+            one.end = scopeEndOf(unit = unit, decl = decl)
+            one.isGiven = true
+            one.unit = unitIndex
+            one.decl = unit.ast.items[i]
+            out = out.append(one)
+        elif syntax.isFunctionDeclCode(decl.kind):
+            var one: GivenScope = GivenScope()
+            one.name = name
+            one.start = decl.start
+            one.end = decl.end
+            one.unit = unitIndex
+            one.decl = unit.ast.items[i]
+            out = out.append(one)
+        elif isTypeDecl(decl) || syntax.isImplDeclCode(decl.kind):
+            var m: I32 = 0
+            while m < len(decl.kids):
+                let member: DeclNode = unit.ast.decls[decl.kids[m]]
+                if syntax.isFunctionDeclCode(member.kind):
+                    let memberName: String = decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+                    var one: GivenScope = GivenScope()
+                    one.name = name + "." + memberName
+                    one.start = member.start
+                    one.end = member.end
+                    one.unit = unitIndex
+                    one.decl = decl.kids[m]
+                    out = out.append(one)
+                m = m + 1
+        i = i + 1
     return out
 
 ; 被调方名字：标识符取原名，成员取 `接收者.成员`；函数值调用与其余形态答空串。
@@ -164,16 +213,16 @@ omittedGivenOf|func(env: MemberEnv, scopes: Array<GivenScope>, calleeAt: I32, ar
         i = i + 1
     return out
 
-; 调用点收集：逐单元逐表达式找调用，按区间归属定发起者，按形参表定取用边。
-collectEdges|func(edges: Array<CycleEdge>, env: MemberEnv, scopes: Array<GivenScope>, unitIndex: I32,) -> (Array<CycleEdge>,):
-    var out: Array<CycleEdge> = edges
+; 单单元调用点收集：逐表达式找调用，按区间归属定发起者，按形参表定取用边；结果由调用方合并。
+collectUnitEdges|func(env: MemberEnv, scopes: Array<GivenScope>, slots: Array<ScopeNameSlot>, unitIndex: I32, scopeFrom: I32, scopeCount: I32,) -> (Array<CycleEdge>,):
+    var out: Array<CycleEdge> = []
     let unit: CompilationUnit = env.units[unitIndex]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     var i: I32 = 0
     while i < unit.ast.exprCount():
         if unit.ast.isCallExpr(i):
             let expr: ExprNode = unit.ast.exprAt(i)
-            let fromAt: I32 = ownerOfOffset(scopes = scopes, offset = expr.start)
+            let fromAt: I32 = ownerOfOffset(scopes = scopes, from = scopeFrom, count = scopeCount, offset = expr.start)
             if fromAt >= 0:
                 let fromName: String = scopes[fromAt].name
                 let target: String = callTargetName(unit = unit, bytes = bytes, node = i)
@@ -182,7 +231,7 @@ collectEdges|func(edges: Array<CycleEdge>, env: MemberEnv, scopes: Array<GivenSc
                     callEdge.from = fromName
                     callEdge.to = target
                     out = out.append(callEdge)
-                    let calleeAt: I32 = scopeByName(scopes = scopes, name = target)
+                    let calleeAt: I32 = scopeByName(slots = slots, name = target)
                     let args: I32 = len(expr.kids) - 1
                     let givens: Array<String> = omittedGivenOf(env = env, scopes = scopes, calleeAt = calleeAt, argCount = args)
                     var g: I32 = 0
@@ -271,23 +320,33 @@ checkGivenCycles|func(env: MemberEnv,) -> (GivenCycleCheck,):
     var out: GivenCycleCheck = GivenCycleCheck()
     var scopes: Array<GivenScope> = []
     var givenNames: Array<String> = []
+    var unitScopeFrom: Array<I32> = []
+    var unitScopeCount: Array<I32> = []
     var u: I32 = 0
     while u < len(env.units):
         let unit: CompilationUnit = env.units[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
+        let part: Array<GivenScope> = collectUnitScopes(unit = unit, bytes = bytes, unitIndex = u)
+        unitScopeFrom = unitScopeFrom.append(len(scopes))
         var i: I32 = 0
-        while i < len(unit.ast.items):
-            let collected: ScopeCollect = collectScope(scopes = scopes, givenNames = givenNames, unit = unit, bytes = bytes, unitIndex = u, declId = unit.ast.items[i])
-            scopes = collected.scopes
-            givenNames = collected.givenNames
+        while i < len(part):
+            scopes = scopes.append(part[i])
+            if part[i].isGiven:
+                givenNames = givenNames.append(part[i].name)
             i = i + 1
+        unitScopeCount = unitScopeCount.append(len(scopes) - unitScopeFrom[u])
         u = u + 1
     if len(givenNames) == 0:
         return out
+    let slots: Array<ScopeNameSlot> = scopeNameSlots(scopes = scopes)
     var edges: Array<CycleEdge> = []
     u = 0
     while u < len(env.units):
-        edges = collectEdges(edges = edges, env = env, scopes = scopes, unitIndex = u)
+        let part: Array<CycleEdge> = collectUnitEdges(env = env, scopes = scopes, slots = slots, unitIndex = u, scopeFrom = unitScopeFrom[u], scopeCount = unitScopeCount[u])
+        var j: I32 = 0
+        while j < len(part):
+            edges = edges.append(part[j])
+            j = j + 1
         u = u + 1
     var reported: Array<String> = []
     var g: I32 = 0
@@ -299,7 +358,7 @@ checkGivenCycles|func(env: MemberEnv,) -> (GivenCycleCheck,):
             let text: String = cyclePathText(path = rotated)
             if !hasCycleName(items = reported, value = text):
                 reported = reported.append(text)
-                let scopeAt: I32 = scopeByName(scopes = scopes, name = rotated[0])
+                let scopeAt: I32 = scopeByName(slots = slots, name = rotated[0])
                 var one: GivenCycle = GivenCycle()
                 one.path = text
                 if scopeAt >= 0:
