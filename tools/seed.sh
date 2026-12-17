@@ -63,6 +63,10 @@ seed_ensure() {
     if [ "$fetched" -eq 1 ] || [ ! -x "$dir/.build/release/pini" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$rev" ]; then
         echo "种子构建中：${dir}（首次或换提交后要几分钟）" >&2
         rm -f "$stamp"
+        # 换提交时 C 模块的头可能新增符号，而显式模块缓存只看模块映射内容：
+        # umbrella 目录映射没变就复用旧 PCM，新符号找不到。先清掉这两处缓存再构建。
+        rm -rf "$dir/.build/out/ModuleCache.noindex" \
+            "$dir/.build/out/Intermediates.noindex/SwiftExplicitPrecompiledModules"
         if ! ( cd "$dir" && swift build -c release --disable-sandbox ); then
             echo " 行不通  [种子] 构建失败；先在该目录手工 swift build 看报错" >&2
             return 1
