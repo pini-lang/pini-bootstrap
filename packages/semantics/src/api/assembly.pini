@@ -1248,3 +1248,113 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
 ; 装配入口：无前态时按全量包组装配，等价于首轮分段装配。
 assembleFresh|func(groups: Array<module_loader.PackageUnits>,) -> (AssemblyState,):
     return assemblePackages(groups = groups, previous = AssemblyState())
+
+; 单包独立装配：只装一个包，依赖以接口摘要为输入，不读依赖单元与整工作区环境。
+; 依赖符号只并入查找表，类型闭包物化进本池，依赖摘要进包摘要键；结果状态只含本包包段。
+assembleIndependent|func(group: module_loader.PackageUnits, interfaces: Array<PackageInterface>, stdlibDigest: String,) -> (AssemblyState,):
+    let units: Array<CompilationUnit> = sortedUnits(group.units)
+    var unitPaths: Array<String> = []
+    var unitPackages: Array<String> = []
+    var unitDigests: Array<String> = []
+    var i: I32 = 0
+    while i < len(units):
+        unitPaths = unitPaths.append(units[i].path)
+        unitPackages = unitPackages.append(group.name)
+        unitDigests = unitDigests.append(units[i].textDigest)
+        i = i + 1
+    var plan: GroupPlan = GroupPlan()
+    plan.name = group.name
+    plan.rootPath = group.rootPath
+    plan.requires = summarySortedTexts(items = group.requires)
+    plan.sourceDigest = packageSourceDigest(units = units)
+    plan.declSurface = packageDeclSurfaceDigest(units = units)
+    let registerStart: I64 = module_loader.loadClockMillis()
+    plan.table = registerPackage(group.units)
+    plan.registerMs = (module_loader.loadClockMillis() - registerStart) as I32
+    var lookupTable: SymbolTable = plan.table
+    var pool: TypePool = TypePool()
+    var depRows: Array<DependencyDigest> = []
+    var d: I32 = 0
+    while d < len(plan.requires):
+        var row: DependencyDigest = DependencyDigest()
+        row.name = plan.requires[d]
+        let at: I32 = interfaceIndexByName(interfaces = interfaces, name = plan.requires[d])
+        if at >= 0:
+            let iface: PackageInterface = interfaces[at]
+            row.digest = iface.interfaceDigest
+            let materialized: TypeMaterialize = materializeInterface(pool = pool, iface = iface)
+            pool = materialized.pool
+            lookupTable = mergeInterfaceSymbols(table = lookupTable, iface = iface)
+        depRows = depRows.append(row)
+        d = d + 1
+    let deps: Array<DependencyDigest> = sortedDependencyDigests(items = depRows)
+    let params: TypeParams = collectTypeParams(units = units, pool = pool)
+    pool = params.pool
+    var resolveEnv: TypeEnv = TypeEnv()
+    resolveEnv.units = units
+    resolveEnv.table = lookupTable
+    resolveEnv.genericBindings = params.bindings
+    resolveEnv.interfaces = interfaces
+    var stage: TypePass = TypePass()
+    stage.pool = pool
+    let errFrom: I32 = len(pool.errors)
+    let resolveStart: I64 = module_loader.loadClockMillis()
+    var k: I32 = 0
+    while k < len(units):
+        stage = resolveUnit(stage = stage, env = resolveEnv, unitIndex = k)
+        k = k + 1
+    let resolveMs: I32 = (module_loader.loadClockMillis() - resolveStart) as I32
+    pool = stage.pool
+    var seg: PackageSegment = PackageSegment()
+    seg.name = plan.name
+    seg.rootPath = plan.rootPath
+    seg.requires = plan.requires
+    seg.unitPaths = unitPaths
+    seg.sourceDigest = plan.sourceDigest
+    seg.declSurface = plan.declSurface
+    seg.stdlibDigest = stdlibDigest
+    seg.symbolsTable = plan.table
+    seg.bindings = stage.bindings
+    seg.members = stage.members
+    seg.resolveErrors = errorSlice(items = pool.errors, from = errFrom, to = len(pool.errors))
+    seg.recomputed = true
+    seg.registerMs = plan.registerMs
+    seg.resolveMs = resolveMs
+    var unitIdx: Array<I32> = []
+    k = 0
+    while k < len(units):
+        unitIdx = insertSortedIndex(items = unitIdx, value = k)
+        k = k + 1
+    let summary: PackageSummary = packageSummary(name = plan.name, rootPath = plan.rootPath, units = units, allUnits = units, unitIndices = unitIdx, bindings = seg.bindings, pool = pool, table = seg.symbolsTable, stdlibDigest = stdlibDigest, dependencyDigests = deps)
+    seg.summary = summary
+    seg.interfaceDigest = summary.interfaceDigest
+    seg.dependencyDigests = deps
+    var cycleStage: TypePass = TypePass()
+    cycleStage.pool = pool
+    cycleStage.bindings = seg.bindings
+    cycleStage.members = seg.members
+    cycleStage = checkTypeCycles(cycleStage)
+    pool = cycleStage.pool
+    var mergedTypes: TypeTable = TypeTable()
+    mergedTypes.pool = pool
+    mergedTypes.bindings = seg.bindings
+    mergedTypes.members = seg.members
+    mergedTypes.unitStart = unitStarts(bindings = seg.bindings, unitCount = len(units))
+    var segments: Array<PackageSegment> = []
+    segments = segments.append(seg)
+    var recomputed: Array<String> = []
+    recomputed = recomputed.append(plan.name)
+    var state: AssemblyState = AssemblyState()
+    state.revision = 1
+    state.unitPaths = unitPaths
+    state.unitPackages = unitPackages
+    state.unitDigests = unitDigests
+    state.segments = segments
+    state.recomputed = recomputed
+    state.reused = []
+    state.table = lookupTable
+    state.types = mergedTypes
+    state.registerMs = plan.registerMs
+    state.resolveMs = resolveMs
+    state.env = makeMemberEnv(units = units, table = lookupTable, types = mergedTypes)
+    return state

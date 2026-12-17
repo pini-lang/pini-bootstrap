@@ -1,0 +1,131 @@
+; 包接口摘要：包对外供依赖方独立装配的符号、成员与类型闭包，可跨装配物化注入。
+; 摘要按包段取，类型下标一律译成闭包局部下标；注入时经类型闭包回填翻译。
+[package_interface|import]
+module_loader = "../../../module-loader"
+
+; 接口声明条目：声明名、文件与偏移、类别码、泛型形参个数与绑定类型（闭包局部下标）。
+(InterfaceDecl)
+name: String = ""
+file: String = ""
+offset: I32 = 0
+kind: I32 = -1
+genericArity: I32 = 0
+typeId: I32 = -1
+
+; 包接口摘要：包名、接口摘要、依赖摘要表、符号切片、成员切片、声明条目与类型闭包。
+(PackageInterface)
+name: String = ""
+rootPath: String = ""
+interfaceDigest: String = ""
+dependencyDigests: Array<DependencyDigest> = []
+symbols: Array<Symbol> = []
+members: Array<TypeMember> = []
+decls: Array<InterfaceDecl> = []
+closure: TypeClosure = TypeClosure()
+
+; 接口查下标：按包名线性查，未命中答 -1。
+interfaceIndexByName|func(interfaces: Array<PackageInterface>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(interfaces):
+        if interfaces[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 接口名查声明：按名在接口声明条目里找首个命中，空名或未命中答空条目。
+interfaceDeclOfName|func(interfaces: Array<PackageInterface>, name: String,) -> (InterfaceDecl,):
+    if len(name) == 0:
+        return InterfaceDecl()
+    var i: I32 = 0
+    while i < len(interfaces):
+        let rows: Array<InterfaceDecl> = interfaces[i].decls
+        var j: I32 = 0
+        while j < len(rows):
+            if rows[j].name == name && rows[j].kind >= 0:
+                return rows[j]
+            j = j + 1
+        i = i + 1
+    return InterfaceDecl()
+
+; 接口摘要构造：从已装配状态取一个包段，收符号、成员、声明条目并抽类型闭包。
+packageInterfaceOf|func(state: AssemblyState, packageName: String,) -> (PackageInterface,):
+    var out: PackageInterface = PackageInterface()
+    let seg: PackageSegment = segmentOf(state = state, name = packageName)
+    if len(seg.name) == 0:
+        return out
+    out.name = seg.name
+    out.rootPath = seg.rootPath
+    out.interfaceDigest = seg.interfaceDigest
+    out.dependencyDigests = seg.dependencyDigests
+    out.symbols = seg.symbolsTable.symbols
+    let env: MemberEnv = state.env
+    let pool: TypePool = env.types.pool
+    var roots: Array<I32> = []
+    var i: I32 = 0
+    while i < len(seg.bindings):
+        if seg.bindings[i].typeId >= 0:
+            roots = roots.append(seg.bindings[i].typeId)
+        i = i + 1
+    i = 0
+    while i < len(seg.members):
+        var t: I32 = 0
+        while t < len(seg.members[i].types):
+            if seg.members[i].types[t] >= 0:
+                roots = roots.append(seg.members[i].types[t])
+            t = t + 1
+        i = i + 1
+    let closure: TypeClosure = typeClosure(pool = pool, roots = roots)
+    out.closure = closure
+    var sourceToLocal: Array<I32> = []
+    var n: I32 = 0
+    while n < len(pool.entries):
+        sourceToLocal = sourceToLocal.append(-1)
+        n = n + 1
+    n = 0
+    while n < len(closure.origins):
+        let origin: I32 = closure.origins[n]
+        if origin >= 0 && origin < len(sourceToLocal):
+            sourceToLocal[origin] = n
+        n = n + 1
+    var members: Array<TypeMember> = []
+    i = 0
+    while i < len(seg.members):
+        var member: TypeMember = seg.members[i]
+        member.types = remapTypeIds(map = sourceToLocal, ids = member.types)
+        members = members.append(member)
+        i = i + 1
+    out.members = members
+    var decls: Array<InterfaceDecl> = []
+    i = 0
+    while i < len(out.symbols):
+        let symbol: Symbol = out.symbols[i]
+        var row: InterfaceDecl = InterfaceDecl()
+        row.name = symbol.spelling
+        let ref: DeclRef = lookupDecl(index = env.decls, file = symbol.file, offset = symbol.offset)
+        row.file = symbol.file
+        if ref.unit >= 0 && ref.unit < len(env.units) && ref.decl >= 0 && ref.decl < len(env.units[ref.unit].ast.decls):
+            let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
+            row.offset = decl.start
+            row.kind = decl.kind
+            row.genericArity = len(decl.generic)
+            row.typeId = remapTypeId(map = sourceToLocal, id = env.types.typeOf(unit = ref.unit, decl = ref.decl))
+        else:
+            row.offset = symbol.offset
+        decls = decls.append(row)
+        i = i + 1
+    out.decls = decls
+    return out
+
+; 接口物化：把接口类型闭包驻留进目标池，回填结果给出闭包局部下标到目标池的映射。
+materializeInterface|func(pool: TypePool, iface: PackageInterface,) -> (TypeMaterialize,):
+    return materializeTypeClosure(pool = pool, closure = iface.closure)
+
+; 接口符号并入：逐条追加到查找表并重建顶层索引，不改原表其余字段。
+; 依赖包符号只服务名字查找，不进本包符号切片与包摘要表面。
+mergeInterfaceSymbols|func(table: SymbolTable, iface: PackageInterface,) -> (SymbolTable,):
+    var out: SymbolTable = table
+    var i: I32 = 0
+    while i < len(iface.symbols):
+        out.symbols = out.symbols.append(iface.symbols[i])
+        i = i + 1
+    return rebuildTopIndex(table = out)
