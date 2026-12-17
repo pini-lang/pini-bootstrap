@@ -169,6 +169,44 @@ support = "../../packages/support"
     assert(!server.workspace.ready && server.workspaceDirty && !server.indexActive, "过期结果不应发布或清脏")
     return
 
+; 分阶段发布：非等价编辑先发成员面快照（新成员面版本、诊断与出现沿用上一版），整快照到达三面齐平。
+分阶段发布成员面先行|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    let appText: String = 后台打开(server, "app/src/api/main.pini")
+    let driven: Array<String> = 后台重建完成(server, 71)
+    assert(server.workspace.ready, "首次构建应就绪")
+    let oldMemberRev: I32 = server.workspace.memberReadyRevision
+    let oldDiagRev: I32 = server.workspace.diagnosticReadyRevision
+    assert(oldMemberRev > 0 && oldMemberRev == oldDiagRev, "整快照三面版本应齐平")
+    let appUri: String = 后台文档URI("app/src/api/main.pini")
+    let changed: String = appText + "\n# 体改：新增函数。\n加一|func(数: I32,) -> (I32,):\n    let 值: I32 = 数 + 1\n    return 值\n"
+    let changeOut: Array<String> = 后台改文档(server, appUri, 2, changed)
+    assert(server.workspaceDirty, "编辑应置脏")
+    let input: WorkspaceBuildInput = prepareIndexStart(server)
+    let job: I32 = server.indexJobSeq
+    let future = bgIndexWorker(input = input)
+    match wait future:
+        case .ok(built,):
+            assert(!built.cancelledBuild, "构建不应被取消")
+            let slot: PublishSlot = publishSlot()
+            assert(slot.job == job, "发布槽应记本次任务号")
+            assert(slot.state.memberReadyRevision == oldMemberRev + 1, "成员面快照应带新版本")
+            assert(slot.state.diagnosticReadyRevision == oldDiagRev, "成员面快照诊断面应沿用上一版")
+            serviceStagedPublish(server)
+            assert(server.stagedJob == job, "主循环应接收成员面快照")
+            assert(server.workspace.memberReadyRevision == oldMemberRev + 1, "工作区应换到新成员面")
+            assert(server.workspace.diagnosticReadyRevision == oldDiagRev, "成员面阶段诊断面仍为上一版")
+            let finished: Array<String> = finishIndexBuilt(server, built)
+            assert(server.workspace.memberReadyRevision == oldMemberRev + 1, "整快照成员面版本应齐平")
+            assert(server.workspace.diagnosticReadyRevision == oldMemberRev + 1, "整快照诊断面版本应追上")
+            assert(server.workspace.occurrenceReadyRevision == oldMemberRev + 1, "整快照出现面版本应追上")
+            assert(len(finished) > 0, "成功收尾应回帧")
+        case .err(_reason,):
+            assert(false, "后台构建不应失败")
+    return
+
 ; 部分结果流：快照就绪后带 partialResultToken 拉工作区诊断，报告经进度帧分批送达。
 后台诊断部分结果流|test() -> ():
     let root: String = 后台根目录()

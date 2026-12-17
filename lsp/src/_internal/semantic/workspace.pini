@@ -27,6 +27,9 @@ ready: Bool = false
 root: String = ""
 rootEntries: Array<RootEntry> = []
 revision: I32 = 0
+memberReadyRevision: I32 = 0
+diagnosticReadyRevision: I32 = 0
+occurrenceReadyRevision: I32 = 0
 units: Array<module_loader.CompilationUnit> = []
 extras: Array<UnitExtras> = []
 env: semantics.MemberEnv = semantics.MemberEnv()
@@ -204,6 +207,8 @@ cacheClock: I64 = 0
 cacheHits: I32 = 0
 cacheMisses: I32 = 0
 progressPath: String = ""
+publishJob: I32 = 0
+publishGeneration: I32 = 0
 
 ; 路径父目录：最后一个斜杠之前的部分，无斜杠答空串。
 parentDir|func(_path: String,) -> (String,):
@@ -993,6 +998,9 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         state.semanticReused = true
         state.ready = true
         state.revision = state.revision + 1
+        state.memberReadyRevision = state.revision
+        state.diagnosticReadyRevision = state.revision
+        state.occurrenceReadyRevision = state.revision
         state.fileCache = cache
         profileSetPhase(prof, "装载", profileElapsed(loadStart))
         profileSetPhase(prof, "词法语法", overlayMs)
@@ -1056,6 +1064,32 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     state.ready = true
     buildWorkspaceStableIds(state)
     state.fileCache = cache
+    ; 成员面就绪即发布：补全等成员面能力先服务；诊断与出现表沿用上一版，整快照到达再替换。
+    if !usedParallel && input.publishJob > 0 && !unitsHaveSyntaxIssues(units = units):
+        var member: WorkspaceState = WorkspaceState()
+        member.ready = true
+        member.root = state.root
+        member.rootEntries = state.rootEntries
+        member.revision = input.prevRevision + 1
+        member.memberReadyRevision = member.revision
+        member.diagnosticReadyRevision = input.prevRevision
+        member.occurrenceReadyRevision = input.prevRevision
+        member.units = state.units
+        member.extras = state.extras
+        member.env = state.env
+        member.types = state.types
+        member.assembly = state.assembly
+        member.stableSymbols = state.stableSymbols
+        member.stableImports = state.stableImports
+        member.fileCache = state.fileCache
+        member.diagnostics = prevDiagnosticsRows
+        member.globalDiagnostics = prevGlobalDiagnostics
+        member.globalDiagKey = prevGlobalDiagKey
+        member.buildErrors = state.buildErrors
+        member.packageOccurrences = prevOccurrences
+        member.packageDiagnostics = prevDiagnostics
+        member.unitDiagnostics = prevUnitDiagnostics
+        publishMemberState(input = input, member = member)
     bgReport(input = input, stage = 4, percent = 75, status = 0)
     if bgCancelled():
         bgReport(input = input, stage = 4, percent = 75, status = 2)
@@ -1101,6 +1135,9 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         prof.packages = pkgRows
         prof.totalResidentBytes = totalResident
     state.revision = state.revision + 1
+    state.memberReadyRevision = state.revision
+    state.diagnosticReadyRevision = state.revision
+    state.occurrenceReadyRevision = state.revision
     prof.totalMs = profileElapsed(totalStart)
     prof.cachedUnits = ws.cachedUnits
     prof.revision = state.revision
@@ -1108,6 +1145,15 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     state.fileCache = cache
     bgReport(input = input, stage = 6, percent = 99, status = 0)
     return state
+
+; 语法健康判定：任一单元带语法诊断或词法问题时成员面快照暂不发布，等整快照带诊断一起发。
+unitsHaveSyntaxIssues|func(units: Array<module_loader.CompilationUnit>,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(units):
+        if len(units[i].diagnostics) > 0 || len(units[i].issues) > 0:
+            return true
+        i = i + 1
+    return false
 
 ; 同步刷新：从服务器状态取输入快照，构建后替换当前快照；测试与直接调用通道用。
 refreshWorkspace|func(_server: LspServer,) -> ():

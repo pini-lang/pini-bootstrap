@@ -6,9 +6,74 @@ support = "../../../../packages/support"
 [background_cancel|foreign]
 pini_task_is_cancelled: () -> (I32,)
 
+; 发布槽互斥锁：任务线程写成员面快照与主循环取用互斥，句柄由运行时段持有。
+[publish_sync|foreign]
+pini_mutex_new: () -> (I64,)
+pini_mutex_lock: (I64,) -> (I32,)
+pini_mutex_unlock: (I64,) -> (I32,)
+
 ; 当前任务取消判定：无任务上下文答假，工作线程被取消后答真。
 bgCancelled|func() -> (Bool,):
     return unsafe pini_task_is_cancelled() != 0
+
+; 分阶段发布槽：成员面就绪时后台任务写入快照，主循环轮询取值；读写由槽内互斥锁串行。
+{PublishSlot}
+job: I32 = 0
+generation: I32 = 0
+state: WorkspaceState = WorkspaceState()
+lock: I64 = unsafe pini_mutex_new()
+
+; 发布槽落点：进程一份，主循环在起任务前先物化，任务线程只写、主循环只读。
+[PublishChannel|given]
+slot: PublishSlot = PublishSlot()
+
+publishSlot|func(using holder: PublishChannel,) -> (PublishSlot,):
+    return holder.slot
+
+; 清发布槽：起新任务与收尾时调用，放掉上一轮的成员面快照引用。
+publishClear|func() -> ():
+    let slot: PublishSlot = publishSlot()
+    let lock: I64 = slot.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    slot.job = 0
+    slot.generation = 0
+    slot.state = WorkspaceState()
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return
+
+; 发布成员面：锁内写任务号、代次与快照对象，主循环取用时先比任务号与代次。
+publishMemberState|func(input: WorkspaceBuildInput, member: WorkspaceState,) -> ():
+    if input.publishJob <= 0:
+        return
+    let slot: PublishSlot = publishSlot()
+    let lock: I64 = slot.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    slot.job = input.publishJob
+    slot.generation = input.publishGeneration
+    slot.state = member
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return
+
+; 服务分阶段发布：成员面快照到达且任务与输入代次仍有效时替换当前快照。
+serviceStagedPublish|func(_server: LspServer,) -> ():
+    if !_server.indexActive:
+        return
+    let slot: PublishSlot = publishSlot()
+    let lock: I64 = slot.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    var adopt: Bool = false
+    var member: WorkspaceState = WorkspaceState()
+    let seen: I32 = slot.job
+    if seen > 0 && seen == _server.indexJobSeq && seen != _server.stagedJob && slot.generation == _server.dirtyCount:
+        let candidate: WorkspaceState = slot.state
+        if len(candidate.units) > 0 && candidate.memberReadyRevision > 0:
+            adopt = true
+            member = candidate
+            _server.stagedJob = seen
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    if adopt && member.memberReadyRevision > _server.workspace.memberReadyRevision:
+        _server.workspace = member
+    return
 
 ; 写进度：阶段号、百分比与状态码三列，状态零为进行中、一为完成、二为取消。
 bgReport|func(input: WorkspaceBuildInput, stage: I32, percent: I32, status: I32,) -> ():
@@ -84,8 +149,11 @@ prepareIndexStart|func(_server: LspServer,) -> (WorkspaceBuildInput,):
     _server.indexLastPercent = -1
     _server.indexProgressPath = "/tmp/pini-lsp-index-" + "\((nowMillis() % 1000000000) as I32)" + "-" + "\(_server.indexJobSeq)" + ".txt"
     writeFile(_server.indexProgressPath, "0 0 0\n")
+    publishClear()
     var input: WorkspaceBuildInput = buildInputOf(_server)
     input.progressPath = _server.indexProgressPath
+    input.publishJob = _server.indexJobSeq
+    input.publishGeneration = _server.dirtyCount
     return input
 
 ; 后台任务体：构建新快照；取消命中时置取消标记并仍回同一快照对象。
@@ -155,6 +223,8 @@ clearIndexJob|func(_server: LspServer,) -> ():
     _server.indexResponseId = ""
     _server.indexProgressPath = ""
     _server.indexProgressToken = ""
+    _server.stagedJob = 0
+    publishClear()
     return
 
 ; 成功收尾：输入代次一致才发布新快照并清脏，否则丢弃旧结果保留旧快照与脏标记。
@@ -233,6 +303,7 @@ driveIndexToCompletion|func(_server: LspServer,) -> (Array<String>,):
         while fi < len(frames):
             out = out.append(frames[fi])
             fi = fi + 1
+        serviceStagedPublish(_server)
         if _server.indexCancelRequested:
             future.cancel()
         if _server.indexDoneMarked:
