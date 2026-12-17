@@ -1,0 +1,771 @@
+; 翻译腿：工作区构建逐 target 发射、写接口台账与构建缓存，含包级复用判定。
+; 制品布局与宿主 build 同形：.build/<profile>/packages/<包>/<target>.ll、interface.txt、
+; interfaces.host.toml、build-state.toml 与 .build/<profile>/bin/<可执行名>。
+[build_leg|import]
+package = "../../../package"
+module_loader = "../../../module-loader"
+semantics = "../../../semantics"
+syntax = "../../../syntax"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
+backend_llvm = "../../../backend-llvm"
+hostproc = "../../../hostproc"
+
+; 构建缓存条目：包名、源码摘要、依赖接口串、构建身份与接口摘要。
+(BuildCacheEntry)
+name: String = ""
+source: String = ""
+deps: String = ""
+identity: String = ""
+interface: String = ""
+
+; 构建缓存：profile 与条目；ok 为假表示文件缺失或版本不符。
+(BuildCache)
+ok: Bool = false
+profile: String = "debug"
+entries: Array<BuildCacheEntry> = []
+
+; 宿主接口台账条目：包名、接口摘要、源码摘要与依赖接口串。
+(HostInterfaceEntry)
+name: String = ""
+hash: String = ""
+source: String = ""
+deps: String = ""
+
+; 布尔文本：缓存身份拼接用。
+buildBoolText|func(value: Bool,) -> (String,):
+    if value:
+        return "true"
+    return "false"
+
+; 前缀判定：按字符比较，与宿主路径写法同规。
+buildHasPrefix|func(text: String, prefix: String,) -> (Bool,):
+    if len(prefix) > len(text):
+        return false
+    return text.substring(0, len(prefix)) == prefix
+
+; 包路径拼接：包根为点路径时直接落工作区根。
+buildPackagePath|func(root: String, rootPath: String, rel: String,) -> (String,):
+    if len(rootPath) == 0 || rootPath == ".":
+        return root + "/" + rel
+    return root + "/" + rootPath + "/" + rel
+
+; 相对包根：去掉包根前缀；不匹配原样返回。
+buildRelativeToPackage|func(path: String, rootPath: String,) -> (String,):
+    if len(rootPath) == 0 || rootPath == ".":
+        return path
+    let prefix: String = rootPath + "/"
+    if buildHasPrefix(text = path, prefix = prefix):
+        return path.substring(len(prefix), len(path))
+    return path
+
+; 文本表排序：按字节序插入排序，同一输入两次同序。
+buildSortedTexts|func(items: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = items
+    var i: I32 = 1
+    while i < len(out):
+        let value: String = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && package.comparePlanText(a = out[j], b = value) > 0:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = value
+        i = i + 1
+    return out
+
+; 名单命中：整串相等即真。
+buildHasName|func(items: Array<String>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 构建身份：编译器版本、发射形态与标准库开关合成；缓存命中据此判编译器与口径漂移。
+buildStateIdentity|func(plan: package.BuildPlan, stdlibEnabled: Bool,) -> (String,):
+    return package.sha256Hex("self-build/1\n" + buildIdentity() + "\nprofile=" + plan.profile + "\nstdlib=" + buildBoolText(value = stdlibEnabled))
+
+; 缓存条目查表：按包名找下标，未命中答 -1。
+buildCacheIndexOf|func(entries: Array<BuildCacheEntry>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(entries):
+        if entries[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 缓存读取：解析 build-state.toml；缺失、版本不符或首段读不出答 ok=false。
+readBuildState|func(path: String,) -> (BuildCache,):
+    var out: BuildCache = BuildCache()
+    let read = tryReadFile(path)
+    var text: String = ""
+    match read:
+        case .ok(value,):
+            text = value
+        case .err(_reason,):
+            return out
+    let lines: Array<String> = text.split("\n")
+    var version: String = ""
+    var profile: String = "debug"
+    var entries: Array<BuildCacheEntry> = []
+    var current: BuildCacheEntry = BuildCacheEntry()
+    var inEntry: Bool = false
+    var i: I32 = 0
+    while i < len(lines):
+        let line: String = package.trimSpace(lines[i])
+        if len(line) == 0 || buildHasPrefix(text = line, prefix = ";") || buildHasPrefix(text = line, prefix = "#"):
+            i = i + 1
+            continue
+        if line == "[[package]]":
+            if inEntry && len(current.name) > 0:
+                entries = entries.append(current)
+            current = BuildCacheEntry()
+            inEntry = true
+            i = i + 1
+            continue
+        if line == "[build-state]":
+            i = i + 1
+            continue
+        let eq: I32 = line.indexOf("=")
+        if eq > 0:
+            let key: String = package.trimSpace(line.substring(0, eq))
+            var value: String = package.trimSpace(line.substring(eq + 1, len(line)))
+            if len(value) >= 2 && buildHasPrefix(text = value, prefix = "\"") && value.substring(len(value) - 1, len(value)) == "\"":
+                value = value.substring(1, len(value) - 1)
+            if inEntry:
+                if key == "name":
+                    current.name = value
+                elif key == "source":
+                    current.source = value
+                elif key == "deps":
+                    current.deps = value
+                elif key == "identity":
+                    current.identity = value
+                elif key == "interface":
+                    current.interface = value
+            elif key == "version":
+                version = value
+            elif key == "profile":
+                profile = value
+        i = i + 1
+    if inEntry && len(current.name) > 0:
+        entries = entries.append(current)
+    if version != "2":
+        return out
+    out.ok = true
+    out.profile = profile
+    out.entries = entries
+    return out
+
+; 缓存条目排序：按包名字节序插入排序。
+buildSortCacheEntries|func(items: Array<BuildCacheEntry>,) -> (Array<BuildCacheEntry>,):
+    var out: Array<BuildCacheEntry> = items
+    var i: I32 = 1
+    while i < len(out):
+        let value: BuildCacheEntry = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && package.comparePlanText(a = out[j].name, b = value.name) > 0:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = value
+        i = i + 1
+    return out
+
+; 缓存渲染：与宿主 build-state.toml 同形，条目按包名排序。
+buildStateText|func(profile: String, entries: Array<BuildCacheEntry>,) -> (String,):
+    var text: String = "[build-state]\nversion = 2\nprofile = \"" + profile + "\"\n"
+    let sorted: Array<BuildCacheEntry> = buildSortCacheEntries(items = entries)
+    var i: I32 = 0
+    while i < len(sorted):
+        let one: BuildCacheEntry = sorted[i]
+        text = text + "\n[[package]]\n"
+        text = text + "name = \"" + one.name + "\"\n"
+        text = text + "source = \"" + one.source + "\"\n"
+        text = text + "deps = \"" + one.deps + "\"\n"
+        text = text + "identity = \"" + one.identity + "\"\n"
+        text = text + "interface = \"" + one.interface + "\"\n"
+        i = i + 1
+    return text
+
+; 缓存落盘：先建父目录再写，内容未变不重写。
+writeTextIfChanged|func(path: String, text: String,) -> ():
+    if exists(path) && readFile(path) == text:
+        return
+    let slash: I32 = hostproc.processLastSlash(text = path)
+    if slash > 0:
+        let parent: String = path.slice(0, slash)
+        if !isDir(parent):
+            ensureDir(parent)
+    writeFile(path, text)
+    return
+
+; 接口条目查表：按包名找下标，未命中答 -1。
+hostInterfaceIndexOf|func(entries: Array<HostInterfaceEntry>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(entries):
+        if entries[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 接口条目排序：按包名字节序。
+hostSortInterfaces|func(items: Array<HostInterfaceEntry>,) -> (Array<HostInterfaceEntry>,):
+    var out: Array<HostInterfaceEntry> = items
+    var i: I32 = 1
+    while i < len(out):
+        let value: HostInterfaceEntry = out[i]
+        var j: I32 = i - 1
+        while j >= 0 && package.comparePlanText(a = out[j].name, b = value.name) > 0:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = value
+        i = i + 1
+    return out
+
+; 接口台账渲染：版本 2、条目按包名排序、快照路径指向 interface.txt。
+hostInterfacesText|func(profile: String, entries: Array<HostInterfaceEntry>,) -> (String,):
+    var text: String = "[interfaces]\nversion = 2\nprofile = \"" + profile + "\"\n"
+    let sorted: Array<HostInterfaceEntry> = hostSortInterfaces(items = entries)
+    var i: I32 = 0
+    while i < len(sorted):
+        let one: HostInterfaceEntry = sorted[i]
+        text = text + "\n[[interface]]\n"
+        text = text + "package = \"" + one.name + "\"\n"
+        text = text + "path = \".build/" + profile + "/packages/" + one.name + "/interface.txt\"\n"
+        text = text + "hash = \"" + one.hash + "\"\n"
+        text = text + "source = \"" + one.source + "\"\n"
+        text = text + "deps = \"" + one.deps + "\"\n"
+        i = i + 1
+    return text
+
+; 源码摘要：与宿主同口径，src 下文件按相对路径排序拼摘要，清单哈希殿后。
+hostSourceDigest|func(root: String, pkg: package.PackagePlan, scanPkg: module_loader.PackageScan,) -> (String,):
+    var parts: Array<String> = []
+    var i: I32 = 0
+    while i < len(scanPkg.files):
+        if scanPkg.files[i].ok:
+            let rel: String = buildRelativeToPackage(path = scanPkg.files[i].path, rootPath = pkg.rootPath)
+            if buildHasPrefix(text = rel, prefix = "src/"):
+                parts = parts.append(rel + "=" + scanPkg.files[i].digest)
+        i = i + 1
+    let sorted: Array<String> = buildSortedTexts(items = parts)
+    var text: String = ""
+    i = 0
+    while i < len(sorted):
+        if i > 0:
+            text = text + "\n"
+        text = text + sorted[i]
+        i = i + 1
+    let manifest: String = buildPackagePath(root = root, rootPath = pkg.rootPath, rel = "pini.toml")
+    if exists(manifest):
+        let part: String = "pini.toml=" + package.sha256Hex(readFile(manifest))
+        if len(text) > 0:
+            text = text + "\n"
+        text = text + part
+    return package.sha256Hex(text)
+
+; 可见性判公开：名字、文件名与目录链任一以 `_` 开头即不对外公开。
+buildStartsWithUnderscore|func(text: String,) -> (Bool,):
+    if len(text) == 0:
+        return false
+    return text.substring(0, 1) == "_"
+
+buildDirHasUnderscore|func(path: String,) -> (Bool,):
+    let parts: Array<String> = path.split("/")
+    var i: I32 = 0
+    while i < len(parts) - 1:
+        if buildStartsWithUnderscore(text = parts[i]):
+            return true
+        i = i + 1
+    return false
+
+buildLastSegment|func(path: String,) -> (String,):
+    let parts: Array<String> = path.split("/")
+    if len(parts) == 0:
+        return path
+    return parts[len(parts) - 1]
+
+buildIsPublicName|func(spelling: String, path: String,) -> (Bool,):
+    if buildStartsWithUnderscore(text = spelling):
+        return false
+    if buildStartsWithUnderscore(text = buildLastSegment(path = path)):
+        return false
+    return !buildDirHasUnderscore(path = path)
+
+; 公开名收集：与宿主包符号索引同口径，含给定块与公开枚举用例，按单元声明序去重。
+hostPublicNames|func(units: Array<module_loader.CompilationUnit>,) -> (Array<String>,):
+    var names: Array<String> = []
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var i: I32 = 0
+        while i < len(unit.ast.items):
+            let decl: syntax.DeclNode = unit.ast.decls[unit.ast.items[i]]
+            let name: String = semantics.decodeSpelling(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+            if syntax.isGivenDeclCode(decl.kind):
+                if len(name) > 0 && buildIsPublicName(spelling = name, path = unit.path):
+                    if !buildHasName(items = names, value = name):
+                        names = names.append(name)
+            elif syntax.isEnumDeclCode(decl.kind):
+                if len(name) > 0 && buildIsPublicName(spelling = name, path = unit.path):
+                    if !buildHasName(items = names, value = name):
+                        names = names.append(name)
+                    var k: I32 = 0
+                    while k < len(decl.kids):
+                        let kid: syntax.DeclNode = unit.ast.decls[decl.kids[k]]
+                        if syntax.isVariantDeclCode(kid.kind):
+                            let cname: String = semantics.decodeSpelling(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
+                            if len(cname) > 0 && buildIsPublicName(spelling = cname, path = unit.path):
+                                if !buildHasName(items = names, value = cname):
+                                    names = names.append(cname)
+                        k = k + 1
+            else:
+                let pubName: String = semantics.publicNameOf(unit = unit, bytes = bytes, decl = decl)
+                if len(pubName) > 0 && !buildHasName(items = names, value = pubName):
+                    names = names.append(pubName)
+            i = i + 1
+        u = u + 1
+    return semantics.sortedNames(names)
+
+; 宿主接口文本：包名头行加公开名逐行排序，只取目标选择内的单元。
+hostInterfaceText|func(name: String, units: Array<module_loader.CompilationUnit>,) -> (String,):
+    let names: Array<String> = hostPublicNames(units = units)
+    var text: String = "package=" + name + "\n"
+    var i: I32 = 0
+    while i < len(names):
+        text = text + names[i] + "\n"
+        i = i + 1
+    return text
+
+; 接口目标选择：优先可执行默认目标（其源集覆盖公共源与入口），否则取首个默认目标。
+buildInterfaceTargetOf|func(pkg: package.PackagePlan,) -> (package.TargetPlan,):
+    var i: I32 = 0
+    while i < len(pkg.targets):
+        if pkg.targets[i].isBuiltByDefault && package.isTargetKind(kind = pkg.targets[i].kind, expected = .targetExecutable):
+            return pkg.targets[i]
+        i = i + 1
+    return buildFirstDefaultTarget(pkg = pkg)
+
+; 包分组取回：按包名在装载组表里找，未命中答空分组。
+buildGroupOf|func(ws: module_loader.WorkspaceUnits, name: String,) -> (module_loader.PackageUnits,):
+    var i: I32 = 0
+    while i < len(ws.packages):
+        if ws.packages[i].name == name:
+            return ws.packages[i]
+        i = i + 1
+    return module_loader.PackageUnits()
+
+; 清单取包：按包名在计划里找，未命中答默认计划。
+buildPlanPackageOf|func(plan: package.BuildPlan, name: String,) -> (package.PackagePlan,):
+    var i: I32 = 0
+    while i < len(plan.packages):
+        if plan.packages[i].name == name:
+            return plan.packages[i]
+        i = i + 1
+    return package.PackagePlan()
+
+; 可执行入口判定：相对路径等于本包任一可执行目标的入口即真。
+isExecutableEntryOf|func(pkg: package.PackagePlan, rel: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(pkg.targets):
+        let one: package.TargetPlan = pkg.targets[i]
+        if package.isTargetKind(kind = one.kind, expected = .targetExecutable) && one.entry == rel:
+            return true
+        i = i + 1
+    return false
+
+; 目标选择：库取 src 下非可执行入口的公共源，可执行目标另加自己的入口。
+buildTargetSelectedPaths|func(pkg: package.PackagePlan, target: package.TargetPlan, units: Array<module_loader.CompilationUnit>,) -> (Array<String>,):
+    var out: Array<String> = []
+    if package.isTargetKind(kind = target.kind, expected = .targetTest):
+        return out
+    var i: I32 = 0
+    while i < len(units):
+        let rel: String = buildRelativeToPackage(path = units[i].path, rootPath = pkg.rootPath)
+        let common: Bool = buildHasPrefix(text = rel, prefix = "src/") && !isExecutableEntryOf(pkg = pkg, rel = rel)
+        var take: Bool = common
+        if package.isTargetKind(kind = target.kind, expected = .targetExecutable) && rel == target.entry:
+            take = true
+        if take:
+            out = out.append(units[i].path)
+        i = i + 1
+    return out
+
+; 公共源路径：库目标选中的路径表，供依赖闭包收函数用。
+buildCommonPathsOf|func(pkg: package.PackagePlan, units: Array<module_loader.CompilationUnit>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(units):
+        let rel: String = buildRelativeToPackage(path = units[i].path, rootPath = pkg.rootPath)
+        if buildHasPrefix(text = rel, prefix = "src/") && !isExecutableEntryOf(pkg = pkg, rel = rel):
+            out = out.append(units[i].path)
+        i = i + 1
+    return out
+
+; 依赖闭包：从目标包沿 requires 在计划里逐层收并集，按收得次序。
+buildRequiresClosure|func(plan: package.BuildPlan, name: String,) -> (Array<String>,):
+    var keep: Array<String> = [name]
+    var cursor: I32 = 0
+    while cursor < len(keep):
+        let current: String = keep[cursor]
+        let pkg: package.PackagePlan = buildPlanPackageOf(plan = plan, name = current)
+        var r: I32 = 0
+        while r < len(pkg.requires):
+            let dep: String = pkg.requires[r]
+            if !buildHasName(items = keep, value = dep):
+                keep = keep.append(dep)
+            r = r + 1
+        cursor = cursor + 1
+    return keep
+
+; 直接依赖串：按包名字节序取计划内依赖的接口摘要，`名:摘要` 逗号连接。
+buildDepsTextOf|func(plan: package.BuildPlan, requires: Array<String>, interfaceOf: Array<HostInterfaceEntry>,) -> (String,):
+    var names: Array<String> = []
+    var i: I32 = 0
+    while i < len(requires):
+        if buildPlanPackageOf(plan = plan, name = requires[i]).name == requires[i]:
+            if !buildHasName(items = names, value = requires[i]):
+                names = names.append(requires[i])
+        i = i + 1
+    let sorted: Array<String> = buildSortedTexts(items = names)
+    var text: String = ""
+    var written: I32 = 0
+    i = 0
+    while i < len(sorted):
+        let at: I32 = hostInterfaceIndexOf(entries = interfaceOf, name = sorted[i])
+        if at >= 0:
+            if written > 0:
+                text = text + ","
+            text = text + sorted[i] + ":" + interfaceOf[at].hash
+            written = written + 1
+        i = i + 1
+    return text
+
+; 首默认目标：取清单顺序第一个参与构建的目标；没有答默认目标。
+buildFirstDefaultTarget|func(pkg: package.PackagePlan,) -> (package.TargetPlan,):
+    var i: I32 = 0
+    while i < len(pkg.targets):
+        if pkg.targets[i].isBuiltByDefault:
+            return pkg.targets[i]
+        i = i + 1
+    return package.TargetPlan()
+
+; 选择单元：按给定路径表从包组里收单元，保持组内顺序。
+buildUnitsAtPaths|func(ws: module_loader.WorkspaceUnits, pkgName: String, paths: Array<String>,) -> (Array<module_loader.CompilationUnit>,):
+    var out: Array<module_loader.CompilationUnit> = []
+    let group: module_loader.PackageUnits = buildGroupOf(ws = ws, name = pkgName)
+    var u: I32 = 0
+    while u < len(group.units):
+        if buildHasName(items = paths, value = group.units[u].path):
+            out = out.append(group.units[u])
+        u = u + 1
+    return out
+
+; 节点引用扫描状态：待收集的空源函数名表、已访问标记与命中名表；引用对象就地累积，避免大数组逐函数复制。
+{BuildRefScan}
+emptyNames: Array<String> = []
+seen: Array<Bool> = []
+names: Array<String> = []
+
+; 有序名单命中：二分查名，节点文本逐个比对时用。
+buildHasSortedName|func(items: Array<String>, value: String,) -> (Bool,):
+    var lo: I32 = 0
+    var hi: I32 = len(items)
+    while lo < hi:
+        let mid: I32 = (lo + hi) / 2
+        let order: I32 = package.comparePlanText(a = items[mid], b = value)
+        if order == 0:
+            return true
+        if order < 0:
+            lo = mid + 1
+        else:
+            hi = mid
+    return false
+
+; 命中名追加：表内没有才加，保持首次引用序。
+appendScanName|func(scan: BuildRefScan, value: String,) -> ():
+    if len(value) == 0 || buildHasName(items = scan.names, value = value):
+        return
+    scan.names = scan.names.append(value)
+    return
+
+; 节点遍历：从函数体入口沿 kids 与 tail 走，只收命中合成函数的文本名。
+collectBodyRefs|func(module: ir.IrModule, body: Array<I32>, scan: BuildRefScan,) -> ():
+    var stack: Array<I32> = []
+    var i: I32 = 0
+    while i < len(body):
+        stack = stack.append(body[i])
+        i = i + 1
+    var head: I32 = 0
+    while head < len(stack):
+        let id: I32 = stack[head]
+        head = head + 1
+        if id < 0 || id >= len(scan.seen):
+            continue
+        if scan.seen[id]:
+            continue
+        scan.seen[id] = true
+        let node: ir.IrNode = ir.irNodeAt(pool = module.nodes, id = id)
+        if node.text >= 0:
+            let value: String = ir.textAt(module = module, id = node.text)
+            if buildHasSortedName(items = scan.emptyNames, value = value):
+                appendScanName(scan = scan, value = value)
+        var k: I32 = 0
+        while k < len(node.kids):
+            stack = stack.append(node.kids[k])
+            k = k + 1
+        if node.tail >= 0:
+            stack = stack.append(node.tail)
+    return
+
+; 目标模块裁剪：只留标准库、闭包内函数与闭包体实际引用的合成函数；其他包入口不进本目标。
+filteredModuleForTarget|func(module: ir.IrModule, ws: module_loader.WorkspaceUnits, plan: package.BuildPlan, pkg: package.PackagePlan, target: package.TargetPlan,) -> (ir.IrModule,):
+    let ownGroup: module_loader.PackageUnits = buildGroupOf(ws = ws, name = pkg.name)
+    let ownPaths: Array<String> = buildTargetSelectedPaths(pkg = pkg, target = target, units = ownGroup.units)
+    let closure: Array<String> = buildRequiresClosure(plan = plan, name = pkg.name)
+    var allowed: Array<String> = ownPaths
+    var c: I32 = 1
+    while c < len(closure):
+        let depPkg: package.PackagePlan = buildPlanPackageOf(plan = plan, name = closure[c])
+        let depGroup: module_loader.PackageUnits = buildGroupOf(ws = ws, name = closure[c])
+        let depPaths: Array<String> = buildCommonPathsOf(pkg = depPkg, units = depGroup.units)
+        var p: I32 = 0
+        while p < len(depPaths):
+            allowed = allowed.append(depPaths[p])
+            p = p + 1
+        c = c + 1
+    let scan: BuildRefScan = BuildRefScan()
+    var emptyNames: Array<String> = []
+    var ni: I32 = 0
+    while ni < ir.irNodeCount(module.nodes):
+        scan.seen = scan.seen.append(false)
+        ni = ni + 1
+    var fi: I32 = 0
+    while fi < len(module.functions):
+        if len(module.functions[fi].sourceFile) == 0:
+            emptyNames = emptyNames.append(module.functions[fi].name)
+        fi = fi + 1
+    scan.emptyNames = buildSortedTexts(items = emptyNames)
+    var kept: Array<ir.IrFunction> = []
+    var i: I32 = 0
+    while i < len(module.functions):
+        let fn: ir.IrFunction = module.functions[i]
+        var take: Bool = false
+        if len(fn.sourceFile) == 0:
+            take = false
+        elif ws.packageOf(fn.sourceFile) == "":
+            take = true
+        elif buildHasName(items = allowed, value = fn.sourceFile):
+            take = true
+        if take:
+            kept = kept.append(fn)
+            collectBodyRefs(module = module, body = fn.body, scan = scan)
+        i = i + 1
+    var processed: Array<String> = []
+    var head: I32 = 0
+    while head < len(scan.names):
+        let name: String = scan.names[head]
+        head = head + 1
+        if !buildHasName(items = processed, value = name):
+            processed = processed.append(name)
+            var j: I32 = 0
+            while j < len(module.functions):
+                let fn: ir.IrFunction = module.functions[j]
+                if len(fn.sourceFile) == 0 && fn.name == name:
+                    kept = kept.append(fn)
+                    collectBodyRefs(module = module, body = fn.body, scan = scan)
+                j = j + 1
+    var out: ir.IrModule = module
+    out.functions = kept
+    return out
+
+; 目标发射：按目标裁剪模块后整模块发射 LLVM 文本。
+emitTargetForBuild|func(module: ir.IrModule, ws: module_loader.WorkspaceUnits, plan: package.BuildPlan, pkg: package.PackagePlan, target: package.TargetPlan,) -> (backend_kit.EmitResult,):
+    let mod: ir.IrModule = filteredModuleForTarget(module = module, ws = ws, plan = plan, pkg = pkg, target = target)
+    let entry: backend_kit.BackendEntry = backendEntryFor("llvm")
+    return backend_llvm.emitModule(entry = entry, target = backend_kit.defaultTarget(), module = mod)
+
+; 目标依赖齐全性：默认目标的 .ll、可执行文件与接口快照都在盘上。
+allArtifactsPresent|func(root: String, profile: String, pkg: package.PackagePlan,) -> (Bool,):
+    var t: I32 = 0
+    while t < len(pkg.targets):
+        let target: package.TargetPlan = pkg.targets[t]
+        if target.isBuiltByDefault:
+            if !exists(target.irPath):
+                return false
+            if len(target.executablePath) > 0 && !exists(target.executablePath):
+                return false
+        t = t + 1
+    if !exists(root + "/.build/" + profile + "/packages/" + pkg.name + "/interface.txt"):
+        return false
+    return true
+
+; 接口快照路径：包产物目录下的 interface.txt。
+hostInterfacePathOf|func(root: String, profile: String, name: String,) -> (String,):
+    return root + "/.build/" + profile + "/packages/" + name + "/interface.txt"
+
+; 接口台账路径：工作区构建目录下 interfaces.host.toml。
+hostLedgerPathOf|func(root: String, profile: String,) -> (String,):
+    return root + "/.build/" + profile + "/interfaces.host.toml"
+
+; 构建缓存路径：工作区构建目录下 build-state.toml。
+buildStatePathOf|func(root: String, profile: String,) -> (String,):
+    return root + "/.build/" + profile + "/build-state.toml"
+
+; 全干净快速判定：逐包比源码摘要、身份、依赖串、产物与接口摘要，全部命中才跳过装配。
+allPackagesClean|func(root: String, plan: package.BuildPlan, scan: module_loader.WorkspaceScan, identity: String, prev: BuildCache,) -> (Bool,):
+    if !prev.ok:
+        return false
+    var interfaces: Array<HostInterfaceEntry> = []
+    var i: I32 = 0
+    while i < len(plan.packages):
+        let idx: I32 = buildCacheIndexOf(entries = prev.entries, name = plan.packages[i].name)
+        if idx < 0:
+            return false
+        var one: HostInterfaceEntry = HostInterfaceEntry()
+        one.name = prev.entries[idx].name
+        one.hash = prev.entries[idx].interface
+        interfaces = interfaces.append(one)
+        i = i + 1
+    i = 0
+    while i < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[i]
+        let idx: I32 = buildCacheIndexOf(entries = prev.entries, name = pkg.name)
+        let entry: BuildCacheEntry = prev.entries[idx]
+        let source: String = hostSourceDigest(root = root, pkg = pkg, scanPkg = scan.packages[i])
+        let deps: String = buildDepsTextOf(plan = plan, requires = pkg.requires, interfaceOf = interfaces)
+        if entry.source != source || entry.identity != identity || entry.deps != deps:
+            return false
+        if !allArtifactsPresent(root = root, profile = plan.profile, pkg = pkg):
+            return false
+        let ifacePath: String = hostInterfacePathOf(root = root, profile = plan.profile, name = pkg.name)
+        if !exists(ifacePath):
+            return false
+        if package.sha256Hex(readFile(ifacePath)) != entry.interface:
+            return false
+        i = i + 1
+    return true
+
+; 打印未变：按计划包序逐目标打 `未变 <产物>`，可执行文件不单列。
+printUnchangedTargets|func(plan: package.BuildPlan,) -> ():
+    var p: I32 = 0
+    while p < len(plan.packages):
+        var t: I32 = 0
+        while t < len(plan.packages[p].targets):
+            let target: package.TargetPlan = plan.packages[p].targets[t]
+            if target.isBuiltByDefault:
+                print("未变 " + target.irPath)
+            t = t + 1
+        p = p + 1
+    return
+
+; 翻译工作区：先快速判全干净直接返回；否则装配一次，逐包判脏、裁模块发射、链接与落台账。
+translateWorkspaceBuild|func(root: String, plan: package.BuildPlan, stdlib: module_loader.StdlibOption,) -> (Bool,):
+    let identity: String = buildStateIdentity(plan = plan, stdlibEnabled = stdlib.enabled)
+    let statePath: String = buildStatePathOf(root = root, profile = plan.profile)
+    let prev: BuildCache = readBuildState(path = statePath)
+    let scan: module_loader.WorkspaceScan = module_loader.scanWorkspace(plan = plan)
+    if allPackagesClean(root = root, plan = plan, scan = scan, identity = identity, prev = prev):
+        printUnchangedTargets(plan = plan)
+        return true
+    let fh: FrontHalf = frontHalf(root = root, stdlib = stdlib, includeTests = false)
+    if !fh.ok || fh.packages == 0:
+        print("build-blocked", fh.packages)
+        return false
+    let module: ir.IrModule = ir.lowerWorkspace(input = lowerEnvOf(fh = fh))
+    if !requireNoLowerGaps(module = module):
+        print("build-gaps", len(module.errors))
+        return false
+    var interfaces: Array<HostInterfaceEntry> = []
+    var ifaceTexts: Array<String> = []
+    var p: I32 = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        let target: package.TargetPlan = buildInterfaceTargetOf(pkg = pkg)
+        let group: module_loader.PackageUnits = buildGroupOf(ws = fh.units, name = pkg.name)
+        let paths: Array<String> = buildTargetSelectedPaths(pkg = pkg, target = target, units = group.units)
+        let selected: Array<module_loader.CompilationUnit> = buildUnitsAtPaths(ws = fh.units, pkgName = pkg.name, paths = paths)
+        let text: String = hostInterfaceText(name = pkg.name, units = selected)
+        var row: HostInterfaceEntry = HostInterfaceEntry()
+        row.name = pkg.name
+        row.hash = package.sha256Hex(text)
+        row.source = hostSourceDigest(root = root, pkg = pkg, scanPkg = scan.packages[p])
+        interfaces = interfaces.append(row)
+        ifaceTexts = ifaceTexts.append(text)
+        p = p + 1
+    p = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        let deps: String = buildDepsTextOf(plan = plan, requires = pkg.requires, interfaceOf = interfaces)
+        interfaces[p].deps = deps
+        p = p + 1
+    var dirty: Array<Bool> = []
+    p = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        var changed: Bool = true
+        let idx: I32 = buildCacheIndexOf(entries = prev.entries, name = pkg.name)
+        if prev.ok && idx >= 0:
+            let entry: BuildCacheEntry = prev.entries[idx]
+            if entry.source == interfaces[p].source && entry.deps == interfaces[p].deps && entry.identity == identity && entry.interface == interfaces[p].hash:
+                changed = false
+        if !allArtifactsPresent(root = root, profile = plan.profile, pkg = pkg):
+            changed = true
+        if !changed:
+            var d: I32 = 0
+            while d < len(pkg.requires):
+                let dep: String = pkg.requires[d]
+                var depP: I32 = 0
+                while depP < len(plan.packages):
+                    if plan.packages[depP].name == dep && dirty[depP]:
+                        changed = true
+                    depP = depP + 1
+                d = d + 1
+        dirty = dirty.append(changed)
+        p = p + 1
+    var entries: Array<BuildCacheEntry> = []
+    p = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        var entry: BuildCacheEntry = BuildCacheEntry()
+        entry.name = pkg.name
+        entry.source = interfaces[p].source
+        entry.deps = interfaces[p].deps
+        entry.identity = identity
+        entry.interface = interfaces[p].hash
+        entries = entries.append(entry)
+        let ifacePath: String = hostInterfacePathOf(root = root, profile = plan.profile, name = pkg.name)
+        if dirty[p]:
+            writeTextIfChanged(path = ifacePath, text = ifaceTexts[p])
+        var t: I32 = 0
+        while t < len(pkg.targets):
+            let target: package.TargetPlan = pkg.targets[t]
+            if target.isBuiltByDefault:
+                if dirty[p]:
+                    let emitted: backend_kit.EmitResult = emitTargetForBuild(module = module, ws = fh.units, plan = plan, pkg = pkg, target = target)
+                    if emitted.failed:
+                        print("build-gaps", backend_kit.emitGapCount(result = emitted), emitted.detail)
+                        return false
+                    writeTextIfChanged(path = target.irPath, text = emitted.text)
+                    print("已生成 " + target.irPath)
+                    if len(target.executablePath) > 0:
+                        let slash: I32 = hostproc.processLastSlash(text = target.executablePath)
+                        if slash > 0:
+                            let exeDir: String = target.executablePath.slice(0, slash)
+                            if !isDir(exeDir):
+                                ensureDir(exeDir)
+                        let linked: ProcessOutcome = hostproc.runProcess(argv = linkArgs(irPath = target.irPath, binPath = target.executablePath), keepOutput = true)
+                        if linked.code != 0:
+                            print("build-link-failed", linked.code)
+                            print(linked.stderrText)
+                            return false
+                        print("已生成 " + target.executablePath)
+                else:
+                    print("未变 " + target.irPath)
+            t = t + 1
+        p = p + 1
+    writeTextIfChanged(path = hostLedgerPathOf(root = root, profile = plan.profile), text = hostInterfacesText(profile = plan.profile, entries = interfaces))
+    writeTextIfChanged(path = statePath, text = buildStateText(profile = plan.profile, entries = entries))
+    return true
