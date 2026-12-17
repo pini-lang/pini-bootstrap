@@ -1003,19 +1003,51 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         bgReport(input = input, stage = 3, percent = 100, status = 0)
         return state
     bgReport(input = input, stage = 3, percent = 40, status = 0)
-    ; 环境装配：分段装配按包复用，未改包不重算；阶段耗时由装配状态带回。
+    ; 环境装配：冷启动多包走包段并行通道，其余走分段复用通道；失败回退串行。
     var env: semantics.MemberEnv = semantics.MemberEnv()
     var types: semantics.ExprTypes = semantics.ExprTypes()
     var assembly: semantics.AssemblyState = semantics.AssemblyState()
+    var usedParallel: Bool = false
     if len(units) > 0:
-        assembly = semantics.assemblePackages(groups = updated.packages, previous = prevAssembly)
-        profileSetPhase(prof, "注册", assembly.registerMs)
-        profileSetPhase(prof, "类型解析", assembly.resolveMs)
-        profileSetPhase(prof, "成员环境", assembly.memberMs)
-        profileSetPhase(prof, "填表", assembly.fillMs)
-        profileSetPhase(prof, "泛型实例", assembly.genericMs)
-        env = assembly.env
-        types = assembly.exprTypes
+        if len(updated.packages) > 1 && len(prevAssembly.segments) == 0:
+            let pout: ParallelBuildOut = parallelBuildWorkspace(groups = updated.packages, ws = updated, units = units, previous = prevAssembly, prof = prof)
+            if pout.cancelled:
+                bgReport(input = input, stage = 3, percent = 40, status = 2)
+                return state
+            if !pout.fallback:
+                usedParallel = true
+                assembly = pout.assembly
+                env = assembly.env
+                types = assembly.exprTypes
+                state.packageOccurrences = pout.packageOccurrences
+                state.occurrenceReused = pout.occurrenceReused
+                state.occurrenceRescanned = pout.occurrenceRescanned
+                state.packageDiagnostics = pout.packageDiagnostics
+                state.unitDiagnostics = pout.unitDiagnostics
+                state.globalDiagnostics = pout.globalDiagnostics
+                state.globalDiagKey = pout.globalDiagKey
+                state.diagnosticReused = pout.diagnosticReused
+                state.diagnosticRescanned = pout.diagnosticRescanned
+                state.unitDiagnosticReused = pout.unitDiagnosticReused
+                state.unitDiagnosticRescanned = pout.unitDiagnosticRescanned
+                var allDiag: Array<diagnosticsModule.Diagnostic> = pout.diagnostics
+                var be0: I32 = 0
+                while be0 < len(state.buildErrors):
+                    allDiag = allDiag.append(state.buildErrors[be0])
+                    be0 = be0 + 1
+                if len(state.buildErrors) > 0:
+                    state.diagnostics = diagnosticsModule.sortDiagnostics(allDiag)
+                else:
+                    state.diagnostics = allDiag
+        if !usedParallel:
+            assembly = semantics.assemblePackages(groups = updated.packages, previous = prevAssembly)
+            profileSetPhase(prof, "注册", assembly.registerMs)
+            profileSetPhase(prof, "类型解析", assembly.resolveMs)
+            profileSetPhase(prof, "成员环境", assembly.memberMs)
+            profileSetPhase(prof, "填表", assembly.fillMs)
+            profileSetPhase(prof, "泛型实例", assembly.genericMs)
+            env = assembly.env
+            types = assembly.exprTypes
     state.units = units
     state.extras = extras
     state.env = env
@@ -1028,22 +1060,23 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     if bgCancelled():
         bgReport(input = input, stage = 4, percent = 75, status = 2)
         return state
-    if planFailed && len(state.buildErrors) > 0 && len(units) == 0:
-        state.diagnostics = state.buildErrors
-    else:
-        var allDiagnostics: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, updated, package.BuildPlan(), prof, prevDiagnostics, prevUnitDiagnostics, prevGlobalDiagnostics, prevGlobalDiagKey)
-        var be: I32 = 0
-        while be < len(state.buildErrors):
-            allDiagnostics = allDiagnostics.append(state.buildErrors[be])
-            be = be + 1
-        state.diagnostics = diagnosticsModule.sortDiagnostics(allDiagnostics)
-    bgReport(input = input, stage = 5, percent = 90, status = 0)
-    if bgCancelled():
-        bgReport(input = input, stage = 5, percent = 90, status = 2)
-        return state
-    let tOccurrence: I64 = nowMillis()
-    rebuildOccurrenceIndex(state, prevOccurrences)
-    profileSetPhase(prof, "出现表索引", profileElapsed(tOccurrence))
+    if !usedParallel:
+        if planFailed && len(state.buildErrors) > 0 && len(units) == 0:
+            state.diagnostics = state.buildErrors
+        else:
+            var allDiagnostics: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, updated, package.BuildPlan(), prof, prevDiagnostics, prevUnitDiagnostics, prevGlobalDiagnostics, prevGlobalDiagKey)
+            var be: I32 = 0
+            while be < len(state.buildErrors):
+                allDiagnostics = allDiagnostics.append(state.buildErrors[be])
+                be = be + 1
+            state.diagnostics = diagnosticsModule.sortDiagnostics(allDiagnostics)
+        bgReport(input = input, stage = 5, percent = 90, status = 0)
+        if bgCancelled():
+            bgReport(input = input, stage = 5, percent = 90, status = 2)
+            return state
+        let tOccurrence: I64 = nowMillis()
+        rebuildOccurrenceIndex(state, prevOccurrences)
+        profileSetPhase(prof, "出现表索引", profileElapsed(tOccurrence))
     if prof.enabled:
         var pkgRows: Array<PackageTiming> = []
         var totalResident: I32 = 0

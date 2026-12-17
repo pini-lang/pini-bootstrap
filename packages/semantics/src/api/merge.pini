@@ -1,0 +1,222 @@
+; 并行装配合并：把各包独立装配状态（本地单元与本地类型池坐标）并成整工作区装配态。
+; 池按包序驻留去重，符号表按包序拼成全局表，绑定、成员、表达式类型与泛型实例逐项译回全局坐标；
+; 结果与串行整工作区装配在结构上等价，稳定符号键、接口摘要与逐节点类型指纹逐项一致。
+[merge|import]
+module_loader = "../../../module-loader"
+
+; 池合并结果：并后的池与本地池下标到并后下标的一一映射。
+(PoolMerge)
+pool: TypePool = TypePool()
+map: Array<I32> = []
+
+; 池合并：按本地池条目升序驻留进目标池；条目孩子先于父，故趟内映射即可。
+mergePoolEntries|func(target: TypePool, local: TypePool,) -> (PoolMerge,):
+    var out: PoolMerge = PoolMerge()
+    out.pool = target
+    var i: I32 = 0
+    while i < len(local.entries):
+        let entry: TypeEntry = local.entries[i]
+        let kids: Array<I32> = remapTypeIds(map = out.map, ids = entry.kids)
+        let ret: I32 = remapTypeId(map = out.map, id = entry.ret)
+        let inserted: TypeInsert = intern(pool = out.pool, kind = entry.kind, name = entry.name, kids = kids, ret = ret)
+        out.pool = inserted.pool
+        out.map = out.map.append(inserted.id)
+        i = i + 1
+    return out
+
+; 包合并结果：整工作区装配态与逐包本地池到并后池的映射（与入参状态同序）。
+(MergedAssemblies)
+state: AssemblyState = AssemblyState()
+poolMaps: Array<Array<I32>> = []
+
+; 路径单元映射：本地单元路径表逐项到全局路径表查下标，未命中留 -1。
+unitMapOfPaths|func(localPaths: Array<String>, globalPaths: Array<String>,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(localPaths):
+        out = out.append(unitIndexInPaths(paths = globalPaths, path = localPaths[i]))
+        i = i + 1
+    return out
+
+; 段改坐标：单元下标按路径译到全局，绑定与成员的类型下标按池映射译。
+remapIndependentSegment|func(seg: PackageSegment, unitMap: Array<I32>, typeMap: Array<I32>,) -> (PackageSegment,):
+    var out: PackageSegment = seg
+    var bindings: Array<TypeBinding> = []
+    var i: I32 = 0
+    while i < len(seg.bindings):
+        let b: TypeBinding = seg.bindings[i]
+        var nb: TypeBinding = TypeBinding()
+        nb.unit = remapTypeId(map = unitMap, id = b.unit)
+        nb.decl = b.decl
+        nb.typeId = remapTypeId(map = typeMap, id = b.typeId)
+        bindings = bindings.append(nb)
+        i = i + 1
+    out.bindings = bindings
+    var members: Array<TypeMember> = []
+    i = 0
+    while i < len(seg.members):
+        let m: TypeMember = seg.members[i]
+        var nm: TypeMember = m
+        nm.types = remapTypeIds(map = typeMap, ids = m.types)
+        members = members.append(nm)
+        i = i + 1
+    out.members = members
+    return out
+
+; 独立装配合并：按包序并入池、符号表、绑定与成员，重建成员环境、表达式类型与泛型实例。
+; 每份状态应只含本包一段；入参与包组同序；合并结果与串行整装配同一口径。
+mergeIndependentAssemblies|func(states: Array<AssemblyState>, groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (MergedAssemblies,):
+    var out: MergedAssemblies = MergedAssemblies()
+    var state: AssemblyState = AssemblyState()
+    state.revision = previous.revision + 1
+    var allUnits: Array<module_loader.CompilationUnit> = []
+    var groupNames: Array<String> = []
+    var p: I32 = 0
+    while p < len(groups):
+        groupNames = groupNames.append(groups[p].name)
+        var u: I32 = 0
+        while u < len(groups[p].units):
+            allUnits = allUnits.append(groups[p].units[u])
+            u = u + 1
+        p = p + 1
+    let units: Array<CompilationUnit> = sortedUnits(allUnits)
+    var unitPaths: Array<String> = []
+    var unitPackages: Array<String> = []
+    var unitDigests: Array<String> = []
+    var ui: I32 = 0
+    while ui < len(units):
+        unitPaths = unitPaths.append(units[ui].path)
+        unitPackages = unitPackages.append("")
+        unitDigests = unitDigests.append(units[ui].textDigest)
+        ui = ui + 1
+    p = 0
+    while p < len(groups):
+        var u2: I32 = 0
+        while u2 < len(groups[p].units):
+            let at: I32 = unitIndexInPaths(paths = unitPaths, path = groups[p].units[u2].path)
+            if at >= 0:
+                unitPackages[at] = groups[p].name
+            u2 = u2 + 1
+        p = p + 1
+    var globalPool: TypePool = TypePool()
+    var remappedSegs: Array<PackageSegment> = []
+    var gi: I32 = 0
+    while gi < len(states):
+        let st: AssemblyState = states[gi]
+        let mergedPool: PoolMerge = mergePoolEntries(target = globalPool, local = st.env.types.pool)
+        globalPool = mergedPool.pool
+        out.poolMaps = out.poolMaps.append(mergedPool.map)
+        var seg: PackageSegment = PackageSegment()
+        if len(st.segments) > 0:
+            seg = st.segments[0]
+        let unitMap: Array<I32> = unitMapOfPaths(localPaths = st.unitPaths, globalPaths = unitPaths)
+        remappedSegs = remappedSegs.append(remapIndependentSegment(seg = seg, unitMap = unitMap, typeMap = mergedPool.map))
+        gi = gi + 1
+    var globalTable: SymbolTable = SymbolTable()
+    var si: I32 = 0
+    while si < len(remappedSegs):
+        globalTable = appendSymbolTableRows(base = globalTable, one = remappedSegs[si].symbolsTable)
+        si = si + 1
+    globalTable = rebuildTopIndex(table = globalTable)
+    let mergedBindings: Array<TypeBinding> = mergeBindings(units = units, unitPackages = unitPackages, segments = remappedSegs)
+    var mergedMembers: Array<TypeMember> = mergeMembers(units = units, unitPackages = unitPackages, segments = remappedSegs)
+    mergedMembers = mergeDuplicateOwners(members = mergedMembers)
+    let mergedErrors: Array<TypeError> = mergeResolutionErrors(units = units, unitPackages = unitPackages, unitPaths = unitPaths, segments = remappedSegs)
+    var poolErrors: TypePool = globalPool
+    poolErrors.errors = mergedErrors
+    var mergedTypes: TypeTable = TypeTable()
+    mergedTypes.pool = poolErrors
+    mergedTypes.bindings = mergedBindings
+    mergedTypes.members = mergedMembers
+    mergedTypes.unitStart = unitStarts(bindings = mergedBindings, unitCount = len(units))
+    var cycleStage: TypePass = TypePass()
+    cycleStage.pool = mergedTypes.pool
+    cycleStage.bindings = mergedTypes.bindings
+    cycleStage.members = mergedTypes.members
+    cycleStage = checkTypeCycles(cycleStage)
+    mergedTypes.pool = cycleStage.pool
+    state.unitPaths = unitPaths
+    state.unitPackages = unitPackages
+    state.unitDigests = unitDigests
+    state.segments = remappedSegs
+    state.recomputed = groupNames
+    state.reused = []
+    state.table = globalTable
+    state.types = mergedTypes
+    let memberStart: I64 = module_loader.loadClockMillis()
+    let builtEnv: MemberEnv = makeMemberEnv(units = units, table = globalTable, types = mergedTypes)
+    state.memberMs = (module_loader.loadClockMillis() - memberStart) as I32
+    state.env = builtEnv
+    var exprTypes: ExprTypes = makeExprTypes(units)
+    var ei: I32 = 0
+    while ei < len(states):
+        let st2: AssemblyState = states[ei]
+        let unitMap2: Array<I32> = unitMapOfPaths(localPaths = st2.unitPaths, globalPaths = unitPaths)
+        let typeMap2: Array<I32> = out.poolMaps[ei]
+        var lu: I32 = 0
+        while lu < len(st2.exprTypes.units):
+            let gAt: I32 = remapTypeId(map = unitMap2, id = lu)
+            if gAt >= 0 && gAt < len(exprTypes.units):
+                exprTypes.units[gAt].types = remapTypeIds(map = typeMap2, ids = st2.exprTypes.units[lu].types)
+            lu = lu + 1
+        ei = ei + 1
+    var gen: GenericFill = GenericFill()
+    gen.pool = builtEnv.types.pool
+    gen.types = exprTypes
+    var unitMs: Array<I32> = []
+    var um: I32 = 0
+    while um < len(units):
+        unitMs = unitMs.append(0)
+        um = um + 1
+    var gfi: I32 = 0
+    while gfi < len(states):
+        let st3: AssemblyState = states[gfi]
+        let unitMap3: Array<I32> = unitMapOfPaths(localPaths = st3.unitPaths, globalPaths = unitPaths)
+        let typeMap3: Array<I32> = out.poolMaps[gfi]
+        let base: I32 = len(gen.instances)
+        var ii: I32 = 0
+        while ii < len(st3.generics.instances):
+            let rebased: GenericInstance = rebaseGenericInstance(inst = st3.generics.instances[ii], env = builtEnv, state = st3, units = units, pool = gen.pool, oldToNew = typeMap3, unitPaths = unitPaths)
+            gen.instances = gen.instances.append(rebased)
+            ii = ii + 1
+        var ci: I32 = 0
+        while ci < len(st3.generics.calls):
+            let call: GenericCall = st3.generics.calls[ci]
+            let callUnit: I32 = remapTypeId(map = unitMap3, id = call.unit)
+            if callUnit >= 0 && call.instance >= 0 && call.instance < len(st3.generics.instances):
+                var nc: GenericCall = GenericCall()
+                nc.unit = callUnit
+                nc.node = call.node
+                nc.instance = base + call.instance
+                gen.calls = gen.calls.append(nc)
+            ci = ci + 1
+        var mi: I32 = 0
+        while mi < len(st3.generics.unitMs) && mi < len(unitMap3):
+            let gAt2: I32 = unitMap3[mi]
+            if gAt2 >= 0 && gAt2 < len(unitMs):
+                unitMs[gAt2] = st3.generics.unitMs[mi]
+            mi = mi + 1
+        gfi = gfi + 1
+    gen.unitMs = unitMs
+    state.exprTypes = exprTypes
+    state.generics = gen
+    state.typeMapFromPrevious = []
+    var registerMs: I32 = 0
+    var resolveMs: I32 = 0
+    var fillMs: I32 = 0
+    var genericMs: I32 = 0
+    var ti: I32 = 0
+    while ti < len(remappedSegs):
+        let seg2: PackageSegment = remappedSegs[ti]
+        registerMs = registerMs + seg2.registerMs
+        resolveMs = resolveMs + seg2.resolveMs
+        fillMs = fillMs + seg2.fillMs
+        genericMs = genericMs + seg2.genericMs
+        ti = ti + 1
+    state.registerMs = registerMs
+    state.resolveMs = resolveMs
+    state.fillMs = fillMs
+    state.genericMs = genericMs
+    var dirty: Array<String> = []
+    out.state = attachShardsTo(state = state, dirty = dirty)
+    return out
