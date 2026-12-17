@@ -73,6 +73,12 @@ if [ ! -f "$stdlib/pini.toml" ]; then
 fi
 mkdir -p "$prefix/stdlib" || exit 1
 cp -R "$stdlib/." "$prefix/stdlib/" || exit 1
+# 编译器源码摘要随产物落位：LSP 磁盘缓存身份按它换版本，读不到时不认作同一编译器。
+stamp="$root/.build/release/sources.sha256"
+if [ -f "$stamp" ]; then
+    mkdir -p "$prefix/lib/pini" || exit 1
+    cp "$stamp" "$prefix/lib/pini/sources.sha256" || exit 1
+fi
 
 for product in "$prefix/bin/pini" "$prefix/bin/pini-lsp"; do
     if ! python3 "$root/tools/relocate-rpath.py" --quiet "$product"; then
