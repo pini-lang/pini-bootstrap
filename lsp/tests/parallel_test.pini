@@ -77,6 +77,53 @@ semantics = "../../packages/semantics"
     buildWorkspaceStableIds(state)
     return state
 
+; 分片一致：分片自带绑定、成员与表达式类型，按全局对应位置逐项指纹一致。
+并行分片一致|func(state: semantics.AssemblyState, seg: semantics.PackageSegment,) -> (Bool,):
+    let shard: semantics.PackageShard = seg.shard
+    if shard.name != seg.name || len(shard.types.bindings) != len(seg.bindings) || len(shard.types.members) != len(seg.members):
+        return false
+    if len(shard.env.units) != len(seg.unitPaths):
+        return false
+    var i: I32 = 0
+    while i < len(seg.bindings):
+        let gb: semantics.TypeBinding = seg.bindings[i]
+        let sb: semantics.TypeBinding = shard.types.bindings[i]
+        if sb.unit < 0 || sb.unit >= len(shard.unitPaths):
+            return false
+        if shard.unitPaths[sb.unit] != state.unitPaths[gb.unit] || sb.decl != gb.decl:
+            return false
+        if semantics.typeFingerprint(pool = state.env.types.pool, id = gb.typeId) != semantics.typeFingerprint(pool = shard.types.pool, id = sb.typeId):
+            return false
+        i = i + 1
+    i = 0
+    while i < len(seg.members):
+        let gm: semantics.TypeMember = seg.members[i]
+        let sm: semantics.TypeMember = shard.types.members[i]
+        if !semantics.sameKey(first = gm.ownerKey, second = sm.ownerKey) || gm.form != sm.form || len(gm.types) != len(sm.types):
+            return false
+        var t: I32 = 0
+        while t < len(gm.types):
+            if semantics.typeFingerprint(pool = state.env.types.pool, id = gm.types[t]) != semantics.typeFingerprint(pool = shard.types.pool, id = sm.types[t]):
+                return false
+            t = t + 1
+        i = i + 1
+    var u: I32 = 0
+    while u < len(shard.unitPaths):
+        let globalAt: I32 = semantics.unitIndexInPaths(paths = state.unitPaths, path = shard.unitPaths[u])
+        if globalAt < 0 || globalAt >= len(state.exprTypes.units) || u >= len(shard.exprTypes.units) || shard.unitPaths[u] != seg.unitPaths[u]:
+            return false
+        let grow: Array<I32> = state.exprTypes.units[globalAt].types
+        let srow: Array<I32> = shard.exprTypes.units[u].types
+        if len(grow) != len(srow):
+            return false
+        var s: I32 = 0
+        while s < len(grow):
+            if semantics.typeFingerprint(pool = state.env.types.pool, id = grow[s]) != semantics.typeFingerprint(pool = shard.types.pool, id = srow[s]):
+                return false
+            s = s + 1
+        u = u + 1
+    return true
+
 ; 语义夹具对拍：整工作区串行通道与并行冷构建通道的诊断、稳定键、类型指纹与出现切片逐条一致。
 包段并行夹具对拍|test() -> ():
     let root: String = moduleRoot() + "/../fixtures/lsp/workspaces/semantic"
@@ -115,6 +162,17 @@ semantics = "../../packages/semantics"
         i = i + 1
     assert(len(pout.packageDiagnostics) == 2 && len(pout.unitDiagnostics) == 2, "并行包级与单元诊断切片应齐全")
     assert(pout.globalDiagKey == serial.globalDiagKey, "全局诊断键应与串行一致")
+    assert(len(pout.assembly.segments) == len(serial.assembly.segments), "并行段数应与串行一致")
+    i = 0
+    while i < len(pout.assembly.segments):
+        let pseg: semantics.PackageSegment = pout.assembly.segments[i]
+        let sseg: semantics.PackageSegment = serial.assembly.segments[i]
+        assert(pseg.shard.name == pseg.name, "并行分片应挂在合并后的包段上：" + pseg.name)
+        assert(并行分片一致(state = pout.assembly, seg = pseg), "并行分片内部应与合并态一致：" + pseg.name)
+        assert(并行分片一致(state = serial.assembly, seg = sseg), "串行分片内部应与串行态一致：" + sseg.name)
+        assert(semantics.sameTextList(first = pseg.shard.unitPaths, second = sseg.shard.unitPaths), "并行与串行分片单元路径应一致：" + pseg.name)
+        assert(pseg.shard.residentBytes == sseg.shard.residentBytes, "并行与串行分片常驻字节应一致：" + pseg.name)
+        i = i + 1
     return
 
 ; 合成错误样例对拍：跨包实参类型错，并行与串行的诊断与出现切片逐条一致且非空。

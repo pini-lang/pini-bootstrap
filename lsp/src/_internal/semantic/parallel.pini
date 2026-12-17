@@ -213,7 +213,7 @@ appendParallelOuts|func(out: Array<PackageParallelOut>, items: Array<PackagePara
 
 ; 包段计算：独立装配本包，跑逐单元体检查与出现扫描，返回本地坐标的切片与耗时。
 包段计算|func(group: module_loader.PackageUnits, interfaces: Array<semantics.PackageInterface>, stdlibDigest: String, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool,) -> (PackageParallelOut,):
-    let asm: semantics.AssemblyState = semantics.assembleIndependent(group = group, interfaces = interfaces, stdlibDigest = stdlibDigest)
+    let asm: semantics.AssemblyState = semantics.assembleIndependentBare(group = group, interfaces = interfaces, stdlibDigest = stdlibDigest)
     var out: PackageParallelOut = PackageParallelOut()
     out.name = group.name
     out.assembly = asm
@@ -683,6 +683,12 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         while doneIdx < len(wave):
             let done: PackageParallelOut = perGroup[wave[doneIdx]]
             ifaces[wave[doneIdx]] = semantics.packageInterfaceOf(state = done.assembly, packageName = done.name)
+            ; 接口已取出，任务装配态的单元表不再被合并使用：放掉重装载语法树，压合并前峰值。
+            var asmKept: semantics.AssemblyState = perGroup[wave[doneIdx]].assembly
+            var envKept: semantics.MemberEnv = asmKept.env
+            envKept.units = []
+            asmKept.env = envKept
+            perGroup[wave[doneIdx]].assembly = asmKept
             doneIdx = doneIdx + 1
         wi = wi + 1
     if bgCancelled():
@@ -695,6 +701,11 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         i = i + 1
     let merged: semantics.MergedAssemblies = semantics.mergeIndependentAssemblies(states = states, groups = groups, previous = previous)
     var state: semantics.AssemblyState = merged.state
+    ; 合并完成后逐包放掉任务装配态，免得重装载单元与任务副本留到回写结束。
+    i = 0
+    while i < len(states):
+        states[i] = semantics.AssemblyState()
+        i = i + 1
     var totalBodyMs: I32 = 0
     var totalOccMs: I32 = 0
     var pkgOcc: Array<PackageOccurrenceSlice> = []
@@ -713,7 +724,9 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         totalBodyMs = totalBodyMs + res.bodyMs
         totalOccMs = totalOccMs + res.occurrenceMs
         let poolMap: Array<I32> = merged.poolMaps[gi]
-        let unitMap: Array<I32> = semantics.unitMapOfPaths(localPaths = res.assembly.unitPaths, globalPaths = state.unitPaths)
+        let localPaths: Array<String> = res.assembly.unitPaths
+        let unitMap: Array<I32> = semantics.unitMapOfPaths(localPaths = localPaths, globalPaths = state.unitPaths)
+        perGroup[gi].assembly = semantics.AssemblyState()
         var pkgSlice: PackageOccurrenceSlice = PackageOccurrenceSlice()
         pkgSlice.key = envKey
         pkgSlice.packageName = seg.name
