@@ -2,6 +2,7 @@
 ; 工作线程与主循环不共享可变内存：进度经唯一临时文件传递，取消走运行时任务取消位。
 [background|import]
 support = "../../../../packages/support"
+package = "../../../../packages/package"
 
 [background_cancel|foreign]
 pini_task_is_cancelled: () -> (I32,)
@@ -156,6 +157,60 @@ prepareIndexStart|func(_server: LspServer,) -> (WorkspaceBuildInput,):
     input.publishGeneration = _server.dirtyCount
     return input
 
+; 按需目标包：取首个打开文档路径落在的成员包（最长前缀）；无文档、非多包工作区或无匹配答空串。
+onDemandPackageForInput|func(root: String, docs: Array<DocOverlay>,) -> (String,):
+    if len(docs) == 0 || len(root) == 0 || !exists(root + "/pini.toml"):
+        return ""
+    let plan: package.BuildPlan = package.planEntry(root)
+    if !plan.isOK() || plan.packageCount() <= 1:
+        return ""
+    let absPath: String = uriToPath(docs[0].uri)
+    var bestName: String = ""
+    var bestLen: I32 = -1
+    var i: I32 = 0
+    while i < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[i]
+        var prefix: String = root + "/" + pkg.rootPath
+        if len(pkg.rootPath) == 0 || pkg.rootPath == ".":
+            prefix = root
+        let hit: Bool = absPath == prefix || hasTextPrefix(absPath, prefix + "/")
+        if hit && len(prefix) > bestLen:
+            bestName = pkg.name
+            bestLen = len(prefix)
+        i = i + 1
+    return bestName
+
+; 按需闭包输入：只带首个打开文档与目标包名，不带上一版快照与进度路径，构建不污染主任务进度。
+onDemandInputOf|func(input: WorkspaceBuildInput,) -> (WorkspaceBuildInput,):
+    var out: WorkspaceBuildInput = WorkspaceBuildInput()
+    if input.publishJob <= 0:
+        return out
+    var root: String = ""
+    if len(input.roots) > 0:
+        root = trimTrailingSlash(input.roots[0])
+    let target: String = onDemandPackageForInput(root = root, docs = input.docs)
+    if len(target) == 0:
+        return out
+    out.roots = input.roots
+    if len(input.docs) > 0:
+        out.docs = out.docs.append(input.docs[0])
+    out.profileEnabled = false
+    out.cacheCapacity = input.cacheCapacity
+    out.cacheIdentity = input.cacheIdentity
+    out.prevRevision = input.prevRevision
+    out.publishJob = input.publishJob
+    out.publishGeneration = input.publishGeneration
+    out.publishOnComplete = true
+    out.onDemandPackage = target
+    return out
+
+; 按需闭包任务体：冷启动时只装打开文档所在包及依赖闭包，完成后把闭包快照写入发布槽。
+onDemandClosureWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
+    if len(input.onDemandPackage) == 0:
+        return ok(WorkspaceState())
+    let built: WorkspaceState = buildWorkspaceSnapshot(input = input)
+    return ok(built)
+
 ; 后台任务体：构建新快照；取消命中时置取消标记并仍回同一快照对象。
 bgIndexWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
     let built: WorkspaceState = buildWorkspaceSnapshot(input = input)
@@ -290,7 +345,10 @@ finishIndexError|func(_server: LspServer, _message: String,) -> (Array<String>,)
 ; 测试与同步驱动：起后台任务后轮询进度直至完成，拼出全部输出帧并收尾。
 driveIndexToCompletion|func(_server: LspServer,) -> (Array<String>,):
     var out: Array<String> = []
-    let future = bgIndexWorker(input = prepareIndexStart(_server))
+    let input: WorkspaceBuildInput = prepareIndexStart(_server)
+    let closureInput: WorkspaceBuildInput = onDemandInputOf(input = input)
+    let closureFuture = onDemandClosureWorker(input = closureInput)
+    let future = bgIndexWorker(input = input)
     let beginFrames: Array<String> = beginIndexOutputs(_server)
     var bi: I32 = 0
     while bi < len(beginFrames):
@@ -312,6 +370,11 @@ driveIndexToCompletion|func(_server: LspServer,) -> (Array<String>,):
             sleep(1)
             guard = guard + 1
     _server.indexCancelRequested = false
+    match wait closureFuture:
+        case .ok(_closureState,):
+            let closureDone: I32 = 0
+        case .err(_reason,):
+            let closureFailed: I32 = 0
     match wait future:
         case .ok(built,):
             let finished: Array<String> = finishIndexBuilt(_server, built)
