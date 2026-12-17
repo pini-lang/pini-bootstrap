@@ -180,6 +180,7 @@ def run_once(args):
             "symbols": result.get("symbols"),
             "cached_units": profile.get("cachedUnits"),
             "stages": stages,
+            "packages": profile.get("packages", []),
         }
         report["rebuilds"].append(entry)
         while True:

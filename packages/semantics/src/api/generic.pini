@@ -25,11 +25,13 @@ node: I32 = -1
 instance: I32 = -1
 
 ; 实例化结果：实例表、调用点表、增长后的池与写回调用点类型的表。
+; unitMs 按单元序记泛型阶段耗时（毫秒），只作画像读数，不参与判定。
 (GenericFill)
 instances: Array<GenericInstance> = []
 calls: Array<GenericCall> = []
 pool: TypePool = TypePool()
 types: ExprTypes = ExprTypes()
+unitMs: Array<I32> = []
 
 ; 去重键查实例：同模板同实参只建一个；未命中答 -1。
 findInstanceIndex|func(instances: Array<GenericInstance>, key: String,) -> (I32,):
@@ -271,9 +273,13 @@ repinGenerics|func(env: MemberEnv, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
     var u: I32 = 0
     while u < len(env.units):
+        let repinStart: I64 = module_loader.loadClockMillis()
         let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = out.pool), unitIndex = u, types = out.types)
         out.pool = one.pool
         out.types = one.types
+        let repinMs: I32 = (module_loader.loadClockMillis() - repinStart) as I32
+        if u < len(out.unitMs):
+            out.unitMs[u] = out.unitMs[u] + repinMs
         u = u + 1
     return out
 
@@ -285,7 +291,9 @@ instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationU
     out.pool = fill.pool
     var u: I32 = 0
     while u < len(units):
+        let scanStart: I64 = module_loader.loadClockMillis()
         out = scanGenericCalls(env = env, unit = units[u], unitIndex = u, work = out)
+        out.unitMs = out.unitMs.append((module_loader.loadClockMillis() - scanStart) as I32)
         u = u + 1
     ; 泛型类型的实例在推导期才进池，故补推之前先算替换表：成员读据此拿到实参类型。
     var withInstances: MemberEnv = env
@@ -297,9 +305,17 @@ instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationU
     out = repinGenerics(env = withInstances, work = out)
     var u2: I32 = 0
     while u2 < len(units):
+        let defaultStart: I64 = module_loader.loadClockMillis()
         out = scanDefaultCalls(env = withInstances, unit = units[u2], unitIndex = u2, types = out.types, work = out)
+        let defaultMs: I32 = (module_loader.loadClockMillis() - defaultStart) as I32
+        if u2 < len(out.unitMs):
+            out.unitMs[u2] = out.unitMs[u2] + defaultMs
         u2 = u2 + 1
+    let methodStart: I64 = module_loader.loadClockMillis()
     out = buildMethodInstances(env = withInstances, fill = out)
+    let methodMs: I32 = (module_loader.loadClockMillis() - methodStart) as I32
+    if len(units) > 0 && len(out.unitMs) > 0:
+        out.unitMs[0] = out.unitMs[0] + methodMs
     return out
 
 ; 默认方法实例：按接收者类型与特征实现块成员建一条 GenericInstance，同名同型只建一次。
