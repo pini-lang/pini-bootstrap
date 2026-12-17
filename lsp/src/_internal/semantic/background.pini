@@ -212,7 +212,14 @@ onDemandClosureWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
     return ok(built)
 
 ; 后台任务体：构建新快照；取消命中时置取消标记并仍回同一快照对象。
+; 冷启动先做打开文档所在包的闭包（发布成员/诊断/出现快照并留下逐包种子），再做全量并接管种子。
 bgIndexWorker|func(input: WorkspaceBuildInput,) => (WorkspaceState,):
+    parallelSeedClear()
+    if input.publishJob > 0:
+        let closureInput: WorkspaceBuildInput = onDemandInputOf(input = input)
+        if len(closureInput.onDemandPackage) > 0:
+            let closureBuilt: WorkspaceState = buildWorkspaceSnapshot(input = closureInput)
+            let closureReady: I32 = len(closureBuilt.units)
     let built: WorkspaceState = buildWorkspaceSnapshot(input = input)
     if bgCancelled():
         bgReport(input = input, stage = 7, percent = 100, status = 2)
@@ -345,10 +352,7 @@ finishIndexError|func(_server: LspServer, _message: String,) -> (Array<String>,)
 ; 测试与同步驱动：起后台任务后轮询进度直至完成，拼出全部输出帧并收尾。
 driveIndexToCompletion|func(_server: LspServer,) -> (Array<String>,):
     var out: Array<String> = []
-    let input: WorkspaceBuildInput = prepareIndexStart(_server)
-    let closureInput: WorkspaceBuildInput = onDemandInputOf(input = input)
-    let closureFuture = onDemandClosureWorker(input = closureInput)
-    let future = bgIndexWorker(input = input)
+    let future = bgIndexWorker(input = prepareIndexStart(_server))
     let beginFrames: Array<String> = beginIndexOutputs(_server)
     var bi: I32 = 0
     while bi < len(beginFrames):
@@ -370,11 +374,6 @@ driveIndexToCompletion|func(_server: LspServer,) -> (Array<String>,):
             sleep(1)
             guard = guard + 1
     _server.indexCancelRequested = false
-    match wait closureFuture:
-        case .ok(_closureState,):
-            let closureDone: I32 = 0
-        case .err(_reason,):
-            let closureFailed: I32 = 0
     match wait future:
         case .ok(built,):
             let finished: Array<String> = finishIndexBuilt(_server, built)

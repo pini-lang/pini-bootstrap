@@ -22,6 +22,31 @@ unitOccurrences: Array<UnitOccurrenceSlice> = []
 bodyMs: I32 = 0
 occurrenceMs: I32 = 0
 
+; 按需复用种子：闭包先建阶段的逐包结果与接口按包名存，同任务后续全量构建跳过这些包直接接管。
+{ParallelSeedSlot}
+names: Array<String> = []
+results: Array<PackageParallelOut> = []
+ifaces: Array<semantics.PackageInterface> = []
+captured: Bool = false
+
+[ParallelSeedHolder|given]
+slot: ParallelSeedSlot = ParallelSeedSlot()
+
+parallelSeedSlot|func(using holder: ParallelSeedHolder,) -> (ParallelSeedSlot,):
+    return holder.slot
+
+; 清种子：每个后台任务起头清一次，放掉上一任务留下的逐包结果引用。
+parallelSeedClear|func() -> ():
+    let slot: ParallelSeedSlot = parallelSeedSlot()
+    var noNames: Array<String> = []
+    var noResults: Array<PackageParallelOut> = []
+    var noIfaces: Array<semantics.PackageInterface> = []
+    slot.names = noNames
+    slot.results = noResults
+    slot.ifaces = noIfaces
+    slot.captured = false
+    return
+
 ; 并行构建结果：合并后的装配态、诊断与出现切片；失败或取消由标志交回调用方。
 (ParallelBuildOut)
 fallback: Bool = false
@@ -620,7 +645,7 @@ workspaceGlobalDiagKey|func(segments: Array<semantics.PackageSegment>,) -> (Stri
     return package.sha256Hex(keyText)
 
 ; 并行构建：按包依赖逐层派发任务，合并后补全局面诊断与切片改写；失败交回调用方回退串行。
-parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>, previous: semantics.AssemblyState, prof: WorkspaceProfile,) -> (ParallelBuildOut,):
+parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>, previous: semantics.AssemblyState, prof: WorkspaceProfile, seedMode: I32,) -> (ParallelBuildOut,):
     var out: ParallelBuildOut = ParallelBuildOut()
     let preStart: I64 = nowMillis()
     var preRows: Array<diagnosticsModule.Diagnostic> = []
@@ -657,43 +682,82 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         ifaces = ifaces.append(semantics.PackageInterface())
         i = i + 1
     let runChecks: Bool = !hasError
+    var seeded: Array<Bool> = []
+    i = 0
+    while i < len(groups):
+        seeded = seeded.append(false)
+        i = i + 1
+    if seedMode == 2:
+        let seedIn: ParallelSeedSlot = parallelSeedSlot()
+        if seedIn.captured:
+            var gi0: I32 = 0
+            while gi0 < len(groups):
+                var k: I32 = 0
+                while k < len(seedIn.names):
+                    if seedIn.names[k] == groups[gi0].name:
+                        seeded[gi0] = true
+                        perGroup[gi0] = seedIn.results[k]
+                        ifaces[gi0] = seedIn.ifaces[k]
+                    k = k + 1
+                gi0 = gi0 + 1
     var wi: I32 = 0
     while wi < len(waves):
         if bgCancelled():
             out.cancelled = true
             return out
         let wave: Array<I32> = waves[wi]
+        var todo: Array<I32> = []
+        var ti: I32 = 0
+        while ti < len(wave):
+            if !seeded[wave[ti]]:
+                todo = todo.append(wave[ti])
+            ti = ti + 1
         var waveResults: Array<PackageParallelOut> = []
         var base: I32 = 0
-        while base < len(wave):
-            var cnt: I32 = len(wave) - base
+        while base < len(todo):
+            var cnt: I32 = len(todo) - base
             if cnt > 8:
                 cnt = 8
-            let batch: Array<PackageParallelOut> = runWaveChunk(groups = groups, wave = wave, base = base, count = cnt, ifaces = ifaces, stdlibDigest = stdlibDigest, filePaths = fileIndex.paths, filePackages = fileIndex.packages, runChecks = runChecks)
+            let batch: Array<PackageParallelOut> = runWaveChunk(groups = groups, wave = todo, base = base, count = cnt, ifaces = ifaces, stdlibDigest = stdlibDigest, filePaths = fileIndex.paths, filePackages = fileIndex.packages, runChecks = runChecks)
             if len(batch) != cnt:
                 out.fallback = true
                 return out
             waveResults = appendParallelOuts(out = waveResults, items = batch)
             base = base + cnt
         var wj: I32 = 0
-        while wj < len(wave):
-            perGroup[wave[wj]] = waveResults[wj]
+        while wj < len(todo):
+            perGroup[todo[wj]] = waveResults[wj]
             wj = wj + 1
         var doneIdx: I32 = 0
-        while doneIdx < len(wave):
-            let done: PackageParallelOut = perGroup[wave[doneIdx]]
-            ifaces[wave[doneIdx]] = semantics.packageInterfaceOf(state = done.assembly, packageName = done.name)
-            ; 接口已取出，任务装配态的单元表不再被合并使用：放掉重装载语法树，压合并前峰值。
-            var asmKept: semantics.AssemblyState = perGroup[wave[doneIdx]].assembly
+        while doneIdx < len(todo):
+            let idx: I32 = todo[doneIdx]
+            let done: PackageParallelOut = perGroup[idx]
+            ifaces[idx] = semantics.packageInterfaceOf(state = done.assembly, packageName = done.name)
+            var asmKept: semantics.AssemblyState = perGroup[idx].assembly
             var envKept: semantics.MemberEnv = asmKept.env
             envKept.units = []
             asmKept.env = envKept
-            perGroup[wave[doneIdx]].assembly = asmKept
+            perGroup[idx].assembly = asmKept
             doneIdx = doneIdx + 1
         wi = wi + 1
     if bgCancelled():
         out.cancelled = true
         return out
+    if seedMode == 1:
+        let seedOut: ParallelSeedSlot = parallelSeedSlot()
+        var capNames: Array<String> = []
+        var capResults: Array<PackageParallelOut> = []
+        var capIfaces: Array<semantics.PackageInterface> = []
+        i = 0
+        while i < len(groups):
+            capNames = capNames.append(groups[i].name)
+            capResults = capResults.append(perGroup[i])
+            capIfaces = capIfaces.append(ifaces[i])
+            i = i + 1
+        seedOut.names = capNames
+        seedOut.results = capResults
+        seedOut.ifaces = capIfaces
+        seedOut.captured = true
     var states: Array<semantics.AssemblyState> = []
     i = 0
     while i < len(perGroup):
@@ -726,7 +790,8 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         let poolMap: Array<I32> = merged.poolMaps[gi]
         let localPaths: Array<String> = res.assembly.unitPaths
         let unitMap: Array<I32> = semantics.unitMapOfPaths(localPaths = localPaths, globalPaths = state.unitPaths)
-        perGroup[gi].assembly = semantics.AssemblyState()
+        if seedMode != 1:
+            perGroup[gi].assembly = semantics.AssemblyState()
         var pkgSlice: PackageOccurrenceSlice = PackageOccurrenceSlice()
         pkgSlice.key = envKey
         pkgSlice.packageName = seg.name
@@ -862,4 +927,6 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
     profileSetPhase(prof, "体检查", totalBodyMs)
     profileSetPhase(prof, "诊断", diagMs)
     profileSetPhase(prof, "出现表索引", totalOccMs + remapMs)
+    if seedMode == 2:
+        parallelSeedClear()
     return out
