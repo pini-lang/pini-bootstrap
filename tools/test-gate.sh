@@ -659,6 +659,38 @@ case "$trans_out" in
     fail=1
     ;;
 esac
+if [ ! -f "$trans_fixture/.build/debug/interfaces.toml" ] || [ ! -f "$trans_fixture/.build/debug/packages/app/interface.api.txt" ]; then
+    echo " 行不通  [测试自检] build 应同步补齐自举接口缓存" >&2
+    fail=1
+fi
+trans_graph="$("$pini" interfaces "$trans_fixture" --graph --no-stdlib 2>&1)"
+case "$trans_graph" in
+*"node app clean"*"node support clean"*) ;;
+*)
+    echo " 行不通  [测试自检] build 后接口图应判全干净：$trans_graph" >&2
+    fail=1
+    ;;
+esac
+trans_check="$("$pini" check "$trans_fixture" --no-stdlib 2>&1)"
+case "$trans_check" in
+*"workspace-ok"*) ;;
+*)
+    echo " 行不通  [测试自检] build 后首次检查应通过：$trans_check" >&2
+    fail=1
+    ;;
+esac
+if [ ! -f "$trans_fixture/.build/debug/check-report.cache" ]; then
+    echo " 行不通  [测试自检] build 后检查应落报告缓存" >&2
+    fail=1
+fi
+trans_check_again="$("$pini" check "$trans_fixture" --no-stdlib 2>&1)"
+case "$trans_check_again" in
+*"workspace-ok"*) ;;
+*)
+    echo " 行不通  [测试自检] 二次检查应命中报告缓存：$trans_check_again" >&2
+    fail=1
+    ;;
+esac
 trans_again="$("$pini" build "$trans_fixture" --no-stdlib 2>&1)"
 case "$trans_again" in
 *"未变"*support.ll*)

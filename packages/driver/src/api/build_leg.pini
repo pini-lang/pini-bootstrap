@@ -526,12 +526,10 @@ collectBodyRefs|func(module: ir.IrModule, body: Array<I32>, scan: BuildRefScan,)
             stack = stack.append(node.tail)
     return
 
-; 目标模块裁剪：只留标准库、闭包内函数与闭包体实际引用的合成函数；其他包入口不进本目标。
-filteredModuleForTarget|func(module: ir.IrModule, ws: module_loader.WorkspaceUnits, plan: package.BuildPlan, pkg: package.PackagePlan, target: package.TargetPlan,) -> (ir.IrModule,):
-    let ownGroup: module_loader.PackageUnits = buildGroupOf(ws = ws, name = pkg.name)
-    let ownPaths: Array<String> = buildTargetSelectedPaths(pkg = pkg, target = target, units = ownGroup.units)
+; 目标依赖路径：requires 闭包内各包公共源路径，供分份发射给跨包函数出声明。
+buildTargetDepPaths|func(ws: module_loader.WorkspaceUnits, plan: package.BuildPlan, pkg: package.PackagePlan,) -> (Array<String>,):
+    var allowed: Array<String> = []
     let closure: Array<String> = buildRequiresClosure(plan = plan, name = pkg.name)
-    var allowed: Array<String> = ownPaths
     var c: I32 = 1
     while c < len(closure):
         let depPkg: package.PackagePlan = buildPlanPackageOf(plan = plan, name = closure[c])
@@ -542,32 +540,92 @@ filteredModuleForTarget|func(module: ir.IrModule, ws: module_loader.WorkspaceUni
             allowed = allowed.append(depPaths[p])
             p = p + 1
         c = c + 1
+    return allowed
+
+; 库目标取用：优先默认库目标，没有则取首个默认目标；用于链接闭包里的依赖产物。
+buildLinkTargetOf|func(pkg: package.PackagePlan,) -> (package.TargetPlan,):
+    var i: I32 = 0
+    while i < len(pkg.targets):
+        let one: package.TargetPlan = pkg.targets[i]
+        if one.isBuiltByDefault && package.isTargetKind(kind = one.kind, expected = .targetLibrary):
+            return one
+        i = i + 1
+    return buildFirstDefaultTarget(pkg = pkg)
+
+; 可执行链接面：本目标 IR 在前，其后是 requires 闭包各包的库目标 IR；缺目标的包跳过。
+buildLinkIrPaths|func(plan: package.BuildPlan, pkg: package.PackagePlan, ownPath: String,) -> (Array<String>,):
+    var out: Array<String> = [ownPath]
+    let closure: Array<String> = buildRequiresClosure(plan = plan, name = pkg.name)
+    var c: I32 = 1
+    while c < len(closure):
+        let depPkg: package.PackagePlan = buildPlanPackageOf(plan = plan, name = closure[c])
+        if len(depPkg.name) > 0:
+            let depTarget: package.TargetPlan = buildLinkTargetOf(pkg = depPkg)
+            if len(depTarget.irPath) > 0 && !buildHasName(items = out, value = depTarget.irPath):
+                out = out.append(depTarget.irPath)
+        c = c + 1
+    return out
+
+; 空源函数名表：合成函数按名排序，供引用扫描二分命中。
+buildEmptySourceNames|func(module: ir.IrModule,) -> (Array<String>,):
+    var names: Array<String> = []
+    var i: I32 = 0
+    while i < len(module.functions):
+        if len(module.functions[i].sourceFile) == 0:
+            names = names.append(module.functions[i].name)
+        i = i + 1
+    return buildSortedTexts(items = names)
+
+; 发射结果：成败、缺口数与缺口说明；文本由任务内直接落盘，结果只回小字段。
+(BuildEmitOut)
+ok: Bool = true
+gaps: I32 = 0
+detail: String = ""
+
+; 发射任务：恢复模块、按本目标选源出定义、闭包依赖出声明，分份发射并落盘；只收值字段与数组。
+buildEmitWorker|func(snap: ir.IrModuleSnap, ownPaths: Array<String>, depPaths: Array<String>, emptyNames: Array<String>, irPath: String,) => (BuildEmitOut,):
+    var out: BuildEmitOut = BuildEmitOut()
+    let module: ir.IrModule = ir.restoreModule(snap = snap)
+    let part: BuildPartition = partitionModuleForSnap(module = module, ownPaths = ownPaths, depPaths = depPaths, emptyNames = emptyNames)
+    let entry: backend_kit.BackendEntry = backendEntryFor("llvm")
+    let emitted: backend_kit.EmitResult = backend_llvm.emitPartition(entry = entry, target = backend_kit.defaultTarget(), module = part.module, owned = part.owned)
+    if emitted.failed:
+        out.ok = false
+        out.gaps = backend_kit.emitGapCount(result = emitted)
+        out.detail = emitted.detail
+        return ok(out)
+    writeTextIfChanged(path = irPath, text = emitted.text)
+    return ok(out)
+
+; 分份裁剪结果：裁剪后的模块与本次自己出定义的函数名表。
+(BuildPartition)
+module: ir.IrModule = IrModule()
+owned: Array<String> = []
+
+; 分份裁剪：本目标源函数出定义并收集合成函数引用；闭包依赖源函数留签名出声明。
+partitionModuleForSnap|func(module: ir.IrModule, ownPaths: Array<String>, depPaths: Array<String>, emptyNames: Array<String>,) -> (BuildPartition,):
     let scan: BuildRefScan = BuildRefScan()
-    var emptyNames: Array<String> = []
+    scan.emptyNames = emptyNames
     var ni: I32 = 0
     while ni < ir.irNodeCount(module.nodes):
         scan.seen = scan.seen.append(false)
         ni = ni + 1
-    var fi: I32 = 0
-    while fi < len(module.functions):
-        if len(module.functions[fi].sourceFile) == 0:
-            emptyNames = emptyNames.append(module.functions[fi].name)
-        fi = fi + 1
-    scan.emptyNames = buildSortedTexts(items = emptyNames)
     var kept: Array<ir.IrFunction> = []
+    var owned: Array<String> = []
     var i: I32 = 0
     while i < len(module.functions):
         let fn: ir.IrFunction = module.functions[i]
-        var take: Bool = false
-        if len(fn.sourceFile) == 0:
-            take = false
-        elif ws.packageOf(fn.sourceFile) == "":
-            take = true
-        elif buildHasName(items = allowed, value = fn.sourceFile):
-            take = true
-        if take:
+        if len(fn.sourceFile) > 0 && buildHasName(items = ownPaths, value = fn.sourceFile):
             kept = kept.append(fn)
+            owned = owned.append(fn.name)
             collectBodyRefs(module = module, body = fn.body, scan = scan)
+        elif len(fn.sourceFile) > 0 && buildHasName(items = depPaths, value = fn.sourceFile):
+            var decl: ir.IrFunction = fn
+            decl.body = []
+            decl.positions = []
+            decl.declOnly = true
+            decl.adapterTarget = ""
+            kept = kept.append(decl)
         i = i + 1
     var processed: Array<String> = []
     var head: I32 = 0
@@ -581,19 +639,186 @@ filteredModuleForTarget|func(module: ir.IrModule, ws: module_loader.WorkspaceUni
                 let fn: ir.IrFunction = module.functions[j]
                 if len(fn.sourceFile) == 0 && fn.name == name:
                     kept = kept.append(fn)
+                    owned = owned.append(fn.name)
                     collectBodyRefs(module = module, body = fn.body, scan = scan)
                 j = j + 1
-    var out: ir.IrModule = module
-    out.functions = kept
+    var out: BuildPartition = BuildPartition()
+    var mod: ir.IrModule = module
+    mod.functions = kept
+    out.module = mod
+    out.owned = owned
     return out
 
-; 目标发射：按目标裁剪模块后整模块发射 LLVM 文本。
-emitTargetForBuild|func(module: ir.IrModule, ws: module_loader.WorkspaceUnits, plan: package.BuildPlan, pkg: package.PackagePlan, target: package.TargetPlan,) -> (backend_kit.EmitResult,):
-    let mod: ir.IrModule = filteredModuleForTarget(module = module, ws = ws, plan = plan, pkg = pkg, target = target)
-    let entry: backend_kit.BackendEntry = backendEntryFor("llvm")
-    return backend_llvm.emitModule(entry = entry, target = backend_kit.defaultTarget(), module = mod)
+; 单任务块：同步体内最多六任务并发，按块内序逐个等待收取结果；任务只收值字段与数组。
+runEmitChunk|func(snap: ir.IrModuleSnap, ownList: Array<Array<String>>, depList: Array<Array<String>>, paths: Array<String>, emptyNames: Array<String>, base: I32, count: I32,) -> (Array<BuildEmitOut>,):
+    var out: Array<BuildEmitOut> = []
+    if count <= 0:
+        return out
+    var bad: BuildEmitOut = BuildEmitOut()
+    bad.ok = false
+    bad.detail = "发射任务失败"
+    var f0 = buildEmitWorker(snap = snap, ownPaths = ownList[base + 0], depPaths = depList[base + 0], emptyNames = emptyNames, irPath = paths[base + 0])
+    if count == 1:
+        let w0 = wait f0
+        match w0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        return out
+    var f1 = buildEmitWorker(snap = snap, ownPaths = ownList[base + 1], depPaths = depList[base + 1], emptyNames = emptyNames, irPath = paths[base + 1])
+    if count == 2:
+        let w0 = wait f0
+        match w0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w1 = wait f1
+        match w1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        return out
+    var f2 = buildEmitWorker(snap = snap, ownPaths = ownList[base + 2], depPaths = depList[base + 2], emptyNames = emptyNames, irPath = paths[base + 2])
+    if count == 3:
+        let w0 = wait f0
+        match w0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w1 = wait f1
+        match w1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w2 = wait f2
+        match w2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        return out
+    var f3 = buildEmitWorker(snap = snap, ownPaths = ownList[base + 3], depPaths = depList[base + 3], emptyNames = emptyNames, irPath = paths[base + 3])
+    if count == 4:
+        let w0 = wait f0
+        match w0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w1 = wait f1
+        match w1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w2 = wait f2
+        match w2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w3 = wait f3
+        match w3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        return out
+    var f4 = buildEmitWorker(snap = snap, ownPaths = ownList[base + 4], depPaths = depList[base + 4], emptyNames = emptyNames, irPath = paths[base + 4])
+    if count == 5:
+        let w0 = wait f0
+        match w0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w1 = wait f1
+        match w1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w2 = wait f2
+        match w2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w3 = wait f3
+        match w3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        let w4 = wait f4
+        match w4:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                out = out.append(bad)
+        return out
+    var f5 = buildEmitWorker(snap = snap, ownPaths = ownList[base + 5], depPaths = depList[base + 5], emptyNames = emptyNames, irPath = paths[base + 5])
+    let w0 = wait f0
+    match w0:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            out = out.append(bad)
+    let w1 = wait f1
+    match w1:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            out = out.append(bad)
+    let w2 = wait f2
+    match w2:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            out = out.append(bad)
+    let w3 = wait f3
+    match w3:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            out = out.append(bad)
+    let w4 = wait f4
+    match w4:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            out = out.append(bad)
+    let w5 = wait f5
+    match w5:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            out = out.append(bad)
+    return out
 
-; 目标依赖齐全性：默认目标的 .ll、可执行文件与接口快照都在盘上。
+; 批次调度：发射任务按块跑，结果按任务序拼回；任务内落盘，主线程按序报消息。
+; 分份发射后按四路分块发射；块任务只收值字段与数组，结果按任务序回填。
+runBuildEmits|func(snap: ir.IrModuleSnap, ownList: Array<Array<String>>, depList: Array<Array<String>>, paths: Array<String>, emptyNames: Array<String>,) -> (Array<BuildEmitOut>,):
+    var out: Array<BuildEmitOut> = []
+    let total: I32 = len(paths)
+    var base: I32 = 0
+    while base < total:
+        var cnt: I32 = total - base
+        if cnt > 4:
+            cnt = 4
+        let part: Array<BuildEmitOut> = runEmitChunk(snap = snap, ownList = ownList, depList = depList, paths = paths, emptyNames = emptyNames, base = base, count = cnt)
+        var i: I32 = 0
+        while i < len(part):
+            out = out.append(part[i])
+            i = i + 1
+        base = base + 4
+    return out
+
 allArtifactsPresent|func(root: String, profile: String, pkg: package.PackagePlan,) -> (Bool,):
     var t: I32 = 0
     while t < len(pkg.targets):
@@ -624,6 +849,8 @@ buildStatePathOf|func(root: String, profile: String,) -> (String,):
 allPackagesClean|func(root: String, plan: package.BuildPlan, scan: module_loader.WorkspaceScan, identity: String, prev: BuildCache,) -> (Bool,):
     if !prev.ok:
         return false
+    if !exists(package.interfacesFilePath(root = root, profile = plan.profile)):
+        return false
     var interfaces: Array<HostInterfaceEntry> = []
     var i: I32 = 0
     while i < len(plan.packages):
@@ -651,6 +878,8 @@ allPackagesClean|func(root: String, plan: package.BuildPlan, scan: module_loader
             return false
         if package.sha256Hex(readFile(ifacePath)) != entry.interface:
             return false
+        if !exists(package.interfaceArtifactPath(root = root, profile = plan.profile, name = pkg.name)):
+            return false
         i = i + 1
     return true
 
@@ -667,7 +896,57 @@ printUnchangedTargets|func(plan: package.BuildPlan,) -> ():
         p = p + 1
     return
 
-; 翻译工作区：先快速判全干净直接返回；否则装配一次，逐包判脏、裁模块发射、链接与落台账。
+; 自举接口缓存：与 interfaces 命令同口径写 interface.api.txt 与 interfaces.toml，供构建后检查直接复用。
+; 复用判据是包输入键加产物摘要；包序即计划拓扑序，依赖摘要按已处理包记录累计。
+writeSelfInterfacesCache|func(root: String, plan: package.BuildPlan, ws: module_loader.WorkspaceUnits, scan: module_loader.WorkspaceScan, env: semantics.MemberEnv, shapes: semantics.ShapeTable,) -> ():
+    let identity: String = buildIdentity()
+    let planRead: PlanRead = package.readPlanFile(root = root, profile = plan.profile)
+    let old: InterfaceUse = readInterfaceLedger(root = root, profile = plan.profile)
+    var records: Array<semantics.InterfaceRecord> = []
+    var _ledger: package.InterfaceLedger = package.InterfaceLedger()
+    _ledger.profile = plan.profile
+    var i: I32 = 0
+    while i < len(ws.packages):
+        let pk: PackageUnits = ws.packages[i]
+        let path: String = package.interfaceArtifactPath(root = root, profile = plan.profile, name = pk.name)
+        let claimed: Array<CompilationUnit> = withoutStdlib(units = pk.units)
+        let scanPkg: module_loader.PackageScan = module_loader.scanOf(ws = scan, name = pk.name)
+        let files: Array<String> = scanFileParts(pk = scanPkg)
+        var generated: String = ""
+        let plannedAt: I32 = planPackageIndex(plan = plan, name = pk.name)
+        if plannedAt >= 0:
+            generated = package.generatedFace(scriptHash = plan.packages[plannedAt].scriptHash, ffi = package.ffiPlanText(plan.packages[plannedAt].ffi), macros = package.macroRowsText(macros = planRead.macros, package = pk.name))
+        let deps: Array<InterfaceDep> = currentDeps(records = records, plan = plan, name = pk.name)
+        var key: String = package.packageInputKey(identity = identity, profile = plan.profile, name = pk.name, source = scanPkg.source, deps = deps, generated = generated)
+        if scanPkg.unscannable > 0:
+            key = ""
+        let seen: I32 = package.findEntryName(entries = old.entries, name = pk.name)
+        var keep: package.InterfaceEntry = package.InterfaceEntry()
+        var text: String = ""
+        if seen >= 0 && exists(path) && package.entryKeyReusable(recorded = old.entries[seen], key = key, artifactText = readFile(path)):
+            keep = old.entries[seen]
+            text = readFile(path)
+        else:
+            let record: semantics.InterfaceRecord = semantics.interfaceRecordWithShapes(name = pk.name, units = claimed, env = env, shapes = shapes)
+            text = record.text
+            keep.name = pk.name
+            keep.path = ".build/" + plan.profile + "/packages/" + pk.name + "/interface.api.txt"
+            keep.hash = package.sha256Hex(text)
+            writeTextIfChanged(path = path, text = text)
+        keep.deps = deps
+        keep.imports = scanPkg.imports
+        keep.files = files
+        keep.source = scanPkg.source
+        keep.key = key
+        _ledger.entries = _ledger.entries.append(keep)
+        var rec: semantics.InterfaceRecord = semantics.InterfaceRecord()
+        rec.name = pk.name
+        rec.text = text
+        records = records.append(rec)
+        i = i + 1
+    writeTextIfChanged(path = package.interfacesFilePath(root = root, profile = plan.profile), text = package.ledgerText(_ledger))
+    return
+
 translateWorkspaceBuild|func(root: String, plan: package.BuildPlan, stdlib: module_loader.StdlibOption,) -> (Bool,):
     let identity: String = buildStateIdentity(root = root, plan = plan, stdlibEnabled = stdlib.enabled)
     let statePath: String = buildStatePathOf(root = root, profile = plan.profile)
@@ -676,11 +955,11 @@ translateWorkspaceBuild|func(root: String, plan: package.BuildPlan, stdlib: modu
     if allPackagesClean(root = root, plan = plan, scan = scan, identity = identity, prev = prev):
         printUnchangedTargets(plan = plan)
         return true
-    let fh: FrontHalf = frontHalf(root = root, stdlib = stdlib, includeTests = false)
+    var fh: FrontHalf = frontHalf(root = root, stdlib = stdlib, includeTests = false)
     if !fh.ok || fh.packages == 0:
         print("build-blocked", fh.packages)
         return false
-    let module: ir.IrModule = ir.lowerWorkspace(input = lowerEnvOf(fh = fh))
+    var module: ir.IrModule = ir.lowerWorkspace(input = lowerEnvOf(fh = fh))
     if !requireNoLowerGaps(module = module):
         print("build-gaps", len(module.errors))
         return false
@@ -731,7 +1010,42 @@ translateWorkspaceBuild|func(root: String, plan: package.BuildPlan, stdlib: modu
                 d = d + 1
         dirty = dirty.append(changed)
         p = p + 1
+    writeSelfInterfacesCache(root = root, plan = plan, ws = fh.units, scan = scan, env = fh.env, shapes = fh.shapes)
+    var ownList: Array<Array<String>> = []
+    var depList: Array<Array<String>> = []
+    var paths: Array<String> = []
+    p = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        if dirty[p]:
+            let depPaths: Array<String> = buildTargetDepPaths(ws = fh.units, plan = plan, pkg = pkg)
+            let ownGroup: module_loader.PackageUnits = buildGroupOf(ws = fh.units, name = pkg.name)
+            var t: I32 = 0
+            while t < len(pkg.targets):
+                let target: package.TargetPlan = pkg.targets[t]
+                if target.isBuiltByDefault:
+                    let ownPaths: Array<String> = buildTargetSelectedPaths(pkg = pkg, target = target, units = ownGroup.units)
+                    ownList = ownList.append(ownPaths)
+                    depList = depList.append(depPaths)
+                    paths = paths.append(target.irPath)
+                    let slash: I32 = hostproc.processLastSlash(text = target.irPath)
+                    if slash > 0:
+                        let irDir: String = target.irPath.slice(0, slash)
+                        if !isDir(irDir):
+                            ensureDir(irDir)
+                t = t + 1
+        p = p + 1
+    let emptyNames: Array<String> = buildEmptySourceNames(module = module)
+    let snap: ir.IrModuleSnap = ir.snapshotModule(module = module)
+    fh = FrontHalf()
+    module = ir.IrModule()
+    let emitResults: Array<BuildEmitOut> = runBuildEmits(snap = snap, ownList = ownList, depList = depList, paths = paths, emptyNames = emptyNames)
     var entries: Array<BuildCacheEntry> = []
+    var messages: Array<String> = []
+    var linkCmds: Array<hostproc.ProcessCommand> = []
+    var linkBins: Array<String> = []
+    var linkSlots: Array<I32> = []
+    var jobAt: I32 = 0
     p = 0
     while p < len(plan.packages):
         let pkg: package.PackagePlan = plan.packages[p]
@@ -750,28 +1064,55 @@ translateWorkspaceBuild|func(root: String, plan: package.BuildPlan, stdlib: modu
             let target: package.TargetPlan = pkg.targets[t]
             if target.isBuiltByDefault:
                 if dirty[p]:
-                    let emitted: backend_kit.EmitResult = emitTargetForBuild(module = module, ws = fh.units, plan = plan, pkg = pkg, target = target)
-                    if emitted.failed:
-                        print("build-gaps", backend_kit.emitGapCount(result = emitted), emitted.detail)
+                    let res: BuildEmitOut = emitResults[jobAt]
+                    jobAt = jobAt + 1
+                    if !res.ok:
+                        var mi: I32 = 0
+                        while mi < len(messages):
+                            if len(messages[mi]) > 0:
+                                print(messages[mi])
+                            mi = mi + 1
+                        print("build-gaps", res.gaps, res.detail)
                         return false
-                    writeTextIfChanged(path = target.irPath, text = emitted.text)
-                    print("已生成 " + target.irPath)
+                    messages = messages.append("已生成 " + target.irPath)
                     if len(target.executablePath) > 0:
                         let slash: I32 = hostproc.processLastSlash(text = target.executablePath)
                         if slash > 0:
                             let exeDir: String = target.executablePath.slice(0, slash)
                             if !isDir(exeDir):
                                 ensureDir(exeDir)
-                        let linked: ProcessOutcome = hostproc.runProcess(argv = linkArgs(irPath = target.irPath, binPath = target.executablePath), keepOutput = true)
-                        if linked.code != 0:
-                            print("build-link-failed", linked.code)
-                            print(linked.stderrText)
-                            return false
-                        print("已生成 " + target.executablePath)
+                        let linkPaths: Array<String> = buildLinkIrPaths(plan = plan, pkg = pkg, ownPath = target.irPath)
+                        var cmd: hostproc.ProcessCommand = hostproc.ProcessCommand()
+                        cmd.argv = linkArgsMany(irPaths = linkPaths, binPath = target.executablePath)
+                        linkCmds = linkCmds.append(cmd)
+                        linkBins = linkBins.append(target.executablePath)
+                        linkSlots = linkSlots.append(len(messages))
+                        messages = messages.append("")
                 else:
-                    print("未变 " + target.irPath)
+                    messages = messages.append("未变 " + target.irPath)
             t = t + 1
         p = p + 1
+    if len(linkCmds) > 0:
+        let linkedAll: Array<ProcessOutcome> = hostproc.runProcesses(cmds = linkCmds, keepOutput = true, limit = 4)
+        var k: I32 = 0
+        while k < len(linkedAll):
+            if linkedAll[k].code != 0:
+                var mi: I32 = 0
+                while mi < len(messages):
+                    if len(messages[mi]) > 0:
+                        print(messages[mi])
+                    mi = mi + 1
+                print("build-link-failed", linkedAll[k].code)
+                print(linkedAll[k].stderrText)
+                return false
+            if k < len(linkSlots) && linkSlots[k] < len(messages):
+                messages[linkSlots[k]] = "已生成 " + linkBins[k]
+            k = k + 1
+    var mi: I32 = 0
+    while mi < len(messages):
+        if len(messages[mi]) > 0:
+            print(messages[mi])
+        mi = mi + 1
     writeTextIfChanged(path = hostLedgerPathOf(root = root, profile = plan.profile), text = hostInterfacesText(profile = plan.profile, entries = interfaces))
     writeTextIfChanged(path = statePath, text = buildStateText(profile = plan.profile, entries = entries))
     return true
