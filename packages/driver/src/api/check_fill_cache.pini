@@ -1,0 +1,421 @@
+; 按包推断缓存：干净包的逐单元表达式类型与新增池条目落盘复用，脏包现场推断并回写；
+; 基池与语义签名进键，基池内容一变整批失效，body 改写只让该包失效。
+[check_fill_cache|import]
+support = "../../../support"
+package = "../../../package"
+module_loader = "../../../module-loader"
+semantics = "../../../semantics"
+
+; 单单元缓存项：路径、摘要、表达式类型表与所属任务的池新增条目（局部编号自基池尾起）。
+(CachedUnitFill)
+path: String = ""
+digest: String = ""
+types: Array<I32> = []
+entries: Array<semantics.TypeEntry> = []
+
+; 单包缓存文件：格式版本、键、基池长度与逐单元项。
+(CachedFillFile)
+ok: Bool = false
+key: String = ""
+baseLen: I32 = 0
+units: Array<CachedUnitFill> = []
+
+; 合并源：一组共享同一局部池的单元及其新增条目。
+(FillSource)
+unitIndices: Array<I32> = []
+entries: Array<semantics.TypeEntry> = []
+unitTypes: Array<Array<I32>> = []
+
+; 整数表转文本：空表写短横，否则逗号分隔。
+fcIntsText|func(items: Array<I32>,) -> (String,):
+    if len(items) == 0:
+        return "-"
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(items):
+        if i > 0:
+            out = out + ","
+        out = out + support.intText(value = items[i])
+        i = i + 1
+    return out
+
+; 文本转整数表：短横或空串答空表。
+fcIntsOf|func(text: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    if len(text) == 0 || text == "-":
+        return out
+    let parts: Array<String> = text.split(",")
+    var i: I32 = 0
+    while i < len(parts):
+        out = out.append(support.intField(text = parts[i]))
+        i = i + 1
+    return out
+
+; 名称字段：空串用短横占位，其余转义。
+fcFieldText|func(text: String,) -> (String,):
+    if len(text) == 0:
+        return "-"
+    return support.escapeFieldText(text = text)
+
+; 名称字段读回：短横答空串。
+fcFieldValue|func(text: String,) -> (String,):
+    if text == "-":
+        return ""
+    return support.unescapeFieldText(text = text)
+
+; 缓存目录：与逐包构建产物分离，缺目录按写方需要创建。
+fcCacheDir|func(root: String, profile: String,) -> (String,):
+    return root + "/.build/" + profile + "/fill-cache"
+
+; 单包缓存文件路径：包名转义后作文件名。
+fcCachePath|func(root: String, profile: String, name: String,) -> (String,):
+    return fcCacheDir(root = root, profile = profile) + "/" + support.escapeFieldText(text = name) + ".fill"
+
+; 基池与语义签名：池条目、符号拼写与可见性、成员表面合成文本取摘要；不含偏移与文件。
+fcEnvSignature|func(env: semantics.MemberEnv,) -> (String,):
+    var text: String = "pool\n"
+    let pool: semantics.TypePool = env.types.pool
+    var i: I32 = 0
+    while i < len(pool.entries):
+        let entry: semantics.TypeEntry = pool.entries[i]
+        text = text + support.intText(value = semantics.typeClassTag(entry.kind)) + "\t" + support.escapeFieldText(text = entry.name) + "\t" + fcIntsText(items = entry.kids) + "\t" + support.intText(value = entry.ret) + "\n"
+        i = i + 1
+    text = text + "symbols\n"
+    let table: semantics.SymbolTable = env.table
+    i = 0
+    while i < table.symbolCount():
+        let sym: semantics.Symbol = table.symbolAt(i)
+        text = text + support.escapeFieldText(text = sym.spelling) + "\t" + support.escapeFieldText(text = sym.owner) + "\t" + semantics.symbolKindName(sym.kind) + "\t" + semantics.visibilityName(sym.visibility) + "\n"
+        i = i + 1
+    text = text + "members\n"
+    i = 0
+    while i < len(env.types.members):
+        let member: semantics.TypeMember = env.types.members[i]
+        text = text + support.escapeFieldText(text = member.owner) + "\t" + support.intText(value = member.form) + "\t" + fcIntsText(items = member.types) + "\n"
+        i = i + 1
+    return package.sha256Hex(text)
+
+; 包键：编译器戳、基池与语义签名、包名与包内单元路径摘要合成；任一换新即失效。
+fcPackageKey|func(stamp: String, envSig: String, name: String, units: Array<module_loader.CompilationUnit>, indices: Array<I32>,) -> (String,):
+    var text: String = "fillpkg/1\nstamp=" + stamp + "\nbase=" + envSig + "\npkg=" + name + "\n"
+    var i: I32 = 0
+    while i < len(indices):
+        let u: I32 = indices[i]
+        text = text + units[u].path + "=" + units[u].textDigest + "\n"
+        i = i + 1
+    return package.sha256Hex(text)
+
+; 条目行：类别码、名称、分量与返回位；局部编号原样落盘。
+fcEntryLine|func(entry: semantics.TypeEntry,) -> (String,):
+    return "e\t" + support.intText(value = semantics.typeClassTag(entry.kind)) + "\t" + fcFieldText(text = entry.name) + "\t" + fcIntsText(items = entry.kids) + "\t" + support.intText(value = entry.ret)
+
+; 编码单包缓存：头两行加逐单元项，替换项后接其新增条目。
+fcEncode|func(pack: CachedFillFile,) -> (String,):
+    var text: String = "v\t1\nkey\t" + pack.key + "\nbase\t" + support.intText(value = pack.baseLen) + "\n"
+    var i: I32 = 0
+    while i < len(pack.units):
+        let unit: CachedUnitFill = pack.units[i]
+        text = text + "u\t" + support.escapeFieldText(text = unit.path) + "\t" + unit.digest + "\t" + fcIntsText(items = unit.types) + "\n"
+        var e: I32 = 0
+        while e < len(unit.entries):
+            text = text + fcEntryLine(entry = unit.entries[e]) + "\n"
+            e = e + 1
+        i = i + 1
+    return text
+
+; 解码条目行：类别码经反查还原，分量与返回位保持局部编号。
+fcDecodeEntry|func(fields: Array<String>,) -> (semantics.TypeEntry,):
+    var entry: semantics.TypeEntry = semantics.TypeEntry()
+    entry.kind = semantics.typeClassOfTag(tag = support.intField(text = fcFieldAt(fields = fields, at = 1)))
+    entry.name = fcFieldValue(text = fcFieldAt(fields = fields, at = 2))
+    entry.kids = fcIntsOf(text = fcFieldAt(fields = fields, at = 3))
+    entry.ret = support.intField(text = fcFieldAt(fields = fields, at = 4))
+    return entry
+
+; 字段取值：越界答空串。
+fcFieldAt|func(fields: Array<String>, at: I32,) -> (String,):
+    if at < 0 || at >= len(fields):
+        return ""
+    return fields[at]
+
+; 解码单包缓存：版本或键头缺失答未命中，绝不返回半份。
+fcDecode|func(text: String,) -> (CachedFillFile,):
+    var out: CachedFillFile = CachedFillFile()
+    let lines: Array<String> = text.split("\n")
+    var versionOk: Bool = false
+    var i: I32 = 0
+    while i < len(lines):
+        if len(lines[i]) == 0:
+            i = i + 1
+            continue
+        let fields: Array<String> = lines[i].split("\t")
+        let tag: String = fields[0]
+        if tag == "v":
+            if fcFieldAt(fields = fields, at = 1) == "1":
+                versionOk = true
+        elif tag == "key":
+            out.key = fcFieldAt(fields = fields, at = 1)
+        elif tag == "base":
+            out.baseLen = support.intField(text = fcFieldAt(fields = fields, at = 1))
+        elif tag == "u":
+            var row: CachedUnitFill = CachedUnitFill()
+            row.path = support.unescapeFieldText(text = fcFieldAt(fields = fields, at = 1))
+            row.digest = fcFieldAt(fields = fields, at = 2)
+            row.types = fcIntsOf(text = fcFieldAt(fields = fields, at = 3))
+            out.units = out.units.append(row)
+        elif tag == "e":
+            if len(out.units) > 0:
+                let at: I32 = len(out.units) - 1
+                let entry: semantics.TypeEntry = fcDecodeEntry(fields = fields)
+                out.units[at].entries = out.units[at].entries.append(entry)
+        i = i + 1
+    out.ok = versionOk
+    return out
+
+; 读盘：缺文件或格式不符答未命中。
+fcRead|func(path: String,) -> (CachedFillFile,):
+    let read = tryReadFile(path)
+    match read:
+        case .ok(text,):
+            return fcDecode(text = text)
+        case .err(_reason,):
+            return CachedFillFile()
+    return CachedFillFile()
+
+; 写盘：包目录不在先建；写失败不当作检查错误，只失去下次复用。
+fcWriteFile|func(root: String, profile: String, name: String, text: String,) -> ():
+    let dir: String = fcCacheDir(root = root, profile = profile)
+    if !isDir(dir):
+        ensureDir(dir)
+    writeFile(fcCachePath(root = root, profile = profile, name = name), text)
+    return
+
+; 包内单元下标：按全局单元序收集归属该包的单元。
+fcPackageUnits|func(unitPackages: Array<String>, name: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    var i: I32 = 0
+    while i < len(unitPackages):
+        if unitPackages[i] == name:
+            out = out.append(i)
+        i = i + 1
+    return out
+
+; 命中判定：基池长度、键与逐单元路径摘要都要对上。
+fcAccept|func(saved: CachedFillFile, key: String, baseLen: I32, units: Array<module_loader.CompilationUnit>, indices: Array<I32>,) -> (Bool,):
+    if !saved.ok || saved.key != key || saved.baseLen != baseLen:
+        return false
+    if len(saved.units) != len(indices):
+        return false
+    var i: I32 = 0
+    while i < len(indices):
+        let u: I32 = indices[i]
+        if saved.units[i].path != units[u].path || saved.units[i].digest != units[u].textDigest:
+            return false
+        i = i + 1
+    return true
+
+; 追加合并源：按任务包展开成一组单元共享新增条目的源。
+fcSourcesOfPacks|func(packs: Array<FillJobPack>,) -> (Array<FillSource>,):
+    var out: Array<FillSource> = []
+    var pi: I32 = 0
+    while pi < len(packs):
+        let pack: FillJobPack = packs[pi]
+        var src: FillSource = FillSource()
+        src.entries = pack.entries
+        var ri: I32 = 0
+        while ri < len(pack.results):
+            src.unitIndices = src.unitIndices.append(pack.results[ri].unitIndex)
+            src.unitTypes = src.unitTypes.append(pack.results[ri].types)
+            ri = ri + 1
+        out = out.append(src)
+        pi = pi + 1
+    return out
+
+; 合并结果：增长后的池与改写过槽位的单元类型表。
+(FcMerged)
+pool: semantics.TypePool = semantics.TypePool()
+unitTypes: Array<semantics.UnitExprTypes> = []
+
+; 合并一个源：新增条目按内容重驻留进全局池并重映射本组类型表下标。
+fcMergeSource|func(pool: semantics.TypePool, baseLen: I32, src: FillSource, unitTypes: Array<semantics.UnitExprTypes>,) -> (FcMerged,):
+    var ids: Array<I32> = []
+    var ej: I32 = 0
+    while ej < len(src.entries):
+        let entry: semantics.TypeEntry = src.entries[ej]
+        var kids: Array<I32> = []
+        var ki: I32 = 0
+        while ki < len(entry.kids):
+            let kid: I32 = entry.kids[ki]
+            if kid >= baseLen && kid - baseLen < len(ids):
+                kids = kids.append(ids[kid - baseLen])
+            else:
+                kids = kids.append(kid)
+            ki = ki + 1
+        var retId: I32 = entry.ret
+        if retId >= baseLen && retId - baseLen < len(ids):
+            retId = ids[retId - baseLen]
+        let ins: semantics.TypeInsert = semantics.intern(pool = pool, kind = entry.kind, name = entry.name, kids = kids, ret = retId)
+        pool = ins.pool
+        ids = ids.append(ins.id)
+        ej = ej + 1
+    var ri: I32 = 0
+    while ri < len(src.unitIndices):
+        let ui: I32 = src.unitIndices[ri]
+        if ui >= 0 && ui < len(unitTypes):
+            var mapped: Array<I32> = []
+            var ti: I32 = 0
+            let row: Array<I32> = src.unitTypes[ri]
+            while ti < len(row):
+                let id: I32 = row[ti]
+                if id >= baseLen && id - baseLen < len(ids):
+                    mapped = mapped.append(ids[id - baseLen])
+                else:
+                    mapped = mapped.append(id)
+                ti = ti + 1
+            var cell: semantics.UnitExprTypes = semantics.UnitExprTypes()
+            cell.types = mapped
+            unitTypes[ui] = cell
+        ri = ri + 1
+    var out: FcMerged = FcMerged()
+    out.pool = pool
+    out.unitTypes = unitTypes
+    return out
+
+; 按包推断入口：干净包读缓存、其余单元现场并行推断，合并后补标注定型并回写新包缓存。
+runCachedPackageFill|func(root: String, profile: String, units: Array<module_loader.CompilationUnit>, unitPackages: Array<String>, ws: module_loader.WorkspaceUnits, env: semantics.MemberEnv,) -> (semantics.ExprFill,):
+    var out: semantics.ExprFill = semantics.ExprFill()
+    let stamp: String = checkCompilerStamp(root = root)
+    let envSig: String = fcEnvSignature(env = env)
+    let baseLen: I32 = len(env.types.pool.entries)
+    var covered: Array<Bool> = []
+    var ui0: I32 = 0
+    while ui0 < len(units):
+        covered = covered.append(false)
+        ui0 = ui0 + 1
+    var sources: Array<FillSource> = []
+    var hitUnits: I32 = 0
+    var missUnits: I32 = 0
+    var p: I32 = 0
+    while p < len(ws.packages):
+        let pkgName: String = ws.packages[p].name
+        let indices: Array<I32> = fcPackageUnits(unitPackages = unitPackages, name = pkgName)
+        let key: String = fcPackageKey(stamp = stamp, envSig = envSig, name = pkgName, units = units, indices = indices)
+        var fromCache: Bool = false
+        if len(indices) > 0:
+            let saved: CachedFillFile = fcRead(path = fcCachePath(root = root, profile = profile, name = pkgName))
+            if fcAccept(saved = saved, key = key, baseLen = baseLen, units = units, indices = indices):
+                var ci: I32 = 0
+                while ci < len(indices):
+                    var src: FillSource = FillSource()
+                    src.unitIndices = src.unitIndices.append(indices[ci])
+                    src.entries = saved.units[ci].entries
+                    src.unitTypes = src.unitTypes.append(saved.units[ci].types)
+                    sources = sources.append(src)
+                    covered[indices[ci]] = true
+                    hitUnits = hitUnits + 1
+                    ci = ci + 1
+                fromCache = true
+        if !fromCache:
+            var ii: I32 = 0
+            while ii < len(indices):
+                missUnits = missUnits + 1
+                ii = ii + 1
+        p = p + 1
+    var active: Array<I32> = []
+    ui0 = 0
+    while ui0 < len(units):
+        if !covered[ui0]:
+            active = active.append(ui0)
+        ui0 = ui0 + 1
+    let packs: Array<FillJobPack> = runFillActivePacks(env = env, units = units, active = active)
+    var newErrors: I32 = 0
+    var pi: I32 = 0
+    while pi < len(packs):
+        newErrors = newErrors + len(packs[pi].errors)
+        pi = pi + 1
+    let packSources: Array<FillSource> = fcSourcesOfPacks(packs = packs)
+    pi = 0
+    while pi < len(packSources):
+        sources = sources.append(packSources[pi])
+        pi = pi + 1
+    var mergedTypes: semantics.ExprTypes = semantics.ExprTypes()
+    var unitMs: Array<I32> = []
+    ui0 = 0
+    while ui0 < len(units):
+        var cell: semantics.UnitExprTypes = semantics.UnitExprTypes()
+        mergedTypes.units = mergedTypes.units.append(cell)
+        unitMs = unitMs.append(0)
+        ui0 = ui0 + 1
+    var pool: semantics.TypePool = env.types.pool
+    var si: I32 = 0
+    while si < len(sources):
+        let mergedStep: FcMerged = fcMergeSource(pool = pool, baseLen = baseLen, src = sources[si], unitTypes = mergedTypes.units)
+        pool = mergedStep.pool
+        mergedTypes.units = mergedStep.unitTypes
+        si = si + 1
+    var pi0: I32 = 0
+    while pi0 < len(packs):
+        var ri0: I32 = 0
+        while ri0 < len(packs[pi0].results):
+            let row0: FillJobOut = packs[pi0].results[ri0]
+            if row0.unitIndex >= 0 && row0.unitIndex < len(unitMs):
+                unitMs[row0.unitIndex] = row0.unitMs
+            ri0 = ri0 + 1
+        pi0 = pi0 + 1
+    out.types = mergedTypes
+    out.pool = pool
+    let declaredStart: I64 = module_loader.loadClockMillis()
+    let declared: semantics.ExprFill = semantics.fillDeclaredTypes(env = env, units = units, types = out.types, pool = out.pool)
+    out.types = declared.types
+    out.pool = declared.pool
+    out.declMs = (module_loader.loadClockMillis() - declaredStart) as I32
+    var di: I32 = 0
+    while di < len(declared.unitMs) && di < len(unitMs):
+        unitMs[di] = unitMs[di] + declared.unitMs[di]
+        di = di + 1
+    out.unitMs = unitMs
+    out.cacheHitUnits = hitUnits
+    out.cacheMissUnits = missUnits
+    ; 回写：本次实算的包（非命中）重写缓存；有池错误时整轮不写，免得把错误结果钉住。
+    if newErrors == 0:
+        p = 0
+        while p < len(ws.packages):
+            let pkgName: String = ws.packages[p].name
+            let indices: Array<I32> = fcPackageUnits(unitPackages = unitPackages, name = pkgName)
+            var wrote: Bool = true
+            var ci: I32 = 0
+            while ci < len(indices):
+                if covered[indices[ci]]:
+                    wrote = false
+                ci = ci + 1
+            if wrote && len(indices) > 0:
+                var file: CachedFillFile = CachedFillFile()
+                file.key = fcPackageKey(stamp = stamp, envSig = envSig, name = pkgName, units = units, indices = indices)
+                file.baseLen = baseLen
+                var ci2: I32 = 0
+                while ci2 < len(indices):
+                    let ui: I32 = indices[ci2]
+                    var row: CachedUnitFill = CachedUnitFill()
+                    row.path = units[ui].path
+                    row.digest = units[ui].textDigest
+                    var raw: Array<I32> = []
+                    var pi2: I32 = 0
+                    var found: Bool = false
+                    while pi2 < len(packs):
+                        var ri: I32 = 0
+                        while ri < len(packs[pi2].results):
+                            if packs[pi2].results[ri].unitIndex == ui:
+                                raw = packs[pi2].results[ri].types
+                                row.entries = packs[pi2].entries
+                                found = true
+                            ri = ri + 1
+                        pi2 = pi2 + 1
+                    if !found:
+                        wrote = false
+                    row.types = raw
+                    file.units = file.units.append(row)
+                    ci2 = ci2 + 1
+                if wrote:
+                    fcWriteFile(root = root, profile = profile, name = pkgName, text = fcEncode(pack = file))
+            p = p + 1
+    return out

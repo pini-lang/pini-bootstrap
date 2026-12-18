@@ -47,9 +47,12 @@ fpSparseTypes|func(units: Array<module_loader.CompilationUnit>, active: Array<I3
 
 ; 推断任务：按环境快照重装单元与成员环境，逐单元跑原推断链，返回本批新增池条目与各单元类型表。
 fpFillWorker|func(active: Array<I32>, snap: CheckEnvSnap,) => (FillJobPack,):
+    return ok(fpFillCore(active = active, units = cpUnitsFromSnap(snap.units), envBase = cpEnvFromSnap(snap)))
+
+; 推断同步核心：给定单元表与成员环境直接推导，任务与串行回落共用一份。
+fpFillCore|func(active: Array<I32>, units: Array<module_loader.CompilationUnit>, envBase: semantics.MemberEnv,) -> (FillJobPack,):
     var pack: FillJobPack = FillJobPack()
-    let units: Array<module_loader.CompilationUnit> = cpUnitsFromSnap(snap.units)
-    var env: semantics.MemberEnv = cpEnvFromSnap(snap)
+    var env: semantics.MemberEnv = envBase
     env.units = units
     let baseLen: I32 = len(env.types.pool.entries)
     let baseErrors: I32 = len(env.types.pool.errors)
@@ -85,7 +88,7 @@ fpFillWorker|func(active: Array<I32>, snap: CheckEnvSnap,) => (FillJobPack,):
     pack.errors = errors
     pack.results = results
     pack.ok = true
-    return ok(pack)
+    return pack
 
 ; 分块调度：同步体内最多八任务并发，按块内序等待；任一失败回空表交调用方回退串行。
 fpRunChunk|func(jobActive: Array<Array<I32>>, snap: CheckEnvSnap, base: I32, count: I32,) -> (Array<FillJobPack>,):
@@ -470,3 +473,47 @@ runParallelFill|func(env: semantics.MemberEnv, units: Array<module_loader.Compil
         di = di + 1
     out.unitMs = unitMs
     return out
+
+; 子集推断：只推给定单元下标，返回各任务的原始包（条目为基池局部编号），供缓存合并与写盘。
+runFillActivePacks|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>, active: Array<I32>,) -> (Array<FillJobPack>,):
+    var out: Array<FillJobPack> = []
+    if len(active) == 0:
+        return out
+    if len(active) == 1:
+        out = out.append(fpFillCore(active = active, units = units, envBase = env))
+        return out
+    var jobs: I32 = len(active)
+    if jobs > 4:
+        jobs = 4
+    let order: Array<I32> = fpActiveBySize(units = units, active = active)
+    var jobActive: Array<Array<I32>> = []
+    var ji: I32 = 0
+    while ji < jobs:
+        jobActive = jobActive.append([])
+        ji = ji + 1
+    var pos: I32 = 0
+    while pos < len(order):
+        let at: I32 = pos % jobs
+        jobActive[at] = jobActive[at].append(order[pos])
+        pos = pos + 1
+    let snap: CheckEnvSnap = cpEnvToSnap(env)
+    return fpRunChunk(jobActive = jobActive, snap = snap, base = 0, count = jobs)
+
+; 子集按节点数降序：只排给定下标，插入排序保持稳定。
+fpActiveBySize|func(units: Array<module_loader.CompilationUnit>, active: Array<I32>,) -> (Array<I32>,):
+    var order: Array<I32> = active
+    var a: I32 = 1
+    while a < len(order):
+        let key: I32 = order[a]
+        let size: I32 = units[key].ast.exprCount()
+        var place: I32 = a
+        var scanning: Bool = true
+        while scanning && place > 0:
+            if units[order[place - 1]].ast.exprCount() < size:
+                order[place] = order[place - 1]
+                place = place - 1
+            else:
+                scanning = false
+        order[place] = key
+        a = a + 1
+    return order

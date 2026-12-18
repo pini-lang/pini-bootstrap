@@ -190,3 +190,74 @@ diagnosticsModule = "../../packages/diagnostics"
         assert(wholeRows[k] == singleRows[k], "两通道诊断行应逐条一致：整工作区[" + wholeRows[k] + "] 单包[" + singleRows[k] + "]")
         k = k + 1
     return
+
+; 跨包枚举用例：依赖枚举的构造、匹配绑定与穷尽性在单包通道与整工作区逐条一致。
+跨包枚举用例单包诊断对拍|test() -> ():
+    var groups: Array<module_loader.PackageUnits> = []
+    var 无依赖: Array<String> = []
+    let libSrc: String = "[形状]\n圆(半径: I32,)\n点\n\n面积|func(x: 形状,) -> (I32,):\n    match x:\n        case 形状.圆(半径):\n            return 半径\n        case 形状.点:\n            return 0\n"
+    groups = groups.append(包诊造包(name = "lib", rootPath = "lib", requires = 无依赖, unitPath = "lib/src/api/main.pini", source = libSrc))
+    let appSrc: String = "[lib|import]\nlib = \"../../../lib\"\n\n用|func() -> (I32,):\n    let x: 形状 = 形状.圆(半径 = 3)\n    match x:\n        case 形状.圆(半径):\n            return 半径\n        case 形状.点:\n            return 0\n"
+    var 库依赖: Array<String> = ["lib"]
+    groups = groups.append(包诊造包(name = "app", rootPath = "app", requires = 库依赖, unitPath = "app/src/api/main.pini", source = appSrc))
+    var ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+    ws.packages = groups
+    let whole: semantics.AssemblyState = semantics.assembleFresh(groups = groups)
+    var state: WorkspaceState = WorkspaceState()
+    state.units = whole.env.units
+    state.env = whole.env
+    state.types = whole.exprTypes
+    state.assembly = whole
+    let all: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, ws, package.BuildPlan(), WorkspaceProfile(), [], [], [], "")
+    let libIface: semantics.PackageInterface = semantics.packageInterfaceOf(state = whole, packageName = "lib")
+    var ifaces: Array<semantics.PackageInterface> = []
+    ifaces = ifaces.append(libIface)
+    let single: Array<diagnosticsModule.Diagnostic> = singlePackageDiagnostics(group = groups[1], interfaces = ifaces, stdlibDigest = "", ws = ws)
+    var appPaths: Array<String> = []
+    appPaths = appPaths.append("app/src/api/main.pini")
+    let wholeRows: Array<String> = 包诊行(items = 包诊过滤(items = all, paths = appPaths))
+    let singleRows: Array<String> = 包诊行(items = single)
+    assert(len(singleRows) == 0, "合法跨包枚举样例不应有 app 诊断，实得 " + "\(len(singleRows))")
+    assert(len(wholeRows) == 0, "合法跨包枚举样例整体不应有诊断")
+    return
+
+; 跨包枚举缺臂：依赖枚举的穷尽性检查在单包通道照报未穷尽，两通道逐条一致。
+跨包枚举缺臂单包诊断对拍|test() -> ():
+    var groups: Array<module_loader.PackageUnits> = []
+    var 无依赖: Array<String> = []
+    let libSrc: String = "[形状]\n圆(半径: I32,)\n点\n\n面积|func(x: 形状,) -> (I32,):\n    match x:\n        case 形状.圆(半径):\n            return 半径\n        case 形状.点:\n            return 0\n"
+    groups = groups.append(包诊造包(name = "lib", rootPath = "lib", requires = 无依赖, unitPath = "lib/src/api/main.pini", source = libSrc))
+    let appSrc: String = "[lib|import]\nlib = \"../../../lib\"\n\n缺臂|func(x: 形状,) -> (I32,):\n    match x:\n        case 形状.圆(半径):\n            return 半径\n"
+    var 库依赖: Array<String> = ["lib"]
+    groups = groups.append(包诊造包(name = "app", rootPath = "app", requires = 库依赖, unitPath = "app/src/api/main.pini", source = appSrc))
+    var ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+    ws.packages = groups
+    let whole: semantics.AssemblyState = semantics.assembleFresh(groups = groups)
+    var state: WorkspaceState = WorkspaceState()
+    state.units = whole.env.units
+    state.env = whole.env
+    state.types = whole.exprTypes
+    state.assembly = whole
+    let all: Array<diagnosticsModule.Diagnostic> = workspaceDiagnostics(state, ws, package.BuildPlan(), WorkspaceProfile(), [], [], [], "")
+    let libIface: semantics.PackageInterface = semantics.packageInterfaceOf(state = whole, packageName = "lib")
+    var ifaces: Array<semantics.PackageInterface> = []
+    ifaces = ifaces.append(libIface)
+    let single: Array<diagnosticsModule.Diagnostic> = singlePackageDiagnostics(group = groups[1], interfaces = ifaces, stdlibDigest = "", ws = ws)
+    var appPaths: Array<String> = []
+    appPaths = appPaths.append("app/src/api/main.pini")
+    let wholeRows: Array<String> = 包诊行(items = 包诊过滤(items = all, paths = appPaths))
+    let singleRows: Array<String> = 包诊行(items = single)
+    assert(len(singleRows) > 0, "缺臂样例应产生诊断")
+    assert(len(wholeRows) == len(singleRows), "两通道诊断条数应一致：整工作区 " + "\(len(wholeRows))" + " 单包 " + "\(len(singleRows))")
+    var sawExhaustive: Bool = false
+    var k: I32 = 0
+    while k < len(singleRows):
+        if singleRows[k].indexOf("E3-007") >= 0:
+            sawExhaustive = true
+        k = k + 1
+    assert(sawExhaustive, "缺臂应报 E3-007，实得 " + "\(len(singleRows))" + " 条")
+    k = 0
+    while k < len(wholeRows):
+        assert(wholeRows[k] == singleRows[k], "两通道诊断行应逐条一致：整工作区[" + wholeRows[k] + "] 单包[" + singleRows[k] + "]")
+        k = k + 1
+    return

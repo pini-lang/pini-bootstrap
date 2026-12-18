@@ -585,6 +585,11 @@ genericUnitMs: Array<I32> = []
 walkMs: I32 = 0
 fallbackMs: I32 = 0
 declMs: I32 = 0
+fillWalkMs: I32 = 0
+fillFallbackMs: I32 = 0
+fillDeclMs: I32 = 0
+cacheHitUnits: I32 = 0
+cacheMissUnits: I32 = 0
 
 ; 浅链推断：逐单元推表达式类型并把新池写回成员环境；泛型重推不在这一档，深链才有。
 inferWorkspaceTypes|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>,) -> (InferredEnv,):
@@ -609,6 +614,18 @@ inferWorkspaceTypes|func(env: semantics.MemberEnv, units: Array<module_loader.Co
 inferWorkspaceDeep|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>,) -> (InferredEnv,):
     let fillStart: I64 = module_loader.loadClockMillis()
     let fill: ExprFill = runParallelFill(env = env, units = units)
+    let out: InferredEnv = finishInfer(env = env, units = units, fill = fill)
+    var done: InferredEnv = out
+    done.fillMs = ((module_loader.loadClockMillis() - fillStart) as I32) - out.instMs - out.attachMs
+    done.fillWalkMs = fill.walkMs
+    done.fillFallbackMs = fill.fallbackMs
+    done.fillDeclMs = fill.declMs
+    done.cacheHitUnits = fill.cacheHitUnits
+    done.cacheMissUnits = fill.cacheMissUnits
+    return done
+
+; 推断后半段：给定填好的表达式类型与池，跑泛型实例化与类型实例挂载。
+finishInfer|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>, fill: ExprFill,) -> (InferredEnv,):
     let instStart: I64 = module_loader.loadClockMillis()
     let generics: GenericFill = semantics.instantiateGenerics(env = env, units = units, fill = fill)
     var env: MemberEnv = env
@@ -620,14 +637,11 @@ inferWorkspaceDeep|func(env: semantics.MemberEnv, units: Array<module_loader.Com
     var out: InferredEnv = InferredEnv()
     out.env = env
     out.types = generics.types
-    out.fillMs = (instStart - fillStart) as I32
+    out.fillMs = 0
     out.instMs = (attachStart - instStart) as I32
     out.attachMs = (module_loader.loadClockMillis() - attachStart) as I32
     out.fillUnitMs = fill.unitMs
     out.genericUnitMs = generics.unitMs
-    out.walkMs = fill.walkMs
-    out.fallbackMs = fill.fallbackMs
-    out.declMs = fill.declMs
     return out
 
 ; 整工作区体检查：逐单元逐顶层声明走一遍，错误按单元与声明序追加。
@@ -1027,7 +1041,18 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         i = i + 1
     let preMs: I32 = (module_loader.loadClockMillis() - preStart) as I32
     let inferStart: I64 = module_loader.loadClockMillis()
-    let bodyTypes: InferredEnv = inferWorkspaceDeep(env = env, units = units)
+    var bodyTypes: InferredEnv = InferredEnv()
+    if cacheable && !strict && plan.packageCount() > 1 && len(ws.packages) > 1:
+        let cachedFill: ExprFill = runCachedPackageFill(root = root, profile = plan.profile, units = units, unitPackages = unitPackages, ws = ws, env = env)
+        let fin: InferredEnv = finishInfer(env = env, units = units, fill = cachedFill)
+        var done: InferredEnv = fin
+        done.fillMs = ((module_loader.loadClockMillis() - inferStart) as I32) - fin.instMs - fin.attachMs
+        done.fillDeclMs = cachedFill.declMs
+        done.cacheHitUnits = cachedFill.cacheHitUnits
+        done.cacheMissUnits = cachedFill.cacheMissUnits
+        bodyTypes = done
+    else:
+        bodyTypes = inferWorkspaceDeep(env = env, units = units)
     let inferMs: I32 = (module_loader.loadClockMillis() - inferStart) as I32
     let checkStart: I64 = module_loader.loadClockMillis()
     var gaps: Array<TypeGap> = []
@@ -1144,6 +1169,7 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     lines = lines.append("infer \(inferMs)")
     lines = lines.append("fill \(bodyTypes.fillMs)")
     lines = lines.append("fillwalk \(bodyTypes.walkMs) fallback \(bodyTypes.fallbackMs) decl \(bodyTypes.declMs)")
+    lines = lines.append("fillcache hit \(bodyTypes.cacheHitUnits) miss \(bodyTypes.cacheMissUnits)")
     lines = lines.append("inst \(bodyTypes.instMs)")
     lines = lines.append("attach \(bodyTypes.attachMs)")
     lines = lines.append("check \(checkMs)")
