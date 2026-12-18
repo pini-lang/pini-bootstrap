@@ -665,7 +665,14 @@ if [ ! -f "$trans_fixture/.build/debug/interfaces.toml" ] || [ ! -f "$trans_fixt
 fi
 trans_graph="$("$pini" interfaces "$trans_fixture" --graph --no-stdlib 2>&1)"
 case "$trans_graph" in
-*"node app clean"*"node support clean"*) ;;
+*"node app clean"*) ;;
+*)
+    echo " 行不通  [测试自检] build 后接口图应判全干净：$trans_graph" >&2
+    fail=1
+    ;;
+esac
+case "$trans_graph" in
+*"node support clean"*) ;;
 *)
     echo " 行不通  [测试自检] build 后接口图应判全干净：$trans_graph" >&2
     fail=1
