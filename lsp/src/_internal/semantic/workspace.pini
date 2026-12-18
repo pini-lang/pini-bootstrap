@@ -55,6 +55,9 @@ globalDiagnostics: Array<diagnosticsModule.Diagnostic> = []
 globalDiagKey: String = ""
 semanticReused: Bool = false
 cancelledBuild: Bool = false
+segmentPayloads: Array<SegmentPayload> = []
+payloadFreshCount: I32 = 0
+restoredPackages: I32 = 0
 fileCache: module_loader.FileUnitCache = module_loader.FileUnitCache()
 
 ; 打开文档文本快照：后台构建只读这一份，主循环编辑缓冲不打断在途索引。
@@ -212,6 +215,7 @@ publishJob: I32 = 0
 publishGeneration: I32 = 0
 publishOnComplete: Bool = false
 onDemandPackage: String = ""
+cacheRestoreManifest: String = ""
 
 ; 路径父目录：最后一个斜杠之前的部分，无斜杠答空串。
 parentDir|func(_path: String,) -> (String,):
@@ -1021,7 +1025,7 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     var usedParallel: Bool = false
     if len(units) > 0:
         if len(updated.packages) > 1 && len(prevAssembly.segments) == 0:
-            let pout: ParallelBuildOut = parallelBuildWorkspace(groups = updated.packages, ws = updated, units = units, previous = prevAssembly, prof = prof, seedMode = 0)
+            let pout: ParallelBuildOut = parallelBuildWorkspaceWithCache(groups = updated.packages, ws = updated, units = units, previous = prevAssembly, prof = prof, seedMode = 0, cacheManifest = input.cacheRestoreManifest)
             if pout.cancelled:
                 bgReport(input = input, stage = 3, percent = 40, status = 2)
                 return state
@@ -1041,6 +1045,10 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
                 state.diagnosticRescanned = pout.diagnosticRescanned
                 state.unitDiagnosticReused = pout.unitDiagnosticReused
                 state.unitDiagnosticRescanned = pout.unitDiagnosticRescanned
+                state.segmentPayloads = pout.payloads
+                state.payloadFreshCount = pout.payloadsFresh
+                state.restoredPackages = pout.restoredPackages
+                prof.restoredPackages = pout.restoredPackages
                 var allDiag: Array<diagnosticsModule.Diagnostic> = pout.diagnostics
                 var be0: I32 = 0
                 while be0 < len(state.buildErrors):
@@ -1217,6 +1225,10 @@ buildInputOf|func(_server: LspServer,) -> (WorkspaceBuildInput,):
     input.cacheClock = cache.clock
     input.cacheHits = cache.hits
     input.cacheMisses = cache.misses
+    if _server.cacheEnabled:
+        let cacheRoots: Array<String> = cacheRootsOf(_server)
+        if len(cacheRoots) > 0:
+            input.cacheRestoreManifest = lspCacheManifestPath(_server, cacheRoots)
     return input
 
 ; 计划错误转诊断：清单类错误按输入输出类别落到文件头。

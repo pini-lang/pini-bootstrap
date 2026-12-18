@@ -82,7 +82,7 @@ onDemandPlanClear|func() -> ():
     od.targetPackages = none
     return
 
-; 并行构建结果：合并后的装配态、诊断与出现切片；失败或取消由标志交回调用方。
+; 并行构建结果：合并后的装配态、诊断与出现切片；另带逐包载荷与新编计数。
 (ParallelBuildOut)
 fallback: Bool = false
 cancelled: Bool = false
@@ -99,6 +99,9 @@ diagnosticReused: I32 = 0
 diagnosticRescanned: I32 = 0
 unitDiagnosticReused: I32 = 0
 unitDiagnosticRescanned: I32 = 0
+payloads: Array<SegmentPayload> = []
+payloadsFresh: I32 = 0
+restoredPackages: I32 = 0
 
 ; 路径包索引构造：逐包逐单元收路径与包名，按路径字节序插入排序。
 buildFilePackageIndex|func(ws: module_loader.WorkspaceUnits,) -> (FilePackageIndex,):
@@ -903,8 +906,13 @@ publishEarlyClosure|func(groups: Array<module_loader.PackageUnits>, ws: module_l
     publishJobState(job = od.job, generation = od.generation, member = subState)
     return true
 
-; 并行构建：按包依赖逐层派发任务，合并后补全局面诊断与切片改写；失败交回调用方回退串行。
+; 并行构建入口：不带磁盘载荷时直走无缓存通道，保持既有调用口径。
 parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>, previous: semantics.AssemblyState, prof: WorkspaceProfile, seedMode: I32,) -> (ParallelBuildOut,):
+    return parallelBuildWorkspaceWithCache(groups = groups, ws = ws, units = units, previous = previous, prof = prof, seedMode = seedMode, cacheManifest = "")
+
+; 并行构建：按包依赖逐层派发任务，未改包先试从磁盘载荷恢复，其余现场装配；
+; 合并后补全局面诊断与切片改写；失败交回调用方回退串行。
+parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>, previous: semantics.AssemblyState, prof: WorkspaceProfile, seedMode: I32, cacheManifest: String,) -> (ParallelBuildOut,):
     var out: ParallelBuildOut = ParallelBuildOut()
     let preStart: I64 = nowMillis()
     var preRows: Array<diagnosticsModule.Diagnostic> = []
@@ -941,10 +949,18 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         ifaces = ifaces.append(semantics.PackageInterface())
         i = i + 1
     let runChecks: Bool = !hasError
+    let genDir: String = srResolveGenDir(manifestPath = cacheManifest)
+    var payloads: Array<SegmentPayload> = []
+    var restoredFlags: Array<Bool> = []
+    var builtFlags: Array<Bool> = []
+    var restoredCount: I32 = 0
     var seeded: Array<Bool> = []
     i = 0
     while i < len(groups):
         seeded = seeded.append(false)
+        payloads = payloads.append(SegmentPayload())
+        restoredFlags = restoredFlags.append(false)
+        builtFlags = builtFlags.append(false)
         i = i + 1
     if seedMode == 2:
         let seedIn: ParallelSeedSlot = parallelSeedSlot()
@@ -968,8 +984,32 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         var todo: Array<I32> = []
         var ti: I32 = 0
         while ti < len(wave):
-            if !seeded[wave[ti]]:
-                todo = todo.append(wave[ti])
+            let at: I32 = wave[ti]
+            if !seeded[at]:
+                var restored: Bool = false
+                if len(genDir) > 0:
+                    let group: module_loader.PackageUnits = groups[at]
+                    let expectedKey: String = srExpectedKey(group = group, stdlibDigest = stdlibDigest, ifaces = ifaces)
+                    let rr: SegmentRestoreRead = srRestorePackage(genDir = genDir, ps = at, group = group, stdlibDigest = stdlibDigest, expectedKey = expectedKey)
+                    if rr.ok:
+                        var one: PackageParallelOut = PackageParallelOut()
+                        one.name = group.name
+                        one.assembly = rr.state
+                        one.unitDiagnostics = rr.diagnostics
+                        one.unitOccurrences = rr.occurrences
+                        perGroup[at] = one
+                        payloads[at] = rr.payload
+                        restoredFlags[at] = true
+                        restoredCount = restoredCount + 1
+                        ifaces[at] = semantics.packageInterfaceOf(state = one.assembly, packageName = group.name)
+                        var asmKept: semantics.AssemblyState = perGroup[at].assembly
+                        var envKept: semantics.MemberEnv = asmKept.env
+                        envKept.units = []
+                        asmKept.env = envKept
+                        perGroup[at].assembly = asmKept
+                        restored = true
+                if !restored:
+                    todo = todo.append(at)
             ti = ti + 1
         var waveResults: Array<PackageParallelOut> = []
         var base: I32 = 0
@@ -1055,6 +1095,10 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
         let poolMap: Array<I32> = merged.poolMaps[gi]
         let localPaths: Array<String> = res.assembly.unitPaths
         let unitMap: Array<I32> = semantics.unitMapOfPaths(localPaths = localPaths, globalPaths = state.unitPaths)
+        if !restoredFlags[gi]:
+            let payKey: String = srExpectedKey(group = groups[gi], stdlibDigest = stdlibDigest, ifaces = ifaces)
+            payloads[gi] = srBuildPayload(name = seg.name, key = payKey, state = res.assembly, shard = semantics.PackageShard(), diagSlices = res.unitDiagnostics, occSlices = res.unitOccurrences)
+            builtFlags[gi] = true
         if seedMode != 1:
             perGroup[gi].assembly = semantics.AssemblyState()
         var pkgSlice: PackageOccurrenceSlice = PackageOccurrenceSlice()
@@ -1115,6 +1159,15 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
             pkgDiags = pkgDiags.append(pd)
         gi = gi + 1
     let remapMs: I32 = profileElapsed(remapStart)
+    var freshCount: I32 = 0
+    gi = 0
+    while gi < len(groups):
+        if builtFlags[gi]:
+            let finalSeg: semantics.PackageSegment = state.segments[gi]
+            payloads[gi].shd = srWrap(key = payloads[gi].key, name = payloads[gi].name, body = semantics.encodePackageShard(shard = finalSeg.shard))
+            payloads[gi].fresh = true
+            freshCount = freshCount + 1
+        gi = gi + 1
     var diagnostics: Array<diagnosticsModule.Diagnostic> = []
     var globalRows: Array<diagnosticsModule.Diagnostic> = []
     var globalKey: String = ""
@@ -1172,6 +1225,9 @@ parallelBuildWorkspace|func(groups: Array<module_loader.PackageUnits>, ws: modul
     out.unitDiagnostics = unitDiagsOut
     out.globalDiagnostics = globalRows
     out.globalDiagKey = globalKey
+    out.payloads = payloads
+    out.payloadsFresh = freshCount
+    out.restoredPackages = restoredCount
     out.occurrenceReused = 0
     out.occurrenceRescanned = len(state.segments)
     if hasError:

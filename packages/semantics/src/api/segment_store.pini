@@ -1,0 +1,1073 @@
+; 包段存储：独立装配态与包分片的版本化文本编解码，供启动恢复与按包缓存共用。
+; 行内字段以制表符分隔：空串写 ~，其余串以 x 开头并转义，字节表写十六进制。
+; 符号索引、声明索引、名义索引与池桶表解码后按当前单元重建，不落盘。
+[segment_store|import]
+module_loader = "../../../module-loader"
+support = "../../../support"
+
+; 包段解码结果：成功标志与还原后的独立装配态。
+(PackageStateRead)
+ok: Bool = false
+state: AssemblyState = AssemblyState()
+
+; 分片解码结果：成功标志与还原后的包分片。
+(PackageShardRead)
+ok: Bool = false
+shard: PackageShard = PackageShard()
+
+; 泛型实例草稿：解码期暂存实例头、环境绑定与实例类型行，环境就绪后再组装实例。
+(SsInstDraft)
+name: String = ""
+key: String = ""
+unit: I32 = -1
+decl: I32 = -1
+returnType: I32 = -1
+selfType: I32 = -1
+argTexts: Array<String> = []
+paramTypes: Array<I32> = []
+overrides: Array<TypeBinding> = []
+binds: Array<GenericBinding> = []
+types: Array<I32> = []
+
+; 串编码：空串写占位 ~，非空串加 x 前缀后转义反斜杠、制表符与换行。
+ssStr|func(text: String,) -> (String,):
+    if len(text) == 0:
+        return "~"
+    return "x" + support.escapeFieldText(text = text)
+
+; 串解码：~ 还原为空串，x 开头去前缀反转义，其余原样保留。
+ssTxt|func(field: String,) -> (String,):
+    if field == "~":
+        return ""
+    if len(field) > 0 && ord(field[0]) == 120:
+        return support.unescapeFieldText(text = field.substring(1, len(field)))
+    return field
+
+; 字段取值：越界答空串；解析用，坏行读成空值后由尾部计数判废。
+ssField|func(fields: Array<String>, at: I32,) -> (String,):
+    if at < 0 || at >= len(fields):
+        return ""
+    return fields[at]
+
+; 串字段解码：越界字段按空串还原。
+ssFieldText|func(fields: Array<String>, at: I32,) -> (String,):
+    return ssTxt(field = ssField(fields = fields, at = at))
+
+; 整数字段解码：越界答零。
+ssFieldInt|func(fields: Array<String>, at: I32,) -> (I32,):
+    return support.intField(text = ssField(fields = fields, at = at))
+
+; 布尔编码：真写 1，假写 0。
+ssBool|func(value: Bool,) -> (String,):
+    if value:
+        return "1"
+    return "0"
+
+; 布尔解码：只认 1 为真。
+ssBoolOf|func(field: String,) -> (Bool,):
+    return field == "1"
+
+; 整数表编码：空表写短横，否则逗号分隔。
+ssInts|func(items: Array<I32>,) -> (String,):
+    if len(items) == 0:
+        return "-"
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(items):
+        if i > 0:
+            out = out + ","
+        out = out + support.intText(value = items[i])
+        i = i + 1
+    return out
+
+; 整数表解码：短横或空串答空表，逗号分隔逐项读回。
+ssIntsOf|func(text: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    if len(text) == 0 || text == "-":
+        return out
+    let parts: Array<String> = text.split(",")
+    var i: I32 = 0
+    while i < len(parts):
+        out = out.append(support.intField(text = parts[i]))
+        i = i + 1
+    return out
+
+; 十六进制字符：0 到 15 对应一个字符，越界答 0。
+ssHexDigit|func(value: I32,) -> (String,):
+    if value == 0:
+        return "0"
+    if value == 1:
+        return "1"
+    if value == 2:
+        return "2"
+    if value == 3:
+        return "3"
+    if value == 4:
+        return "4"
+    if value == 5:
+        return "5"
+    if value == 6:
+        return "6"
+    if value == 7:
+        return "7"
+    if value == 8:
+        return "8"
+    if value == 9:
+        return "9"
+    if value == 10:
+        return "a"
+    if value == 11:
+        return "b"
+    if value == 12:
+        return "c"
+    if value == 13:
+        return "d"
+    if value == 14:
+        return "e"
+    return "f"
+
+; 十六进制位值：字符 0-9 与 a-f 答对应数值，其余答 -1。
+ssHexValue|func(code: I32,) -> (I32,):
+    if code >= 48 && code <= 57:
+        return code - 48
+    if code >= 97 && code <= 102:
+        return code - 87
+    if code >= 65 && code <= 70:
+        return code - 55
+    return -1
+
+; 字节表编码：空表写短横，否则每字节写两位小写十六进制。
+ssHex|func(bytes: Array<U8>,) -> (String,):
+    if len(bytes) == 0:
+        return "-"
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(bytes):
+        let value: I32 = tempByteToInt(bytes[i])
+        out = out + ssHexDigit(value = value / 16) + ssHexDigit(value = value % 16)
+        i = i + 1
+    return out
+
+; 字节表解码：短横或空串答空表，两位一位组读回；奇数尾位忽略。
+ssBytesOf|func(text: String,) -> (Array<U8>,):
+    var out: Array<U8> = []
+    if len(text) == 0 || text == "-":
+        return out
+    let n: I32 = len(text)
+    var i: I32 = 0
+    while i + 1 < n:
+        let hi: I32 = ssHexValue(code = ord(text[i]))
+        let lo: I32 = ssHexValue(code = ord(text[i + 1]))
+        if hi < 0 || lo < 0:
+            return out
+        out = out.append(tempIntToByte(value = hi * 16 + lo))
+        i = i + 2
+    return out
+
+; 符号种类码：与枚举声明序一致。
+ssSymbolKindTag|func(kind: SymbolKind,) -> (I32,):
+    if isSymbolKind(kind = kind, expected = .symbolType):
+        return 0
+    if isSymbolKind(kind = kind, expected = .symbolTrait):
+        return 1
+    if isSymbolKind(kind = kind, expected = .symbolFunction):
+        return 2
+    if isSymbolKind(kind = kind, expected = .symbolVariable):
+        return 3
+    if isSymbolKind(kind = kind, expected = .symbolField):
+        return 4
+    if isSymbolKind(kind = kind, expected = .symbolVariant):
+        return 5
+    if isSymbolKind(kind = kind, expected = .symbolParam):
+        return 6
+    return 7
+
+; 符号种类码反查：未知码落到类型。
+ssSymbolKindOf|func(tag: I32,) -> (SymbolKind,):
+    if tag == 1:
+        return .symbolTrait
+    if tag == 2:
+        return .symbolFunction
+    if tag == 3:
+        return .symbolVariable
+    if tag == 4:
+        return .symbolField
+    if tag == 5:
+        return .symbolVariant
+    if tag == 6:
+        return .symbolParam
+    if tag == 7:
+        return .symbolImport
+    return .symbolType
+
+; 可见性码：private 到 public 依次 0 到 3。
+ssVisibilityTag|func(level: Visibility,) -> (I32,):
+    if isVisibility(level = level, expected = .visibilityPrivate):
+        return 0
+    if isVisibility(level = level, expected = .visibilityInternal):
+        return 1
+    if isVisibility(level = level, expected = .visibilityPackage):
+        return 2
+    return 3
+
+; 可见性码反查：未知码落到 public。
+ssVisibilityOf|func(tag: I32,) -> (Visibility,):
+    if tag == 0:
+        return .visibilityPrivate
+    if tag == 1:
+        return .visibilityInternal
+    if tag == 2:
+        return .visibilityPackage
+    return .visibilityPublic
+
+; 名义类别码：结构、对象、枚举、给定块、特征依次 0 到 4。
+ssNominalTag|func(kind: NominalKind,) -> (I32,):
+    if isNominalKind(kind = kind, expected = .nominalStruct):
+        return 0
+    if isNominalKind(kind = kind, expected = .nominalObject):
+        return 1
+    if isNominalKind(kind = kind, expected = .nominalEnum):
+        return 2
+    if isNominalKind(kind = kind, expected = .nominalGivenBlock):
+        return 3
+    return 4
+
+; 名义类别码反查：未知码落到结构。
+ssNominalOf|func(tag: I32,) -> (NominalKind,):
+    if tag == 1:
+        return .nominalObject
+    if tag == 2:
+        return .nominalEnum
+    if tag == 3:
+        return .nominalGivenBlock
+    if tag == 4:
+        return .nominalTrait
+    return .nominalStruct
+
+; 符号错误类别码：按枚举声明序。
+ssSymbolErrorTag|func(kind: SymbolErrorKind,) -> (I32,):
+    if symbolErrorName(kind) == symbolErrorName(.symbolRedeclared):
+        return 0
+    if symbolErrorName(kind) == symbolErrorName(.symbolMemberDuplicated):
+        return 1
+    if symbolErrorName(kind) == symbolErrorName(.symbolImportAmbiguous):
+        return 2
+    if symbolErrorName(kind) == symbolErrorName(.symbolImplUnknown):
+        return 3
+    if symbolErrorName(kind) == symbolErrorName(.symbolForeignMismatch):
+        return 4
+    if symbolErrorName(kind) == symbolErrorName(.symbolForeignClash):
+        return 5
+    if symbolErrorName(kind) == symbolErrorName(.symbolForeignName):
+        return 6
+    if symbolErrorName(kind) == symbolErrorName(.symbolImplFormRejectsTarget):
+        return 7
+    if symbolErrorName(kind) == symbolErrorName(.symbolImplTargetUnknown):
+        return 8
+    return 9
+
+; 符号错误类别码反查：未知码落到顶层名字重复。
+ssSymbolErrorOfCode|func(tag: I32,) -> (SymbolErrorKind,):
+    if tag == 1:
+        return .symbolMemberDuplicated
+    if tag == 2:
+        return .symbolImportAmbiguous
+    if tag == 3:
+        return .symbolImplUnknown
+    if tag == 4:
+        return .symbolForeignMismatch
+    if tag == 5:
+        return .symbolForeignClash
+    if tag == 6:
+        return .symbolForeignName
+    if tag == 7:
+        return .symbolImplFormRejectsTarget
+    if tag == 8:
+        return .symbolImplTargetUnknown
+    if tag == 9:
+        return .symbolAbstractMemberWithoutTrait
+    return .symbolRedeclared
+
+; 类型错误类别码：按枚举声明序。
+ssTypeErrorKindTag|func(kind: TypeErrorKind,) -> (I32,):
+    if typeErrorName(kind) == typeErrorName(.typeErrorUnknownName):
+        return 0
+    if typeErrorName(kind) == typeErrorName(.typeErrorNotTypeName):
+        return 1
+    if typeErrorName(kind) == typeErrorName(.typeErrorArityMismatch):
+        return 2
+    if typeErrorName(kind) == typeErrorName(.typeErrorConstraint):
+        return 3
+    if typeErrorName(kind) == typeErrorName(.typeErrorSelfReference):
+        return 4
+    if typeErrorName(kind) == typeErrorName(.typeErrorRecursiveCycle):
+        return 5
+    return 6
+
+; 类型错误类别码反查：未知码落到类型未声明。
+ssTypeErrorKindOf|func(tag: I32,) -> (TypeErrorKind,):
+    if tag == 1:
+        return .typeErrorNotTypeName
+    if tag == 2:
+        return .typeErrorArityMismatch
+    if tag == 3:
+        return .typeErrorConstraint
+    if tag == 4:
+        return .typeErrorSelfReference
+    if tag == 5:
+        return .typeErrorRecursiveCycle
+    if tag == 6:
+        return .typeErrorForeignOnlyName
+    return .typeErrorUnknownName
+
+; 符号行编码：头部字段后按个数尾随外部标志表。
+ssSymbolLine|func(sym: Symbol, tag: String,) -> (String,):
+    var line: String = tag + "\t" + support.intText(value = ssSymbolKindTag(kind = sym.kind)) + "\t" + support.intText(value = ssVisibilityTag(level = sym.visibility)) + "\t" + ssBool(value = sym.isForeign) + "\t" + ssStr(text = sym.spelling) + "\t" + ssStr(text = sym.file) + "\t" + support.intText(value = sym.offset) + "\t" + ssStr(text = sym.owner) + "\t" + ssStr(text = sym.foreignShape) + "\t" + ssHex(bytes = sym.key) + "\t" + support.intText(value = len(sym.foreignFlags))
+    var i: I32 = 0
+    while i < len(sym.foreignFlags):
+        line = line + "\t" + ssStr(text = sym.foreignFlags[i])
+        i = i + 1
+    return line
+
+; 符号行解码：按编码字段序还原，标志数决定尾随字段数。
+ssSymbolOf|func(fields: Array<String>,) -> (Symbol,):
+    var sym: Symbol = Symbol()
+    sym.kind = ssSymbolKindOf(tag = ssFieldInt(fields = fields, at = 1))
+    sym.visibility = ssVisibilityOf(tag = ssFieldInt(fields = fields, at = 2))
+    sym.isForeign = ssBoolOf(field = ssField(fields = fields, at = 3))
+    sym.spelling = ssFieldText(fields = fields, at = 4)
+    sym.file = ssFieldText(fields = fields, at = 5)
+    sym.offset = ssFieldInt(fields = fields, at = 6)
+    sym.owner = ssFieldText(fields = fields, at = 7)
+    sym.foreignShape = ssFieldText(fields = fields, at = 8)
+    sym.key = ssBytesOf(text = ssField(fields = fields, at = 9))
+    let flagCount: I32 = ssFieldInt(fields = fields, at = 10)
+    var i: I32 = 0
+    while i < flagCount:
+        sym.foreignFlags = sym.foreignFlags.append(ssFieldText(fields = fields, at = 11 + i))
+        i = i + 1
+    return sym
+
+; 符号表行编码：逐符号、导入、错误与名义条目附到行表。
+ssEmitTable|func(lines: Array<String>, p: String, table: SymbolTable,) -> (Array<String>,):
+    var out: Array<String> = lines
+    var i: I32 = 0
+    while i < len(table.symbols):
+        out = out.append(ssSymbolLine(sym = table.symbols[i], tag = p + "s"))
+        i = i + 1
+    i = 0
+    while i < len(table.imports):
+        out = out.append(ssSymbolLine(sym = table.imports[i], tag = p + "i"))
+        i = i + 1
+    i = 0
+    while i < len(table.errors):
+        let err: SymbolError = table.errors[i]
+        out = out.append(p + "e\t" + support.intText(value = ssSymbolErrorTag(kind = err.kind)) + "\t" + support.intText(value = err.offset) + "\t" + ssStr(text = err.file) + "\t" + ssStr(text = err.name) + "\t" + ssStr(text = err.detail))
+        i = i + 1
+    i = 0
+    while i < len(table.nominals):
+        let nom: NominalEntry = table.nominals[i]
+        out = out.append(p + "n\t" + support.intText(value = ssNominalTag(kind = nom.kind)) + "\t" + ssStr(text = nom.name))
+        i = i + 1
+    return out
+
+; 符号表解码：按前缀筛行，符号、导入、错误与名义逐类还原，桶表留待重建。
+ssDecodeTable|func(lines: Array<String>, p: String,) -> (SymbolTable,):
+    var table: SymbolTable = SymbolTable()
+    var i: I32 = 0
+    while i < len(lines):
+        let fields: Array<String> = lines[i].split("\t")
+        let tag: String = fields[0]
+        if tag == p + "s":
+            table.symbols = table.symbols.append(ssSymbolOf(fields = fields))
+        elif tag == p + "i":
+            table.imports = table.imports.append(ssSymbolOf(fields = fields))
+        elif tag == p + "e":
+            var err: SymbolError = SymbolError()
+            err.kind = ssSymbolErrorOfCode(tag = ssFieldInt(fields = fields, at = 1))
+            err.offset = ssFieldInt(fields = fields, at = 2)
+            err.file = ssFieldText(fields = fields, at = 3)
+            err.name = ssFieldText(fields = fields, at = 4)
+            err.detail = ssFieldText(fields = fields, at = 5)
+            table.errors = table.errors.append(err)
+        elif tag == p + "n":
+            var nom: NominalEntry = NominalEntry()
+            nom.kind = ssNominalOf(tag = ssFieldInt(fields = fields, at = 1))
+            nom.name = ssFieldText(fields = fields, at = 2)
+            table.nominals = table.nominals.append(nom)
+        i = i + 1
+    return table
+
+; 类型错误行编码：类别码在前，后接位置与三名。
+ssTypeErrorBody|func(err: TypeError,) -> (String,):
+    return support.intText(value = ssTypeErrorKindTag(kind = err.kind)) + "\t" + support.intText(value = err.offset) + "\t" + ssStr(text = err.file) + "\t" + ssStr(text = err.name) + "\t" + ssStr(text = err.detail)
+
+; 类型错误行解码：按编码字段序还原类别与位置。
+ssTypeErrorOf|func(fields: Array<String>,) -> (TypeError,):
+    var err: TypeError = TypeError()
+    err.kind = ssTypeErrorKindOf(tag = ssFieldInt(fields = fields, at = 1))
+    err.offset = ssFieldInt(fields = fields, at = 2)
+    err.file = ssFieldText(fields = fields, at = 3)
+    err.name = ssFieldText(fields = fields, at = 4)
+    err.detail = ssFieldText(fields = fields, at = 5)
+    return err
+
+; 成员行编码：形态、位置、属主与类型下标表。
+ssMemberLine|func(m: TypeMember, tag: String,) -> (String,):
+    return tag + "\t" + support.intText(value = m.form) + "\t" + support.intText(value = m.offset) + "\t" + ssStr(text = m.owner) + "\t" + ssHex(bytes = m.ownerKey) + "\t" + ssStr(text = m.file) + "\t" + ssInts(items = m.types)
+
+; 成员行解码：按编码字段序还原。
+ssMemberOf|func(fields: Array<String>,) -> (TypeMember,):
+    var m: TypeMember = TypeMember()
+    m.form = ssFieldInt(fields = fields, at = 1)
+    m.offset = ssFieldInt(fields = fields, at = 2)
+    m.owner = ssFieldText(fields = fields, at = 3)
+    m.ownerKey = ssBytesOf(text = ssField(fields = fields, at = 4))
+    m.file = ssFieldText(fields = fields, at = 5)
+    m.types = ssIntsOf(text = ssField(fields = fields, at = 6))
+    return m
+
+; 绑定表编码：每条绑定三整数，平铺成一张整数表。
+ssBindingsText|func(bindings: Array<TypeBinding>,) -> (String,):
+    var flat: Array<I32> = []
+    var i: I32 = 0
+    while i < len(bindings):
+        flat = flat.append(bindings[i].unit)
+        flat = flat.append(bindings[i].decl)
+        flat = flat.append(bindings[i].typeId)
+        i = i + 1
+    return ssInts(items = flat)
+
+; 绑定表解码：平铺整数表按三整数一组还原。
+ssBindingsOf|func(text: String,) -> (Array<TypeBinding>,):
+    var out: Array<TypeBinding> = []
+    let flat: Array<I32> = ssIntsOf(text = text)
+    var i: I32 = 0
+    while i + 2 < len(flat):
+        var b: TypeBinding = TypeBinding()
+        b.unit = flat[i]
+        b.decl = flat[i + 1]
+        b.typeId = flat[i + 2]
+        out = out.append(b)
+        i = i + 3
+    return out
+
+; 类型表行编码：池条目、池错误、绑定、成员、替换与类型实例依次附到行表。
+ssEmitTypes|func(lines: Array<String>, p: String, types: TypeTable,) -> (Array<String>,):
+    var out: Array<String> = lines
+    var i: I32 = 0
+    let pool: TypePool = types.pool
+    while i < len(pool.entries):
+        let entry: TypeEntry = pool.entries[i]
+        out = out.append(p + "p\t" + support.intText(value = typeClassTag(entry.kind)) + "\t" + ssStr(text = entry.name) + "\t" + ssHex(bytes = entry.key) + "\t" + ssInts(items = entry.kids) + "\t" + support.intText(value = entry.ret))
+        i = i + 1
+    i = 0
+    while i < len(pool.errors):
+        out = out.append(p + "e\t" + ssTypeErrorBody(err = pool.errors[i]))
+        i = i + 1
+    out = out.append(p + "b\t" + ssBindingsText(bindings = types.bindings))
+    i = 0
+    while i < len(types.members):
+        out = out.append(ssMemberLine(m = types.members[i], tag = p + "m"))
+        i = i + 1
+    out = out.append(p + "o\t" + ssBindingsText(bindings = types.overrides))
+    i = 0
+    while i < len(types.instances):
+        let inst: TypeInstance = types.instances[i]
+        out = out.append(p + "n\t" + support.intText(value = inst.typeId) + "\t" + support.intText(value = inst.unit) + "\t" + support.intText(value = inst.decl) + "\t" + ssInts(items = inst.argIds) + "\t" + ssBindingsText(bindings = inst.overrides))
+        i = i + 1
+    return out
+
+; 类型表解码：按前缀筛行还原池条目与各类表，桶表与每单元绑定起点留待重建。
+ssDecodeTypes|func(lines: Array<String>, p: String,) -> (TypeTable,):
+    var types: TypeTable = TypeTable()
+    var i: I32 = 0
+    while i < len(lines):
+        let fields: Array<String> = lines[i].split("\t")
+        let tag: String = fields[0]
+        if tag == p + "p":
+            var entry: TypeEntry = TypeEntry()
+            entry.kind = typeClassOfTag(tag = ssFieldInt(fields = fields, at = 1))
+            entry.name = ssFieldText(fields = fields, at = 2)
+            entry.key = ssBytesOf(text = ssField(fields = fields, at = 3))
+            entry.kids = ssIntsOf(text = ssField(fields = fields, at = 4))
+            entry.ret = ssFieldInt(fields = fields, at = 5)
+            types.pool.entries = types.pool.entries.append(entry)
+        elif tag == p + "e":
+            types.pool.errors = types.pool.errors.append(ssTypeErrorOf(fields = fields))
+        elif tag == p + "b":
+            types.bindings = ssBindingsOf(text = ssField(fields = fields, at = 1))
+        elif tag == p + "m":
+            types.members = types.members.append(ssMemberOf(fields = fields))
+        elif tag == p + "o":
+            types.overrides = ssBindingsOf(text = ssField(fields = fields, at = 1))
+        elif tag == p + "n":
+            var inst: TypeInstance = TypeInstance()
+            inst.typeId = ssFieldInt(fields = fields, at = 1)
+            inst.unit = ssFieldInt(fields = fields, at = 2)
+            inst.decl = ssFieldInt(fields = fields, at = 3)
+            inst.argIds = ssIntsOf(text = ssField(fields = fields, at = 4))
+            inst.overrides = ssBindingsOf(text = ssField(fields = fields, at = 5))
+            types.instances = types.instances.append(inst)
+        i = i + 1
+    return types
+
+; 接口声明行编码：条目头一行，形参逐个附后，形参名表与约束名表按个数尾随。
+ssEmitInterfaces|func(lines: Array<String>, p: String, decls: Array<InterfaceDecl>,) -> (Array<String>,):
+    var out: Array<String> = lines
+    var i: I32 = 0
+    while i < len(decls):
+        let row: InterfaceDecl = decls[i]
+        var line: String = p + "\t" + support.intText(value = row.offset) + "\t" + support.intText(value = row.kind) + "\t" + support.intText(value = row.genericArity) + "\t" + support.intText(value = row.typeId) + "\t" + ssBool(value = row.isAsync) + "\t" + ssBool(value = row.isOwn) + "\t" + ssStr(text = row.name) + "\t" + ssStr(text = row.owner) + "\t" + ssStr(text = row.file) + "\t" + support.intText(value = len(row.genericNames))
+        var k: I32 = 0
+        while k < len(row.genericNames):
+            line = line + "\t" + ssStr(text = row.genericNames[k])
+            k = k + 1
+        line = line + "\t" + support.intText(value = len(row.constraintNames))
+        k = 0
+        while k < len(row.constraintNames):
+            line = line + "\t" + ssStr(text = row.constraintNames[k])
+            k = k + 1
+        line = line + "\t" + ssInts(items = row.constraintArgs)
+        out = out.append(line)
+        k = 0
+        while k < len(row.params):
+            let param: CallParam = row.params[k]
+            out = out.append(p + "p\t" + ssStr(text = param.name) + "\t" + support.intText(value = param.typeId) + "\t" + ssBool(value = param.hasDefault) + "\t" + ssBool(value = param.isUsing) + "\t" + ssBool(value = param.given) + "\t" + ssBool(value = param.sized) + "\t" + ssBool(value = param.takesLabel))
+            k = k + 1
+        i = i + 1
+    return out
+
+; 接口声明行解码：头行还原条目，参数行还原形参；类型下标保持原值。
+ssDecodeInterfaces|func(lines: Array<String>, p: String,) -> (Array<InterfaceDecl>,):
+    var out: Array<InterfaceDecl> = []
+    var i: I32 = 0
+    while i < len(lines):
+        let fields: Array<String> = lines[i].split("\t")
+        let tag: String = fields[0]
+        if tag == p:
+            var row: InterfaceDecl = InterfaceDecl()
+            row.offset = ssFieldInt(fields = fields, at = 1)
+            row.kind = ssFieldInt(fields = fields, at = 2)
+            row.genericArity = ssFieldInt(fields = fields, at = 3)
+            row.typeId = ssFieldInt(fields = fields, at = 4)
+            row.isAsync = ssBoolOf(field = ssField(fields = fields, at = 5))
+            row.isOwn = ssBoolOf(field = ssField(fields = fields, at = 6))
+            row.name = ssFieldText(fields = fields, at = 7)
+            row.owner = ssFieldText(fields = fields, at = 8)
+            row.file = ssFieldText(fields = fields, at = 9)
+            let gCount: I32 = ssFieldInt(fields = fields, at = 10)
+            var at: I32 = 11
+            var k: I32 = 0
+            while k < gCount:
+                row.genericNames = row.genericNames.append(ssFieldText(fields = fields, at = at))
+                at = at + 1
+                k = k + 1
+            let cCount: I32 = ssFieldInt(fields = fields, at = at)
+            at = at + 1
+            k = 0
+            while k < cCount:
+                row.constraintNames = row.constraintNames.append(ssFieldText(fields = fields, at = at))
+                at = at + 1
+                k = k + 1
+            row.constraintArgs = ssIntsOf(text = ssField(fields = fields, at = at))
+            out = out.append(row)
+        elif tag == p + "p":
+            if len(out) > 0:
+                var row: InterfaceDecl = out[len(out) - 1]
+                var param: CallParam = CallParam()
+                param.name = ssFieldText(fields = fields, at = 1)
+                param.typeId = ssFieldInt(fields = fields, at = 2)
+                param.hasDefault = ssBoolOf(field = ssField(fields = fields, at = 3))
+                param.isUsing = ssBoolOf(field = ssField(fields = fields, at = 4))
+                param.given = ssBoolOf(field = ssField(fields = fields, at = 5))
+                param.sized = ssBoolOf(field = ssField(fields = fields, at = 6))
+                param.takesLabel = ssBoolOf(field = ssField(fields = fields, at = 7))
+                row.params = row.params.append(param)
+                out[len(out) - 1] = row
+        i = i + 1
+    return out
+
+; 成员环境重建：按单元、表与类型表重建索引、内建表与名义索引，不改池与条目。
+ssBuildEnv|func(units: Array<module_loader.CompilationUnit>, table: SymbolTable, types: TypeTable, binds: Array<GenericBinding>, ifaceDecls: Array<InterfaceDecl>, unitCount: I32,) -> (MemberEnv,):
+    var env: MemberEnv = MemberEnv()
+    env.units = units
+    var tb: SymbolTable = rebuildTopIndex(table = table)
+    env.table = tb
+    var tt: TypeTable = types
+    tt.unitStart = unitStarts(bindings = tt.bindings, unitCount = unitCount)
+    tt.pool = rebuildTypeIndex(pool = tt.pool)
+    env.types = tt
+    env.symbols = makeSymbolIndex(tb)
+    env.decls = makeDeclIndex(units)
+    env.builtins = builtinMemberTable()
+    env.functions = builtinFunctionTable()
+    env.genericBindings = binds
+    env.compositions = collectCompositions(units = units)
+    env.interfaceDecls = ifaceDecls
+    env = attachNominalIndex(env = env)
+    return env
+
+; 实例环境重建：以解码后的成员环境为底，替换覆盖表与形参绑定，池保持最终池。
+ssInstanceEnv|func(base: MemberEnv, binds: Array<GenericBinding>, overrides: Array<TypeBinding>,) -> (MemberEnv,):
+    var out: MemberEnv = base
+    var table: TypeTable = base.types
+    table.overrides = overrides
+    out.types = table
+    out.genericBindings = binds
+    return out
+
+; 单元对齐：按编码路径表从给定单元里逐路径找原单元，缺失或摘要不符答 ok 假。
+ssUnitsFor|func(units: Array<module_loader.CompilationUnit>, paths: Array<String>, digests: Array<String>,) -> (Array<module_loader.CompilationUnit>, Bool,):
+    var out: Array<module_loader.CompilationUnit> = []
+    var i: I32 = 0
+    while i < len(paths):
+        var found: Bool = false
+        var u: I32 = 0
+        while u < len(units):
+            if units[u].path == paths[i]:
+                found = true
+                if i < len(digests) && len(digests[i]) > 0 && len(units[u].textDigest) > 0 && units[u].textDigest != digests[i]:
+                    return (out, false,)
+                out = out.append(units[u])
+            u = u + 1
+        if !found:
+            return (out, false,)
+        i = i + 1
+    return (out, true,)
+
+; 实例类型表重建：每单元一格空行，只有实例所在单元填解码行。
+ssInstanceTypes|func(unitCount: I32, unit: I32, row: Array<I32>,) -> (ExprTypes,):
+    var out: ExprTypes = ExprTypes()
+    var u: I32 = 0
+    while u < unitCount:
+        var cell: UnitExprTypes = UnitExprTypes()
+        if u == unit:
+            cell.types = row
+        out.units = out.units.append(cell)
+        u = u + 1
+    return out
+
+; 独立装配态编码：单元表、单段包段与摘要、成员环境、表达式类型与泛型实例按序成文。
+encodePackageState|func(state: AssemblyState,) -> (String,):
+    var lines: Array<String> = []
+    let segCount: I32 = len(state.segments)
+    lines = lines.append("h\t1\t" + support.intText(value = segCount) + "\t" + support.intText(value = len(state.unitPaths)))
+    var i: I32 = 0
+    while i < len(state.unitPaths):
+        var pkg: String = ""
+        if i < len(state.unitPackages):
+            pkg = state.unitPackages[i]
+        var dg: String = ""
+        if i < len(state.unitDigests):
+            dg = state.unitDigests[i]
+        lines = lines.append("u\t" + ssStr(text = state.unitPaths[i]) + "\t" + ssStr(text = pkg) + "\t" + ssStr(text = dg))
+        i = i + 1
+    if segCount > 0:
+        let seg: PackageSegment = state.segments[0]
+        lines = lines.append("s\t" + ssStr(text = seg.name) + "\t" + ssStr(text = seg.rootPath) + "\t" + ssStr(text = seg.sourceDigest) + "\t" + ssStr(text = seg.declSurface) + "\t" + ssStr(text = seg.stdlibDigest) + "\t" + ssStr(text = seg.interfaceDigest) + "\t" + ssBool(value = seg.recomputed) + "\t" + support.intText(value = seg.registerMs) + "\t" + support.intText(value = seg.resolveMs) + "\t" + support.intText(value = seg.fillMs) + "\t" + support.intText(value = seg.genericMs) + "\t" + support.intText(value = seg.bodyMs) + "\t" + support.intText(value = seg.occurrenceMs))
+        i = 0
+        while i < len(seg.requires):
+            lines = lines.append("r\t" + ssStr(text = seg.requires[i]))
+            i = i + 1
+        i = 0
+        while i < len(seg.unitPaths):
+            lines = lines.append("q\t" + ssStr(text = seg.unitPaths[i]))
+            i = i + 1
+        i = 0
+        while i < len(seg.dependencyDigests):
+            lines = lines.append("d\t" + ssStr(text = seg.dependencyDigests[i].name) + "\t" + ssStr(text = seg.dependencyDigests[i].digest))
+            i = i + 1
+        let sum: PackageSummary = seg.summary
+        lines = lines.append("sm\t" + ssStr(text = sum.name) + "\t" + ssStr(text = sum.rootPath) + "\t" + ssStr(text = sum.sourceDigest) + "\t" + ssStr(text = sum.stdlibDigest) + "\t" + ssStr(text = sum.interfaceDigest) + "\t" + support.intText(value = sum.symbolCount))
+        i = 0
+        while i < len(sum.dependencyDigests):
+            lines = lines.append("sdp\t" + ssStr(text = sum.dependencyDigests[i].name) + "\t" + ssStr(text = sum.dependencyDigests[i].digest))
+            i = i + 1
+        i = 0
+        while i < len(sum.surface):
+            lines = lines.append("ssf\t" + ssStr(text = sum.surface[i]))
+            i = i + 1
+        i = 0
+        while i < len(sum.declarations):
+            lines = lines.append("sdk\t" + ssStr(text = sum.declarations[i].address) + "\t" + ssStr(text = sum.declarations[i].digest))
+            i = i + 1
+        lines = ssEmitTable(lines = lines, p = "a", table = seg.symbolsTable)
+        lines = lines.append("bt\t" + ssBindingsText(bindings = seg.bindings))
+        i = 0
+        while i < len(seg.members):
+            lines = lines.append(ssMemberLine(m = seg.members[i], tag = "mm"))
+            i = i + 1
+        i = 0
+        while i < len(seg.resolveErrors):
+            lines = lines.append("rx\t" + ssTypeErrorBody(err = seg.resolveErrors[i]))
+            i = i + 1
+    lines = ssEmitTable(lines = lines, p = "b", table = state.env.table)
+    lines = ssEmitTypes(lines = lines, p = "c", types = state.env.types)
+    i = 0
+    while i < len(state.env.genericBindings):
+        let gb: GenericBinding = state.env.genericBindings[i]
+        lines = lines.append("gb\t" + ssStr(text = gb.name) + "\t" + support.intText(value = gb.typeId))
+        i = i + 1
+    lines = ssEmitInterfaces(lines = lines, p = "id", decls = state.env.interfaceDecls)
+    i = 0
+    while i < len(state.exprTypes.units):
+        lines = lines.append("xt\t" + ssInts(items = state.exprTypes.units[i].types))
+        i = i + 1
+    let gen: GenericFill = state.generics
+    i = 0
+    while i < len(gen.instances):
+        let inst: GenericInstance = gen.instances[i]
+        var line: String = "gi\t" + ssStr(text = inst.name) + "\t" + ssStr(text = inst.key) + "\t" + support.intText(value = inst.unit) + "\t" + support.intText(value = inst.decl) + "\t" + support.intText(value = inst.returnType) + "\t" + support.intText(value = inst.selfType) + "\t" + support.intText(value = len(inst.argTexts))
+        var k: I32 = 0
+        while k < len(inst.argTexts):
+            line = line + "\t" + ssStr(text = inst.argTexts[k])
+            k = k + 1
+        line = line + "\t" + ssInts(items = inst.paramTypes) + "\t" + ssBindingsText(bindings = inst.overrides)
+        lines = lines.append(line)
+        k = 0
+        while k < len(inst.env.genericBindings):
+            let gb2: GenericBinding = inst.env.genericBindings[k]
+            lines = lines.append("jb\t" + ssStr(text = gb2.name) + "\t" + support.intText(value = gb2.typeId))
+            k = k + 1
+        var row: Array<I32> = []
+        if inst.unit >= 0 && inst.unit < len(inst.types.units):
+            row = inst.types.units[inst.unit].types
+        lines = lines.append("jt\t" + ssInts(items = row))
+        i = i + 1
+    i = 0
+    while i < len(gen.calls):
+        let call: GenericCall = gen.calls[i]
+        lines = lines.append("cl\t" + support.intText(value = call.unit) + "\t" + support.intText(value = call.node) + "\t" + support.intText(value = call.instance))
+        i = i + 1
+    lines = lines.append("um\t" + ssInts(items = gen.unitMs))
+    lines = lines.append("z\t" + support.intText(value = segCount) + "\t" + support.intText(value = len(state.unitPaths)) + "\t" + support.intText(value = len(gen.instances)) + "\t" + support.intText(value = len(gen.calls)))
+    return lines.join("\n")
+
+; 独立装配态解码：校验头与尾计数，按行还原各表并用当前单元重建索引与实例环境。
+decodePackageState|func(text: String, units: Array<module_loader.CompilationUnit>,) -> (PackageStateRead,):
+    var out: PackageStateRead = PackageStateRead()
+    let lines: Array<String> = text.split("\n")
+    if len(lines) == 0:
+        return out
+    let head: Array<String> = lines[0].split("\t")
+    if ssField(fields = head, at = 0) != "h" || ssField(fields = head, at = 1) != "1":
+        return out
+    let segCount: I32 = ssFieldInt(fields = head, at = 2)
+    var unitPaths: Array<String> = []
+    var unitPackages: Array<String> = []
+    var unitDigests: Array<String> = []
+    var hasSeg: Bool = false
+    var seg: PackageSegment = PackageSegment()
+    var segTable: SymbolTable = SymbolTable()
+    var segBindings: Array<TypeBinding> = []
+    var segMembers: Array<TypeMember> = []
+    var segErrors: Array<TypeError> = []
+    var envBinds: Array<GenericBinding> = []
+    var ifaceDecls: Array<InterfaceDecl> = []
+    var exprRows: Array<Array<I32>> = []
+    var drafts: Array<SsInstDraft> = []
+    var calls: Array<GenericCall> = []
+    var unitMs: Array<I32> = []
+    var footerOk: Bool = false
+    var i: I32 = 1
+    while i < len(lines):
+        if len(lines[i]) == 0:
+            i = i + 1
+            continue
+        let fields: Array<String> = lines[i].split("\t")
+        let tag: String = fields[0]
+        if tag == "u":
+            unitPaths = unitPaths.append(ssFieldText(fields = fields, at = 1))
+            unitPackages = unitPackages.append(ssFieldText(fields = fields, at = 2))
+            unitDigests = unitDigests.append(ssFieldText(fields = fields, at = 3))
+        elif tag == "s":
+            hasSeg = true
+            seg.name = ssFieldText(fields = fields, at = 1)
+            seg.rootPath = ssFieldText(fields = fields, at = 2)
+            seg.sourceDigest = ssFieldText(fields = fields, at = 3)
+            seg.declSurface = ssFieldText(fields = fields, at = 4)
+            seg.stdlibDigest = ssFieldText(fields = fields, at = 5)
+            seg.interfaceDigest = ssFieldText(fields = fields, at = 6)
+            seg.recomputed = ssBoolOf(field = ssField(fields = fields, at = 7))
+            seg.registerMs = ssFieldInt(fields = fields, at = 8)
+            seg.resolveMs = ssFieldInt(fields = fields, at = 9)
+            seg.fillMs = ssFieldInt(fields = fields, at = 10)
+            seg.genericMs = ssFieldInt(fields = fields, at = 11)
+            seg.bodyMs = ssFieldInt(fields = fields, at = 12)
+            seg.occurrenceMs = ssFieldInt(fields = fields, at = 13)
+        elif tag == "r":
+            seg.requires = seg.requires.append(ssFieldText(fields = fields, at = 1))
+        elif tag == "q":
+            seg.unitPaths = seg.unitPaths.append(ssFieldText(fields = fields, at = 1))
+        elif tag == "d":
+            var dep: DependencyDigest = DependencyDigest()
+            dep.name = ssFieldText(fields = fields, at = 1)
+            dep.digest = ssFieldText(fields = fields, at = 2)
+            seg.dependencyDigests = seg.dependencyDigests.append(dep)
+        elif tag == "sm":
+            seg.summary.name = ssFieldText(fields = fields, at = 1)
+            seg.summary.rootPath = ssFieldText(fields = fields, at = 2)
+            seg.summary.sourceDigest = ssFieldText(fields = fields, at = 3)
+            seg.summary.stdlibDigest = ssFieldText(fields = fields, at = 4)
+            seg.summary.interfaceDigest = ssFieldText(fields = fields, at = 5)
+            seg.summary.symbolCount = ssFieldInt(fields = fields, at = 6)
+        elif tag == "sdp":
+            var sdep: DependencyDigest = DependencyDigest()
+            sdep.name = ssFieldText(fields = fields, at = 1)
+            sdep.digest = ssFieldText(fields = fields, at = 2)
+            seg.summary.dependencyDigests = seg.summary.dependencyDigests.append(sdep)
+        elif tag == "ssf":
+            seg.summary.surface = seg.summary.surface.append(ssFieldText(fields = fields, at = 1))
+        elif tag == "sdk":
+            var sdk: DeclarationDigest = DeclarationDigest()
+            sdk.address = ssFieldText(fields = fields, at = 1)
+            sdk.digest = ssFieldText(fields = fields, at = 2)
+            seg.summary.declarations = seg.summary.declarations.append(sdk)
+        elif tag == "bt":
+            segBindings = ssBindingsOf(text = ssField(fields = fields, at = 1))
+        elif tag == "mm":
+            segMembers = segMembers.append(ssMemberOf(fields = fields))
+        elif tag == "rx":
+            segErrors = segErrors.append(ssTypeErrorOf(fields = fields))
+        elif tag == "gb":
+            var gb: GenericBinding = GenericBinding()
+            gb.name = ssFieldText(fields = fields, at = 1)
+            gb.typeId = ssFieldInt(fields = fields, at = 2)
+            envBinds = envBinds.append(gb)
+        elif tag == "gi":
+            var draft: SsInstDraft = SsInstDraft()
+            draft.name = ssFieldText(fields = fields, at = 1)
+            draft.key = ssFieldText(fields = fields, at = 2)
+            draft.unit = ssFieldInt(fields = fields, at = 3)
+            draft.decl = ssFieldInt(fields = fields, at = 4)
+            draft.returnType = ssFieldInt(fields = fields, at = 5)
+            draft.selfType = ssFieldInt(fields = fields, at = 6)
+            let argCount: I32 = ssFieldInt(fields = fields, at = 7)
+            var k: I32 = 0
+            while k < argCount:
+                draft.argTexts = draft.argTexts.append(ssFieldText(fields = fields, at = 8 + k))
+                k = k + 1
+            draft.paramTypes = ssIntsOf(text = ssField(fields = fields, at = 8 + argCount))
+            draft.overrides = ssBindingsOf(text = ssField(fields = fields, at = 9 + argCount))
+            drafts = drafts.append(draft)
+        elif tag == "jb":
+            if len(drafts) > 0:
+                var draft: SsInstDraft = drafts[len(drafts) - 1]
+                var gb: GenericBinding = GenericBinding()
+                gb.name = ssFieldText(fields = fields, at = 1)
+                gb.typeId = ssFieldInt(fields = fields, at = 2)
+                draft.binds = draft.binds.append(gb)
+                drafts[len(drafts) - 1] = draft
+        elif tag == "jt":
+            if len(drafts) > 0:
+                var draft: SsInstDraft = drafts[len(drafts) - 1]
+                draft.types = ssIntsOf(text = ssField(fields = fields, at = 1))
+                drafts[len(drafts) - 1] = draft
+        elif tag == "cl":
+            var call: GenericCall = GenericCall()
+            call.unit = ssFieldInt(fields = fields, at = 1)
+            call.node = ssFieldInt(fields = fields, at = 2)
+            call.instance = ssFieldInt(fields = fields, at = 3)
+            calls = calls.append(call)
+        elif tag == "um":
+            unitMs = ssIntsOf(text = ssField(fields = fields, at = 1))
+        elif tag == "xt":
+            exprRows = exprRows.append(ssIntsOf(text = ssField(fields = fields, at = 1)))
+        elif tag == "z":
+            footerOk = ssFieldInt(fields = fields, at = 1) == segCount && ssFieldInt(fields = fields, at = 2) == len(unitPaths) && ssFieldInt(fields = fields, at = 3) == len(drafts) && ssFieldInt(fields = fields, at = 4) == len(calls)
+        i = i + 1
+    if !footerOk:
+        return out
+    if len(unitPaths) != ssFieldInt(fields = head, at = 3):
+        return out
+    if len(exprRows) != len(unitPaths):
+        return out
+    let alignedPair = ssUnitsFor(units = units, paths = unitPaths, digests = unitDigests)
+    if !alignedPair.1:
+        return out
+    let aligned: Array<module_loader.CompilationUnit> = alignedPair.0
+    let unitCount: I32 = len(aligned)
+    segTable = ssDecodeTable(lines = lines, p = "a")
+    let envTable: SymbolTable = ssDecodeTable(lines = lines, p = "b")
+    let envTypes: TypeTable = ssDecodeTypes(lines = lines, p = "c")
+    ifaceDecls = ssDecodeInterfaces(lines = lines, p = "id")
+    let env: MemberEnv = ssBuildEnv(units = aligned, table = envTable, types = envTypes, binds = envBinds, ifaceDecls = ifaceDecls, unitCount = unitCount)
+    var exprTypes: ExprTypes = ExprTypes()
+    var r: I32 = 0
+    while r < unitCount:
+        var cell: UnitExprTypes = UnitExprTypes()
+        if r < len(exprRows):
+            cell.types = exprRows[r]
+        exprTypes.units = exprTypes.units.append(cell)
+        r = r + 1
+    var instances: Array<GenericInstance> = []
+    var d: I32 = 0
+    while d < len(drafts):
+        let draft: SsInstDraft = drafts[d]
+        var inst: GenericInstance = GenericInstance()
+        inst.name = draft.name
+        inst.key = draft.key
+        inst.unit = draft.unit
+        inst.decl = draft.decl
+        inst.argTexts = draft.argTexts
+        inst.returnType = draft.returnType
+        inst.selfType = draft.selfType
+        inst.paramTypes = draft.paramTypes
+        inst.overrides = draft.overrides
+        inst.env = ssInstanceEnv(base = env, binds = draft.binds, overrides = draft.overrides)
+        inst.types = ssInstanceTypes(unitCount = unitCount, unit = draft.unit, row = draft.types)
+        instances = instances.append(inst)
+        d = d + 1
+    var gen: GenericFill = GenericFill()
+    gen.instances = instances
+    gen.calls = calls
+    gen.pool = envTypes.pool
+    gen.types = exprTypes
+    gen.unitMs = unitMs
+    var state: AssemblyState = AssemblyState()
+    state.revision = 1
+    state.unitPaths = unitPaths
+    state.unitPackages = unitPackages
+    state.unitDigests = unitDigests
+    if hasSeg:
+        seg.symbolsTable = segTable
+        seg.bindings = segBindings
+        seg.members = segMembers
+        seg.resolveErrors = segErrors
+        var recomputed: Array<String> = []
+        recomputed = recomputed.append(seg.name)
+        state.recomputed = recomputed
+        var segs: Array<PackageSegment> = []
+        segs = segs.append(seg)
+        state.segments = segs
+        state.registerMs = seg.registerMs
+        state.resolveMs = seg.resolveMs
+        state.fillMs = seg.fillMs
+        state.genericMs = seg.genericMs
+    elif segCount > 0:
+        return out
+    state.table = env.table
+    state.types = env.types
+    state.env = env
+    state.exprTypes = exprTypes
+    state.generics = gen
+    out.state = state
+    out.ok = true
+    return out
+
+; 包分片编码：单元与依赖、符号表、类型表、表达式类型与实例环境绑定按序成文。
+encodePackageShard|func(shard: PackageShard,) -> (String,):
+    var lines: Array<String> = []
+    lines = lines.append("h\t2\t" + ssStr(text = shard.name) + "\t" + ssStr(text = shard.rootPath) + "\t" + ssStr(text = shard.stdlibDigest))
+    var i: I32 = 0
+    while i < len(shard.requires):
+        lines = lines.append("r\t" + ssStr(text = shard.requires[i]))
+        i = i + 1
+    i = 0
+    while i < len(shard.unitPaths):
+        var dg: String = ""
+        if i < len(shard.unitDigests):
+            dg = shard.unitDigests[i]
+        lines = lines.append("u\t" + ssStr(text = shard.unitPaths[i]) + "\t" + ssStr(text = dg))
+        i = i + 1
+    i = 0
+    while i < len(shard.dependencyDigests):
+        lines = lines.append("d\t" + ssStr(text = shard.dependencyDigests[i].name) + "\t" + ssStr(text = shard.dependencyDigests[i].digest))
+        i = i + 1
+    lines = ssEmitTable(lines = lines, p = "a", table = shard.table)
+    lines = ssEmitTypes(lines = lines, p = "c", types = shard.types)
+    i = 0
+    while i < len(shard.exprTypes.units):
+        lines = lines.append("xt\t" + ssInts(items = shard.exprTypes.units[i].types))
+        i = i + 1
+    i = 0
+    while i < len(shard.env.genericBindings):
+        let gb: GenericBinding = shard.env.genericBindings[i]
+        lines = lines.append("gb\t" + ssStr(text = gb.name) + "\t" + support.intText(value = gb.typeId))
+        i = i + 1
+    lines = ssEmitInterfaces(lines = lines, p = "id", decls = shard.env.interfaceDecls)
+    lines = lines.append("z\t" + support.intText(value = len(shard.unitPaths)) + "\t" + support.intText(value = len(shard.requires)) + "\t" + support.intText(value = len(shard.dependencyDigests)))
+    return lines.join("\n")
+
+; 包分片解码：校验头尾与单元摘要，重建成员环境并按分片字节估算函数重记常驻量。
+decodePackageShard|func(text: String, units: Array<module_loader.CompilationUnit>,) -> (PackageShardRead,):
+    var out: PackageShardRead = PackageShardRead()
+    let lines: Array<String> = text.split("\n")
+    if len(lines) == 0:
+        return out
+    let head: Array<String> = lines[0].split("\t")
+    if ssField(fields = head, at = 0) != "h" || ssField(fields = head, at = 1) != "2":
+        return out
+    var shard: PackageShard = PackageShard()
+    shard.name = ssFieldText(fields = head, at = 2)
+    shard.rootPath = ssFieldText(fields = head, at = 3)
+    shard.stdlibDigest = ssFieldText(fields = head, at = 4)
+    var unitPaths: Array<String> = []
+    var unitDigests: Array<String> = []
+    var ifaceDecls: Array<InterfaceDecl> = []
+    var binds: Array<GenericBinding> = []
+    var exprRows: Array<Array<I32>> = []
+    var footerOk: Bool = false
+    var i: I32 = 1
+    while i < len(lines):
+        if len(lines[i]) == 0:
+            i = i + 1
+            continue
+        let fields: Array<String> = lines[i].split("\t")
+        let tag: String = fields[0]
+        if tag == "r":
+            shard.requires = shard.requires.append(ssFieldText(fields = fields, at = 1))
+        elif tag == "u":
+            unitPaths = unitPaths.append(ssFieldText(fields = fields, at = 1))
+            unitDigests = unitDigests.append(ssFieldText(fields = fields, at = 2))
+        elif tag == "d":
+            var dep: DependencyDigest = DependencyDigest()
+            dep.name = ssFieldText(fields = fields, at = 1)
+            dep.digest = ssFieldText(fields = fields, at = 2)
+            shard.dependencyDigests = shard.dependencyDigests.append(dep)
+        elif tag == "gb":
+            var gb: GenericBinding = GenericBinding()
+            gb.name = ssFieldText(fields = fields, at = 1)
+            gb.typeId = ssFieldInt(fields = fields, at = 2)
+            binds = binds.append(gb)
+        elif tag == "xt":
+            exprRows = exprRows.append(ssIntsOf(text = ssField(fields = fields, at = 1)))
+        elif tag == "z":
+            footerOk = ssFieldInt(fields = fields, at = 1) == len(unitPaths) && ssFieldInt(fields = fields, at = 2) == len(shard.requires) && ssFieldInt(fields = fields, at = 3) == len(shard.dependencyDigests)
+        i = i + 1
+    if !footerOk:
+        return out
+    if len(exprRows) != len(unitPaths):
+        return out
+    let alignedPair = ssUnitsFor(units = units, paths = unitPaths, digests = unitDigests)
+    if !alignedPair.1:
+        return out
+    let aligned: Array<module_loader.CompilationUnit> = alignedPair.0
+    let unitCount: I32 = len(aligned)
+    shard.unitPaths = unitPaths
+    shard.unitDigests = unitDigests
+    let table: SymbolTable = ssDecodeTable(lines = lines, p = "a")
+    let types: TypeTable = ssDecodeTypes(lines = lines, p = "c")
+    ifaceDecls = ssDecodeInterfaces(lines = lines, p = "id")
+    let env: MemberEnv = ssBuildEnv(units = aligned, table = table, types = types, binds = binds, ifaceDecls = ifaceDecls, unitCount = unitCount)
+    var exprTypes: ExprTypes = ExprTypes()
+    var r: I32 = 0
+    while r < unitCount:
+        var cell: UnitExprTypes = UnitExprTypes()
+        if r < len(exprRows):
+            cell.types = exprRows[r]
+        exprTypes.units = exprTypes.units.append(cell)
+        r = r + 1
+    shard.table = env.table
+    shard.env = env
+    shard.types = env.types
+    shard.exprTypes = exprTypes
+    shard.residentBytes = shardResidentBytes(shard = shard)
+    out.shard = shard
+    out.ok = true
+    return out
+
+; 按形查池：给定类别、名字与已译分量在池里找同形条目，供跨池类型重定位。
+lookupTypeShape|func(pool: TypePool, kind: TypeClass, name: String, kids: Array<I32>, ret: I32,) -> (I32,):
+    return findTypeEntry(pool = pool, kind = kind, key = keyOfText(name), kids = kids, ret = ret)

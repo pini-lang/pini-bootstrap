@@ -1,0 +1,262 @@
+; 包段存储：独立装配态与分片的编解码往返一致，恢复后合并与整装配同口径。
+[segment_store_test|import]
+syntax = "../../syntax"
+module_loader = "../../module-loader"
+
+; 造包组：单单元包，依赖名进 requires。
+存储造包组|func(name: String, rootPath: String, requires: Array<String>, unitPath: String, source: String,) -> (module_loader.PackageUnits,):
+    var group: module_loader.PackageUnits = module_loader.PackageUnits()
+    group.name = name
+    group.rootPath = rootPath
+    group.requires = requires
+    let loaded: UnitLoad = module_loader.loadUnit(path = unitPath, text = source)
+    assert(!loaded.failed, "样例应可加载：" + unitPath)
+    group.units = group.units.append(loaded.unit)
+    return group
+
+; 基础包源：结构、字段与返回入参加一的函数。
+存储基础源|func() -> (String,):
+    return "(点)\n    x: I32 = 0\n    y: I32 = 0\n\n甲|func(x: I32,) -> (I32,):\n    return x + 1\n"
+
+; 中继包源：导入基础包，签名带依赖类型并调用基础函数。
+存储中继源|func() -> (String,):
+    return "[base|import]\nbase = \"../../../base\"\n\n读横|func(p: 点,) -> (I32,):\n    return base.甲(x = p.x)\n\n中值|func(x: I32,) -> (I32,):\n    return x + 2\n"
+
+; 应用包源：导入中继包，调用中继函数并建点。
+存储应用源|func() -> (String,):
+    return "[mid|import]\nmid = \"../../../mid\"\n\n入口|func(x: I32,) -> (I32,):\n    return mid.中值(x) + 1\n"
+
+; 造三包：base、mid 依赖 base，app 依赖 mid。
+存储造三包|func() -> (Array<module_loader.PackageUnits>,):
+    var groups: Array<module_loader.PackageUnits> = []
+    var 无依赖: Array<String> = []
+    groups = groups.append(存储造包组(name = "base", rootPath = "base", requires = 无依赖, unitPath = "base/src/api/main.pini", source = 存储基础源()))
+    var 中依赖: Array<String> = ["base"]
+    groups = groups.append(存储造包组(name = "mid", rootPath = "mid", requires = 中依赖, unitPath = "mid/src/api/main.pini", source = 存储中继源()))
+    var 应用依赖: Array<String> = ["mid"]
+    groups = groups.append(存储造包组(name = "app", rootPath = "app", requires = 应用依赖, unitPath = "app/src/api/main.pini", source = 存储应用源()))
+    return groups
+
+; 整数行一致：长度相同且逐项相等。
+存储整数行一致|func(first: Array<I32>, second: Array<I32>,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if first[i] != second[i]:
+            return false
+        i = i + 1
+    return true
+
+; 符号切片一致：符号的键、拼写、种类与可见性逐项相等。
+存储符号一致|func(first: Array<Symbol>, second: Array<Symbol>,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if !sameKey(first = first[i].key, second = second[i].key) || first[i].spelling != second[i].spelling:
+            return false
+        if first[i].kind != second[i].kind || first[i].visibility != second[i].visibility:
+            return false
+        if first[i].owner != second[i].owner || first[i].file != second[i].file || first[i].offset != second[i].offset:
+            return false
+        i = i + 1
+    return true
+
+; 符号表一致：符号、导入、错误与名义逐项相等。
+存储表一致|func(first: SymbolTable, second: SymbolTable,) -> (Bool,):
+    if !存储符号一致(first = first.symbols, second = second.symbols):
+        return false
+    if !存储符号一致(first = first.imports, second = second.imports):
+        return false
+    if len(first.errors) != len(second.errors) || len(first.nominals) != len(second.nominals):
+        return false
+    var i: I32 = 0
+    while i < len(first.errors):
+        if first.errors[i].kind != second.errors[i].kind || first.errors[i].offset != second.errors[i].offset:
+            return false
+        if first.errors[i].name != second.errors[i].name || first.errors[i].detail != second.errors[i].detail:
+            return false
+        i = i + 1
+    var k: I32 = 0
+    while k < len(first.nominals):
+        if first.nominals[k].kind != second.nominals[k].kind || first.nominals[k].name != second.nominals[k].name:
+            return false
+        k = k + 1
+    return true
+
+; 绑定一致：长度相同且按各自池给出的类型指纹逐项相等。
+存储绑定一致|func(first: Array<TypeBinding>, pool1: TypePool, second: Array<TypeBinding>, pool2: TypePool,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if first[i].unit != second[i].unit || first[i].decl != second[i].decl:
+            return false
+        if typeFingerprint(pool = pool1, id = first[i].typeId) != typeFingerprint(pool = pool2, id = second[i].typeId):
+            return false
+        i = i + 1
+    return true
+
+; 成员一致：长度相同且属主键、形态与逐类型指纹相等。
+存储成员一致|func(first: Array<TypeMember>, pool1: TypePool, second: Array<TypeMember>, pool2: TypePool,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if first[i].form != second[i].form || !sameKey(first = first[i].ownerKey, second = second[i].ownerKey):
+            return false
+        if len(first[i].types) != len(second[i].types):
+            return false
+        var t: I32 = 0
+        while t < len(first[i].types):
+            if typeFingerprint(pool = pool1, id = first[i].types[t]) != typeFingerprint(pool = pool2, id = second[i].types[t]):
+                return false
+            t = t + 1
+        i = i + 1
+    return true
+
+; 表达式类型一致：长度相同且逐槽类型指纹相等。
+存储表达式一致|func(first: ExprTypes, pool1: TypePool, second: ExprTypes, pool2: TypePool,) -> (Bool,):
+    if len(first.units) != len(second.units):
+        return false
+    var u: I32 = 0
+    while u < len(first.units):
+        let row1: Array<I32> = first.units[u].types
+        let row2: Array<I32> = second.units[u].types
+        if len(row1) != len(row2):
+            return false
+        var s: I32 = 0
+        while s < len(row1):
+            if typeFingerprint(pool = pool1, id = row1[s]) != typeFingerprint(pool = pool2, id = row2[s]):
+                return false
+            s = s + 1
+        u = u + 1
+    return true
+
+; 接口一致：摘要、符号、成员与闭包条目逐项相等。
+存储接口一致|func(first: PackageInterface, second: PackageInterface,) -> (Bool,):
+    if first.interfaceDigest != second.interfaceDigest || len(first.decls) != len(second.decls):
+        return false
+    if !存储符号一致(first = first.symbols, second = second.symbols):
+        return false
+    if len(first.members) != len(second.members):
+        return false
+    if len(first.closure.entries) != len(second.closure.entries):
+        return false
+    var i: I32 = 0
+    while i < len(first.closure.entries):
+        let a: TypeEntry = first.closure.entries[i]
+        let b: TypeEntry = second.closure.entries[i]
+        if a.kind != b.kind || a.name != b.name || a.ret != b.ret || !存储整数行一致(first = a.kids, second = b.kids):
+            return false
+        i = i + 1
+    i = 0
+    while i < len(first.decls):
+        let da: InterfaceDecl = first.decls[i]
+        let db: InterfaceDecl = second.decls[i]
+        if da.name != db.name || da.owner != db.owner || da.kind != db.kind || da.genericArity != db.genericArity:
+            return false
+        if da.typeId != db.typeId || da.offset != db.offset || len(da.params) != len(db.params):
+            return false
+        i = i + 1
+    return true
+
+; 独立装配态往返一致：三包独立装配态解码后段、环境、表达式类型、泛型与接口逐项对齐。
+独立装配态往返一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 存储造三包()
+    let baseState: AssemblyState = assembleIndependentBare(group = groups[0], interfaces = [], stdlibDigest = "")
+    let baseIface: PackageInterface = packageInterfaceOf(state = baseState, packageName = "base")
+    var midIfaces: Array<PackageInterface> = []
+    midIfaces = midIfaces.append(baseIface)
+    let midState: AssemblyState = assembleIndependentBare(group = groups[1], interfaces = midIfaces, stdlibDigest = "")
+    let midIface: PackageInterface = packageInterfaceOf(state = midState, packageName = "mid")
+    var appIfaces: Array<PackageInterface> = []
+    appIfaces = appIfaces.append(midIface)
+    let appState: AssemblyState = assembleIndependentBare(group = groups[2], interfaces = appIfaces, stdlibDigest = "")
+    var states: Array<AssemblyState> = []
+    states = states.append(baseState)
+    states = states.append(midState)
+    states = states.append(appState)
+    var restored: Array<AssemblyState> = []
+    var s: I32 = 0
+    while s < len(states):
+        let one: AssemblyState = states[s]
+        let text: String = encodePackageState(state = one)
+        let read: PackageStateRead = decodePackageState(text = text, units = groups[s].units)
+        assert(read.ok, "独立装配态应可解码：" + one.segments[0].name)
+        let got: AssemblyState = read.state
+        assert(sameTextList(first = got.unitPaths, second = one.unitPaths), "单元路径表应一致")
+        assert(len(got.segments) == 1 && got.segments[0].name == one.segments[0].name, "段名应一致")
+        assert(got.segments[0].summary.interfaceDigest == one.segments[0].summary.interfaceDigest, "接口摘要应一致")
+        assert(sameTextList(first = got.segments[0].summary.surface, second = one.segments[0].summary.surface), "表面行应一致")
+        assert(存储表一致(first = got.segments[0].symbolsTable, second = one.segments[0].symbolsTable), "段符号表应一致")
+        assert(存储表一致(first = got.env.table, second = one.env.table), "环境符号表应一致")
+        assert(存储绑定一致(first = got.segments[0].bindings, pool1 = got.env.types.pool, second = one.segments[0].bindings, pool2 = one.env.types.pool), "段绑定指纹应一致")
+        assert(存储成员一致(first = got.segments[0].members, pool1 = got.env.types.pool, second = one.segments[0].members, pool2 = one.env.types.pool), "段成员指纹应一致")
+        assert(存储绑定一致(first = got.env.types.bindings, pool1 = got.env.types.pool, second = one.env.types.bindings, pool2 = one.env.types.pool), "环境绑定指纹应一致")
+        assert(存储成员一致(first = got.env.types.members, pool1 = got.env.types.pool, second = one.env.types.members, pool2 = one.env.types.pool), "环境成员指纹应一致")
+        assert(存储表达式一致(first = got.exprTypes, pool1 = got.env.types.pool, second = one.exprTypes, pool2 = one.env.types.pool), "表达式类型指纹应一致")
+        assert(len(got.generics.instances) == len(one.generics.instances), "泛型实例数应一致")
+        assert(len(got.generics.calls) == len(one.generics.calls), "泛型调用数应一致")
+        let name: String = one.segments[0].name
+        let origIface: PackageInterface = packageInterfaceOf(state = one, packageName = name)
+        let gotIface: PackageInterface = packageInterfaceOf(state = got, packageName = name)
+        assert(存储接口一致(first = gotIface, second = origIface), "恢复后接口应与原接口一致：" + name)
+        restored = restored.append(got)
+        s = s + 1
+    let fresh: AssemblyState = assembleFresh(groups = groups)
+    let mergedStates: Array<AssemblyState> = restored
+    let merged: MergedAssemblies = mergeIndependentAssemblies(states = mergedStates, groups = groups, previous = AssemblyState())
+    let mergedState: AssemblyState = merged.state
+    assert(len(mergedState.segments) == len(fresh.segments), "合并后段数应一致")
+    assert(sameTextList(first = mergedState.stableIndex.keys, second = fresh.stableIndex.keys), "稳定符号键应一致")
+    assert(存储表一致(first = mergedState.table, second = fresh.table), "合并后符号表应一致")
+    assert(存储绑定一致(first = mergedState.types.bindings, pool1 = mergedState.env.types.pool, second = fresh.types.bindings, pool2 = fresh.env.types.pool), "合并后绑定指纹应一致")
+    assert(存储成员一致(first = mergedState.types.members, pool1 = mergedState.env.types.pool, second = fresh.types.members, pool2 = fresh.env.types.pool), "合并后成员指纹应一致")
+    assert(存储表达式一致(first = mergedState.exprTypes, pool1 = mergedState.env.types.pool, second = fresh.exprTypes, pool2 = fresh.env.types.pool), "合并后表达式类型指纹应一致")
+    var g: I32 = 0
+    while g < len(mergedState.segments):
+        assert(mergedState.segments[g].interfaceDigest == fresh.segments[g].interfaceDigest, "段接口摘要应一致")
+        g = g + 1
+    return
+
+; 包分片往返一致：整装配切出的分片解码后表、成员、表达式类型与常驻字节一致。
+包分片往返一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 存储造三包()
+    let state: AssemblyState = assembleFresh(groups = groups)
+    let allUnits: Array<module_loader.CompilationUnit> = state.env.units
+    var s: I32 = 0
+    while s < len(state.segments):
+        let shard: PackageShard = state.segments[s].shard
+        let text: String = encodePackageShard(shard = shard)
+        let read: PackageShardRead = decodePackageShard(text = text, units = allUnits)
+        assert(read.ok, "分片应可解码：" + shard.name)
+        let got: PackageShard = read.shard
+        assert(got.name == shard.name, "分片包名应一致")
+        assert(sameTextList(first = got.unitPaths, second = shard.unitPaths), "分片单元路径应一致")
+        assert(存储表一致(first = got.table, second = shard.table), "分片符号表应一致")
+        assert(存储绑定一致(first = got.types.bindings, pool1 = got.types.pool, second = shard.types.bindings, pool2 = shard.types.pool), "分片绑定指纹应一致")
+        assert(存储成员一致(first = got.types.members, pool1 = got.types.pool, second = shard.types.members, pool2 = shard.types.pool), "分片成员指纹应一致")
+        assert(存储表达式一致(first = got.exprTypes, pool1 = got.types.pool, second = shard.exprTypes, pool2 = shard.types.pool), "分片表达式类型指纹应一致")
+        assert(got.residentBytes == shard.residentBytes, "分片常驻字节应一致")
+        assert(len(got.env.units) == len(shard.env.units), "分片环境单元数应一致")
+        assert(sameTextList(first = got.env.nominalNames, second = shard.env.nominalNames), "分片名义名表应一致")
+        s = s + 1
+    return
+
+; 坏输入判废：空文、截断、错版本与单元摘要不符都答未命中，不返回半份。
+坏输入判废|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 存储造三包()
+    let state: AssemblyState = assembleIndependentBare(group = groups[0], interfaces = [], stdlibDigest = "")
+    let text: String = encodePackageState(state = state)
+    assert(!decodePackageState(text = "", units = groups[0].units).ok, "空文应判废")
+    let half: I32 = len(text) / 2
+    assert(!decodePackageState(text = text.slice(0, half), units = groups[0].units).ok, "截断应判废")
+    var emptyUnits: Array<module_loader.CompilationUnit> = []
+    assert(!decodePackageState(text = text, units = emptyUnits).ok, "缺单元应判废")
+    let full: AssemblyState = assembleFresh(groups = groups)
+    let shardText: String = encodePackageShard(shard = full.segments[0].shard)
+    assert(!decodePackageShard(text = "", units = groups[0].units).ok, "空分片应判废")
+    assert(!decodePackageShard(text = shardText, units = emptyUnits).ok, "缺单元分片应判废")
+    return

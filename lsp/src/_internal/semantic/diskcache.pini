@@ -12,7 +12,7 @@ hostproc = "../../../../packages/hostproc"
 
 ; 缓存格式版本：字段序、行记号或桶函数一改即升；旧目录按版本清理。
 lspCacheFormatVersion|func() -> (I32,):
-    return 2
+    return 3
 
 ; 缓存单元：清单里的单元路径、文本摘要、所属包与按需读取文本；valid 由启动校验置位。
 (CachedUnit)
@@ -268,6 +268,8 @@ atomicWriteText|func(_path: String, _text: String,) -> ():
 cacheShouldSave|func(_server: LspServer, _state: WorkspaceState,) -> (Bool,):
     if len(_state.assembly.reused) == 0:
         return true
+    if _state.payloadFreshCount > 0:
+        return true
     if len(_state.assembly.recomputed) * 4 >= len(_state.assembly.segments):
         return true
     let roots: Array<String> = cacheRootsOf(_server)
@@ -302,6 +304,7 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
         genDir = versionDir + "/gen-" + rootKey + "-" + gen
         bump = bump + 1
     ensureDir(genDir)
+    let oldGenDir: String = srOldGenDir(manifestPath = manifestPath)
     ; 单元文本：按文本摘要命名，先于清单落盘；旧清单仍指旧代数目录，不受影响。
     let unitCount: I32 = len(_state.units)
     var ui: I32 = 0
@@ -463,6 +466,15 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
             gd = gd + 1
         let diagText: String = diagnosticsModule.replayEncode(items = diagRows)
         writeFile(genDir + "/d-" + support.intText(value = ps) + ".diag", "h\t" + seg.name + "\t" + support.intText(value = len(diagRows)) + "\n" + diagText)
+        var wrotePayload: Bool = false
+        var payAt: I32 = 0
+        while payAt < len(_state.segmentPayloads):
+            if _state.segmentPayloads[payAt].name == seg.name:
+                srWritePayloadFiles(genDir = genDir, ps = ps, payload = _state.segmentPayloads[payAt])
+                wrotePayload = true
+            payAt = payAt + 1
+        if !wrotePayload:
+            srCarryPayload(oldGenDir = oldGenDir, genDir = genDir, ps = ps, name = seg.name, key = asmKey)
         pkgLines = pkgLines.append("p\t" + support.intText(value = ps) + "\t" + seg.name + "\t" + envKey + "\t" + asmKey + "\t" + summary.sourceDigest + "\t" + summary.interfaceDigest + "\t" + support.intText(value = len(seg.unitPaths)) + "\t" + support.intText(value = len(diagRows)) + "\t" + support.intText(value = len(sumLines)))
         ps = ps + 1
     ; 清单：头、根、单元、桶计数、符号、包段与尾；尾计数与解析计数逐项相符才算完整。

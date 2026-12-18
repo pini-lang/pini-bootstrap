@@ -1,6 +1,7 @@
 ; 包级导出摘要：包源摘要、依赖接口摘要与静态声明面合成包摘要，供装配判定复用。
 ; 摘要行只收声明面（符号、声明类型、泛型形参与标志），函数体与局部变量不进摘要。
 [summary|import]
+support = "../../../support"
 package = "../../../package"
 module_loader = "../../../module-loader"
 syntax = "../../../syntax"
@@ -382,27 +383,52 @@ packageSurfaceBundle|func(packageName: String, allUnits: Array<module_loader.Com
     out.rows = summarySortedTexts(items = allRows)
     return out
 
-; 声明面文本摘要：只收声明头、标注原文、形参与嵌套声明地址，不含函数体与解析后类型。
-; 与上轮相同即声明面未变：解析切片、符号面与接口摘要可整段复用，体改写只重算体面。
-packageDeclSurfaceDigest|func(units: Array<module_loader.CompilationUnit>,) -> (String,):
+; 声明面行表：只收声明头、标注原文、形参与嵌套声明地址，不含函数体与解析后类型。
+packageDeclSurfaceLines|func(units: Array<module_loader.CompilationUnit>,) -> (Array<String>,):
     let ordered: Array<CompilationUnit> = sortedUnits(units)
-    var text: String = ""
+    var lines: Array<String> = []
     var u: I32 = 0
     while u < len(ordered):
         let unit: CompilationUnit = ordered[u]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
-        text = text + "unit " + unit.path + "\n"
+        lines = lines.append("unit " + unit.path)
         var i: I32 = 0
         while i < len(unit.ast.items):
             let itemId: I32 = unit.ast.items[i]
             let rows: Array<String> = surfaceRowsForDecl(unit = unit, unitIndex = 0, bytes = bytes, bindings = [], pool = TypePool(), declId = itemId, address = "i" + "\(i)")
             var r: I32 = 0
             while r < len(rows):
-                text = text + rows[r] + "\n"
+                lines = lines.append(rows[r])
                 r = r + 1
             i = i + 1
         u = u + 1
-    return package.sha256Hex(text)
+    return lines
+
+; 声明面文本摘要：行表按换行拼接取摘要；与上轮相同即声明面未变。
+packageDeclSurfaceDigest|func(units: Array<module_loader.CompilationUnit>,) -> (String,):
+    let lines: Array<String> = packageDeclSurfaceLines(units = units)
+    if len(lines) == 0:
+        return package.sha256Hex("")
+    return package.sha256Hex(lines.join("\n") + "\n")
+
+; 声明面快键：双模滚动哈希，逐行逐字节混合；只作同进程缓存键，速度优先。
+packageDeclSurfaceHash|func(units: Array<module_loader.CompilationUnit>,) -> (String,):
+    let lines: Array<String> = packageDeclSurfaceLines(units = units)
+    var h1: I64 = 7
+    var h2: I64 = 11
+    var i: I32 = 0
+    while i < len(lines):
+        let bytes: Array<U8> = tempUtf8Bytes(lines[i])
+        var b: I32 = 0
+        while b < len(bytes):
+            let code: I64 = (tempByteToInt(bytes[b]) as I64) + 1
+            h1 = (h1 * 131 + code) % 1000000007
+            h2 = (h2 * 137 + code) % 1000000009
+            b = b + 1
+        h1 = (h1 * 131 + 10) % 1000000007
+        h2 = (h2 * 137 + 10) % 1000000009
+        i = i + 1
+    return support.intText(value = h1 as I32) + "-" + support.intText(value = h2 as I32)
 
 ; 按地址查声明摘要：未命中答空串。
 declarationDigestOf|func(summary: PackageSummary, address: String,) -> (String,):
