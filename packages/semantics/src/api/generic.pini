@@ -383,6 +383,29 @@ repinGenerics|func(env: MemberEnv, work: GenericFill,) -> (GenericFill,):
         u = u + 1
     return out
 
+; 是否有带体的特征默认方法：扫顶层特征声明、特征实现块与 Collection 方法块，没有就免逐调用查找默认体。
+hasTraitDefaultBodies|func(units: Array<module_loader.CompilationUnit>,) -> (Bool,):
+    var u: I32 = 0
+    while u < len(units):
+        let unit: module_loader.CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < unit.ast.itemCount():
+            let decl: DeclNode = unit.ast.declAt(unit.ast.itemAt(d))
+            var relevant: Bool = syntax.isTraitDeclCode(decl.kind) || syntax.isTraitImplCode(decl.kind)
+            if !relevant && syntax.isImplDeclCode(decl.kind):
+                relevant = declSpelling(unit = unit, bytes = bytes, decl = decl) == "Collection"
+            if relevant:
+                var k: I32 = 0
+                while k < len(decl.kids):
+                    let method: DeclNode = unit.ast.declAt(decl.kids[k])
+                    if syntax.isFunctionDeclCode(method.kind) && method.body >= 0:
+                        return true
+                    k = k + 1
+            d = d + 1
+        u = u + 1
+    return false
+
 ; 实例化入口：扫全工作区调用点，建实例并推实例体类型。
 ; 实例体内再调用泛型函数不在本批范围内，故不排二次扫描。
 instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>, fill: ExprFill,) -> (GenericFill,):
@@ -402,15 +425,19 @@ instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationU
     withInstances.types = types
     withInstances = attachTypeInstances(env = withInstances)
     out.pool = withInstances.types.pool
-    out = repinGenerics(env = withInstances, work = out)
-    var u2: I32 = 0
-    while u2 < len(units):
-        let defaultStart: I64 = module_loader.loadClockMillis()
-        out = scanDefaultCalls(env = withInstances, unit = units[u2], unitIndex = u2, types = out.types, work = out)
-        let defaultMs: I32 = (module_loader.loadClockMillis() - defaultStart) as I32
-        if u2 < len(out.unitMs):
-            out.unitMs[u2] = out.unitMs[u2] + defaultMs
-        u2 = u2 + 1
+    ; 无泛型调用实例也无泛型类型实例时，重推与默认方法查找都不会改任何类型，跳过省整轮扫描。
+    let hasInstances: Bool = len(out.instances) > 0 || len(withInstances.types.instances) > 0
+    if hasInstances:
+        out = repinGenerics(env = withInstances, work = out)
+    if hasTraitDefaultBodies(units = units):
+        var u2: I32 = 0
+        while u2 < len(units):
+            let defaultStart: I64 = module_loader.loadClockMillis()
+            out = scanDefaultCalls(env = withInstances, unit = units[u2], unitIndex = u2, types = out.types, work = out)
+            let defaultMs: I32 = (module_loader.loadClockMillis() - defaultStart) as I32
+            if u2 < len(out.unitMs):
+                out.unitMs[u2] = out.unitMs[u2] + defaultMs
+            u2 = u2 + 1
     let methodStart: I64 = module_loader.loadClockMillis()
     out = buildMethodInstances(env = withInstances, fill = out)
     let methodMs: I32 = (module_loader.loadClockMillis() - methodStart) as I32
