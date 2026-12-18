@@ -1357,6 +1357,8 @@ inferIndex|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: 
 (InferUnit)
 types: ExprTypes = ExprTypes()
 pool: TypePool = TypePool()
+walkMs: I32 = 0
+fallbackMs: I32 = 0
 
 ; 单元推导：逐函数按语句序推，再兜底扫一遍全池；表与池一起交回调用方。
 ; 整单元文本只转一次字节，逐节点复用；否则标识符与成员名会反复复制全文。
@@ -1372,12 +1374,15 @@ inferUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Infer
     state.types = out.types
     state.pool = out.pool
     state.bytes = bytes
+    let walkStart: I64 = module_loader.loadClockMillis()
     let walked: WalkState = walkInferDecls(env = env, unit = unit, unitIndex = unitIndex, state = state)
     out.types = walked.types
     out.pool = walked.pool
+    out.walkMs = (module_loader.loadClockMillis() - walkStart) as I32
     ; 兜底扫描：语句序走不到的节点（字段初值、处理器体、函数字面量体）在这里补一次。
     ; 空表只做「由已定型处向外传播」：漏推不会拉低覆盖面，也不会把未登记名当已知。
     let spare: NameTable = NameTable()
+    let fallbackStart: I64 = module_loader.loadClockMillis()
     var i: I32 = 0
     while i < unit.ast.exprCount():
         if exprTypeAt(table = out.types, unit = unitIndex, node = i) < 0:
@@ -1385,6 +1390,7 @@ inferUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Infer
             out.pool = one.pool
             out.types = one.types
         i = i + 1
+    out.fallbackMs = (module_loader.loadClockMillis() - fallbackStart) as I32
     return out
 
 ; 全工作区推导结果：填好的类型表与累积后的池；两者的下标必须按同一份池解释。
@@ -1393,6 +1399,9 @@ inferUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Infer
 types: ExprTypes = ExprTypes()
 pool: TypePool = TypePool()
 unitMs: Array<I32> = []
+walkMs: I32 = 0
+fallbackMs: I32 = 0
+declMs: I32 = 0
 
 ; 声明标注定型：变量声明的模式节点按标注写类型，覆盖推导期按名匹配出的近似值。
 ; 只在有标注时写：无标注声明的类型由初值决定，推导表里已有初值节点的类型。
@@ -1445,11 +1454,15 @@ fillExprTypes|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>,)
         let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = out.pool), unitIndex = u, types = out.types)
         out.pool = one.pool
         out.types = one.types
+        out.walkMs = out.walkMs + one.walkMs
+        out.fallbackMs = out.fallbackMs + one.fallbackMs
         out.unitMs = out.unitMs.append((module_loader.loadClockMillis() - inferStart) as I32)
         u = u + 1
+    let declaredStart: I64 = module_loader.loadClockMillis()
     let declared: ExprFill = fillDeclaredTypes(env = env, units = units, types = out.types, pool = out.pool)
     out.types = declared.types
     out.pool = declared.pool
+    out.declMs = (module_loader.loadClockMillis() - declaredStart) as I32
     var declaredAt: I32 = 0
     while declaredAt < len(declared.unitMs) && declaredAt < len(out.unitMs):
         out.unitMs[declaredAt] = out.unitMs[declaredAt] + declared.unitMs[declaredAt]

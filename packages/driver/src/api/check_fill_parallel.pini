@@ -1,0 +1,472 @@
+; 单元级并行表达式推断：各任务从同一初始池独立推导自己那批单元，新增池条目按内容
+; 重驻留回全局池并重映射下标；稀疏类型表只给自己单元的槽铺未写标记。
+[check_fill_parallel|import]
+module_loader = "../../../module-loader"
+semantics = "../../../semantics"
+support = "../../../support"
+
+; 单单元结果：单元下标、该单元类型表与耗时。
+(FillJobOut)
+unitIndex: I32 = 0
+types: Array<I32> = []
+unitMs: I32 = 0
+
+; 任务包：任务内新增池条目、新增类型错误与逐单元结果。
+(FillJobPack)
+ok: Bool = false
+baseLen: I32 = 0
+baseErrors: I32 = 0
+entries: Array<semantics.TypeEntry> = []
+errors: Array<semantics.TypeError> = []
+results: Array<FillJobOut> = []
+
+; 名单命中：线性查，空表答假。
+fpInList|func(items: Array<I32>, value: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 稀疏类型表：只给自己单元的槽铺未写标记，其余单元留空表。
+fpSparseTypes|func(units: Array<module_loader.CompilationUnit>, active: Array<I32>,) -> (semantics.ExprTypes,):
+    var out: semantics.ExprTypes = semantics.ExprTypes()
+    var u: I32 = 0
+    while u < len(units):
+        var cell: semantics.UnitExprTypes = semantics.UnitExprTypes()
+        if fpInList(items = active, value = u):
+            var t: I32 = 0
+            let count: I32 = units[u].ast.exprCount()
+            while t < count:
+                cell.types = cell.types.append(-1)
+                t = t + 1
+        out.units = out.units.append(cell)
+        u = u + 1
+    return out
+
+; 推断任务：按环境快照重装单元与成员环境，逐单元跑原推断链，返回本批新增池条目与各单元类型表。
+fpFillWorker|func(active: Array<I32>, snap: CheckEnvSnap,) => (FillJobPack,):
+    var pack: FillJobPack = FillJobPack()
+    let units: Array<module_loader.CompilationUnit> = cpUnitsFromSnap(snap.units)
+    var env: semantics.MemberEnv = cpEnvFromSnap(snap)
+    env.units = units
+    let baseLen: I32 = len(env.types.pool.entries)
+    let baseErrors: I32 = len(env.types.pool.errors)
+    pack.baseLen = baseLen
+    pack.baseErrors = baseErrors
+    var table: semantics.ExprTypes = fpSparseTypes(units = units, active = active)
+    var pool: semantics.TypePool = env.types.pool
+    var results: Array<FillJobOut> = []
+    var ai: I32 = 0
+    while ai < len(active):
+        let u: I32 = active[ai]
+        let startMs: I64 = module_loader.loadClockMillis()
+        let one: semantics.InferUnit = semantics.inferUnitExprs(env = semantics.probeEnv(env = env, pool = pool), unitIndex = u, types = table)
+        table = one.types
+        pool = one.pool
+        var row: FillJobOut = FillJobOut()
+        row.unitIndex = u
+        row.types = table.units[u].types
+        row.unitMs = (module_loader.loadClockMillis() - startMs) as I32
+        results = results.append(row)
+        ai = ai + 1
+    var entries: Array<semantics.TypeEntry> = []
+    var ei: I32 = baseLen
+    while ei < len(pool.entries):
+        entries = entries.append(pool.entries[ei])
+        ei = ei + 1
+    var errors: Array<semantics.TypeError> = []
+    var er: I32 = baseErrors
+    while er < len(pool.errors):
+        errors = errors.append(pool.errors[er])
+        er = er + 1
+    pack.entries = entries
+    pack.errors = errors
+    pack.results = results
+    pack.ok = true
+    return ok(pack)
+
+; 分块调度：同步体内最多八任务并发，按块内序等待；任一失败回空表交调用方回退串行。
+fpRunChunk|func(jobActive: Array<Array<I32>>, snap: CheckEnvSnap, base: I32, count: I32,) -> (Array<FillJobPack>,):
+    var out: Array<FillJobPack> = []
+    if count <= 0:
+        return out
+    var empty: Array<FillJobPack> = []
+    let ff0 = fpFillWorker(active = jobActive[base + 0], snap = snap)
+    if count == 1:
+        let fw0 = wait ff0
+        match fw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let ff1 = fpFillWorker(active = jobActive[base + 1], snap = snap)
+    if count == 2:
+        let fw0 = wait ff0
+        match fw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw1 = wait ff1
+        match fw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let ff2 = fpFillWorker(active = jobActive[base + 2], snap = snap)
+    if count == 3:
+        let fw0 = wait ff0
+        match fw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw1 = wait ff1
+        match fw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw2 = wait ff2
+        match fw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let ff3 = fpFillWorker(active = jobActive[base + 3], snap = snap)
+    if count == 4:
+        let fw0 = wait ff0
+        match fw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw1 = wait ff1
+        match fw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw2 = wait ff2
+        match fw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw3 = wait ff3
+        match fw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let ff4 = fpFillWorker(active = jobActive[base + 4], snap = snap)
+    if count == 5:
+        let fw0 = wait ff0
+        match fw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw1 = wait ff1
+        match fw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw2 = wait ff2
+        match fw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw3 = wait ff3
+        match fw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw4 = wait ff4
+        match fw4:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let ff5 = fpFillWorker(active = jobActive[base + 5], snap = snap)
+    if count == 6:
+        let fw0 = wait ff0
+        match fw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw1 = wait ff1
+        match fw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw2 = wait ff2
+        match fw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw3 = wait ff3
+        match fw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw4 = wait ff4
+        match fw4:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw5 = wait ff5
+        match fw5:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let ff6 = fpFillWorker(active = jobActive[base + 6], snap = snap)
+    if count == 7:
+        let fw0 = wait ff0
+        match fw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw1 = wait ff1
+        match fw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw2 = wait ff2
+        match fw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw3 = wait ff3
+        match fw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw4 = wait ff4
+        match fw4:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw5 = wait ff5
+        match fw5:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let fw6 = wait ff6
+        match fw6:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let ff7 = fpFillWorker(active = jobActive[base + 7], snap = snap)
+    let fw0 = wait ff0
+    match fw0:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let fw1 = wait ff1
+    match fw1:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let fw2 = wait ff2
+    match fw2:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let fw3 = wait ff3
+    match fw3:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let fw4 = wait ff4
+    match fw4:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let fw5 = wait ff5
+    match fw5:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let fw6 = wait ff6
+    match fw6:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let fw7 = wait ff7
+    match fw7:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    return out
+
+; 大单元优先：按表达式节点数降序取单元下标，插入排序保持稳定。
+fpUnitsBySize|func(units: Array<module_loader.CompilationUnit>,) -> (Array<I32>,):
+    var order: Array<I32> = []
+    var i: I32 = 0
+    while i < len(units):
+        order = order.append(i)
+        i = i + 1
+    var a: I32 = 1
+    while a < len(order):
+        let key: I32 = order[a]
+        let size: I32 = units[key].ast.exprCount()
+        var place: I32 = a
+        var scanning: Bool = true
+        while scanning && place > 0:
+            if units[order[place - 1]].ast.exprCount() < size:
+                order[place] = order[place - 1]
+                place = place - 1
+            else:
+                scanning = false
+        order[place] = key
+        a = a + 1
+    return order
+
+; 并行推断入口：按节点数均分到最多八个任务，合并池条目并重映射下标后补声明标注定型。
+runParallelFill|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>,) -> (semantics.ExprFill,):
+    var out: semantics.ExprFill = semantics.ExprFill()
+    if len(units) < 2:
+        return semantics.fillExprTypes(env = env, units = units)
+    if len(bindEnvValue("PINI_SERIAL_FILL")) > 0:
+        return semantics.fillExprTypes(env = env, units = units)
+    var cap: I32 = 4
+    let wanted: String = bindEnvValue("PINI_FILL_JOBS")
+    if len(wanted) > 0:
+        let parsed: I32 = support.intField(text = wanted)
+        if parsed > 0:
+            cap = parsed
+    var jobs: I32 = len(units)
+    if jobs > cap:
+        jobs = cap
+    let order: Array<I32> = fpUnitsBySize(units = units)
+    var jobActive: Array<Array<I32>> = []
+    var ji: I32 = 0
+    while ji < jobs:
+        jobActive = jobActive.append([])
+        ji = ji + 1
+    var pos: I32 = 0
+    while pos < len(order):
+        let at: I32 = pos % jobs
+        jobActive[at] = jobActive[at].append(order[pos])
+        pos = pos + 1
+    let snap: CheckEnvSnap = cpEnvToSnap(env)
+    let packs: Array<FillJobPack> = fpRunChunk(jobActive = jobActive, snap = snap, base = 0, count = jobs)
+    if len(packs) != jobs:
+        return semantics.fillExprTypes(env = env, units = units)
+    let baseLen: I32 = len(env.types.pool.entries)
+    var pool: semantics.TypePool = env.types.pool
+    var unitTypes: Array<semantics.UnitExprTypes> = []
+    var unitMs: Array<I32> = []
+    var ui: I32 = 0
+    while ui < len(units):
+        var cell: semantics.UnitExprTypes = semantics.UnitExprTypes()
+        var t: I32 = 0
+        let count: I32 = units[ui].ast.exprCount()
+        while t < count:
+            cell.types = cell.types.append(-1)
+            t = t + 1
+        unitTypes = unitTypes.append(cell)
+        unitMs = unitMs.append(0)
+        ui = ui + 1
+    var pi: I32 = 0
+    while pi < len(packs):
+        let pack: FillJobPack = packs[pi]
+        var globalIds: Array<I32> = []
+        var ej: I32 = 0
+        while ej < len(pack.entries):
+            let entry: semantics.TypeEntry = pack.entries[ej]
+            var kids: Array<I32> = []
+            var ki: I32 = 0
+            while ki < len(entry.kids):
+                let kid: I32 = entry.kids[ki]
+                if kid >= baseLen && kid - baseLen < len(globalIds):
+                    kids = kids.append(globalIds[kid - baseLen])
+                else:
+                    kids = kids.append(kid)
+                ki = ki + 1
+            var retId: I32 = entry.ret
+            if retId >= baseLen && retId - baseLen < len(globalIds):
+                retId = globalIds[retId - baseLen]
+            let ins: semantics.TypeInsert = semantics.intern(pool = pool, kind = entry.kind, name = entry.name, kids = kids, ret = retId)
+            pool = ins.pool
+            globalIds = globalIds.append(ins.id)
+            ej = ej + 1
+        var er: I32 = 0
+        while er < len(pack.errors):
+            pool = semantics.addTypeError(pool = pool, error = pack.errors[er])
+            er = er + 1
+        var ri: I32 = 0
+        while ri < len(pack.results):
+            let row: FillJobOut = pack.results[ri]
+            var mapped: Array<I32> = []
+            var ti: I32 = 0
+            while ti < len(row.types):
+                let id: I32 = row.types[ti]
+                if id >= baseLen && id - baseLen < len(globalIds):
+                    mapped = mapped.append(globalIds[id - baseLen])
+                else:
+                    mapped = mapped.append(id)
+                ti = ti + 1
+            if row.unitIndex >= 0 && row.unitIndex < len(unitTypes):
+                var cell: semantics.UnitExprTypes = semantics.UnitExprTypes()
+                cell.types = mapped
+                unitTypes[row.unitIndex] = cell
+                unitMs[row.unitIndex] = row.unitMs
+            ri = ri + 1
+        pi = pi + 1
+    var mergedTypes: semantics.ExprTypes = semantics.ExprTypes()
+    mergedTypes.units = unitTypes
+    out.types = mergedTypes
+    out.pool = pool
+    let declaredStart: I64 = module_loader.loadClockMillis()
+    let declared: semantics.ExprFill = semantics.fillDeclaredTypes(env = env, units = units, types = out.types, pool = out.pool)
+    out.types = declared.types
+    out.pool = declared.pool
+    out.declMs = (module_loader.loadClockMillis() - declaredStart) as I32
+    var di: I32 = 0
+    while di < len(declared.unitMs) && di < len(unitMs):
+        unitMs[di] = unitMs[di] + declared.unitMs[di]
+        di = di + 1
+    out.unitMs = unitMs
+    return out
