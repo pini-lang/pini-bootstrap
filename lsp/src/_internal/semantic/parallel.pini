@@ -7,6 +7,7 @@ diagnosticsModule = "../../../../packages/diagnostics"
 module_loader = "../../../../packages/module-loader"
 package = "../../../../packages/package"
 semantics = "../../../../packages/semantics"
+syntax = "../../../../packages/syntax"
 
 ; 路径→包名索引：路径按字节序排列，供独立表符号生成稳定键时定位所属包。
 (FilePackageIndex)
@@ -17,10 +18,80 @@ packages: Array<String> = []
 {PackageParallelOut}
 name: String = ""
 assembly: semantics.AssemblyState = semantics.AssemblyState()
+iface: semantics.PackageInterface = semantics.PackageInterface()
 unitDiagnostics: Array<UnitDiagnosticSlice> = []
 unitOccurrences: Array<UnitOccurrenceSlice> = []
 bodyMs: I32 = 0
 occurrenceMs: I32 = 0
+
+; 并行单元快照：语法树按五张值数组拆存，跨任务传值不带引用对象；数组共享底层存储只读。
+(ParallelUnit)
+path: String = ""
+text: String = ""
+textDigest: String = ""
+bytes: Array<U8> = []
+segments: Array<syntax.Segment> = []
+tokens: Array<syntax.Token> = []
+comments: Array<syntax.Comment> = []
+astTypes: Array<syntax.TypeNode> = []
+astExprs: Array<syntax.ExprNode> = []
+astStmts: Array<syntax.StmtNode> = []
+astDecls: Array<syntax.DeclNode> = []
+astItems: Array<I32> = []
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+issues: Array<syntax.LexIssue> = []
+warnings: Array<syntax.LexWarning> = []
+
+; 单元转并行快照：逐字段搬声明值，内层数组按份额共享。
+parallelUnitOf|func(unit: module_loader.CompilationUnit,) -> (ParallelUnit,):
+    var out: ParallelUnit = ParallelUnit()
+    out.path = unit.path
+    out.text = unit.text
+    out.textDigest = unit.textDigest
+    out.bytes = unit.bytes
+    out.segments = unit.segments
+    out.tokens = unit.tokens
+    out.comments = unit.comments
+    out.astTypes = unit.ast.types
+    out.astExprs = unit.ast.exprs
+    out.astStmts = unit.ast.stmts
+    out.astDecls = unit.ast.decls
+    out.astItems = unit.ast.items
+    out.diagnostics = unit.diagnostics
+    out.issues = unit.issues
+    out.warnings = unit.warnings
+    return out
+
+; 并行快照转单元：重建单元外壳装入五张值数组，下标与原树一致。
+parallelUnitTo|func(snap: ParallelUnit,) -> (module_loader.CompilationUnit,):
+    var out: module_loader.CompilationUnit = module_loader.CompilationUnit()
+    out.path = snap.path
+    out.text = snap.text
+    out.textDigest = snap.textDigest
+    out.bytes = snap.bytes
+    out.segments = snap.segments
+    out.tokens = snap.tokens
+    out.comments = snap.comments
+    var ast: syntax.Ast = syntax.Ast()
+    ast.types = snap.astTypes
+    ast.exprs = snap.astExprs
+    ast.stmts = snap.astStmts
+    ast.decls = snap.astDecls
+    ast.items = snap.astItems
+    out.ast = ast
+    out.diagnostics = snap.diagnostics
+    out.issues = snap.issues
+    out.warnings = snap.warnings
+    return out
+
+; 单元表转并行快照：逐项拆出值数组，供任务参数传递。
+parallelUnitsOf|func(units: Array<module_loader.CompilationUnit>,) -> (Array<ParallelUnit>,):
+    var out: Array<ParallelUnit> = []
+    var i: I32 = 0
+    while i < len(units):
+        out = out.append(parallelUnitOf(unit = units[i]))
+        i = i + 1
+    return out
 
 ; 按需复用种子：闭包先建阶段的逐包结果与接口按包名存，同任务后续全量构建跳过这些包直接接管。
 {ParallelSeedSlot}
@@ -100,6 +171,7 @@ diagnosticRescanned: I32 = 0
 unitDiagnosticReused: I32 = 0
 unitDiagnosticRescanned: I32 = 0
 payloads: Array<SegmentPayload> = []
+payloadStageDir: String = ""
 payloadsFresh: I32 = 0
 restoredPackages: I32 = 0
 
@@ -274,6 +346,20 @@ appendParallelOuts|func(out: Array<PackageParallelOut>, items: Array<PackagePara
         i = i + 1
     return merged
 
+; 合并前瘦身：只留合并要读的段、池、表达式类型、泛型与路径表，放掉环境索引与接口表。
+pruneAssemblyForMerge|func(asm: semantics.AssemblyState,) -> (semantics.AssemblyState,):
+    var out: semantics.AssemblyState = asm
+    var env: semantics.MemberEnv = semantics.MemberEnv()
+    env.types.pool = asm.env.types.pool
+    out.env = env
+    out.table = semantics.SymbolTable()
+    out.types = semantics.TypeTable()
+    out.unitPackages = []
+    out.unitDigests = []
+    out.stableIndex = semantics.StableSymbolIndex()
+    out.typeMapFromPrevious = []
+    return out
+
 ; 包段计算：独立装配本包，跑逐单元体检查与出现扫描，返回本地坐标的切片与耗时。
 包段计算|func(group: module_loader.PackageUnits, interfaces: Array<semantics.PackageInterface>, stdlibDigest: String, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool,) -> (PackageParallelOut,):
     let asm: semantics.AssemblyState = semantics.assembleIndependentBare(group = group, interfaces = interfaces, stdlibDigest = stdlibDigest)
@@ -332,8 +418,8 @@ metaOf|func(name: String, rootPath: String, requires: Array<String>, stdlibDiges
         i = i + 1
     return out
 
-; 包段任务：只收数组与标量参数，任务内按路径文本重新装载本包单元，算完回传本地切片与装配态。
-packageWorker|func(meta: Array<String>, unitPaths: Array<String>, unitTexts: Array<String>, interfaces: Array<semantics.PackageInterface>, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool,) => (PackageParallelOut,):
+; 包段任务：只收数组与标量参数，接管主工作区单元的快照（共享只读存储），算完回传本地切片与装配态。
+packageWorker|func(meta: Array<String>, unitsIn: Array<ParallelUnit>, interfaces: Array<semantics.PackageInterface>, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool, stageDir: String, stageIndex: I32,) => (PackageParallelOut,):
     var group: module_loader.PackageUnits = module_loader.PackageUnits()
     if len(meta) >= 3:
         group.name = meta[0]
@@ -345,28 +431,35 @@ packageWorker|func(meta: Array<String>, unitPaths: Array<String>, unitTexts: Arr
     var stdlibDigest: String = ""
     if len(meta) >= 3:
         stdlibDigest = meta[2]
-    var i: I32 = 0
-    while i < len(unitPaths) && i < len(unitTexts):
-        let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = unitPaths[i], text = unitTexts[i])
-        if !loaded.failed:
-            group.units = group.units.append(loaded.unit)
-        i = i + 1
+    var ui: I32 = 0
+    while ui < len(unitsIn):
+        group.units = group.units.append(parallelUnitTo(snap = unitsIn[ui]))
+        ui = ui + 1
     let result: PackageParallelOut = 包段计算(group = group, interfaces = interfaces, stdlibDigest = stdlibDigest, filePaths = filePaths, filePackages = filePackages, runChecks = runChecks)
+    if len(stageDir) > 0:
+        let iface: semantics.PackageInterface = semantics.packageInterfaceOf(state = result.assembly, packageName = result.name)
+        let payKey: String = srExpectedKey(group = group, stdlibDigest = stdlibDigest, ifaces = interfaces)
+        let pay: SegmentPayload = srBuildPayload(name = result.name, key = payKey, state = result.assembly, shard = semantics.PackageShard(), diagSlices = result.unitDiagnostics, occSlices = result.unitOccurrences)
+        let stagedSem: Bool = srStageText(stageDir = stageDir, ps = stageIndex, suffix = "sem", text = pay.sem)
+        let stagedAux: Bool = srStageText(stageDir = stageDir, ps = stageIndex, suffix = "aux", text = pay.aux)
+        var out: PackageParallelOut = result
+        out.iface = iface
+        out.assembly = pruneAssemblyForMerge(asm = result.assembly)
+        return ok(out)
     return ok(result)
 
 ; 波次分块：同步体内最多八任务并发，按块内序逐个等待收取结果；任一失败答短表交回回退。
 ; 任务只收数组与标量参数：容器参数由派发保留份额，任务体读完前引用有效。
-runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, base: I32, count: I32, ifaces: Array<semantics.PackageInterface>, stdlibDigest: String, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool,) -> (Array<PackageParallelOut>,):
+runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, base: I32, count: I32, ifaces: Array<semantics.PackageInterface>, stdlibDigest: String, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool, stageDir: String,) -> (Array<PackageParallelOut>,):
     var out: Array<PackageParallelOut> = []
     if count <= 0:
         return out
     let g0: module_loader.PackageUnits = groups[wave[base + 0]]
     let r0: Array<String> = copyStrings(items = g0.requires)
-    let s0: Array<String> = unitPathsOfList(units = g0.units)
-    let t0: Array<String> = unitTextsOfList(units = g0.units)
+    let u0: Array<ParallelUnit> = parallelUnitsOf(units = g0.units)
     var d0: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 0], ifaces = ifaces)
     let m0: Array<String> = metaOf(name = g0.name, rootPath = g0.rootPath, requires = r0, stdlibDigest = stdlibDigest)
-    var f0 = packageWorker(meta = m0, unitPaths = s0, unitTexts = t0, interfaces = d0, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f0 = packageWorker(meta = m0, unitsIn = u0, interfaces = d0, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 0])
     if count == 1:
         let w0 = wait f0
         match w0:
@@ -378,11 +471,10 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
 
     let g1: module_loader.PackageUnits = groups[wave[base + 1]]
     let r1: Array<String> = copyStrings(items = g1.requires)
-    let s1: Array<String> = unitPathsOfList(units = g1.units)
-    let t1: Array<String> = unitTextsOfList(units = g1.units)
+    let u1: Array<ParallelUnit> = parallelUnitsOf(units = g1.units)
     var d1: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 1], ifaces = ifaces)
     let m1: Array<String> = metaOf(name = g1.name, rootPath = g1.rootPath, requires = r1, stdlibDigest = stdlibDigest)
-    var f1 = packageWorker(meta = m1, unitPaths = s1, unitTexts = t1, interfaces = d1, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f1 = packageWorker(meta = m1, unitsIn = u1, interfaces = d1, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 1])
     if count == 2:
         let w0 = wait f0
         match w0:
@@ -400,11 +492,10 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
 
     let g2: module_loader.PackageUnits = groups[wave[base + 2]]
     let r2: Array<String> = copyStrings(items = g2.requires)
-    let s2: Array<String> = unitPathsOfList(units = g2.units)
-    let t2: Array<String> = unitTextsOfList(units = g2.units)
+    let u2: Array<ParallelUnit> = parallelUnitsOf(units = g2.units)
     var d2: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 2], ifaces = ifaces)
     let m2: Array<String> = metaOf(name = g2.name, rootPath = g2.rootPath, requires = r2, stdlibDigest = stdlibDigest)
-    var f2 = packageWorker(meta = m2, unitPaths = s2, unitTexts = t2, interfaces = d2, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f2 = packageWorker(meta = m2, unitsIn = u2, interfaces = d2, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 2])
     if count == 3:
         let w0 = wait f0
         match w0:
@@ -428,11 +519,10 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
 
     let g3: module_loader.PackageUnits = groups[wave[base + 3]]
     let r3: Array<String> = copyStrings(items = g3.requires)
-    let s3: Array<String> = unitPathsOfList(units = g3.units)
-    let t3: Array<String> = unitTextsOfList(units = g3.units)
+    let u3: Array<ParallelUnit> = parallelUnitsOf(units = g3.units)
     var d3: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 3], ifaces = ifaces)
     let m3: Array<String> = metaOf(name = g3.name, rootPath = g3.rootPath, requires = r3, stdlibDigest = stdlibDigest)
-    var f3 = packageWorker(meta = m3, unitPaths = s3, unitTexts = t3, interfaces = d3, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f3 = packageWorker(meta = m3, unitsIn = u3, interfaces = d3, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 3])
     if count == 4:
         let w0 = wait f0
         match w0:
@@ -462,11 +552,10 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
 
     let g4: module_loader.PackageUnits = groups[wave[base + 4]]
     let r4: Array<String> = copyStrings(items = g4.requires)
-    let s4: Array<String> = unitPathsOfList(units = g4.units)
-    let t4: Array<String> = unitTextsOfList(units = g4.units)
+    let u4: Array<ParallelUnit> = parallelUnitsOf(units = g4.units)
     var d4: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 4], ifaces = ifaces)
     let m4: Array<String> = metaOf(name = g4.name, rootPath = g4.rootPath, requires = r4, stdlibDigest = stdlibDigest)
-    var f4 = packageWorker(meta = m4, unitPaths = s4, unitTexts = t4, interfaces = d4, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f4 = packageWorker(meta = m4, unitsIn = u4, interfaces = d4, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 4])
     if count == 5:
         let w0 = wait f0
         match w0:
@@ -502,11 +591,10 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
 
     let g5: module_loader.PackageUnits = groups[wave[base + 5]]
     let r5: Array<String> = copyStrings(items = g5.requires)
-    let s5: Array<String> = unitPathsOfList(units = g5.units)
-    let t5: Array<String> = unitTextsOfList(units = g5.units)
+    let u5: Array<ParallelUnit> = parallelUnitsOf(units = g5.units)
     var d5: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 5], ifaces = ifaces)
     let m5: Array<String> = metaOf(name = g5.name, rootPath = g5.rootPath, requires = r5, stdlibDigest = stdlibDigest)
-    var f5 = packageWorker(meta = m5, unitPaths = s5, unitTexts = t5, interfaces = d5, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f5 = packageWorker(meta = m5, unitsIn = u5, interfaces = d5, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 5])
     if count == 6:
         let w0 = wait f0
         match w0:
@@ -548,11 +636,10 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
 
     let g6: module_loader.PackageUnits = groups[wave[base + 6]]
     let r6: Array<String> = copyStrings(items = g6.requires)
-    let s6: Array<String> = unitPathsOfList(units = g6.units)
-    let t6: Array<String> = unitTextsOfList(units = g6.units)
+    let u6: Array<ParallelUnit> = parallelUnitsOf(units = g6.units)
     var d6: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 6], ifaces = ifaces)
     let m6: Array<String> = metaOf(name = g6.name, rootPath = g6.rootPath, requires = r6, stdlibDigest = stdlibDigest)
-    var f6 = packageWorker(meta = m6, unitPaths = s6, unitTexts = t6, interfaces = d6, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f6 = packageWorker(meta = m6, unitsIn = u6, interfaces = d6, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 6])
     if count == 7:
         let w0 = wait f0
         match w0:
@@ -600,11 +687,10 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
 
     let g7: module_loader.PackageUnits = groups[wave[base + 7]]
     let r7: Array<String> = copyStrings(items = g7.requires)
-    let s7: Array<String> = unitPathsOfList(units = g7.units)
-    let t7: Array<String> = unitTextsOfList(units = g7.units)
+    let u7: Array<ParallelUnit> = parallelUnitsOf(units = g7.units)
     var d7: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 7], ifaces = ifaces)
     let m7: Array<String> = metaOf(name = g7.name, rootPath = g7.rootPath, requires = r7, stdlibDigest = stdlibDigest)
-    var f7 = packageWorker(meta = m7, unitPaths = s7, unitTexts = t7, interfaces = d7, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks)
+    var f7 = packageWorker(meta = m7, unitsIn = u7, interfaces = d7, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 7])
     if count == 8:
         let w0 = wait f0
         match w0:
@@ -950,6 +1036,9 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
         i = i + 1
     let runChecks: Bool = !hasError
     let genDir: String = srResolveGenDir(manifestPath = cacheManifest)
+    var stageDir: String = ""
+    if seedMode == 0 && len(cacheManifest) > 0:
+        stageDir = cacheManifest + ".stage"
     var payloads: Array<SegmentPayload> = []
     var restoredFlags: Array<Bool> = []
     var builtFlags: Array<Bool> = []
@@ -998,7 +1087,6 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
                         one.unitDiagnostics = rr.diagnostics
                         one.unitOccurrences = rr.occurrences
                         perGroup[at] = one
-                        payloads[at] = rr.payload
                         restoredFlags[at] = true
                         restoredCount = restoredCount + 1
                         ifaces[at] = semantics.packageInterfaceOf(state = one.assembly, packageName = group.name)
@@ -1007,6 +1095,8 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
                         envKept.units = []
                         asmKept.env = envKept
                         perGroup[at].assembly = asmKept
+                        if seedMode == 0:
+                            perGroup[at].assembly = pruneAssemblyForMerge(asm = perGroup[at].assembly)
                         restored = true
                 if !restored:
                     todo = todo.append(at)
@@ -1017,7 +1107,7 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
             var cnt: I32 = len(todo) - base
             if cnt > 8:
                 cnt = 8
-            let batch: Array<PackageParallelOut> = runWaveChunk(groups = groups, wave = todo, base = base, count = cnt, ifaces = ifaces, stdlibDigest = stdlibDigest, filePaths = fileIndex.paths, filePackages = fileIndex.packages, runChecks = runChecks)
+            let batch: Array<PackageParallelOut> = runWaveChunk(groups = groups, wave = todo, base = base, count = cnt, ifaces = ifaces, stdlibDigest = stdlibDigest, filePaths = fileIndex.paths, filePackages = fileIndex.packages, runChecks = runChecks, stageDir = stageDir)
             if len(batch) != cnt:
                 out.fallback = true
                 return out
@@ -1031,12 +1121,23 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
         while doneIdx < len(todo):
             let idx: I32 = todo[doneIdx]
             let done: PackageParallelOut = perGroup[idx]
-            ifaces[idx] = semantics.packageInterfaceOf(state = done.assembly, packageName = done.name)
-            var asmKept: semantics.AssemblyState = perGroup[idx].assembly
-            var envKept: semantics.MemberEnv = asmKept.env
-            envKept.units = []
-            asmKept.env = envKept
-            perGroup[idx].assembly = asmKept
+            if len(stageDir) > 0:
+                ifaces[idx] = done.iface
+                if seedMode == 0:
+                    builtFlags[idx] = true
+            else:
+                ifaces[idx] = semantics.packageInterfaceOf(state = done.assembly, packageName = done.name)
+                var asmKept: semantics.AssemblyState = perGroup[idx].assembly
+                var envKept: semantics.MemberEnv = asmKept.env
+                envKept.units = []
+                asmKept.env = envKept
+                perGroup[idx].assembly = asmKept
+                if seedMode == 0:
+                    let payKey: String = srExpectedKey(group = groups[idx], stdlibDigest = stdlibDigest, ifaces = ifaces)
+                    let pay: SegmentPayload = srBuildPayload(name = groups[idx].name, key = payKey, state = perGroup[idx].assembly, shard = semantics.PackageShard(), diagSlices = perGroup[idx].unitDiagnostics, occSlices = perGroup[idx].unitOccurrences)
+                    payloads[idx] = pay
+                    builtFlags[idx] = true
+                    perGroup[idx].assembly = pruneAssemblyForMerge(asm = perGroup[idx].assembly)
             doneIdx = doneIdx + 1
         let odNow: OnDemandPlan = onDemandPlanOf()
         if odNow.active && !odNow.published:
@@ -1095,7 +1196,7 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
         let poolMap: Array<I32> = merged.poolMaps[gi]
         let localPaths: Array<String> = res.assembly.unitPaths
         let unitMap: Array<I32> = semantics.unitMapOfPaths(localPaths = localPaths, globalPaths = state.unitPaths)
-        if !restoredFlags[gi]:
+        if !restoredFlags[gi] && seedMode != 0:
             let payKey: String = srExpectedKey(group = groups[gi], stdlibDigest = stdlibDigest, ifaces = ifaces)
             payloads[gi] = srBuildPayload(name = seg.name, key = payKey, state = res.assembly, shard = semantics.PackageShard(), diagSlices = res.unitDiagnostics, occSlices = res.unitOccurrences)
             builtFlags[gi] = true
@@ -1164,8 +1265,13 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
     while gi < len(groups):
         if builtFlags[gi]:
             let finalSeg: semantics.PackageSegment = state.segments[gi]
-            payloads[gi].shd = srWrap(key = payloads[gi].key, name = payloads[gi].name, body = semantics.encodePackageShard(shard = finalSeg.shard))
-            payloads[gi].fresh = true
+            if len(stageDir) > 0:
+                let payKey: String = srExpectedKey(group = groups[gi], stdlibDigest = stdlibDigest, ifaces = ifaces)
+                let shdBody: String = srWrap(key = payKey, name = finalSeg.name, body = semantics.encodePackageShard(shard = finalSeg.shard))
+                let stagedShd: Bool = srStageText(stageDir = stageDir, ps = gi, suffix = "shd", text = shdBody)
+            else:
+                payloads[gi].shd = srWrap(key = payloads[gi].key, name = payloads[gi].name, body = semantics.encodePackageShard(shard = finalSeg.shard))
+                payloads[gi].fresh = true
             freshCount = freshCount + 1
         gi = gi + 1
     var diagnostics: Array<diagnosticsModule.Diagnostic> = []
@@ -1226,6 +1332,7 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
     out.globalDiagnostics = globalRows
     out.globalDiagKey = globalKey
     out.payloads = payloads
+    out.payloadStageDir = stageDir
     out.payloadsFresh = freshCount
     out.restoredPackages = restoredCount
     out.occurrenceReused = 0
