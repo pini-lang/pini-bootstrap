@@ -537,7 +537,7 @@ parseBracketDecl|self() -> (I32,):
             self.advance()
             self.expectAs(kind = .rightBracket, what = "`]`", code = "E2-010")
             return self.parseExportBody(start = start, nameStart = nameStart, nameEnd = nameEnd)
-        if self.isIdentifierWord("given"):
+        if self.at(.kwGiven):
             self.advance()
             modifier = 1
         elif self.at(.kwObject):
@@ -898,22 +898,38 @@ parseVariantBlock|self() -> (Array<I32>,):
     let variants: Array<I32> = self.parseVariantLines()
     self.closeIndentedBody()
     return variants
-; 枚举体：`变体` 或 `变体(字段, ...)`；带载荷的字段按参数形状登记。
+; 枚举体：`名` 或 `名(类型, ...)`，可显式写 `名|case`；载荷只写类型，推荐省略 `|case`。
 parseVariantLines|self() -> (Array<I32>,):
     var variants: Array<I32> = []
     self.skipNewlines()
-    while self.at(.identifier) && !self.isKindAt(offset = 1, kind = .opBitOr):
+    while self.at(.identifier):
         if self.isIdentifierWord("实现") && self.isKindAt(offset = 1, kind = .colon):
             variants = variants.append(self.parseImplementsLine())
             self.skipNewlines()
             continue
+        if self.isKindAt(offset = 1, kind = .opBitOr):
+            if self.isKindAt(offset = 2, kind = .kwSelf) || self.isKindAt(offset = 2, kind = .kwOwn):
+                self.report(code = "E2-024", message = "块内函数必须显式声明 self 修饰符")
+                self.recover()
+                return variants
+            if !self.isKindAt(offset = 2, kind = .kwCase):
+                ; `名|func` 等顶层函数修饰符：本块到此闭合。
+                break
         let start: I32 = self.current().start
         let nameStart: I32 = self.current().nameStart
         let nameEnd: I32 = self.current().nameEnd
         self.advance()
+        if self.at(.opBitOr):
+            self.advance()
+            self.advance()
         var fields: Array<I32> = []
         if self.at(.leftParen):
-            fields = self.parseVariantPayload()
+            if self.isKindAt(offset = 1, kind = .rightParen):
+                self.report(code = "E2-001", message = "无载荷用例不带空括号：写 `名` 或 `名|case`")
+                self.advance()
+                self.advance()
+            else:
+                fields = self.parseVariantPayload()
         let id: I32 = self.newDecl(kind = .declVariant, start = start, end = self.previousEnd())
         self.setDeclName(id = id, start = nameStart, end = nameEnd)
         self.setDeclKids(id = id, kids = fields)
@@ -923,35 +939,21 @@ parseVariantLines|self() -> (Array<I32>,):
     if self.at(.colon):
         self.report(code = "E2-015", message = "缺少 case 名")
         self.recover()
-        return variants
-    ; 枚举体里的方法行：方法须移到实现块并写明 `|self`。
-    ; `名|func`、`名|unsafe` 是顶级函数修饰符，本块到此闭合，不算块内函数。
-    if self.at(.identifier) && self.isKindAt(offset = 1, kind = .opBitOr) && (self.isKindAt(offset = 2, kind = .kwSelf) || self.isKindAt(offset = 2, kind = .kwOwn)):
-        self.report(code = "E2-024", message = "块内函数必须显式声明 self 修饰符")
-        self.recover()
     return variants
-; 变体载荷：`变体(I32, 点)` 只写类型，不写参数名；每个类型登记成一个载荷参数。
-; 载荷参数的名字留空、类型位写标注，语义层按参数形状绑定；名字面不进语言。
+; 变体载荷：`名(I32, 点)` 只写类型，不写载荷名；每个类型登记成一个载荷参数。
 parseVariantPayload|self() -> (Array<I32>,):
     var params: Array<I32> = []
     self.advance()
     self.skipNewlines()
     while !self.at(.rightParen) && !self.atEnd():
         let start: I32 = self.current().start
-        var nameStart: I32 = start
-        var nameEnd: I32 = self.current().end
-        var named: Bool = false
         if self.at(.identifier) && self.isKindAt(offset = 1, kind = .colon):
-            named = true
-            nameStart = self.current().nameStart
-            nameEnd = self.current().nameEnd
+            self.report(code = "E2-001", message = "枚举用例载荷只写类型，不写载荷名")
             self.advance()
             self.advance()
         let typeId: I32 = self.parseType()
         if typeId >= 0:
             let id: I32 = self.newDecl(kind = .declParam, start = start, end = self.previousEnd())
-            if named:
-                self.setDeclName(id = id, start = nameStart, end = nameEnd)
             self.setDeclType(id = id, typeId = typeId)
             params = params.append(id)
         if self.at(.comma):
