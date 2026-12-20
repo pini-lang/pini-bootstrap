@@ -452,13 +452,15 @@ finishTraitSignature|self(start: I32, nameStart: I32, nameEnd: I32,) -> (I32,):
         ; 默认实现有体，调用点插得进默认实例；抽象签名没有体，取用位不成立。
         ; 有没有体要读完签名才知道，故此处放行，收尾时按体缺失补报。
         params = self.parseParams(position = .usingAtFreeFunction)
-    ; 变量签名（`值: 类型`）没有参数表，也就不要求返回箭头。
-    if hasParamList && !self.at(.arrow):
-        self.report(code = "E2-013", message = "缺少返回类型")
+    ; 变量签名（`值: 类型`）没有参数表；带参数表的同步签名可省略空返回子句。
     var returnType: I32 = -1
+    var returnOmitted: Bool = false
     if self.at(.arrow):
         self.advance()
         returnType = self.collapseReturn(self.parseType())
+    elif hasParamList:
+        returnOmitted = true
+        returnType = self.emptyReturnType(at = self.previousEnd())
     var body: I32 = -1
     if self.at(.colon):
         self.advance()
@@ -482,6 +484,7 @@ finishTraitSignature|self(start: I32, nameStart: I32, nameEnd: I32,) -> (I32,):
     self.setDeclBody(id = id, body = body)
     self.setFunctionMarks(id = id, isTest = false, isSelf = isSelf, isOwn = isOwn, isForeign = isForeign, isUnsafe = isUnsafe)
     self.setDeclFuncMark(id = id, value = isFunc)
+    self.setDeclReturnOmitted(id = id, value = returnOmitted)
     return id
 ; 块名：导入、导出、外部与给定块的头名取文件名，可与关键字同形（`foreign.pini` 即 `[foreign|import]`）。
 ; 只放行名字这一格，`|` 之后的修饰符仍按词判定；非标识符且非关键字照旧报错。
@@ -1046,11 +1049,10 @@ parseFunctionDecl|self(position: UsingParamPosition, allowEmptyBody: Bool,) -> (
         self.recover()
         return -1
     let params: Array<I32> = self.parseParams(position = paramPosition)
-    if !self.at(.arrow) && !self.at(.fatArrow):
-        self.report(code = "E2-013", message = "缺少返回类型")
     var returnType: I32 = -1
     var returnNested: Bool = false
     var isAsync: Bool = false
+    var returnOmitted: Bool = false
     if self.at(.fatArrow):
         isAsync = true
         self.advance()
@@ -1062,6 +1064,9 @@ parseFunctionDecl|self(position: UsingParamPosition, allowEmptyBody: Bool,) -> (
         let raw: I32 = self.parseType()
         returnType = self.collapseReturn(raw)
         returnNested = self.hasExtraParens(raw = raw, collapsed = returnType)
+    else:
+        returnOmitted = true
+        returnType = self.emptyReturnType(at = self.previousEnd())
     var body: I32 = -1
     if self.at(.colon):
         self.advance()
@@ -1081,6 +1086,7 @@ parseFunctionDecl|self(position: UsingParamPosition, allowEmptyBody: Bool,) -> (
     self.setFunctionMarks(id = id, isTest = isTest, isSelf = isSelf, isOwn = isOwn, isForeign = isForeign, isUnsafe = isUnsafe)
     self.setDeclFuncMark(id = id, value = isFunc)
     self.setDeclReturnNested(id = id, value = returnNested)
+    self.setDeclReturnOmitted(id = id, value = returnOmitted)
     self.setDeclAsync(id = id, value = isAsync)
     self.setDeclGeneric(id = id, kids = generics)
     return id
@@ -1322,6 +1328,9 @@ collapseReturn|self(_id: I32,) -> (I32,):
     if len(node.kids) != 1 || len(node.labels) > 0:
         return _id
     return node.kids[0]
+; 省略返回子句：合成零元组返回类型，位置收在参数表后。
+emptyReturnType|self(at: I32,) -> (I32,):
+    return self.newType(kind = .typeTuple, start = at, end = at)
 ; 后缀问号：包成可选类型；`T??` 逐层包裹。
 maybeOptional|self(_id: I32,) -> (I32,):
     var out: I32 = _id
@@ -1867,10 +1876,9 @@ parseLambda|self() -> (I32,):
         self.report(code = "E2-001", message = "期望参数表 `(`")
         return -1
     let params: Array<I32> = self.parseParams(position = .usingAtAnonymousFunction)
-    if !self.at(.arrow) && !self.at(.fatArrow):
-        self.report(code = "E2-013", message = "缺少返回类型")
     var returnType: I32 = -1
     var isAsync: Bool = false
+    var returnOmitted: Bool = false
     if self.at(.fatArrow):
         isAsync = true
         self.advance()
@@ -1878,6 +1886,9 @@ parseLambda|self() -> (I32,):
     elif self.at(.arrow):
         self.advance()
         returnType = self.collapseReturn(self.parseType())
+    else:
+        returnOmitted = true
+        returnType = self.emptyReturnType(at = self.previousEnd())
     if !self.expect(kind = .colon, what = "`:`"):
         return -1
     var body: I32 = -1
@@ -1897,6 +1908,7 @@ parseLambda|self() -> (I32,):
     var node: ExprNode = self.ast.exprs[id]
     node.op = returnType
     node.isAsync = isAsync
+    node.returnOmitted = returnOmitted
     self.ast.exprs[id] = node
     return id
 ; 缩进块：换行 + 缩进开启，逐条语句读到反缩进；空块报缺少块体。
@@ -2510,6 +2522,12 @@ setParamMarks|self(id: I32, isOwn: Bool, isUsing: Bool, isSelf: Bool,) -> ():
 setDeclReturnNested|self(id: I32, value: Bool,) -> ():
     var node: DeclNode = self.ast.decls[id]
     node.returnNested = value
+    self.ast.decls[id] = node
+    return
+; 返回子句省略标记写回：打印按它保留 `名(params):` 写法。
+setDeclReturnOmitted|self(id: I32, value: Bool,) -> ():
+    var node: DeclNode = self.ast.decls[id]
+    node.returnOmitted = value
     self.ast.decls[id] = node
     return
 ; 模式绑定的具名标签写回：只记区间，打印按它还原 `标签: 绑定`。
