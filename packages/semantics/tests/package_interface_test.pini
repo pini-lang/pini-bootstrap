@@ -1,0 +1,329 @@
+; 包接口摘要与单包独立装配：接口抽取、依赖注入与整工作区分段装配口径一致。
+[package_interface_test|import]
+syntax = "../../syntax"
+module_loader = "../../module-loader"
+
+; 接口造包组：单单元包，路径决定可见性推导输入，依赖名进 requires。
+接口造包组|func(name: String, rootPath: String, requires: Array<String>, unitPath: String, source: String,) -> (module_loader.PackageUnits,):
+    var group: module_loader.PackageUnits = module_loader.PackageUnits()
+    group.name = name
+    group.rootPath = rootPath
+    group.requires = requires
+    let loaded: UnitLoad = module_loader.loadUnit(path = unitPath, text = source)
+    assert(!loaded.failed, "样例应可加载：" + unitPath)
+    group.units = group.units.append(loaded.unit)
+    return group
+
+; 接口基础源：结构声明加返回入参加一的函数，供依赖方引用类型与调用。
+接口基础源|func() -> (String,):
+    return "(点)\n    x: I32 = 0\n    y: I32 = 0\n\n甲|func(x: I32,) -> (I32,):\n    return x + 1\n"
+
+; 接口中间源：导入基础包，签名带依赖类型注解并调用基础函数，另留一个只用内建类型的函数。
+接口中间源|func(extra: String,) -> (String,):
+    return "[base|import]\nbase = \"../../../base\"\n\n读横|func(p: 点,) -> (I32,):\n    return base.甲(x = p.x)\n\n中值|func(x: I32,) -> (I32,):\n    return x + 2" + extra + "\n"
+
+; 接口应用源：导入中间包，签名只用内建类型。
+接口应用源|func() -> (String,):
+    return "[mid|import]\nmid = \"../../../mid\"\n\n入口|func(x: I32,) -> (I32,):\n    return mid.中值(x)\n"
+
+; 错误中间源：跨包调用把字符串实参塞进 I32 形参，供两通道诊断对拍。
+接口错误中间源|func() -> (String,):
+    return "[base|import]\nbase = \"../../../base\"\n\n错读|func() -> (I32,):\n    return base.甲(x = \"错\")\n"
+
+; 接口造三包：base、mid 依赖 base，app 依赖 mid。
+接口造三包|func(midSrc: String,) -> (Array<module_loader.PackageUnits>,):
+    var groups: Array<module_loader.PackageUnits> = []
+    var 无依赖: Array<String> = []
+    groups = groups.append(接口造包组(name = "base", rootPath = "base", requires = 无依赖, unitPath = "base/src/api/main.pini", source = 接口基础源()))
+    var 中依赖: Array<String> = ["base"]
+    groups = groups.append(接口造包组(name = "mid", rootPath = "mid", requires = 中依赖, unitPath = "mid/src/api/main.pini", source = midSrc))
+    var 应用依赖: Array<String> = ["mid"]
+    groups = groups.append(接口造包组(name = "app", rootPath = "app", requires = 应用依赖, unitPath = "app/src/api/main.pini", source = 接口应用源()))
+    return groups
+
+; 接口绑定一致：按顺序比绑定所属单元路径、声明下标与类型池结构指纹。
+接口绑定一致|func(全: AssemblyState, 独: AssemblyState, 包名: String,) -> (Bool,):
+    let 全段: PackageSegment = segmentOf(state = 全, name = 包名)
+    let 独段: PackageSegment = segmentOf(state = 独, name = 包名)
+    if len(全段.bindings) != len(独段.bindings):
+        return false
+    var i: I32 = 0
+    while i < len(全段.bindings):
+        let 全绑: TypeBinding = 全段.bindings[i]
+        let 独绑: TypeBinding = 独段.bindings[i]
+        if 全.unitPaths[全绑.unit] != 独.unitPaths[独绑.unit] || 全绑.decl != 独绑.decl:
+            return false
+        if typeFingerprint(pool = 全.env.types.pool, id = 全绑.typeId) != typeFingerprint(pool = 独.env.types.pool, id = 独绑.typeId):
+            return false
+        i = i + 1
+    return true
+
+; 接口成员一致：按顺序比所有者键、声明类别与成员类型指纹序列。
+接口成员一致|func(全: AssemblyState, 独: AssemblyState, 包名: String,) -> (Bool,):
+    let 全段: PackageSegment = segmentOf(state = 全, name = 包名)
+    let 独段: PackageSegment = segmentOf(state = 独, name = 包名)
+    if len(全段.members) != len(独段.members):
+        return false
+    var i: I32 = 0
+    while i < len(全段.members):
+        let 甲: TypeMember = 全段.members[i]
+        let 乙: TypeMember = 独段.members[i]
+        if !sameKey(first = 甲.ownerKey, second = 乙.ownerKey) || 甲.form != 乙.form || len(甲.types) != len(乙.types):
+            return false
+        var t: I32 = 0
+        while t < len(甲.types):
+            if typeFingerprint(pool = 全.env.types.pool, id = 甲.types[t]) != typeFingerprint(pool = 独.env.types.pool, id = 乙.types[t]):
+                return false
+            t = t + 1
+        i = i + 1
+    return true
+
+; 接口摘要：符号与声明条目对齐，类型下标译进闭包范围，物化覆盖整闭包。
+接口摘要收符号与闭包|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 段: PackageSegment = segmentOf(state = 全, name = "base")
+    let 接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    assert(接口.name == "base", "接口名应为 base")
+    assert(接口.interfaceDigest == 段.interfaceDigest, "接口摘要应等于包段接口摘要")
+    assert(len(接口.symbols) == len(段.symbolsTable.symbols), "接口符号切片应与包段相同")
+    assert(len(接口.decls) == len(接口.symbols), "每条符号应有一条声明条目")
+    assert(len(接口.closure.entries) > 0, "类型闭包应非空")
+    assert(len(接口.closure.entries) == len(接口.closure.origins), "闭包条目与来源表应同长")
+    var i: I32 = 0
+    while i < len(接口.decls):
+        assert(接口.decls[i].kind >= 0, "声明条目应带类别码")
+        assert(接口.decls[i].typeId < len(接口.closure.entries), "声明绑定下标应在闭包范围内")
+        i = i + 1
+    i = 0
+    while i < len(接口.members):
+        var t: I32 = 0
+        while t < len(接口.members[i].types):
+            assert(接口.members[i].types[t] < len(接口.closure.entries), "成员类型下标应在闭包范围内")
+            t = t + 1
+        i = i + 1
+    let 物化: TypeMaterialize = materializeInterface(pool = TypePool(), iface = 接口)
+    assert(len(物化.map) == len(接口.closure.entries), "物化映射应覆盖整闭包")
+    assert(len(物化.pool.entries) >= len(接口.closure.entries), "物化池应含闭包条目")
+    let 未知: PackageInterface = packageInterfaceOf(state = 全, packageName = "不存在")
+    assert(len(未知.name) == 0, "未知包应得空接口")
+    return
+
+; 叶包独立装配：无依赖接口时与整工作区包段同摘要、同绑定与成员指纹。
+叶包独立装配一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    var 空表: Array<PackageInterface> = []
+    let 独: AssemblyState = assembleIndependent(group = groups[0], interfaces = 空表, stdlibDigest = "")
+    let 全段: PackageSegment = segmentOf(state = 全, name = "base")
+    let 独段: PackageSegment = segmentOf(state = 独, name = "base")
+    assert(独.revision == 1 && len(独.segments) == 1, "独立装配只应有一个包段")
+    assert(独段.sourceDigest == 全段.sourceDigest, "源摘要应一致")
+    assert(独段.interfaceDigest == 全段.interfaceDigest, "接口摘要应与整工作区一致")
+    assert(独段.summary.interfaceDigest == 全段.summary.interfaceDigest, "包摘要接口面应一致")
+    assert(len(独段.summary.surface) == len(全段.summary.surface), "表面行数应一致")
+    assert(接口绑定一致(全 = 全, 独 = 独, 包名 = "base"), "叶包绑定指纹应一致")
+    assert(接口成员一致(全 = 全, 独 = 独, 包名 = "base"), "叶包成员指纹应一致")
+    return
+
+; 依赖包独立装配：只给直接依赖接口，含依赖类型注解与跨包调用函数的签名解析一致。
+依赖包独立装配一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 基础接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(基础接口)
+    let 独中: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    let 全中段: PackageSegment = segmentOf(state = 全, name = "mid")
+    let 独中段: PackageSegment = segmentOf(state = 独中, name = "mid")
+    assert(独中段.interfaceDigest == 全中段.interfaceDigest, "mid 接口摘要应与整工作区一致")
+    assert(独中段.summary.interfaceDigest == 全中段.summary.interfaceDigest, "mid 包摘要接口面应一致")
+    assert(len(独中段.summary.dependencyDigests) == 1, "mid 应记一条依赖摘要")
+    assert(独中段.summary.dependencyDigests[0].digest == 基础接口.interfaceDigest, "依赖摘要应取基础接口摘要")
+    assert(接口绑定一致(全 = 全, 独 = 独中, 包名 = "mid"), "mid 绑定指纹应一致")
+    assert(接口成员一致(全 = 全, 独 = 独中, 包名 = "mid"), "mid 成员指纹应一致")
+    let 中间接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "mid")
+    var 应用接口表: Array<PackageInterface> = []
+    应用接口表 = 应用接口表.append(中间接口)
+    let 独应: AssemblyState = assembleIndependent(group = groups[2], interfaces = 应用接口表, stdlibDigest = "")
+    let 全应段: PackageSegment = segmentOf(state = 全, name = "app")
+    let 独应段: PackageSegment = segmentOf(state = 独应, name = "app")
+    assert(独应段.interfaceDigest == 全应段.interfaceDigest, "app 接口摘要应与整工作区一致")
+    assert(接口绑定一致(全 = 全, 独 = 独应, 包名 = "app"), "app 绑定指纹应一致")
+    return
+
+; 缺依赖接口：依赖摘要记空串，环境键与整工作区装配分道。
+缺依赖接口记空摘要|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    var 空表: Array<PackageInterface> = []
+    let 独: AssemblyState = assembleIndependent(group = groups[1], interfaces = 空表, stdlibDigest = "")
+    let 独段: PackageSegment = segmentOf(state = 独, name = "mid")
+    let 全段: PackageSegment = segmentOf(state = 全, name = "mid")
+    assert(len(独段.summary.dependencyDigests) == 1, "缺接口仍应记依赖名")
+    assert(独段.summary.dependencyDigests[0].name == "base", "依赖名应为 base")
+    assert(len(独段.summary.dependencyDigests[0].digest) == 0, "缺接口的依赖摘要应为空串")
+    assert(packageEnvKeyOf(summary = 独段.summary) != packageEnvKeyOf(summary = 全段.summary), "缺接口环境键应与整工作区不同")
+    assert(len(独段.summary.dependencyDigests) == 1 && len(全段.summary.dependencyDigests) == 1, "两侧依赖条数应相同")
+    assert(len(全段.summary.dependencyDigests[0].digest) > 0, "整工作区的依赖摘要应非空")
+    return
+
+; 接口签名：函数条目带形参表与返回类型，异步与本型标志随条目；注入后下标译到本池。
+接口签名带形参与返回|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    var 甲条: InterfaceDecl = InterfaceDecl()
+    var 有甲: Bool = false
+    var i: I32 = 0
+    while i < len(接口.decls):
+        if 接口.decls[i].name == "甲":
+            甲条 = 接口.decls[i]
+            有甲 = true
+        i = i + 1
+    assert(有甲, "接口应有甲函数的声明条目")
+    assert(syntax.isFunctionDeclCode(甲条.kind), "甲条目类别应为函数")
+    assert(甲条.typeId >= 0 && 甲条.typeId < len(接口.closure.entries), "甲返回类型应在闭包内")
+    assert(len(甲条.params) == 1, "甲应有一个形参")
+    assert(甲条.params[0].name == "x", "形参名应为 x")
+    assert(甲条.params[0].typeId >= 0 && 甲条.params[0].typeId < len(接口.closure.entries), "形参类型应在闭包内")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(接口)
+    let 独中: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    assert(len(独中.env.interfaceDecls) == len(接口.decls), "独立环境应带全量接口声明条目")
+    i = 0
+    while i < len(独中.env.interfaceDecls):
+        assert(独中.env.interfaceDecls[i].typeId < len(独中.env.types.pool.entries), "译后类型下标应落在本池")
+        i = i + 1
+    return
+
+; 追加行表：把 add 逐项接到 out 尾部。
+接口追加行|func(out: Array<String>, add: Array<String>,) -> (Array<String>,):
+    var merged: Array<String> = out
+    var i: I32 = 0
+    while i < len(add):
+        merged = merged.append(add[i])
+        i = i + 1
+    return merged
+
+; 单函数诊断行：体检查、存储检查与匹配检查的错各记一行，格式 类别|文件|偏移|码。
+接口函数诊断行|func(env: MemberEnv, unitIndex: I32, declId: I32, types: ExprTypes, bytes: Array<U8>,) -> (Array<String>,):
+    var out: Array<String> = []
+    let seed: BodySeed = seedFunctionScope(env = env, unitIndex = unitIndex, declId = declId, bytes = bytes, selfType = -1)
+    let body: BodyCheck = checkFunctionBodyWith(env = env, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed, strict = false)
+    var i: I32 = 0
+    while i < len(body.errors):
+        let e: BodyError = body.errors[i]
+        out = out.append("body|" + e.file + "|" + "\(e.offset)" + "|" + bodyErrorCode(e.kind))
+        i = i + 1
+    let stores: StoreCheck = checkFunctionStoresWith(env = env, unitIndex = unitIndex, declId = declId, types = types, bytes = bytes, seed = seed, strict = false)
+    i = 0
+    while i < len(stores.errors):
+        let e: StoreError = stores.errors[i]
+        out = out.append("store|" + e.file + "|" + "\(e.offset)" + "|" + storeErrorCode(e.kind))
+        i = i + 1
+    i = 0
+    while i < len(stores.matchCheck.errors):
+        let e: MatchError = stores.matchCheck.errors[i]
+        out = out.append("match|" + e.file + "|" + "\(e.offset)" + "|" + matchErrorCode(e.kind))
+        i = i + 1
+    return out
+
+; 单元诊断行：函数与类型/实现块内函数的体诊断行，再加表达式检查错误行（expr|文件|偏移|码）。
+接口单元诊断行|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Array<String>,):
+    var out: Array<String> = []
+    let unit: CompilationUnit = env.units[unitIndex]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var d: I32 = 0
+    while d < len(unit.ast.items):
+        let decl: DeclNode = unit.ast.decls[unit.ast.items[d]]
+        if syntax.isFunctionDeclCode(decl.kind):
+            out = 接口追加行(out = out, add = 接口函数诊断行(env = env, unitIndex = unitIndex, declId = unit.ast.items[d], types = types, bytes = bytes))
+        elif isTypeDecl(decl) || syntax.isImplDeclCode(decl.kind):
+            var k: I32 = 0
+            while k < len(decl.kids):
+                if syntax.isFunctionDeclCode(unit.ast.decls[decl.kids[k]].kind):
+                    out = 接口追加行(out = out, add = 接口函数诊断行(env = env, unitIndex = unitIndex, declId = decl.kids[k], types = types, bytes = bytes))
+                k = k + 1
+        d = d + 1
+    let check: ExprCheck = checkUnitExprsGated(env = env, unitIndex = unitIndex, types = types, skips = [], strict = false)
+    var i: I32 = 0
+    while i < len(check.errors):
+        let e: ExprError = check.errors[i]
+        out = out.append("expr|" + e.file + "|" + "\(e.offset)" + "|" + e.code)
+        i = i + 1
+    return out
+
+; 全链正例：跨包调用与依赖字段读，两通道的体/表达式诊断与逐节点类型指纹都一致。
+全链检查与整工作区一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口中间源(extra = ""))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 基础接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(基础接口)
+    let 独: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    let 全下标: I32 = unitIndexInPaths(paths = 全.unitPaths, path = "mid/src/api/main.pini")
+    assert(全下标 >= 0, "整工作区应有 mid 单元")
+    let 全行: Array<String> = 接口单元诊断行(env = 全.env, unitIndex = 全下标, types = 全.exprTypes)
+    let 独行: Array<String> = 接口单元诊断行(env = 独.env, unitIndex = 0, types = 独.exprTypes)
+    assert(sameTextList(first = 全行, second = 独行), "单包全链诊断应与整工作区逐条一致")
+    assert(len(独行) == 0, "正例不应产生诊断，实得 " + "\(len(独行))")
+    let 全型: Array<I32> = 全.exprTypes.units[全下标].types
+    let 独型: Array<I32> = 独.exprTypes.units[0].types
+    assert(len(全型) == len(独型), "表达式类型槽数应一致")
+    var i: I32 = 0
+    while i < len(全型):
+        assert(typeFingerprint(pool = 全.env.types.pool, id = 全型[i]) == typeFingerprint(pool = 独.env.types.pool, id = 独型[i]), "节点类型指纹应一致")
+        i = i + 1
+    return
+
+; 全链错例：跨包调用的实参类型错，两通道诊断行逐条一致且非空。
+全链检查错误口径一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 接口造三包(midSrc = 接口错误中间源())
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 基础接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "base")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(基础接口)
+    let 独: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    let 全下标: I32 = unitIndexInPaths(paths = 全.unitPaths, path = "mid/src/api/main.pini")
+    let 全行: Array<String> = 接口单元诊断行(env = 全.env, unitIndex = 全下标, types = 全.exprTypes)
+    let 独行: Array<String> = 接口单元诊断行(env = 独.env, unitIndex = 0, types = 独.exprTypes)
+    assert(sameTextList(first = 全行, second = 独行), "错误样例两通道诊断应逐条一致")
+    assert(len(全行) > 0, "错误样例应产生诊断")
+    return
+
+; 跨包泛型源：依赖包带泛型结构、方法、函数与约束；应用包实例化并使用。
+接口泛型基础源|func() -> (String,):
+    return "(盒<T>)\n    内容: T\n\n((盒<T>))\n    取|self() -> (T,):\n        return self.内容\n\n身份|func<T>(x: T,) -> (T,):\n    return x\n\n个数|func<T, C: Collection<T>>(c: C,) -> (I32,):\n    return 0\n"
+
+接口泛型应用源|func() -> (String,):
+    return "[genlib|import]\ngenlib = \"../../../genlib\"\n\n主|func() -> (I32,):\n    let a: I32 = 身份<I32>(x = 7)\n    var b = 盒<I32>()\n    b.内容 = 5\n    let c: I32 = b.取()\n    return a + c\n"
+
+; 跨包泛型单包对拍：应用包用依赖接口做独立装配，诊断、逐节点类型指纹与绑定摘要与整工作区一致。
+跨包泛型单包全链一致|test() -> ():
+    var groups: Array<module_loader.PackageUnits> = []
+    var 无依赖: Array<String> = []
+    groups = groups.append(接口造包组(name = "genlib", rootPath = "genlib", requires = 无依赖, unitPath = "genlib/src/api/main.pini", source = 接口泛型基础源()))
+    var 库依赖: Array<String> = ["genlib"]
+    groups = groups.append(接口造包组(name = "genapp", rootPath = "genapp", requires = 库依赖, unitPath = "genapp/src/api/main.pini", source = 接口泛型应用源()))
+    let 全: AssemblyState = assembleFresh(groups = groups)
+    let 库接口: PackageInterface = packageInterfaceOf(state = 全, packageName = "genlib")
+    var 接口表: Array<PackageInterface> = []
+    接口表 = 接口表.append(库接口)
+    let 独: AssemblyState = assembleIndependent(group = groups[1], interfaces = 接口表, stdlibDigest = "")
+    let 全下标: I32 = unitIndexInPaths(paths = 全.unitPaths, path = "genapp/src/api/main.pini")
+    assert(全下标 >= 0, "整工作区应有 genapp 单元")
+    let 全行: Array<String> = 接口单元诊断行(env = 全.env, unitIndex = 全下标, types = 全.exprTypes)
+    let 独行: Array<String> = 接口单元诊断行(env = 独.env, unitIndex = 0, types = 独.exprTypes)
+    assert(sameTextList(first = 全行, second = 独行), "跨包泛型单包诊断应与整工作区逐条一致")
+    assert(len(独行) == 0, "合法跨包泛型样例不应产生诊断，实得 " + "\(len(独行))")
+    assert(接口绑定一致(全 = 全, 独 = 独, 包名 = "genapp"), "跨包泛型绑定的类型指纹应一致")
+    assert(接口成员一致(全 = 全, 独 = 独, 包名 = "genapp"), "跨包泛型成员的指纹应一致")
+    let 全型: Array<I32> = 全.exprTypes.units[全下标].types
+    let 独型: Array<I32> = 独.exprTypes.units[0].types
+    assert(len(全型) == len(独型), "表达式类型槽数应一致")
+    var i: I32 = 0
+    while i < len(全型):
+        assert(typeFingerprint(pool = 全.env.types.pool, id = 全型[i]) == typeFingerprint(pool = 独.env.types.pool, id = 独型[i]), "泛型样例节点 " + "\(i)" + " 的类型指纹应一致")
+        i = i + 1
+    return

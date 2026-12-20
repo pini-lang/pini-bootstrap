@@ -1,0 +1,244 @@
+; 包段恢复用例：未改包从磁盘载荷恢复、脏包现场装配、快照与冷建对拍、损坏自愈与缓存关闭。
+; 夹具根落在 /tmp 独立目录，用例开头清理，不留缓存到仓库或共享夹具。
+[segment_restore_test|import]
+support = "../../packages/support"
+hostproc = "../../packages/hostproc"
+diagnosticsModule = "../../packages/diagnostics"
+
+; 清理目录：整目录删除由外部进程完成，失败不影响后续断言。
+恢复清理|func(_path: String,) -> ():
+    let ignored: hostproc.ProcessOutcome = hostproc.runProcess(argv = ["/bin/rm", "-rf", _path], keepOutput = false)
+    return
+
+; 发一帧：忽略回执文本，只驱动状态变化。
+恢复发|func(_server: LspServer, _body: String,) -> ():
+    let ignored: Array<String> = handleIncomingBody(_server, _body)
+    return
+
+; 重建索引：发命令并驱动后台任务到完成，返回全部输出帧。
+恢复重建|func(_server: LspServer,) -> (Array<String>,):
+    let initial: Array<String> = handleIncomingBody(_server, "{\"jsonrpc\":\"2.0\",\"id\":95,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"pini.rebuildIndex\",\"arguments\":[]}}")
+    let driven: Array<String> = driveIndexToCompletion(_server)
+    return appendFrameList(initial, driven)
+
+; 首条回执：空表答空串。
+恢复首条|func(_outputs: Array<String>,) -> (String,):
+    if len(_outputs) == 0:
+        return ""
+    return _outputs[0]
+
+; 库源文本：提供 距离 与 加一 两个函数。
+恢复库源|func() -> (String,):
+    return "距离|func(_a: I32, _b: I32,) -> (I32,):\n    return _a - _b\n\n加一|func(_x: I32,) -> (I32,):\n    return _x + 1\n"
+
+; 应用源文本：导入库并跨包调用。
+恢复应用源|func() -> (String,):
+    return "[main|import]\n辅助 = \"../../../lib\"\n\n入口|func(甲: I32, 乙: I32,) -> (I32,):\n    let 差值: I32 = 辅助.距离(甲, 乙)\n    return 差值 + 辅助.加一(甲)\n"
+
+; 改体应用源：只改函数体表达式，声明面与签名不变。
+恢复改体应用源|func() -> (String,):
+    return "[main|import]\n辅助 = \"../../../lib\"\n\n入口|func(甲: I32, 乙: I32,) -> (I32,):\n    let 差值: I32 = 辅助.距离(甲, 乙)\n    return 差值 + 辅助.加一(甲) + 0\n"
+
+; 造双包工作区：lib 与依赖它的 app。
+恢复造工作区|func(_root: String,) -> ():
+    恢复清理(_root)
+    ensureDir(_root + "/lib/src/api")
+    ensureDir(_root + "/app/src/api")
+    writeFile(_root + "/pini.toml", "[workspace]\nmembers = [\"lib\", \"app\"]\nprofile = \"debug\"\n")
+    writeFile(_root + "/lib/pini.toml", "[package]\nname = \"lib\"\n\n[lib]\nname = \"lib\"\nentry = \"src/api/main.pini\"\n")
+    writeFile(_root + "/app/pini.toml", "[package]\nname = \"app\"\n\n[require]\nlib = \"*\"\n\n[lib]\nname = \"app\"\nentry = \"src/api/main.pini\"\n")
+    writeFile(_root + "/lib/src/api/main.pini", 恢复库源())
+    writeFile(_root + "/app/src/api/main.pini", 恢复应用源())
+    return
+
+; 开会话：初始化、发缓存配置、打开 app 文档，不触发索引。
+恢复开会话|func(_root: String, _cacheDir: String, _cacheOn: Bool, _appText: String,) -> (LspServer,):
+    let server: LspServer = LspServer()
+    恢复发(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + _root + "\"}}")
+    恢复发(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    var cacheFlag: String = "false"
+    if _cacheOn:
+        cacheFlag = "true"
+    let settings: String = "{\"settings\":{\"pini\":{\"cache\":" + cacheFlag + ",\"cacheDir\":" + support.jsonEscapeText(_cacheDir) + "}}}"
+    恢复发(server, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":" + settings + "}")
+    let appUri: String = "file://" + _root + "/app/src/api/main.pini"
+    恢复发(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(_appText) + "}}}")
+    return server
+
+; 字节位置：在文本里找针串加偏移，折成行列 JSON。
+恢复位置Json|func(_text: String, _needle: String, _extraBytes: I32,) -> (String,):
+    let bytes: Array<U8> = tempUtf8Bytes(_text)
+    let pin: Array<U8> = tempUtf8Bytes(_needle)
+    var found: I32 = -1
+    var i: I32 = 0
+    while i + len(pin) <= len(bytes) && found < 0:
+        var same: Bool = true
+        var j: I32 = 0
+        while j < len(pin):
+            if tempByteToInt(bytes[i + j]) != tempByteToInt(pin[j]):
+                same = false
+                j = len(pin)
+            else:
+                j = j + 1
+        if same:
+            found = i
+        i = i + 1
+    let at: I32 = found + _extraBytes
+    var line: I32 = 0
+    var lastNl: I32 = -1
+    i = 0
+    while i < at && i < len(bytes):
+        if tempByteToInt(bytes[i]) == 10:
+            line = line + 1
+            lastNl = i
+        i = i + 1
+    let col: I32 = at - lastNl - 1
+    return "{\"line\":" + "\(line)" + ",\"character\":" + "\(col)" + "}"
+
+; 诊断请求体：按文档拉诊断。
+恢复诊断请求|func(_id: I32, _uri: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\"}}}"
+
+; 文档位置请求体：hover、definition 与 references 共用。
+恢复文档请求|func(_id: I32, _method: String, _uri: String, _posJson: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"" + _method + "\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\"},\"position\":" + _posJson + "}}"
+
+; 响应探针：按同一组请求收集五类能力回执，供恢复快照与冷建快照逐字比对。
+恢复响应探针|func(_server: LspServer, _root: String, _appText: String,) -> (Array<String>,):
+    let appUri: String = "file://" + _root + "/app/src/api/main.pini"
+    let usagePos: String = 恢复位置Json(_appText, "辅助.距离", 7)
+    var out: Array<String> = []
+    out = out.append(恢复首条(handleIncomingBody(_server, 恢复诊断请求(51, appUri))))
+    out = out.append(恢复首条(handleIncomingBody(_server, 恢复文档请求(52, "textDocument/hover", appUri, usagePos))))
+    out = out.append(恢复首条(handleIncomingBody(_server, 恢复文档请求(53, "textDocument/definition", appUri, usagePos))))
+    out = out.append(恢复首条(handleIncomingBody(_server, 恢复文档请求(54, "textDocument/references", appUri, usagePos))))
+    let symReq: String = "{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"workspace/symbol\",\"params\":{\"query\":" + support.jsonEscapeText("距离") + "}}"
+    out = out.append(恢复首条(handleIncomingBody(_server, symReq)))
+    return out
+
+; 状态摘要行：符号数、池条目数、成员数、表达式槽总数、诊断回放文本与分片常驻字节串。
+恢复状态摘要|func(_state: WorkspaceState,) -> (String,):
+    var exprSlots: I32 = 0
+    var u: I32 = 0
+    while u < len(_state.types.units):
+        exprSlots = exprSlots + len(_state.types.units[u].types)
+        u = u + 1
+    var shardSum: I32 = 0
+    var s: I32 = 0
+    while s < len(_state.assembly.segments):
+        shardSum = shardSum + _state.assembly.segments[s].shard.residentBytes
+        s = s + 1
+    return "sym" + "\(len(_state.env.table.symbols))" + "|pool" + "\(len(_state.env.types.pool.entries))" + "|mem" + "\(len(_state.env.types.members))" + "|slot" + "\(exprSlots)" + "|shard" + "\(shardSum)" + "|diag" + diagnosticsModule.replayEncode(items = _state.diagnostics)
+
+; 载荷存在断言：每个包序的三份载荷文件都应在位。
+恢复断言载荷齐全|func(_root: String, _cacheDir: String, _server: LspServer,) -> ():
+    let genDir: String = srResolveGenDir(manifestPath = lspCacheManifestPath(_server, cacheRootsOf(_server)))
+    assert(len(genDir) > 0, "应能从清单解析代数目录")
+    var ps: I32 = 0
+    while ps < len(_server.workspace.assembly.segments):
+        assert(exists(genDir + "/p-" + "\(ps)" + ".sem"), "状态载荷应在位：" + "\(ps)")
+        assert(exists(genDir + "/p-" + "\(ps)" + ".shd"), "分片载荷应在位：" + "\(ps)")
+        assert(exists(genDir + "/p-" + "\(ps)" + ".aux"), "辅助载荷应在位：" + "\(ps)")
+        ps = ps + 1
+    return
+
+; 载荷恢复对拍：二次启动全部干净包从磁盘恢复，快照状态与五类响应和冷建逐字一致。
+载荷恢复对拍|test() -> ():
+    let root: String = "/tmp/pini-segment-restore-match/root"
+    let cacheDir: String = "/tmp/pini-segment-restore-match/cache"
+    恢复清理(cacheDir)
+    恢复造工作区(root)
+    let appText: String = 恢复应用源()
+    let cold: LspServer = 恢复开会话(root, cacheDir, true, appText)
+    let coldOut: Array<String> = 恢复重建(cold)
+    assert(len(coldOut) > 0 && cold.workspace.ready, "冷建应就绪")
+    assert(cold.workspace.restoredPackages == 0, "冷建不应有恢复包")
+    assert(len(cold.workspace.assembly.recomputed) == 2 && len(cold.workspace.assembly.reused) == 0, "冷建应重算全部包")
+    恢复断言载荷齐全(root, cacheDir, cold)
+    let coldProbe: Array<String> = 恢复响应探针(cold, root, appText)
+    let coldState: String = 恢复状态摘要(cold.workspace)
+    let warm: LspServer = 恢复开会话(root, cacheDir, true, appText)
+    let warmOut: Array<String> = 恢复重建(warm)
+    assert(len(warmOut) > 0 && warm.workspace.ready, "恢复建应就绪")
+    assert(warm.workspace.restoredPackages == 2, "未改双包都应从载荷恢复")
+    assert(len(warm.workspace.assembly.recomputed) == 0, "未改包不应重算")
+    assert(len(warm.workspace.assembly.reused) == 2, "未改包应记复用")
+    let warmProbe: Array<String> = 恢复响应探针(warm, root, appText)
+    assert(len(coldProbe) == len(warmProbe), "探针长度应一致")
+    var i: I32 = 0
+    while i < len(coldProbe):
+        assert(coldProbe[i] == warmProbe[i], "恢复快照响应应与冷建逐字一致，项 " + "\(i)" + "：" + coldProbe[i] + " <> " + warmProbe[i])
+        i = i + 1
+    let warmState: String = 恢复状态摘要(warm.workspace)
+    assert(coldState == warmState, "恢复快照状态摘要应与冷建一致，冷：" + coldState + " 暖：" + warmState)
+    assert(warm.workspace.assembly.segments[0].shard.residentBytes == cold.workspace.assembly.segments[0].shard.residentBytes, "恢复分片常驻字节应与冷建一致")
+    return
+
+; 改包恢复与依赖链：改体只重算 app，改库接口使 app 依赖链失效重算，新载荷随后可恢复。
+改包恢复与依赖链|test() -> ():
+    let root: String = "/tmp/pini-segment-restore-dirty/root"
+    let cacheDir: String = "/tmp/pini-segment-restore-dirty/cache"
+    恢复清理(cacheDir)
+    恢复造工作区(root)
+    let appText: String = 恢复应用源()
+    let first: LspServer = 恢复开会话(root, cacheDir, true, appText)
+    恢复重建(first)
+    assert(first.workspace.restoredPackages == 0, "冷建不应有恢复包")
+    let bodyApp: String = 恢复改体应用源()
+    writeFile(root + "/app/src/api/main.pini", bodyApp)
+    let second: LspServer = 恢复开会话(root, cacheDir, true, bodyApp)
+    恢复重建(second)
+    assert(second.workspace.ready, "改体后重建应就绪")
+    assert(second.workspace.restoredPackages == 1, "只应恢复未改 lib")
+    assert(len(second.workspace.assembly.recomputed) == 1 && second.workspace.assembly.recomputed[0] == "app", "改体应只重算 app")
+    assert(len(second.workspace.assembly.reused) == 1 && second.workspace.assembly.reused[0] == "lib", "lib 应记复用")
+    assert(second.workspace.payloadFreshCount == 1, "新编 app 载荷应计数")
+    let third: LspServer = 恢复开会话(root, cacheDir, true, bodyApp)
+    恢复重建(third)
+    assert(third.workspace.restoredPackages == 2, "新载荷落盘后应恢复双包")
+    let libChanged: String = 恢复库源() + "\n两倍|func(_x: I32,) -> (I32,):\n    return _x * 2\n"
+    writeFile(root + "/lib/src/api/main.pini", libChanged)
+    let fourth: LspServer = 恢复开会话(root, cacheDir, true, bodyApp)
+    恢复重建(fourth)
+    assert(fourth.workspace.ready, "改库后重建应就绪")
+    assert(fourth.workspace.restoredPackages == 0, "库接口变化应使依赖方一并重算")
+    assert(len(fourth.workspace.assembly.recomputed) == 2, "双包都应重算")
+    var sawLib: Bool = false
+    var sawApp: Bool = false
+    var i: I32 = 0
+    while i < len(fourth.workspace.assembly.recomputed):
+        if fourth.workspace.assembly.recomputed[i] == "lib":
+            sawLib = true
+        if fourth.workspace.assembly.recomputed[i] == "app":
+            sawApp = true
+        i = i + 1
+    assert(sawLib && sawApp, "重算名单应含 lib 与 app")
+    return
+
+; 损坏自愈与缓存关闭：坏载荷只回落该包现场装配并重写，缓存关闭时不恢复。
+损坏自愈与缓存关闭|test() -> ():
+    let root: String = "/tmp/pini-segment-restore-corrupt/root"
+    let cacheDir: String = "/tmp/pini-segment-restore-corrupt/cache"
+    恢复清理(cacheDir)
+    恢复造工作区(root)
+    let appText: String = 恢复应用源()
+    let first: LspServer = 恢复开会话(root, cacheDir, true, appText)
+    恢复重建(first)
+    let genDir: String = srResolveGenDir(manifestPath = lspCacheManifestPath(first, cacheRootsOf(first)))
+    assert(len(genDir) > 0, "冷建后应有代数目录")
+    writeFile(genDir + "/p-1.sem", "损坏载荷")
+    let second: LspServer = 恢复开会话(root, cacheDir, true, appText)
+    恢复重建(second)
+    assert(second.workspace.ready, "坏载荷后重建应就绪")
+    assert(second.workspace.restoredPackages == 1, "坏载荷包的依赖包仍应恢复")
+    assert(len(second.workspace.assembly.recomputed) == 1 && second.workspace.assembly.recomputed[0] == "app", "坏载荷包应现场装配")
+    let coldProbe: Array<String> = 恢复响应探针(first, root, appText)
+    let gotProbe: Array<String> = 恢复响应探针(second, root, appText)
+    assert(coldProbe[0] == gotProbe[0] && coldProbe[1] == gotProbe[1], "坏载荷回落结果应与冷建一致")
+    let third: LspServer = 恢复开会话(root, cacheDir, true, appText)
+    恢复重建(third)
+    assert(third.workspace.restoredPackages == 2, "重写后的载荷应可全部恢复")
+    let noCache: LspServer = 恢复开会话(root, cacheDir, false, appText)
+    恢复重建(noCache)
+    assert(noCache.workspace.ready && noCache.workspace.restoredPackages == 0, "缓存关闭时不应恢复")
+    return

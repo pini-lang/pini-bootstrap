@@ -1,0 +1,89 @@
+; 单包诊断通道：以依赖接口摘要为输入，对单个包跑 LSP 各诊断面。
+; 与整工作区通道共用判据函数；工作区级面（边界、跨包）按本包文件过滤。
+[single_package|import]
+module_loader = "../../../../packages/module-loader"
+diagnosticsModule = "../../../../packages/diagnostics"
+semantics = "../../../../packages/semantics"
+
+; 本包诊断过滤：只留文件路径落在给定路径表内的条目。
+packageScopedDiagnostics|func(items: Array<diagnosticsModule.Diagnostic>, paths: Array<String>,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    var i: I32 = 0
+    while i < len(items):
+        if hasTextItem(paths, items[i].file):
+            out = out.append(items[i])
+        i = i + 1
+    return out
+
+; 单包诊断：装配本包、跑词法语法与语义各面、体与表达式检查，返回本包文件的诊断。
+; 词法与语法面有错即短路，口径同整工作区通道；ws 只服务边界与跨包两个工作区级面。
+singlePackageDiagnostics|func(group: module_loader.PackageUnits, interfaces: Array<semantics.PackageInterface>, stdlibDigest: String, ws: module_loader.WorkspaceUnits,) -> (Array<diagnosticsModule.Diagnostic>,):
+    let asm: semantics.AssemblyState = semantics.assembleIndependent(group = group, interfaces = interfaces, stdlibDigest = stdlibDigest)
+    let units: Array<module_loader.CompilationUnit> = asm.env.units
+    var paths: Array<String> = []
+    var u: I32 = 0
+    while u < len(units):
+        paths = paths.append(units[u].path)
+        u = u + 1
+    var out: Array<diagnosticsModule.Diagnostic> = []
+    let pre: Array<diagnosticsModule.Diagnostic> = wsLexicalDiagnostics(units)
+    var i: I32 = 0
+    while i < len(pre):
+        out = out.append(pre[i])
+        i = i + 1
+    let syntaxList: Array<diagnosticsModule.Diagnostic> = wsSyntaxDiagnostics(units)
+    i = 0
+    while i < len(syntaxList):
+        out = out.append(syntaxList[i])
+        i = i + 1
+    let warnings: Array<diagnosticsModule.Diagnostic> = wsLexWarnings(units)
+    i = 0
+    while i < len(warnings):
+        out = out.append(warnings[i])
+        i = i + 1
+    var hasError: Bool = false
+    i = 0
+    while i < len(out):
+        if diagnosticsModule.severityRank(out[i].severity) == diagnosticsModule.severityRank(diagnosticsModule.errorSeverity()):
+            hasError = true
+        i = i + 1
+    if hasError:
+        return diagnosticsModule.sortDiagnostics(out)
+    let symbols: Array<diagnosticsModule.Diagnostic> = wsSymbolDiagnostics(asm.env.table)
+    i = 0
+    while i < len(symbols):
+        out = out.append(symbols[i])
+        i = i + 1
+    let typed: Array<diagnosticsModule.Diagnostic> = wsTypeDiagnostics(asm.env.types)
+    i = 0
+    while i < len(typed):
+        out = out.append(typed[i])
+        i = i + 1
+    let conformances: Array<diagnosticsModule.Diagnostic> = wsTraitDiagnostics(semantics.checkTraitConformances(units = units))
+    i = 0
+    while i < len(conformances):
+        out = out.append(conformances[i])
+        i = i + 1
+    let boundary: Array<diagnosticsModule.Diagnostic> = packageScopedDiagnostics(items = wsBoundaryDiagnostics(semantics.checkWorkspaceImports(ws)), paths = paths)
+    i = 0
+    while i < len(boundary):
+        out = out.append(boundary[i])
+        i = i + 1
+    let cross: Array<diagnosticsModule.Diagnostic> = packageScopedDiagnostics(items = wsCrossDiagnostics(semantics.checkWorkspaceCrossRefs(ws, env = asm.env)), paths = paths)
+    i = 0
+    while i < len(cross):
+        out = out.append(cross[i])
+        i = i + 1
+    var state: WorkspaceState = WorkspaceState()
+    state.units = units
+    state.env = asm.env
+    state.types = asm.exprTypes
+    u = 0
+    while u < len(units):
+        let bodies: Array<diagnosticsModule.Diagnostic> = checkOneUnitBodies(state, u)
+        var b: I32 = 0
+        while b < len(bodies):
+            out = out.append(bodies[b])
+            b = b + 1
+        u = u + 1
+    return diagnosticsModule.sortDiagnostics(out)

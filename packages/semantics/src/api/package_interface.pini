@@ -1,0 +1,332 @@
+; 包接口摘要：包对外供依赖方独立装配的符号、成员与类型闭包，可跨装配物化注入。
+; 摘要按包段取，类型下标一律译成闭包局部下标；注入时经类型闭包回填翻译。
+[package_interface|import]
+module_loader = "../../../module-loader"
+syntax = "../../../syntax"
+
+; 接口声明条目：声明名、文件与偏移、类别码、泛型形参个数与绑定类型（闭包局部下标）。
+; 函数类条目另带异步与本型标志以及形参表，供依赖方免 AST 查签名。
+; 成员条目带 owner 指向所属类型；泛型条目的形参名表与 Collection 约束（约束形参下标）按形参序对齐。
+(InterfaceDecl)
+name: String = ""
+owner: String = ""
+file: String = ""
+offset: I32 = 0
+kind: I32 = -1
+genericArity: I32 = 0
+typeId: I32 = -1
+isAsync: Bool = false
+isOwn: Bool = false
+params: Array<CallParam> = []
+genericNames: Array<String> = []
+constraintNames: Array<String> = []
+constraintArgs: Array<I32> = []
+
+; 包接口摘要：包名、接口摘要、依赖摘要表、符号切片、成员切片、声明条目与类型闭包。
+(PackageInterface)
+name: String = ""
+rootPath: String = ""
+interfaceDigest: String = ""
+dependencyDigests: Array<DependencyDigest> = []
+symbols: Array<Symbol> = []
+members: Array<TypeMember> = []
+decls: Array<InterfaceDecl> = []
+closure: TypeClosure = TypeClosure()
+
+; 接口查下标：按包名线性查，未命中答 -1。
+interfaceIndexByName|func(interfaces: Array<PackageInterface>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(interfaces):
+        if interfaces[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 接口名查声明：按名在已译接口声明条目里找首个命中，空名或未命中答空条目。
+interfaceDeclOfName|func(decls: Array<InterfaceDecl>, name: String,) -> (InterfaceDecl,):
+    if len(name) == 0:
+        return InterfaceDecl()
+    var i: I32 = 0
+    while i < len(decls):
+        if decls[i].name == name && decls[i].kind >= 0:
+            return decls[i]
+        i = i + 1
+    return InterfaceDecl()
+
+; 模板签名解析结果：增长后的池、返回类型与按序的形参类型（池下标）。
+(TemplateSignature)
+pool: TypePool = TypePool()
+ret: I32 = -1
+params: Array<I32> = []
+
+; 模板签名解析：按声明的泛型形参名建不透明绑定，在本地池中解析返回与形参类型。
+; 顶层泛型函数的签名在包级解析被跳过，接口在此补齐；不改全局绑定。
+resolveTemplateSignature|func(_env: MemberEnv, _unit: CompilationUnit, _decl: DeclNode, _pool: TypePool,) -> (TemplateSignature,):
+    var out: TemplateSignature = TemplateSignature()
+    out.pool = _pool
+    let bytes: Array<U8> = module_loader.unitBytes(_unit)
+    var binds: Array<GenericBinding> = []
+    var g: I32 = 0
+    while g < len(_decl.generic):
+        let param: DeclNode = _unit.ast.decls[_decl.generic[g]]
+        let pname: String = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
+        var found: I32 = -1
+        var e: I32 = 0
+        while e < len(out.pool.entries):
+            let entry: TypeEntry = out.pool.entries[e]
+            if isTypeClass(kind = entry.kind, expected = .typeClassOpaque) && entry.name == pname:
+                found = e
+            e = e + 1
+        if found < 0:
+            let inserted: TypeInsert = intern(pool = out.pool, kind = .typeClassOpaque, name = pname, kids = [], ret = -1)
+            out.pool = inserted.pool
+            found = inserted.id
+        var bind: GenericBinding = GenericBinding()
+        bind.name = pname
+        bind.typeId = found
+        binds = binds.append(bind)
+        g = g + 1
+    var gEnv: TypeEnv = TypeEnv()
+    gEnv.units = _env.units
+    gEnv.table = _env.table
+    gEnv.interfaceDecls = _env.interfaceDecls
+    gEnv.genericBindings = binds
+    var cursor: TypeCursor = TypeCursor()
+    cursor.env = gEnv
+    cursor.file = _unit.path
+    cursor.ast = _unit.ast
+    cursor.bytes = bytes
+    if _decl.typeId >= 0:
+        let ret: TypeResolution = resolveNode(cursor = cursor, pool = out.pool, typeId = _decl.typeId)
+        out.pool = ret.pool
+        out.ret = ret.root
+    var k: I32 = 0
+    while k < len(_decl.kids):
+        let kid: DeclNode = _unit.ast.decls[_decl.kids[k]]
+        if syntax.isParamDeclCode(kid.kind):
+            if kid.typeId >= 0:
+                let one: TypeResolution = resolveNode(cursor = cursor, pool = out.pool, typeId = kid.typeId)
+                out.pool = one.pool
+                out.params = out.params.append(one.root)
+            else:
+                out.params = out.params.append(-1)
+        k = k + 1
+    return out
+
+; 接口摘要构造：从已装配状态取一个包段，收符号、成员、声明条目并抽类型闭包。
+packageInterfaceOf|func(state: AssemblyState, packageName: String,) -> (PackageInterface,):
+    var out: PackageInterface = PackageInterface()
+    let seg: PackageSegment = segmentOf(state = state, name = packageName)
+    if len(seg.name) == 0:
+        return out
+    out.name = seg.name
+    out.rootPath = seg.rootPath
+    out.interfaceDigest = seg.interfaceDigest
+    out.dependencyDigests = seg.dependencyDigests
+    out.symbols = seg.symbolsTable.symbols
+    let env: MemberEnv = state.env
+    var pool: TypePool = env.types.pool
+    var roots: Array<I32> = []
+    var i: I32 = 0
+    while i < len(seg.bindings):
+        if seg.bindings[i].typeId >= 0:
+            roots = roots.append(seg.bindings[i].typeId)
+        i = i + 1
+    i = 0
+    while i < len(seg.members):
+        var t: I32 = 0
+        while t < len(seg.members[i].types):
+            if seg.members[i].types[t] >= 0:
+                roots = roots.append(seg.members[i].types[t])
+            t = t + 1
+        i = i + 1
+    var sigHas: Array<Bool> = []
+    var sigRet: Array<I32> = []
+    var sigParams: Array<Array<I32>> = []
+    i = 0
+    while i < len(out.symbols):
+        let sigSym: Symbol = out.symbols[i]
+        var has: Bool = false
+        var retId: I32 = -1
+        var paramIds: Array<I32> = []
+        let sigRef: DeclRef = lookupDecl(index = env.decls, file = sigSym.file, offset = sigSym.offset)
+        if sigRef.unit >= 0 && sigRef.unit < len(env.units) && sigRef.decl >= 0 && sigRef.decl < len(env.units[sigRef.unit].ast.decls):
+            let sigDecl: DeclNode = env.units[sigRef.unit].ast.decls[sigRef.decl]
+            if len(sigDecl.generic) > 0:
+                let parsed: TemplateSignature = resolveTemplateSignature(env, env.units[sigRef.unit], sigDecl, pool)
+                pool = parsed.pool
+                has = true
+                retId = parsed.ret
+                paramIds = parsed.params
+                if retId >= 0:
+                    roots = roots.append(retId)
+                var pi: I32 = 0
+                while pi < len(paramIds):
+                    if paramIds[pi] >= 0:
+                        roots = roots.append(paramIds[pi])
+                    pi = pi + 1
+        sigHas = sigHas.append(has)
+        sigRet = sigRet.append(retId)
+        sigParams = sigParams.append(paramIds)
+        i = i + 1
+    let closure: TypeClosure = typeClosure(pool = pool, roots = roots)
+    out.closure = closure
+    var sourceToLocal: Array<I32> = []
+    var n: I32 = 0
+    while n < len(pool.entries):
+        sourceToLocal = sourceToLocal.append(-1)
+        n = n + 1
+    n = 0
+    while n < len(closure.origins):
+        let origin: I32 = closure.origins[n]
+        if origin >= 0 && origin < len(sourceToLocal):
+            sourceToLocal[origin] = n
+        n = n + 1
+    var members: Array<TypeMember> = []
+    i = 0
+    while i < len(seg.members):
+        var member: TypeMember = seg.members[i]
+        member.types = remapTypeIds(map = sourceToLocal, ids = member.types)
+        members = members.append(member)
+        i = i + 1
+    out.members = members
+    var decls: Array<InterfaceDecl> = []
+    i = 0
+    while i < len(out.symbols):
+        let symbol: Symbol = out.symbols[i]
+        var row: InterfaceDecl = InterfaceDecl()
+        row.name = symbol.spelling
+        row.owner = symbol.owner
+        let ref: DeclRef = lookupDecl(index = env.decls, file = symbol.file, offset = symbol.offset)
+        row.file = symbol.file
+        if ref.unit >= 0 && ref.unit < len(env.units) && ref.decl >= 0 && ref.decl < len(env.units[ref.unit].ast.decls):
+            let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
+            row.offset = decl.start
+            row.kind = decl.kind
+            row.genericArity = len(decl.generic)
+            row.typeId = remapTypeId(map = sourceToLocal, id = env.types.typeOf(unit = ref.unit, decl = ref.decl))
+            if sigHas[i] && sigRet[i] >= 0:
+                row.typeId = remapTypeId(map = sourceToLocal, id = sigRet[i])
+            row.isAsync = decl.isAsync
+            row.isOwn = decl.isOwn
+            if len(decl.generic) > 0:
+                let gUnit: CompilationUnit = env.units[ref.unit]
+                let gBytes: Array<U8> = module_loader.unitBytes(gUnit)
+                var names: Array<String> = []
+                var g: I32 = 0
+                while g < len(decl.generic):
+                    let param: DeclNode = gUnit.ast.decls[decl.generic[g]]
+                    names = names.append(decodeRange(bytes = gBytes, start = param.nameStart, end = param.nameEnd))
+                    g = g + 1
+                var cnames: Array<String> = []
+                var cargs: Array<I32> = []
+                g = 0
+                while g < len(decl.generic):
+                    let param: DeclNode = gUnit.ast.decls[decl.generic[g]]
+                    var cname: String = ""
+                    var carg: I32 = -1
+                    if param.typeId >= 0 && param.typeId < gUnit.ast.typeCount():
+                        let cnode: syntax.TypeNode = gUnit.ast.typeAt(param.typeId)
+                        cname = decodeRange(bytes = gBytes, start = cnode.nameStart, end = cnode.nameEnd)
+                        if len(cnode.kids) == 1:
+                            let anode: syntax.TypeNode = gUnit.ast.typeAt(cnode.kids[0])
+                            if syntax.isNamedTypeCode(anode.kind):
+                                let aname: String = decodeRange(bytes = gBytes, start = anode.nameStart, end = anode.nameEnd)
+                                var t: I32 = 0
+                                while t < len(names):
+                                    if names[t] == aname:
+                                        carg = t
+                                    t = t + 1
+                    cnames = cnames.append(cname)
+                    cargs = cargs.append(carg)
+                    g = g + 1
+                row.genericNames = names
+                row.constraintNames = cnames
+                row.constraintArgs = cargs
+            if syntax.isFunctionDeclCode(decl.kind):
+                let unit: CompilationUnit = env.units[ref.unit]
+                let bytes: Array<U8> = module_loader.unitBytes(unit)
+                var k: I32 = 0
+                var pidx: I32 = 0
+                while k < len(decl.kids):
+                    let kid: I32 = decl.kids[k]
+                    let node: DeclNode = unit.ast.decls[kid]
+                    if syntax.isParamDeclCode(node.kind):
+                        var param: CallParam = CallParam()
+                        let pname: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+                        param.name = pname
+                        param.hasDefault = len(node.kids) > 0
+                        param.isUsing = node.isUsing
+                        param.given = isGivenTypeName(env = env, name = declaredTypeName(unit = unit, typeId = node.typeId))
+                        param.takesLabel = true
+                        if len(pname) > 0 && pname.indexOf("_") == 0:
+                            param.takesLabel = false
+                        param.typeId = remapTypeId(map = sourceToLocal, id = env.types.typeOf(unit = ref.unit, decl = kid))
+                        if sigHas[i] && pidx < len(sigParams[i]) && sigParams[i][pidx] >= 0:
+                            param.typeId = remapTypeId(map = sourceToLocal, id = sigParams[i][pidx])
+                        pidx = pidx + 1
+                        row.params = row.params.append(param)
+                    k = k + 1
+            ; 枚举用例的载荷形参进条目：依赖方构造与匹配免读本包 AST。
+            if syntax.isVariantDeclCode(decl.kind):
+                let vunit: CompilationUnit = env.units[ref.unit]
+                let vbytes: Array<U8> = module_loader.unitBytes(vunit)
+                var vk: I32 = 0
+                while vk < len(decl.kids):
+                    let vkid: I32 = decl.kids[vk]
+                    let vnode: DeclNode = vunit.ast.decls[vkid]
+                    if syntax.isParamDeclCode(vnode.kind):
+                        var vparam: CallParam = CallParam()
+                        vparam.name = decodeRange(bytes = vbytes, start = vnode.nameStart, end = vnode.nameEnd)
+                        vparam.takesLabel = true
+                        vparam.typeId = remapTypeId(map = sourceToLocal, id = env.types.typeOf(unit = ref.unit, decl = vkid))
+                        row.params = row.params.append(vparam)
+                    vk = vk + 1
+        else:
+            row.offset = symbol.offset
+        decls = decls.append(row)
+        i = i + 1
+    out.decls = decls
+    return out
+
+; 接口物化：把接口类型闭包驻留进目标池，回填结果给出闭包局部下标到目标池的映射。
+materializeInterface|func(pool: TypePool, iface: PackageInterface,) -> (TypeMaterialize,):
+    return materializeTypeClosure(pool = pool, closure = iface.closure)
+
+; 接口声明翻译：按物化映射把声明条目与形参的闭包局部类型下标译到目标池。
+translateInterfaceDecls|func(iface: PackageInterface, mapping: Array<I32>,) -> (Array<InterfaceDecl>,):
+    var out: Array<InterfaceDecl> = []
+    var i: I32 = 0
+    while i < len(iface.decls):
+        var row: InterfaceDecl = iface.decls[i]
+        row.typeId = remapTypeId(map = mapping, id = row.typeId)
+        var p: I32 = 0
+        while p < len(row.params):
+            var param: CallParam = row.params[p]
+            param.typeId = remapTypeId(map = mapping, id = param.typeId)
+            row.params[p] = param
+            p = p + 1
+        out = out.append(row)
+        i = i + 1
+    return out
+
+; 接口成员翻译：按物化映射把成员类型下标译到目标池，供本包环境查依赖类型字段。
+translateInterfaceMembers|func(iface: PackageInterface, mapping: Array<I32>,) -> (Array<TypeMember>,):
+    var out: Array<TypeMember> = []
+    var i: I32 = 0
+    while i < len(iface.members):
+        var member: TypeMember = iface.members[i]
+        member.types = remapTypeIds(map = mapping, ids = member.types)
+        out = out.append(member)
+        i = i + 1
+    return out
+
+; 接口符号并入：逐条追加到查找表并重建顶层索引，不改原表其余字段。
+; 依赖包符号只服务名字查找，不进本包符号切片与包摘要表面。
+mergeInterfaceSymbols|func(table: SymbolTable, iface: PackageInterface,) -> (SymbolTable,):
+    var out: SymbolTable = table
+    var i: I32 = 0
+    while i < len(iface.symbols):
+        out.symbols = out.symbols.append(iface.symbols[i])
+        i = i + 1
+    return rebuildTopIndex(table = out)

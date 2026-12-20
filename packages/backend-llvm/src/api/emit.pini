@@ -204,6 +204,12 @@ closureEnvDecls|func(module: ir.IrModule,) -> (Array<String>,):
         f = f + 1
     return out
 
+; 分份链接的 helper 定义前缀：库内助手多处各出一份，改 linkonce_odr 由链接时合并。
+linkonceDefineLine|func(line: String,) -> (String,):
+    if len(line) >= 7 && line.substring(0, 7) == "define ":
+        return "define linkonce_odr " + line.slice(7, len(line))
+    return line
+
 ; 除零 helper 段：按首次使用序出定义；同一宽度与运算只有一份。
 emitDivHelpers|func(sink: LineSink, bundle: EmitPass,) -> ():
     var i: I32 = 0
@@ -213,17 +219,20 @@ emitDivHelpers|func(sink: LineSink, bundle: EmitPass,) -> ():
     return
 
 ; 惰性引用包装段：按首次使用序出定义；同一元素类型只有一份。
-emitLazyWrappers|func(sink: LineSink, bundle: EmitPass,) -> ():
+emitLazyWrappers|func(sink: LineSink, bundle: EmitPass, partition: Bool,) -> ():
     var i: I32 = 0
     while i < len(bundle.lazyDefs.lines):
-        appendLine(sink = sink, text = bundle.lazyDefs.lines[i])
+        var line: String = bundle.lazyDefs.lines[i]
+        if partition:
+            line = linkonceDefineLine(line = line)
+        appendLine(sink = sink, text = line)
         i = i + 1
     return
 
 ; 函数段：逐函数出定义；owned 非空只发该名单，测试模式跳过非测试 main 并给测试函数打开早退面。
-emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, testMode: Bool, bundle: EmitPass, owned: Array<String>, onlyOwned: Bool, plan: EmitTestPlan, using el: EmitLiterals,) -> ():
+emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, testMode: Bool, bundle: EmitPass, owned: Array<String>, onlyOwned: Bool, plan: EmitTestPlan, el: EmitLiterals,) -> ():
     let families: Array<I32> = ir.irContractFamilies()
-    let builtins: Array<BuiltinEntry> = builtinTable()
+    let builtins: Array<BuiltinEntry> = builtinTable(codes = ShapeCodes())
     var i: I32 = 0
     while i < len(module.functions):
         let fn: IrFunction = module.functions[i]
@@ -231,7 +240,10 @@ emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.Backe
         let outOfRange: Bool = onlyOwned && !hasOwned(names = owned, name = fn.name)
         if !outOfRange && needsBody(fn = fn) && !skip && !alreadyEmitted(names = bundle.emitted, name = fn.name):
             bundle.emitted = bundle.emitted.append(fn.name)
-            appendLine(sink = sink, text = llvmSignature(pool = module.types, fn = fn, isDefine = true) + " {")
+            var sig: String = llvmSignature(pool = module.types, fn = fn, isDefine = true)
+            if onlyOwned && len(fn.sourceFile) == 0:
+                sig = "define linkonce_odr " + sig.slice(7, len(sig))
+            appendLine(sink = sink, text = sig + " {")
             appendLine(sink = sink, text = "entry:")
             if len(fn.adapterTarget) > 0:
                 adapterBody(sink = sink, pool = module.types, fn = fn)
@@ -268,7 +280,7 @@ emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.Backe
                 ctx = closeFunction(ctx = ctx, module = module)
                 if !testMode && !hasAsyncBody(module = module):
                     ; 测试态不走陷阱：守卫生成的报错出口与本模式的报告面冲突，故只在普通态发。
-                    ctx = stackGuard(ctx = ctx)
+                    ctx = stackGuard(ctx = ctx, el = el)
                 bundle.taskDefs = ctx.taskDefs
                 bundle.givenDefs = ctx.givenDefs
                 bundle.divDefs = ctx.divDefs
@@ -308,22 +320,31 @@ emitFunctions|func(sink: LineSink, module: ir.IrModule, entry: backend_kit.Backe
     return
 
 ; 任务体段：按首次派发序出定义；同一被调函数只有一份。
-emitTaskBodies|func(sink: LineSink, bundle: EmitPass,) -> ():
+emitTaskBodies|func(sink: LineSink, bundle: EmitPass, partition: Bool,) -> ():
     var i: I32 = 0
     while i < len(bundle.taskDefs.lines):
-        appendLine(sink = sink, text = bundle.taskDefs.lines[i])
+        var line: String = bundle.taskDefs.lines[i]
+        if partition:
+            line = linkonceDefineLine(line = line)
+        appendLine(sink = sink, text = line)
         i = i + 1
     return
 
 ; 默认实例段：槽声明在前，初始化适配在后；同一类型只有一份。
-emitGivenDefs|func(sink: LineSink, bundle: EmitPass,) -> ():
+emitGivenDefs|func(sink: LineSink, bundle: EmitPass, partition: Bool,) -> ():
     var i: I32 = 0
     while i < len(bundle.givenDefs.slots):
-        appendLine(sink = sink, text = "@" + bundle.givenDefs.slots[i] + " = internal global ptr null")
+        if partition:
+            appendLine(sink = sink, text = "@" + bundle.givenDefs.slots[i] + " = linkonce_odr global ptr null")
+        else:
+            appendLine(sink = sink, text = "@" + bundle.givenDefs.slots[i] + " = internal global ptr null")
         i = i + 1
     i = 0
     while i < len(bundle.givenDefs.bodies):
-        appendLine(sink = sink, text = bundle.givenDefs.bodies[i])
+        var line: String = bundle.givenDefs.bodies[i]
+        if partition:
+            line = linkonceDefineLine(line = line)
+        appendLine(sink = sink, text = line)
         i = i + 1
     return
 
@@ -431,14 +452,14 @@ emitModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfi
     while i < len(aggHooks):
         appendLine(sink = sink, text = aggHooks[i])
         i = i + 1
-    emitFunctions(sink = sink, module = module, entry = entry, target = target, testMode = false, bundle = bundle, owned = [], onlyOwned = false, plan = EmitTestPlan())
-    emitTaskBodies(sink = sink, bundle = bundle)
+    emitFunctions(sink = sink, module = module, entry = entry, target = target, testMode = false, bundle = bundle, owned = [], onlyOwned = false, plan = EmitTestPlan(), el = el)
+    emitTaskBodies(sink = sink, bundle = bundle, partition = false)
     ; 导出给定块的槽与适配函数先登记，取址点才指向已声明的符号。
     prepareExportGivens(module = module, bundle = bundle)
-    emitGivenDefs(sink = sink, bundle = bundle)
+    emitGivenDefs(sink = sink, bundle = bundle, partition = false)
     emitExportStubs(sink = sink, module = module, bundle = bundle)
     emitDivHelpers(sink = sink, bundle = bundle)
-    emitLazyWrappers(sink = sink, bundle = bundle)
+    emitLazyWrappers(sink = sink, bundle = bundle, partition = false)
     emitExterns(sink = sink, bundle = bundle, module = module)
     if !hasAsyncBody(module = module):
         appendLine(sink = sink, text = el.stackBaseLine)
@@ -524,13 +545,13 @@ emitTestModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetP
     while i < len(aggHooks):
         appendLine(sink = sink, text = aggHooks[i])
         i = i + 1
-    emitFunctions(sink = sink, module = module, entry = entry, target = target, testMode = true, bundle = bundle, owned = [], onlyOwned = false, plan = plan)
+    emitFunctions(sink = sink, module = module, entry = entry, target = target, testMode = true, bundle = bundle, owned = [], onlyOwned = false, plan = plan, el = EmitLiterals())
     ; 测试体也会派发任务：任务体段与普通入口同序出，缺这段则只留调用、没有定义。
-    emitTaskBodies(sink = sink, bundle = bundle)
+    emitTaskBodies(sink = sink, bundle = bundle, partition = false)
     ; 默认实例段：测试体与普通模块一样会取用给定块，缺这段则槽与适配函数无人定义。
-    emitGivenDefs(sink = sink, bundle = bundle)
+    emitGivenDefs(sink = sink, bundle = bundle, partition = false)
     emitDivHelpers(sink = sink, bundle = bundle)
-    emitLazyWrappers(sink = sink, bundle = bundle)
+    emitLazyWrappers(sink = sink, bundle = bundle, partition = false)
     appendLine(sink = sink, text = "@__pini_test_failed = internal global i32 0")
     appendLine(sink = sink, text = "@__pini_test_msg = internal global ptr null")
     appendLine(sink = sink, text = "@__pini_test_loc = internal global ptr null")
@@ -571,15 +592,13 @@ emitDeclares|func(sink: LineSink, module: ir.IrModule, owned: Array<String>,) ->
         i = i + 1
     return
 
-; 胶水行改 linkonce_odr：同一类型在多份包里各出一份，链接时任取其一。
-partitionGlues|func(module: ir.IrModule,) -> (Array<String>,):
-    var lines: Array<String> = llvmReleaseGlues(module = module)
-    let copyGlues: Array<String> = llvmCopyGlues(module = module)
+; 胶水汇总：已算好的释放、拷贝与聚合钩子三表合成一表，定义行改 linkonce_odr 供分份链接合并。
+partitionGluesOf|func(releaseGlues: Array<String>, copyGlues: Array<String>, aggHooks: Array<String>,) -> (Array<String>,):
+    var lines: Array<String> = releaseGlues
     var c: I32 = 0
     while c < len(copyGlues):
         lines = lines.append(copyGlues[c])
         c = c + 1
-    let aggHooks: Array<String> = llvmAggHooks(module = module)
     c = 0
     while c < len(aggHooks):
         lines = lines.append(aggHooks[c])
@@ -589,9 +608,9 @@ partitionGlues|func(module: ir.IrModule,) -> (Array<String>,):
     while i < len(lines):
         var one: String = lines[i]
         if one.indexOf("define void @") == 0:
-            one = "define linkonce_odr void @" + one.slice(one.indexOf("@"), len(one))
+            one = "define linkonce_odr void " + one.slice(one.indexOf("@"), len(one))
         if one.indexOf("define ptr @") == 0:
-            one = "define linkonce_odr ptr @" + one.slice(one.indexOf("@"), len(one))
+            one = "define linkonce_odr ptr " + one.slice(one.indexOf("@"), len(one))
         out = out.append(one)
         i = i + 1
     return out
@@ -628,29 +647,32 @@ emitPartition|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetPr
     if !hasAsyncBody(module = module):
         ; 栈检查口要报错：先登记入口，声明面随缺省口径出，不另写一份 declare。
         useExtern(use = bundle.externs, name = "pini_panic")
-    let releaseGlues: Array<String> = partitionGlues(module = module)
-    if len(releaseGlues) > 0:
+    let rawRelease: Array<String> = llvmReleaseGlues(module = module)
+    let rawCopy: Array<String> = llvmCopyGlues(module = module)
+    let rawAgg: Array<String> = llvmAggHooks(module = module)
+    let releaseGlues: Array<String> = partitionGluesOf(releaseGlues = rawRelease, copyGlues = rawCopy, aggHooks = rawAgg)
+    if len(rawRelease) > 0:
         useExtern(use = bundle.externs, name = "pini_str_release")
         useExtern(use = bundle.externs, name = "pini_handle_release")
         useExtern(use = bundle.externs, name = "pini_nominal_release")
         useExtern(use = bundle.externs, name = "free")
-    if len(llvmCopyGlues(module = module)) > 0:
+    if len(rawCopy) > 0:
         useExtern(use = bundle.externs, name = "pini_nominal_alloc")
         useExtern(use = bundle.externs, name = "pini_str_retain")
         useExtern(use = bundle.externs, name = "pini_handle_retain")
         useExtern(use = bundle.externs, name = "pini_nominal_retain")
-    if len(llvmAggHooks(module = module)) > 0:
+    if len(rawAgg) > 0:
         useExtern(use = bundle.externs, name = "pini_nominal_retain")
     i = 0
     while i < len(releaseGlues):
         appendLine(sink = sink, text = releaseGlues[i])
         i = i + 1
-    emitFunctions(sink = sink, module = module, entry = entry, target = target, testMode = false, bundle = bundle, owned = owned, onlyOwned = true, plan = EmitTestPlan())
+    emitFunctions(sink = sink, module = module, entry = entry, target = target, testMode = false, bundle = bundle, owned = owned, onlyOwned = true, plan = EmitTestPlan(), el = el)
     emitDeclares(sink = sink, module = module, owned = owned)
-    emitTaskBodies(sink = sink, bundle = bundle)
-    emitGivenDefs(sink = sink, bundle = bundle)
+    emitTaskBodies(sink = sink, bundle = bundle, partition = true)
+    emitGivenDefs(sink = sink, bundle = bundle, partition = true)
     emitDivHelpers(sink = sink, bundle = bundle)
-    emitLazyWrappers(sink = sink, bundle = bundle)
+    emitLazyWrappers(sink = sink, bundle = bundle, partition = true)
     emitExterns(sink = sink, bundle = bundle, module = module)
     if !hasAsyncBody(module = module):
         appendLine(sink = sink, text = el.stackBaseLine)

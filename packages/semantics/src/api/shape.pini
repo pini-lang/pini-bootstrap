@@ -305,8 +305,72 @@ hasOpaqueArg|func(pool: TypePool, ids: Array<I32>,) -> (Bool,):
         i = i + 1
     return false
 
+; 接口名义声明查下标：按名与泛型元数在已物化接口条目里找类别为名义且无 owner 的条目。
+findNominalInterfaceDecl|func(decls: Array<InterfaceDecl>, name: String, arity: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(decls):
+        let row: InterfaceDecl = decls[i]
+        if row.name == name && len(row.owner) == 0 && row.kind >= 0 && isNominalDeclCode(row.kind) && row.genericArity == arity:
+            return i
+        i = i + 1
+    return -1
+
+; 接口实例绑定：模板形参名表与实参按序配对。
+interfaceInstanceBinds|func(row: InterfaceDecl, argIds: Array<I32>,) -> (Array<GenericBinding>,):
+    var out: Array<GenericBinding> = []
+    var g: I32 = 0
+    while g < len(row.genericNames) && g < len(argIds):
+        var bind: GenericBinding = GenericBinding()
+        bind.name = row.genericNames[g]
+        bind.typeId = argIds[g]
+        out = out.append(bind)
+        g = g + 1
+    return out
+
+; 接口成员替换：同 owner 的接口条目逐个按实参替换；字段取替换后类型，方法取替换后的函数签名。
+; 绑定键用 unit 负一与接口条目下标，成员查询经覆盖表优先读到替换结果。
+addInterfaceOverrides|func(stage: TypeOverridePass, env: MemberEnv, owner: String, binds: Array<GenericBinding>,) -> (TypeOverridePass,):
+    var out: TypeOverridePass = stage
+    var i: I32 = 0
+    while i < len(env.interfaceDecls):
+        let row: InterfaceDecl = env.interfaceDecls[i]
+        if row.owner == owner:
+            if syntax.isFunctionDeclCode(row.kind):
+                var kids: Array<I32> = []
+                var ok: Bool = row.typeId >= 0
+                var p: I32 = 0
+                while p < len(row.params):
+                    if row.params[p].typeId < 0:
+                        ok = false
+                    else:
+                        let swappedParam: TypeInsert = substituteType(pool = out.pool, id = row.params[p].typeId, binds = binds)
+                        out.pool = swappedParam.pool
+                        kids = kids.append(swappedParam.id)
+                    p = p + 1
+                if ok:
+                    let ret: TypeInsert = substituteType(pool = out.pool, id = row.typeId, binds = binds)
+                    out.pool = ret.pool
+                    let sig: TypeInsert = intern(pool = out.pool, kind = .typeClassFunction, name = "", kids = kids, ret = ret.id)
+                    out.pool = sig.pool
+                    var bind: TypeBinding = TypeBinding()
+                    bind.unit = -1
+                    bind.decl = i
+                    bind.typeId = sig.id
+                    out.overrides = out.overrides.append(bind)
+            elif row.typeId >= 0:
+                let swapped: TypeInsert = substituteType(pool = out.pool, id = row.typeId, binds = binds)
+                out.pool = swapped.pool
+                var bind: TypeBinding = TypeBinding()
+                bind.unit = -1
+                bind.decl = i
+                bind.typeId = swapped.id
+                out.overrides = out.overrides.append(bind)
+        i = i + 1
+    return out
+
 ; 实例表：逐条带实参的名义条目算一次替换表，字段、载荷与方法签名都在其中。
 ; 池在替换中增长，故按增长后的长度续扫；含不透明实参的条目留作模板占位。
+; 模板在本包单元里走声明替换，不在本包时按接口条目替换。
 attachTypeInstances|func(env: MemberEnv,) -> (MemberEnv,):
     var out: MemberEnv = env
     var table: TypeTable = out.types
@@ -330,6 +394,21 @@ attachTypeInstances|func(env: MemberEnv,) -> (MemberEnv,):
                     inst.typeId = i
                     inst.unit = ref.unit
                     inst.decl = ref.decl
+                    inst.argIds = entry.kids
+                    inst.overrides = stage.overrides
+                    table.instances = table.instances.append(inst)
+                    pool = stage.pool
+            else:
+                let ifaceAt: I32 = findNominalInterfaceDecl(decls = out.interfaceDecls, name = entry.name, arity = len(entry.kids))
+                if ifaceAt >= 0:
+                    let binds: Array<GenericBinding> = interfaceInstanceBinds(row = out.interfaceDecls[ifaceAt], argIds = entry.kids)
+                    var stage: TypeOverridePass = TypeOverridePass()
+                    stage.pool = pool
+                    stage = addInterfaceOverrides(stage = stage, env = out, owner = entry.name, binds = binds)
+                    var inst: TypeInstance = TypeInstance()
+                    inst.typeId = i
+                    inst.unit = -1
+                    inst.decl = ifaceAt
                     inst.argIds = entry.kids
                     inst.overrides = stage.overrides
                     table.instances = table.instances.append(inst)
@@ -373,6 +452,7 @@ preinternOne|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex
     types.units = out.units
     types.table = out.table
     types.genericBindings = out.genericBindings
+    types.interfaceDecls = out.interfaceDecls
     var cursor: TypeCursor = TypeCursor()
     cursor.env = types
     cursor.ast = unit.ast
@@ -389,12 +469,19 @@ preinternOne|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex
         ids = ids.append(resolved.root)
         k = k + 1
     let ref: DeclRef = findDeclIn(env = types, name = name)
-    if ref.unit < 0:
-        return out
-    let decl: DeclNode = out.units[ref.unit].ast.decls[ref.decl]
-    if len(decl.generic) != len(ids):
-        return out
-    let inserted: TypeInsert = intern(pool = pool, kind = nominalClassOfDecl(decl), name = name, kids = ids, ret = -1)
+    var kindClass: TypeClass = .typeClassInvalid
+    if ref.unit >= 0:
+        let decl: DeclNode = out.units[ref.unit].ast.decls[ref.decl]
+        if len(decl.generic) != len(ids):
+            return out
+        kindClass = nominalClassOfDecl(decl)
+    else:
+        let base: String = bareTypeName(name = name)
+        let row: InterfaceDecl = interfaceDeclOfName(decls = types.interfaceDecls, name = base)
+        if len(row.name) == 0 || !isNominalDeclCode(row.kind) || row.genericArity != len(ids):
+            return out
+        kindClass = nominalClassOfCode(row.kind)
+    let inserted: TypeInsert = intern(pool = pool, kind = kindClass, name = bareTypeName(name = name), kids = ids, ret = -1)
     var typeTable: TypeTable = out.types
     typeTable.pool = inserted.pool
     out.types = typeTable

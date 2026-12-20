@@ -12,8 +12,10 @@ requires: Array<String> = []
 sourceDigest: String = ""
 declSurface: String = ""
 table: SymbolTable = SymbolTable()
+registerMs: I32 = 0
 
 ; 包段：一个包的摘要、注册切片与解析切片；解析切片按本状态的单元下标与池下标记账。
+; 各阶段毫秒为画像读数，不参与判定；维护阶段就地回写。
 (PackageSegment)
 name: String = ""
 rootPath: String = ""
@@ -30,6 +32,13 @@ bindings: Array<TypeBinding> = []
 members: Array<TypeMember> = []
 resolveErrors: Array<TypeError> = []
 recomputed: Bool = false
+shard: PackageShard = PackageShard()
+registerMs: I32 = 0
+resolveMs: I32 = 0
+fillMs: I32 = 0
+genericMs: I32 = 0
+bodyMs: I32 = 0
+occurrenceMs: I32 = 0
 
 ; 装配状态：合并后的表与环境、各包段、本次重算与复用的包名表、阶段耗时与本轮类型池映射。
 ; typeMapFromPrevious 把上一份状态类型池下标译到本轮池，未保留条目为 -1；无复用包时为空表。
@@ -41,6 +50,7 @@ unitDigests: Array<String> = []
 segments: Array<PackageSegment> = []
 recomputed: Array<String> = []
 reused: Array<String> = []
+stableIndex: StableSymbolIndex = StableSymbolIndex()
 table: SymbolTable = SymbolTable()
 types: TypeTable = TypeTable()
 env: MemberEnv = MemberEnv()
@@ -480,6 +490,8 @@ fillDeclaredTypesForDirty|func(env: MemberEnv, units: Array<module_loader.Compil
     var typeEnv: TypeEnv = TypeEnv()
     typeEnv.units = env.units
     typeEnv.table = env.table
+    typeEnv.interfaceDecls = env.interfaceDecls
+    typeEnv.genericBindings = env.genericBindings
     var cursor: TypeCursor = TypeCursor()
     cursor.env = typeEnv
     var u: I32 = 0
@@ -663,6 +675,8 @@ fillDeclaredTypesForUnits|func(env: MemberEnv, units: Array<module_loader.Compil
     var typeEnv: TypeEnv = TypeEnv()
     typeEnv.units = env.units
     typeEnv.table = env.table
+    typeEnv.interfaceDecls = env.interfaceDecls
+    typeEnv.genericBindings = env.genericBindings
     var cursor: TypeCursor = TypeCursor()
     cursor.env = typeEnv
     var u: I32 = 0
@@ -729,6 +743,12 @@ assembleBodyEdit|func(previous: AssemblyState, groups: Array<module_loader.Packa
         seg.declSurface = plan.declSurface
         seg.recomputed = false
         seg.symbolsTable = plan.table
+        seg.registerMs = plan.registerMs
+        seg.resolveMs = 0
+        seg.fillMs = 0
+        seg.genericMs = 0
+        seg.bodyMs = 0
+        seg.occurrenceMs = 0
         resolveKept = resolveKept.append(plan.name)
         if prevAt >= 0 && seg.sourceDigest == plan.sourceDigest:
             reused = reused.append(plan.name)
@@ -812,7 +832,7 @@ assembleBodyEdit|func(previous: AssemblyState, groups: Array<module_loader.Packa
     state.env = env
     state.exprTypes = exprTypes
     state.generics = generics
-    return state
+    return attachShardsTo(state = state, dirty = recomputed)
 
 ; 分段装配入口：输入包组与本轮之前的装配状态，返回本快照的合并状态与重算/复用名单。
 assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (AssemblyState,):
@@ -877,11 +897,13 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
             plan.declSurface = previous.segments[prevAt].declSurface
             plan.table = previous.segments[prevAt].symbolsTable
         else:
+            let registerAt: I64 = module_loader.loadClockMillis()
             plan.declSurface = packageDeclSurfaceDigest(units = group.units)
             if prevAt >= 0 && previous.segments[prevAt].declSurface == plan.declSurface:
                 plan.table = previous.segments[prevAt].symbolsTable
             else:
                 plan.table = registerPackage(group.units)
+            plan.registerMs = (module_loader.loadClockMillis() - registerAt) as I32
         plans = plans.append(plan)
         p = p + 1
     state.registerMs = (module_loader.loadClockMillis() - regStart) as I32
@@ -975,6 +997,12 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
             seg = previous.segments[prevAt]
             seg.declSurface = plan.declSurface
             seg.recomputed = false
+            seg.registerMs = plan.registerMs
+            seg.resolveMs = 0
+            seg.fillMs = 0
+            seg.genericMs = 0
+            seg.bodyMs = 0
+            seg.occurrenceMs = 0
             resolveKept = resolveKept.append(plan.name)
             if canReuse:
                 reused = reused.append(plan.name)
@@ -996,10 +1024,12 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
                 if at >= 0:
                     unitIdx = insertSortedIndex(items = unitIdx, value = at)
                 u3 = u3 + 1
+            let resolveAt: I64 = module_loader.loadClockMillis()
             var k: I32 = 0
             while k < len(unitIdx):
                 stage = resolveUnit(stage = stage, env = envR, unitIndex = unitIdx[k])
                 k = k + 1
+            let resolveOneMs: I32 = (module_loader.loadClockMillis() - resolveAt) as I32
             pool = stage.pool
             seg.name = plan.name
             seg.rootPath = plan.rootPath
@@ -1013,6 +1043,8 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
             seg.members = stage.members
             seg.resolveErrors = errorSlice(items = pool.errors, from = errFrom, to = len(pool.errors))
             seg.recomputed = true
+            seg.registerMs = plan.registerMs
+            seg.resolveMs = resolveOneMs
             recomputed = recomputed.append(plan.name)
             resolveRecomputed = resolveRecomputed.append(plan.name)
         if canReuseResolve:
@@ -1153,6 +1185,12 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         let fillStart: I64 = module_loader.loadClockMillis()
         let fill: ExprFill = fillExprTypes(env = env, units = units)
         state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+        var fu: I32 = 0
+        while fu < len(units) && fu < len(fill.unitMs):
+            let fillPkgAt: I32 = segmentIndexByName(segments = segments, name = unitPackages[fu])
+            if fillPkgAt >= 0:
+                segments[fillPkgAt].fillMs = segments[fillPkgAt].fillMs + fill.unitMs[fu]
+            fu = fu + 1
         let genStart: I64 = module_loader.loadClockMillis()
         generics = instantiateGenerics(env = env, units = units, fill = fill)
         var tableEnv: TypeTable = env.types
@@ -1161,6 +1199,12 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
         env = attachTypeInstances(env = env)
         exprTypes = generics.types
         state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
+        var gu: I32 = 0
+        while gu < len(units) && gu < len(generics.unitMs):
+            let genPkgAt: I32 = segmentIndexByName(segments = segments, name = unitPackages[gu])
+            if genPkgAt >= 0:
+                segments[genPkgAt].genericMs = segments[genPkgAt].genericMs + generics.unitMs[gu]
+            gu = gu + 1
     else:
         let fillStart: I64 = module_loader.loadClockMillis()
         exprTypes = makeExprTypes(units)
@@ -1205,8 +1249,168 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
     state.env = env
     state.exprTypes = exprTypes
     state.generics = generics
-    return state
+    return attachShardsTo(state = state, dirty = recomputed)
 
 ; 装配入口：无前态时按全量包组装配，等价于首轮分段装配。
 assembleFresh|func(groups: Array<module_loader.PackageUnits>,) -> (AssemblyState,):
     return assemblePackages(groups = groups, previous = AssemblyState())
+
+; 单包独立装配（不挂分片）：只装一个包，依赖以接口摘要为输入，不读依赖单元与整工作区环境。
+; 依赖符号只并入查找表，类型闭包物化进本池，依赖摘要进包摘要键；结果状态只含本包包段。
+; 并行包段用这一条：分片由合并后统一切出，免得任务内切出的分片持有重装载单元副本。
+assembleIndependentBare|func(group: module_loader.PackageUnits, interfaces: Array<PackageInterface>, stdlibDigest: String,) -> (AssemblyState,):
+    let units: Array<CompilationUnit> = sortedUnits(group.units)
+    var unitPaths: Array<String> = []
+    var unitPackages: Array<String> = []
+    var unitDigests: Array<String> = []
+    var i: I32 = 0
+    while i < len(units):
+        unitPaths = unitPaths.append(units[i].path)
+        unitPackages = unitPackages.append(group.name)
+        unitDigests = unitDigests.append(units[i].textDigest)
+        i = i + 1
+    var plan: GroupPlan = GroupPlan()
+    plan.name = group.name
+    plan.rootPath = group.rootPath
+    plan.requires = summarySortedTexts(items = group.requires)
+    plan.sourceDigest = packageSourceDigest(units = units)
+    plan.declSurface = packageDeclSurfaceDigest(units = units)
+    let registerStart: I64 = module_loader.loadClockMillis()
+    plan.table = registerPackage(group.units)
+    plan.registerMs = (module_loader.loadClockMillis() - registerStart) as I32
+    var lookupTable: SymbolTable = plan.table
+    var pool: TypePool = TypePool()
+    var ifaceDecls: Array<InterfaceDecl> = []
+    var ifaceMembers: Array<TypeMember> = []
+    var depRows: Array<DependencyDigest> = []
+    var d: I32 = 0
+    while d < len(plan.requires):
+        var row: DependencyDigest = DependencyDigest()
+        row.name = plan.requires[d]
+        let at: I32 = interfaceIndexByName(interfaces = interfaces, name = plan.requires[d])
+        if at >= 0:
+            let iface: PackageInterface = interfaces[at]
+            row.digest = iface.interfaceDigest
+            let materialized: TypeMaterialize = materializeInterface(pool = pool, iface = iface)
+            pool = materialized.pool
+            lookupTable = mergeInterfaceSymbols(table = lookupTable, iface = iface)
+            let translatedDecls: Array<InterfaceDecl> = translateInterfaceDecls(iface = iface, mapping = materialized.map)
+            var td: I32 = 0
+            while td < len(translatedDecls):
+                ifaceDecls = ifaceDecls.append(translatedDecls[td])
+                td = td + 1
+            let translatedMembers: Array<TypeMember> = translateInterfaceMembers(iface = iface, mapping = materialized.map)
+            td = 0
+            while td < len(translatedMembers):
+                ifaceMembers = ifaceMembers.append(translatedMembers[td])
+                td = td + 1
+        depRows = depRows.append(row)
+        d = d + 1
+    let deps: Array<DependencyDigest> = sortedDependencyDigests(items = depRows)
+    let params: TypeParams = collectTypeParams(units = units, pool = pool)
+    pool = params.pool
+    var resolveEnv: TypeEnv = TypeEnv()
+    resolveEnv.units = units
+    resolveEnv.table = lookupTable
+    resolveEnv.genericBindings = params.bindings
+    resolveEnv.interfaceDecls = ifaceDecls
+    var stage: TypePass = TypePass()
+    stage.pool = pool
+    let errFrom: I32 = len(pool.errors)
+    let resolveStart: I64 = module_loader.loadClockMillis()
+    var k: I32 = 0
+    while k < len(units):
+        stage = resolveUnit(stage = stage, env = resolveEnv, unitIndex = k)
+        k = k + 1
+    let resolveMs: I32 = (module_loader.loadClockMillis() - resolveStart) as I32
+    pool = stage.pool
+    var seg: PackageSegment = PackageSegment()
+    seg.name = plan.name
+    seg.rootPath = plan.rootPath
+    seg.requires = plan.requires
+    seg.unitPaths = unitPaths
+    seg.sourceDigest = plan.sourceDigest
+    seg.declSurface = plan.declSurface
+    seg.stdlibDigest = stdlibDigest
+    seg.symbolsTable = plan.table
+    seg.bindings = stage.bindings
+    seg.members = stage.members
+    seg.resolveErrors = errorSlice(items = pool.errors, from = errFrom, to = len(pool.errors))
+    seg.recomputed = true
+    seg.registerMs = plan.registerMs
+    seg.resolveMs = resolveMs
+    var unitIdx: Array<I32> = []
+    k = 0
+    while k < len(units):
+        unitIdx = insertSortedIndex(items = unitIdx, value = k)
+        k = k + 1
+    let summary: PackageSummary = packageSummary(name = plan.name, rootPath = plan.rootPath, units = units, allUnits = units, unitIndices = unitIdx, bindings = seg.bindings, pool = pool, table = seg.symbolsTable, stdlibDigest = stdlibDigest, dependencyDigests = deps)
+    seg.summary = summary
+    seg.interfaceDigest = summary.interfaceDigest
+    seg.dependencyDigests = deps
+    var cycleStage: TypePass = TypePass()
+    cycleStage.pool = pool
+    cycleStage.bindings = seg.bindings
+    cycleStage.members = seg.members
+    cycleStage = checkTypeCycles(cycleStage)
+    pool = cycleStage.pool
+    var mergedTypes: TypeTable = TypeTable()
+    mergedTypes.pool = pool
+    mergedTypes.bindings = seg.bindings
+    mergedTypes.members = seg.members
+    mergedTypes.unitStart = unitStarts(bindings = seg.bindings, unitCount = len(units))
+    var segments: Array<PackageSegment> = []
+    segments = segments.append(seg)
+    var recomputed: Array<String> = []
+    recomputed = recomputed.append(plan.name)
+    var state: AssemblyState = AssemblyState()
+    state.revision = 1
+    state.unitPaths = unitPaths
+    state.unitPackages = unitPackages
+    state.unitDigests = unitDigests
+    state.segments = segments
+    state.recomputed = recomputed
+    state.reused = []
+    state.table = lookupTable
+    state.types = mergedTypes
+    state.registerMs = plan.registerMs
+    state.resolveMs = resolveMs
+    var envMembers: Array<TypeMember> = []
+    var mi: I32 = 0
+    while mi < len(mergedTypes.members):
+        envMembers = envMembers.append(mergedTypes.members[mi])
+        mi = mi + 1
+    mi = 0
+    while mi < len(ifaceMembers):
+        envMembers = envMembers.append(ifaceMembers[mi])
+        mi = mi + 1
+    var envTypes: TypeTable = mergedTypes
+    envTypes.members = envMembers
+    var env: MemberEnv = makeMemberEnv(units = units, table = lookupTable, types = envTypes)
+    env.interfaceDecls = ifaceDecls
+    env = preinternTypeInstances(env = env)
+    env = attachTypeInstances(env = env)
+    state.env = env
+    if len(units) > 0:
+        let fillStart: I64 = module_loader.loadClockMillis()
+        let fill: ExprFill = fillExprTypes(env = env, units = units)
+        state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+        state.segments[0].fillMs = state.fillMs
+        let genStart: I64 = module_loader.loadClockMillis()
+        var generics: GenericFill = instantiateGenerics(env = env, units = units, fill = fill)
+        var tableEnv: TypeTable = env.types
+        tableEnv.pool = generics.pool
+        env.types = tableEnv
+        env = attachTypeInstances(env = env)
+        state.env = env
+        state.exprTypes = generics.types
+        state.generics = generics
+        state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
+        state.segments[0].genericMs = state.genericMs
+    return state
+
+; 单包独立装配：只装一个包，依赖以接口摘要为输入，不读依赖单元与整工作区环境。
+; 依赖符号只并入查找表，类型闭包物化进本池，依赖摘要进包摘要键；结果状态挂好本包分片。
+assembleIndependent|func(group: module_loader.PackageUnits, interfaces: Array<PackageInterface>, stdlibDigest: String,) -> (AssemblyState,):
+    let state: AssemblyState = assembleIndependentBare(group = group, interfaces = interfaces, stdlibDigest = stdlibDigest)
+    return attachShardsTo(state = state, dirty = [])

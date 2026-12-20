@@ -1,0 +1,490 @@
+; 包级并行检查：全局环境与深链推断就绪后，按包把体检查与表达式检查分给并发任务；
+; 成员环境与表达式类型改存纯值快照跨任务传递（语法树拆成五张值数组，任务内重装语法树对象）。
+[check_parallel|import]
+diagnosticsModule = "../../../diagnostics"
+syntaxModule = "../../../syntax"
+module_loader = "../../../module-loader"
+package = "../../../package"
+semantics = "../../../semantics"
+
+; 单元快照：语法树按五张值数组拆存，跨任务传值时不携带引用对象。
+(CheckUnitSnap)
+path: String = ""
+text: String = ""
+textDigest: String = ""
+bytes: Array<U8> = []
+segments: Array<syntaxModule.Segment> = []
+tokens: Array<syntaxModule.Token> = []
+comments: Array<syntaxModule.Comment> = []
+astTypes: Array<syntaxModule.TypeNode> = []
+astExprs: Array<syntaxModule.ExprNode> = []
+astStmts: Array<syntaxModule.StmtNode> = []
+astDecls: Array<syntaxModule.DeclNode> = []
+astItems: Array<I32> = []
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+issues: Array<syntaxModule.LexIssue> = []
+warnings: Array<syntaxModule.LexWarning> = []
+
+; 成员环境快照：单元表改存单元快照，其余表项保持原值类型。
+(CheckEnvSnap)
+units: Array<CheckUnitSnap> = []
+table: semantics.SymbolTable = semantics.SymbolTable()
+types: semantics.TypeTable = semantics.TypeTable()
+symbols: semantics.SymbolIndex = semantics.SymbolIndex()
+decls: semantics.DeclIndex = semantics.DeclIndex()
+builtins: Array<semantics.BuiltinMember> = []
+functions: Array<semantics.BuiltinFunction> = []
+genericBindings: Array<semantics.GenericBinding> = []
+compositions: Array<semantics.TypeComposition> = []
+nominalNames: Array<String> = []
+nominalIds: Array<I32> = []
+interfaceDecls: Array<semantics.InterfaceDecl> = []
+
+; 单元转快照：语法树五张池拆成值数组，其余字段原样复制。
+cpUnitToSnap|func(_u: module_loader.CompilationUnit,) -> (CheckUnitSnap,):
+    var out: CheckUnitSnap = CheckUnitSnap()
+    out.path = _u.path
+    out.text = _u.text
+    out.textDigest = _u.textDigest
+    out.bytes = _u.bytes
+    out.segments = _u.segments
+    out.tokens = _u.tokens
+    out.comments = _u.comments
+    out.astTypes = _u.ast.types
+    out.astExprs = _u.ast.exprs
+    out.astStmts = _u.ast.stmts
+    out.astDecls = _u.ast.decls
+    out.astItems = _u.ast.items
+    out.diagnostics = _u.diagnostics
+    out.issues = _u.issues
+    out.warnings = _u.warnings
+    return out
+
+; 快照转单元：新建语法树对象装入五张值数组，单元下标与树内引用保持原序。
+cpUnitFromSnap|func(_s: CheckUnitSnap,) -> (module_loader.CompilationUnit,):
+    var out: module_loader.CompilationUnit = module_loader.CompilationUnit()
+    out.path = _s.path
+    out.text = _s.text
+    out.textDigest = _s.textDigest
+    out.bytes = _s.bytes
+    out.segments = _s.segments
+    out.tokens = _s.tokens
+    out.comments = _s.comments
+    var ast: syntaxModule.Ast = syntaxModule.Ast()
+    ast.types = _s.astTypes
+    ast.exprs = _s.astExprs
+    ast.stmts = _s.astStmts
+    ast.decls = _s.astDecls
+    ast.items = _s.astItems
+    out.ast = ast
+    out.diagnostics = _s.diagnostics
+    out.issues = _s.issues
+    out.warnings = _s.warnings
+    return out
+
+; 单元表转快照：逐项拆树，返回同序快照表。
+cpUnitsToSnap|func(_items: Array<module_loader.CompilationUnit>,) -> (Array<CheckUnitSnap>,):
+    var out: Array<CheckUnitSnap> = []
+    var i: I32 = 0
+    while i < len(_items):
+        out = out.append(cpUnitToSnap(_items[i]))
+        i = i + 1
+    return out
+
+; 快照表转单元：逐项重装语法树，返回同序单元表。
+cpUnitsFromSnap|func(_items: Array<CheckUnitSnap>,) -> (Array<module_loader.CompilationUnit>,):
+    var out: Array<module_loader.CompilationUnit> = []
+    var i: I32 = 0
+    while i < len(_items):
+        out = out.append(cpUnitFromSnap(_items[i]))
+        i = i + 1
+    return out
+
+; 成员环境转快照带单元：单元表逐项拆树，其余表项原样带出。
+cpEnvToSnap|func(_env: semantics.MemberEnv,) -> (CheckEnvSnap,):
+    var out: CheckEnvSnap = CheckEnvSnap()
+    out.units = cpUnitsToSnap(_env.units)
+    out.table = _env.table
+    out.types = _env.types
+    out.symbols = _env.symbols
+    out.decls = _env.decls
+    out.builtins = _env.builtins
+    out.functions = _env.functions
+    out.genericBindings = _env.genericBindings
+    out.compositions = _env.compositions
+    out.nominalNames = _env.nominalNames
+    out.nominalIds = _env.nominalIds
+    out.interfaceDecls = _env.interfaceDecls
+    return out
+
+; 快照转成员环境值：复位全部表项，单元表由调用方装回。
+cpEnvFromSnap|func(_s: CheckEnvSnap,) -> (semantics.MemberEnv,):
+    var out: semantics.MemberEnv = semantics.MemberEnv()
+    out.table = _s.table
+    out.types = _s.types
+    out.symbols = _s.symbols
+    out.decls = _s.decls
+    out.builtins = _s.builtins
+    out.functions = _s.functions
+    out.genericBindings = _s.genericBindings
+    out.compositions = _s.compositions
+    out.nominalNames = _s.nominalNames
+    out.nominalIds = _s.nominalIds
+    out.interfaceDecls = _s.interfaceDecls
+    return out
+
+; 包组结果：任务内各单位体检查与表达式检查诊断、缺口汇总。
+{CheckJobOut}
+bodies: Array<diagnosticsModule.Diagnostic> = []
+bodyGaps: Array<semantics.TypeGap> = []
+exprs: Array<diagnosticsModule.Diagnostic> = []
+exprGaps: Array<semantics.TypeGap> = []
+
+; 整批结果：各任务诊断与缺口按任务序汇总。
+(CheckBatchOut)
+ok: Bool = false
+bodies: Array<diagnosticsModule.Diagnostic> = []
+bodyGaps: Array<semantics.TypeGap> = []
+exprs: Array<diagnosticsModule.Diagnostic> = []
+exprGaps: Array<semantics.TypeGap> = []
+
+; 检查任务：一次重装单元与成员环境，按活动单元下标逐单元跑体检查与表达式检查。
+cpCheckJobWorker|func(active: Array<I32>, finalSnap: CheckEnvSnap, typesFinal: semantics.ExprTypes, unitPackages: Array<String>, skips: Array<package.PlanSkip>,) => (CheckJobOut,):
+    var out: CheckJobOut = CheckJobOut()
+    let restored: Array<module_loader.CompilationUnit> = cpUnitsFromSnap(finalSnap.units)
+    var envFinal: semantics.MemberEnv = cpEnvFromSnap(finalSnap)
+    envFinal.units = restored
+    var bodyAcc: BodyDiagnostics = BodyDiagnostics()
+    var exprAcc: ExprDiagnostics = ExprDiagnostics()
+    var ai: I32 = 0
+    while ai < len(active):
+        let u: I32 = active[ai]
+        let names: Array<String> = module_loader.skipNamesFor(items = skips, package = unitPackages[u])
+        let bytes: Array<U8> = tempUtf8Bytes(restored[u].text)
+        var di: I32 = 0
+        while di < len(restored[u].ast.items):
+            bodyAcc = checkDeclBodies(env = envFinal, types = typesFinal, unitIndex = u, declId = restored[u].ast.items[di], bytes = bytes, out = bodyAcc, strict = false)
+            di = di + 1
+        let check: ExprCheck = semantics.checkUnitExprsGated(env = envFinal, unitIndex = u, types = typesFinal, skips = names, strict = false)
+        let one: Array<diagnosticsModule.Diagnostic> = exprDiagnostics(check)
+        di = 0
+        while di < len(one):
+            exprAcc.diagnostics = exprAcc.diagnostics.append(one[di])
+            di = di + 1
+        di = 0
+        while di < len(check.gaps):
+            exprAcc.gaps = exprAcc.gaps.append(check.gaps[di])
+            di = di + 1
+        ai = ai + 1
+    out.bodies = bodyAcc.diagnostics
+    out.bodyGaps = bodyAcc.gaps
+    out.exprs = exprAcc.diagnostics
+    out.exprGaps = exprAcc.gaps
+    return ok(out)
+
+; 分块调度：同步体内最多八任务并发，按块内序等待；任一失败回空表交调用方回退串行。
+cpRunJobChunk|func(jobActive: Array<Array<I32>>, finalSnap: CheckEnvSnap, typesFinal: semantics.ExprTypes, unitPackages: Array<String>, skips: Array<package.PlanSkip>, base: I32, count: I32,) -> (Array<CheckJobOut>,):
+    var out: Array<CheckJobOut> = []
+    if count <= 0:
+        return out
+    var empty: Array<CheckJobOut> = []
+    let jf0 = cpCheckJobWorker(active = jobActive[base + 0], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    if count == 1:
+        let jw0 = wait jf0
+        match jw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let jf1 = cpCheckJobWorker(active = jobActive[base + 1], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    if count == 2:
+        let jw0 = wait jf0
+        match jw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw1 = wait jf1
+        match jw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let jf2 = cpCheckJobWorker(active = jobActive[base + 2], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    if count == 3:
+        let jw0 = wait jf0
+        match jw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw1 = wait jf1
+        match jw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw2 = wait jf2
+        match jw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let jf3 = cpCheckJobWorker(active = jobActive[base + 3], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    if count == 4:
+        let jw0 = wait jf0
+        match jw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw1 = wait jf1
+        match jw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw2 = wait jf2
+        match jw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw3 = wait jf3
+        match jw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let jf4 = cpCheckJobWorker(active = jobActive[base + 4], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    if count == 5:
+        let jw0 = wait jf0
+        match jw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw1 = wait jf1
+        match jw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw2 = wait jf2
+        match jw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw3 = wait jf3
+        match jw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw4 = wait jf4
+        match jw4:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let jf5 = cpCheckJobWorker(active = jobActive[base + 5], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    if count == 6:
+        let jw0 = wait jf0
+        match jw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw1 = wait jf1
+        match jw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw2 = wait jf2
+        match jw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw3 = wait jf3
+        match jw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw4 = wait jf4
+        match jw4:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw5 = wait jf5
+        match jw5:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let jf6 = cpCheckJobWorker(active = jobActive[base + 6], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    if count == 7:
+        let jw0 = wait jf0
+        match jw0:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw1 = wait jf1
+        match jw1:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw2 = wait jf2
+        match jw2:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw3 = wait jf3
+        match jw3:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw4 = wait jf4
+        match jw4:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw5 = wait jf5
+        match jw5:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        let jw6 = wait jf6
+        match jw6:
+            case .ok(v,):
+                out = out.append(v)
+            case .err(e,):
+                return empty
+        return out
+
+    let jf7 = cpCheckJobWorker(active = jobActive[base + 7], finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips)
+    let jw0 = wait jf0
+    match jw0:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let jw1 = wait jf1
+    match jw1:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let jw2 = wait jf2
+    match jw2:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let jw3 = wait jf3
+    match jw3:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let jw4 = wait jf4
+    match jw4:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let jw5 = wait jf5
+    match jw5:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let jw6 = wait jf6
+    match jw6:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    let jw7 = wait jf7
+    match jw7:
+        case .ok(v,):
+            out = out.append(v)
+        case .err(e,):
+            return empty
+    return out
+
+; 并行检查入口：待检单元按轮分到最多八个任务，每任务共享一份值快照；结果按任务序汇总。
+runPackageCheckBatch|func(ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>, unitPackages: Array<String>, envFinal: semantics.MemberEnv, typesFinal: semantics.ExprTypes, checked: semantics.CheckSet, skips: Array<package.PlanSkip>,) -> (CheckBatchOut,):
+    var out: CheckBatchOut = CheckBatchOut()
+    if len(ws.packages) < 2:
+        return out
+    var active: Array<I32> = []
+    var ui: I32 = 0
+    while ui < len(units):
+        if semantics.unitChecked(set = checked, at = ui):
+            active = active.append(ui)
+        ui = ui + 1
+    if len(active) == 0:
+        out.ok = true
+        return out
+    var jobs: I32 = len(active)
+    if jobs > 8:
+        jobs = 8
+    var jobActive: Array<Array<I32>> = []
+    var ji: I32 = 0
+    while ji < jobs:
+        jobActive = jobActive.append([])
+        ji = ji + 1
+    var pos: I32 = 0
+    while pos < len(active):
+        let at: I32 = pos % jobs
+        jobActive[at] = jobActive[at].append(active[pos])
+        pos = pos + 1
+    let finalSnap: CheckEnvSnap = cpEnvToSnap(envFinal)
+    let part: Array<CheckJobOut> = cpRunJobChunk(jobActive = jobActive, finalSnap = finalSnap, typesFinal = typesFinal, unitPackages = unitPackages, skips = skips, base = 0, count = jobs)
+    if len(part) != jobs:
+        return out
+    var i: I32 = 0
+    while i < len(part):
+        let res: CheckJobOut = part[i]
+        var bi: I32 = 0
+        while bi < len(res.bodies):
+            out.bodies = out.bodies.append(res.bodies[bi])
+            bi = bi + 1
+        bi = 0
+        while bi < len(res.bodyGaps):
+            out.bodyGaps = out.bodyGaps.append(res.bodyGaps[bi])
+            bi = bi + 1
+        bi = 0
+        while bi < len(res.exprs):
+            out.exprs = out.exprs.append(res.exprs[bi])
+            bi = bi + 1
+        bi = 0
+        while bi < len(res.exprGaps):
+            out.exprGaps = out.exprGaps.append(res.exprGaps[bi])
+            bi = bi + 1
+        i = i + 1
+    out.ok = true
+    return out

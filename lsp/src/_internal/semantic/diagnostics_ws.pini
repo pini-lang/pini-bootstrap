@@ -20,6 +20,25 @@ key: String = ""
 unitPath: String = ""
 diagnostics: Array<diagnosticsModule.Diagnostic> = []
 
+; 包诊断常驻估算：包诊断切片逐条按文件、码、消息与标签累加字节，切头固定三十二字节。
+packageDiagnosticResidentBytes|func(_state: WorkspaceState, _packageName: String,) -> (I32,):
+    var n: I32 = 32
+    var s: I32 = 0
+    while s < len(_state.packageDiagnostics):
+        let slice: PackageDiagnosticSlice = _state.packageDiagnostics[s]
+        if slice.packageName == _packageName:
+            var i: I32 = 0
+            while i < len(slice.diagnostics):
+                let d: diagnosticsModule.Diagnostic = slice.diagnostics[i]
+                n = n + 64 + len(d.file) + len(d.code) + len(d.message)
+                var li: I32 = 0
+                while li < len(d.labels):
+                    n = n + 24 + len(d.labels[li].message)
+                    li = li + 1
+                i = i + 1
+        s = s + 1
+    return n
+
 ; 造诊断：给定偏移时挂零宽主标签，无偏移只留文件头。
 wsDiagnostic|func(_file: String, _category: diagnosticsModule.Category, _severity: diagnosticsModule.Severity, _code: String, _message: String, _offset: I32,) -> (diagnosticsModule.Diagnostic,):
     var out: diagnosticsModule.Diagnostic = diagnosticsModule.makeDiagnostic(file = _file, category = _category, severity = _severity, code = _code, message = _message)
@@ -474,6 +493,7 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
     while s < len(_state.assembly.segments):
         if bgCancelled():
             return out
+        let bodySegStart: I64 = nowMillis()
         let seg: semantics.PackageSegment = _state.assembly.segments[s]
         let key: String = semantics.assemblyKeyOf(summary = seg.summary)
         let envKey: String = semantics.packageEnvKeyOf(summary = seg.summary)
@@ -533,6 +553,7 @@ workspaceDiagnostics|func(_state: WorkspaceState, _ws: module_loader.WorkspaceUn
             slice.key = key
             slice.diagnostics = computed
         slices = slices.append(slice)
+        _state.assembly.segments[s].bodyMs = profileElapsed(bodySegStart)
         s = s + 1
     _state.packageDiagnostics = slices
     _state.unitDiagnostics = newUnits
@@ -577,6 +598,8 @@ workspaceLspDiagnostics|func(_state: WorkspaceState, _unit: I32, _limit: I32,) -
 workspaceDiagnosticsArrayJson|func(_server: LspServer, _doc: DocumentState,) -> (String,):
     let state: WorkspaceState = _server.workspace
     if !workspaceAvailable(_server):
+        if _server.cacheEnabled:
+            return cacheDiagnosticsArrayJson(_server, _doc)
         return ""
     let unitAt: I32 = documentUnitIndex(_server, state, _doc.uri)
     if unitAt < 0:

@@ -2,19 +2,57 @@
 ; 阶段表按固定次序预置，未走到的阶段记零；配置关闭时只留空阶段表。
 [profile|import]
 support = "../../../../packages/support"
+hostproc = "../../../../packages/hostproc"
+
+[profile_sync|foreign]
+getpid: () -> (I32,)
 
 ; 阶段计时条目：阶段名与本次刷新该阶段耗时毫秒。
 (PhaseTiming)
 name: String = ""
 elapsedMs: I32 = 0
 
-; 工作区刷新画像：阶段表、总耗时、缓存命中数与轮次。
+; 包级计时条目：一个包在注册、解析、填表、泛型、体检查与出现表各阶段的毫秒；
+; 另带包段分片、出现表与诊断切片的常驻字节估算，residentBytes 为三者之和。
+(PackageTiming)
+name: String = ""
+registerMs: I32 = 0
+resolveMs: I32 = 0
+fillMs: I32 = 0
+genericMs: I32 = 0
+bodyMs: I32 = 0
+occurrenceMs: I32 = 0
+shardBytes: I32 = 0
+occurrenceBytes: I32 = 0
+diagnosticBytes: I32 = 0
+residentBytes: I32 = 0
+
+; 工作区刷新画像：阶段表、总耗时、缓存命中数、轮次与包级计时表。
 {WorkspaceProfile}
 enabled: Bool = false
 phases: Array<PhaseTiming> = []
+packages: Array<PackageTiming> = []
 totalMs: I32 = 0
 cachedUnits: I32 = 0
 revision: I32 = 0
+totalResidentBytes: I32 = 0
+restoredPackages: I32 = 0
+processRssKb: I32 = 0
+budgetBytes: I32 = 0
+overBudget: Bool = false
+
+; 进程常驻内存：取 ps 的 RSS（KB）；取不到答 -1，不把缺读数当零。
+measureProcessRssKb|func() -> (I32,):
+    let pid: I32 = unsafe getpid()
+    if pid <= 0:
+        return -1
+    let out: hostproc.ProcessOutcome = hostproc.runProcess(argv = ["/bin/ps", "-o", "rss=", "-p", "\(pid)"], keepOutput = true)
+    if out.code != 0:
+        return -1
+    let text: String = trimSpaces(out.stdoutText)
+    if len(text) == 0:
+        return -1
+    return parseDecimal(text)
 
 ; 经过毫秒：从起点到当前的毫秒差折成 I32，供阶段表与 JSON 字符串化。
 profileElapsed|func(_startMs: I64,) -> (I32,):
@@ -67,7 +105,7 @@ profileAddPhase|func(_profile: WorkspaceProfile, _name: String, _ms: I32,) -> ()
     _profile.phases = _profile.phases.append(row)
     return
 
-; 画像 JSON：总耗时、缓存命中数与阶段名耗时数组。
+; 画像 JSON：总耗时、缓存命中数、阶段名耗时数组与包级计时数组。
 profileJson|func(_profile: WorkspaceProfile,) -> (String,):
     var stages: Array<String> = []
     var i: I32 = 0
@@ -77,8 +115,35 @@ profileJson|func(_profile: WorkspaceProfile,) -> (String,):
         row = row.append(support.jsonMember("ms", "\(_profile.phases[i].elapsedMs)"))
         stages = stages.append(support.jsonObjectText(row))
         i = i + 1
+    var packages: Array<String> = []
+    var pk: I32 = 0
+    while pk < len(_profile.packages):
+        let one: PackageTiming = _profile.packages[pk]
+        var row: Array<support.JsonMember> = []
+        row = row.append(support.jsonMember("name", support.jsonEscapeText(one.name)))
+        row = row.append(support.jsonMember("registerMs", "\(one.registerMs)"))
+        row = row.append(support.jsonMember("resolveMs", "\(one.resolveMs)"))
+        row = row.append(support.jsonMember("fillMs", "\(one.fillMs)"))
+        row = row.append(support.jsonMember("genericMs", "\(one.genericMs)"))
+        row = row.append(support.jsonMember("bodyMs", "\(one.bodyMs)"))
+        row = row.append(support.jsonMember("occurrenceMs", "\(one.occurrenceMs)"))
+        row = row.append(support.jsonMember("shardBytes", "\(one.shardBytes)"))
+        row = row.append(support.jsonMember("occurrenceBytes", "\(one.occurrenceBytes)"))
+        row = row.append(support.jsonMember("diagnosticBytes", "\(one.diagnosticBytes)"))
+        row = row.append(support.jsonMember("residentBytes", "\(one.residentBytes)"))
+        packages = packages.append(support.jsonObjectText(row))
+        pk = pk + 1
     var fields: Array<support.JsonMember> = []
     fields = fields.append(support.jsonMember("totalMs", "\(_profile.totalMs)"))
     fields = fields.append(support.jsonMember("cachedUnits", "\(_profile.cachedUnits)"))
+    fields = fields.append(support.jsonMember("totalResidentBytes", "\(_profile.totalResidentBytes)"))
+    fields = fields.append(support.jsonMember("restoredPackages", "\(_profile.restoredPackages)"))
+    fields = fields.append(support.jsonMember("processRssKb", "\(_profile.processRssKb)"))
+    fields = fields.append(support.jsonMember("budgetBytes", "\(_profile.budgetBytes)"))
+    var overText: String = "false"
+    if _profile.overBudget:
+        overText = "true"
+    fields = fields.append(support.jsonMember("overBudget", overText))
     fields = fields.append(support.jsonMember("stages", support.jsonArrayText(stages)))
+    fields = fields.append(support.jsonMember("packages", support.jsonArrayText(packages)))
     return support.jsonObjectText(fields)

@@ -1,0 +1,175 @@
+; 包段分片：分片切出与整装配一致、稳定符号键索引归属与按包常驻字节归因。
+[shard_test|import]
+syntax = "../../syntax"
+module_loader = "../../module-loader"
+
+; 分片造包组：单单元包，依赖名进 requires。
+分片造包组|func(name: String, rootPath: String, requires: Array<String>, unitPath: String, source: String,) -> (module_loader.PackageUnits,):
+    var group: module_loader.PackageUnits = module_loader.PackageUnits()
+    group.name = name
+    group.rootPath = rootPath
+    group.requires = requires
+    let loaded: UnitLoad = module_loader.loadUnit(path = unitPath, text = source)
+    assert(!loaded.failed, "样例应可加载：" + unitPath)
+    group.units = group.units.append(loaded.unit)
+    return group
+
+; 分片基础源：结构、字段与返回入参加一的函数。
+分片基础源|func() -> (String,):
+    return "(点)\n    x: I32 = 0\n    y: I32 = 0\n\n甲|func(x: I32,) -> (I32,):\n    return x + 1\n"
+
+; 分片中继源：导入基础包，签名带依赖类型并调用基础函数，另留一个只用内建类型的函数。
+分片中继源|func() -> (String,):
+    return "[base|import]\nbase = \"../../../base\"\n\n读横|func(p: 点,) -> (I32,):\n    return base.甲(x = p.x)\n\n中值|func(x: I32,) -> (I32,):\n    return x + 2\n"
+
+; 分片应用源：导入中继包，调用中继函数。
+分片应用源|func() -> (String,):
+    return "[mid|import]\nmid = \"../../../mid\"\n\n入口|func(x: I32,) -> (I32,):\n    return mid.中值(x)\n"
+
+; 分片造三包：base、mid 依赖 base，app 依赖 mid。
+分片造三包|func() -> (Array<module_loader.PackageUnits>,):
+    var groups: Array<module_loader.PackageUnits> = []
+    var 无依赖: Array<String> = []
+    groups = groups.append(分片造包组(name = "base", rootPath = "base", requires = 无依赖, unitPath = "base/src/api/main.pini", source = 分片基础源()))
+    var 中依赖: Array<String> = ["base"]
+    groups = groups.append(分片造包组(name = "mid", rootPath = "mid", requires = 中依赖, unitPath = "mid/src/api/main.pini", source = 分片中继源()))
+    var 应用依赖: Array<String> = ["mid"]
+    groups = groups.append(分片造包组(name = "app", rootPath = "app", requires = 应用依赖, unitPath = "app/src/api/main.pini", source = 分片应用源()))
+    return groups
+
+; 分片绑定一致：分片内绑定按单元路径、声明下标与池内类型指纹与全局对应绑定一致。
+分片绑定一致|func(state: AssemblyState, seg: PackageSegment,) -> (Bool,):
+    let shard: PackageShard = seg.shard
+    if len(shard.types.bindings) != len(seg.bindings):
+        return false
+    var i: I32 = 0
+    while i < len(seg.bindings):
+        let gb: TypeBinding = seg.bindings[i]
+        let sb: TypeBinding = shard.types.bindings[i]
+        if sb.unit < 0 || sb.unit >= len(shard.unitPaths):
+            return false
+        if shard.unitPaths[sb.unit] != state.unitPaths[gb.unit] || sb.decl != gb.decl:
+            return false
+        if typeFingerprint(pool = state.env.types.pool, id = gb.typeId) != typeFingerprint(pool = shard.types.pool, id = sb.typeId):
+            return false
+        i = i + 1
+    return true
+
+; 分片成员一致：分片内成员类型指纹序列与全局对应成员一致。
+分片成员一致|func(state: AssemblyState, seg: PackageSegment,) -> (Bool,):
+    let shard: PackageShard = seg.shard
+    if len(shard.types.members) != len(seg.members):
+        return false
+    var i: I32 = 0
+    while i < len(seg.members):
+        let gm: TypeMember = seg.members[i]
+        let sm: TypeMember = shard.types.members[i]
+        if !sameKey(first = gm.ownerKey, second = sm.ownerKey) || gm.form != sm.form || len(gm.types) != len(sm.types):
+            return false
+        var t: I32 = 0
+        while t < len(gm.types):
+            if typeFingerprint(pool = state.env.types.pool, id = gm.types[t]) != typeFingerprint(pool = shard.types.pool, id = sm.types[t]):
+                return false
+            t = t + 1
+        i = i + 1
+    return true
+
+; 分片表达式类型一致：分片内每单元类型行与全局对应单元类型行逐槽指纹一致。
+分片表达式类型一致|func(state: AssemblyState, seg: PackageSegment,) -> (Bool,):
+    let shard: PackageShard = seg.shard
+    var u: I32 = 0
+    while u < len(shard.unitPaths):
+        let globalAt: I32 = unitIndexInPaths(paths = state.unitPaths, path = shard.unitPaths[u])
+        if globalAt < 0 || globalAt >= len(state.exprTypes.units) || u >= len(shard.exprTypes.units):
+            return false
+        let grow: Array<I32> = state.exprTypes.units[globalAt].types
+        let srow: Array<I32> = shard.exprTypes.units[u].types
+        if len(grow) != len(srow):
+            return false
+        var s: I32 = 0
+        while s < len(grow):
+            if typeFingerprint(pool = state.env.types.pool, id = grow[s]) != typeFingerprint(pool = shard.types.pool, id = srow[s]):
+                return false
+            s = s + 1
+        u = u + 1
+    return true
+
+; 分片切出与整装配一致：三段分片自带成员环境、类型池与表达式类型，绑定、成员与类型行对拍全局。
+分片切出与整装配一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 分片造三包()
+    let state: AssemblyState = assembleFresh(groups = groups)
+    assert(len(state.segments) == 3, "应有三段")
+    var s: I32 = 0
+    while s < len(state.segments):
+        let seg: PackageSegment = state.segments[s]
+        let shard: PackageShard = seg.shard
+        assert(shard.name == seg.name, "分片包名应与段相同")
+        assert(sameTextList(first = shard.unitPaths, second = seg.unitPaths), "分片单元路径应与段相同")
+        assert(len(shard.env.units) == len(seg.unitPaths), "分片成员环境只装本包单元")
+        assert(len(shard.table.symbols) == len(seg.symbolsTable.symbols), "分片符号表应与段符号切片同长")
+        assert(shard.residentBytes > 0, "分片应记常驻字节")
+        assert(分片绑定一致(state = state, seg = seg), "分片绑定应与全局一致：" + seg.name)
+        assert(分片成员一致(state = state, seg = seg), "分片成员应与全局一致：" + seg.name)
+        assert(分片表达式类型一致(state = state, seg = seg), "分片表达式类型应与全局一致：" + seg.name)
+        s = s + 1
+    let shards: Array<PackageShard> = shardsOfState(state = state)
+    assert(len(shards) == 3, "分片表应与段数相同")
+    assert(shardIndexByName(shards = shards, name = "app") == 2, "分片查表按包名命中")
+    return
+
+; 稳定符号键索引归属一致：全局每个符号与导入的稳定键经索引落到所属包与包内下标。
+分片稳定符号键索引归属一致|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 分片造三包()
+    let state: AssemblyState = assembleFresh(groups = groups)
+    let index: StableSymbolIndex = state.stableIndex
+    assert(len(index.keys) == len(state.table.symbols), "稳定键数应与全局符号表同长")
+    assert(len(index.importKeys) == len(state.table.imports), "导入稳定键数应与全局导入表同长")
+    var i: I32 = 0
+    while i < len(index.keys):
+        let owner: StableOwner = stableIndexOfKey(index = index, key = index.keys[i], isImport = false)
+        assert(owner.found, "全局符号稳定键应命中索引")
+        assert(owner.packageName == index.packages[i], "归属包应与索引一致")
+        let segAt: I32 = segmentIndexByName(segments = state.segments, name = owner.packageName)
+        assert(segAt >= 0, "归属包应有段")
+        let local: Symbol = state.segments[segAt].symbolsTable.symbols[owner.local]
+        let global: Symbol = state.table.symbols[i]
+        assert(local.spelling == global.spelling && local.kind == global.kind, "符号内容应一致")
+        i = i + 1
+    var k: I32 = 0
+    while k < len(index.importKeys):
+        let impOwner: StableOwner = stableIndexOfKey(index = index, key = index.importKeys[k], isImport = true)
+        assert(impOwner.found && impOwner.isImport, "导入稳定键应命中索引")
+        let segAt2: I32 = segmentIndexByName(segments = state.segments, name = impOwner.packageName)
+        assert(segAt2 >= 0, "导入归属包应有段")
+        assert(state.segments[segAt2].symbolsTable.imports[impOwner.local].spelling == state.table.imports[k].spelling, "导入别名应一致")
+        k = k + 1
+    return
+
+; 分片字节按包归因：分片常驻字节逐包为正，复用轮沿用分片，重切轮字节不变。
+分片字节按包归因|test() -> ():
+    let groups: Array<module_loader.PackageUnits> = 分片造三包()
+    let state: AssemblyState = assembleFresh(groups = groups)
+    var total: I32 = 0
+    var s: I32 = 0
+    while s < len(state.segments):
+        let one: PackageShard = state.segments[s].shard
+        assert(one.residentBytes > 0, "每包分片应有常驻字节")
+        total = total + one.residentBytes
+        s = s + 1
+    assert(total > 0, "包段常驻字节合计应为正")
+    let midShard: PackageShard = state.segments[1].shard
+    assert(midShard.residentBytes >= symbolTableBytes(table = midShard.table), "分片字节应含符号表")
+    let kept: AssemblyState = attachShardsTo(state = state, dirty = [])
+    var m: I32 = 0
+    while m < len(kept.segments):
+        let keptShard: PackageShard = kept.segments[m].shard
+        let origShard: PackageShard = state.segments[m].shard
+        assert(keptShard.residentBytes == origShard.residentBytes, "未脏包分片应沿用")
+        m = m + 1
+    var 脏: Array<String> = ["mid"]
+    let refreshed: AssemblyState = attachShardsTo(state = state, dirty = 脏)
+    let freshMid: PackageShard = refreshed.segments[1].shard
+    assert(freshMid.name == "mid", "重切分片应保留包名")
+    assert(freshMid.residentBytes == midShard.residentBytes, "重切分片字节应与切出时一致")
+    assert(sameTextList(first = refreshed.stableIndex.keys, second = state.stableIndex.keys), "重切后稳定键索引应不变")
+    return

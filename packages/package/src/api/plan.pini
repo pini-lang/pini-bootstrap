@@ -265,19 +265,45 @@ enclosingWorkspace|func(entry: String,) -> (String,):
 ; 依赖闭包：从入口包沿 requires 逐层收，外包计划按拓扑序只留这些包。
 ; 入口不在成员表时答空计划，调用方据此回落到裸包通道。
 closurePlan|func(workspace: String, entryName: String,) -> (BuildPlan,):
+    var entries: Array<String> = []
+    if len(entryName) > 0:
+        entries = entries.append(entryName)
+    return closurePlanMany(workspace = workspace, entryNames = entries)
+
+; 多入口依赖闭包：几个入口包的依赖并集；任一入口不在成员表即答空计划。
+; 测试裁剪按筛选命中的多个包取闭包时走这一条，单入口是它的一元特例；依赖包去测试目标。
+closurePlanMany|func(workspace: String, entryNames: Array<String>,) -> (BuildPlan,):
+    return closurePlanInternal(workspace = workspace, entryNames = entryNames, stripDependencyTests = true)
+
+; 多入口闭包保留测试目标：按需包段复用种子用，依赖包测试也要装，否则复用后符号面不一致。
+closurePlanAllTests|func(workspace: String, entryNames: Array<String>,) -> (BuildPlan,):
+    return closurePlanInternal(workspace = workspace, entryNames = entryNames, stripDependencyTests = false)
+
+closurePlanInternal|func(workspace: String, entryNames: Array<String>, stripDependencyTests: Bool,) -> (BuildPlan,):
     let full: BuildPlan = planWorkspace(workspace)
-    if !full.isOK():
+    if !full.isOK() || len(entryNames) == 0:
         return BuildPlan()
-    var keep: Array<String> = [entryName]
-    var hasEntry: Bool = false
+    var keep: Array<String> = []
+    var e: I32 = 0
+    while e < len(entryNames):
+        let want: String = entryNames[e]
+        var found: Bool = false
+        var i: I32 = 0
+        while i < len(full.packages):
+            if full.packages[i].name == want:
+                found = true
+            i = i + 1
+        if !found:
+            return BuildPlan()
+        if !_containsPlanText(items = keep, value = want):
+            keep = keep.append(want)
+        e = e + 1
     var cursor: I32 = 0
     while cursor < len(keep):
         let name: String = keep[cursor]
         var i: I32 = 0
         while i < len(full.packages):
             if full.packages[i].name == name:
-                if name == entryName:
-                    hasEntry = true
                 var r: I32 = 0
                 while r < len(full.packages[i].requires):
                     let dep: String = full.packages[i].requires[r]
@@ -286,16 +312,28 @@ closurePlan|func(workspace: String, entryName: String,) -> (BuildPlan,):
                     r = r + 1
             i = i + 1
         cursor = cursor + 1
-    if !hasEntry:
-        return BuildPlan()
     var out: BuildPlan = full
     var kept: Array<PackagePlan> = []
     var p: I32 = 0
     while p < len(full.packages):
         if _containsPlanText(items = keep, value = full.packages[p].name):
-            kept = kept.append(full.packages[p])
+            var one: PackagePlan = full.packages[p]
+            if stripDependencyTests && !_containsPlanText(items = entryNames, value = one.name):
+                ; 依赖包只供源码与接口，不装它的测试目标：测试裁剪不发射依赖包的测试。
+                one.targets = withoutTestTargets(targets = one.targets)
+            kept = kept.append(one)
         p = p + 1
     out.packages = kept
+    return out
+
+; 去测试目标：只留库与可执行目标；依赖包进闭包时用，避免装载与发射它的测试源码。
+withoutTestTargets|func(targets: Array<TargetPlan>,) -> (Array<TargetPlan>,):
+    var out: Array<TargetPlan> = []
+    var i: I32 = 0
+    while i < len(targets):
+        if !isTestTarget(targets[i]):
+            out = out.append(targets[i])
+        i = i + 1
     return out
 
 ; 入口计划：工作区根按工作区装配；包目录先按外层工作区取依赖闭包，取不到再按裸包。
@@ -503,8 +541,8 @@ comparePlanText|func(a: String, b: String,) -> (I32,):
     let right: Array<U8> = tempUtf8Bytes(b)
     var i: I32 = 0
     while i < len(left) && i < len(right):
-        let x: I32 = tempByteToInt(left[i])
-        let y: I32 = tempByteToInt(right[i])
+        let x: I32 = left[i] as I32
+        let y: I32 = right[i] as I32
         if x < y:
             return -1
         if x > y:

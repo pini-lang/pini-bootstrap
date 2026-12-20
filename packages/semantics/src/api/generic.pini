@@ -25,11 +25,13 @@ node: I32 = -1
 instance: I32 = -1
 
 ; 实例化结果：实例表、调用点表、增长后的池与写回调用点类型的表。
+; unitMs 按单元序记泛型阶段耗时（毫秒），只作画像读数，不参与判定。
 (GenericFill)
 instances: Array<GenericInstance> = []
 calls: Array<GenericCall> = []
 pool: TypePool = TypePool()
 types: ExprTypes = ExprTypes()
+unitMs: Array<I32> = []
 
 ; 去重键查实例：同模板同实参只建一个；未命中答 -1。
 findInstanceIndex|func(instances: Array<GenericInstance>, key: String,) -> (I32,):
@@ -66,7 +68,7 @@ safeSpelling|func(_text: String,) -> (String,):
     var out: Array<U8> = []
     var i: I32 = 0
     while i < len(bytes):
-        let value: I32 = tempByteToInt(bytes[i])
+        let value: I32 = bytes[i] as I32
         let alpha: Bool = value >= 65 && value <= 90 || value >= 97 && value <= 122
         let digit: Bool = value >= 48 && value <= 57
         if alpha || digit:
@@ -104,6 +106,8 @@ typeEnvOf|func(env: MemberEnv,) -> (TypeEnv,):
     var out: TypeEnv = TypeEnv()
     out.units = env.units
     out.table = env.table
+    out.interfaceDecls = env.interfaceDecls
+    out.genericBindings = env.genericBindings
     return out
 
 ; 实例类型表：只给目标单元铺槽，其余单元留空；读别的单元一律未写。
@@ -133,7 +137,25 @@ instanceEnv|func(env: MemberEnv, table: TypeTable, binds: Array<GenericBinding>,
     out.decls = env.decls
     out.builtins = env.builtins
     out.functions = env.functions
-    out.genericBindings = binds
+    out.interfaceDecls = env.interfaceDecls
+    var merged: Array<GenericBinding> = []
+    var bi: I32 = 0
+    while bi < len(binds):
+        merged = merged.append(binds[bi])
+        bi = bi + 1
+    bi = 0
+    while bi < len(env.genericBindings):
+        let existing: GenericBinding = env.genericBindings[bi]
+        var shadowed: Bool = false
+        var bj: I32 = 0
+        while bj < len(binds):
+            if binds[bj].name == existing.name:
+                shadowed = true
+            bj = bj + 1
+        if !shadowed:
+            merged = merged.append(existing)
+        bi = bi + 1
+    out.genericBindings = merged
     return out
 
 ; 建实例：解析模板签名得实例绑定，环境换成实例表，再推模板体类型。
@@ -201,6 +223,49 @@ buildInstance|func(env: MemberEnv, name: String, ref: DeclRef, decl: syntax.Decl
     out = scanDefaultCalls(env = iw, unit = template, unitIndex = ref.unit, types = inferred.types, work = out)
     return out
 
+; 接口模板实例：按接口条目的形参名表与已物化签名替换出实例，不读模板单元 AST。
+; 返回与各形参类型逐个按实参替换；实例服务类型检查与调用点定型。
+buildInterfaceInstance|func(env: MemberEnv, row: InterfaceDecl, declIndex: I32, name: String, argIds: Array<I32>, argTexts: Array<String>, key: String, work: GenericFill,) -> (GenericFill,):
+    var out: GenericFill = work
+    var binds: Array<GenericBinding> = []
+    var g: I32 = 0
+    while g < len(row.genericNames) && g < len(argIds):
+        var bind: GenericBinding = GenericBinding()
+        bind.name = row.genericNames[g]
+        bind.typeId = argIds[g]
+        binds = binds.append(bind)
+        g = g + 1
+    var retId: I32 = -1
+    if row.typeId >= 0:
+        let ret: TypeInsert = substituteType(pool = out.pool, id = row.typeId, binds = binds)
+        out.pool = ret.pool
+        retId = ret.id
+    var params: Array<I32> = []
+    var p: I32 = 0
+    while p < len(row.params):
+        if row.params[p].typeId >= 0:
+            let one: TypeInsert = substituteType(pool = out.pool, id = row.params[p].typeId, binds = binds)
+            out.pool = one.pool
+            params = params.append(one.id)
+        else:
+            params = params.append(-1)
+        p = p + 1
+    var table: TypeTable = env.types
+    table.pool = out.pool
+    var emptyOverrides: Array<TypeBinding> = []
+    table.overrides = emptyOverrides
+    var iw: MemberEnv = instanceEnv(env = env, table = table, binds = binds)
+    var inst: GenericInstance = GenericInstance()
+    inst.name = instanceSymbol(instances = out.instances, functionName = name, argTexts = argTexts, unitPath = row.file)
+    inst.key = key
+    inst.decl = declIndex
+    inst.argTexts = argTexts
+    inst.returnType = retId
+    inst.paramTypes = params
+    inst.env = iw
+    out.instances = out.instances.append(inst)
+    return out
+
 ; 调用点绑定：泛型应用节点按名找到泛型函数，解析显式类型实参、建或复用实例，写回结果类型。
 ; 名字解析不到泛型函数时原样返回，`LazyRef<T>` 构造等形状仍走原路。
 bindGenericCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, callId: I32, work: GenericFill,) -> (GenericFill,):
@@ -218,6 +283,43 @@ bindGenericCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
         return out
     let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
+        if ref.decl < 0 || ref.decl >= len(env.interfaceDecls):
+            return out
+        let ifRow: InterfaceDecl = env.interfaceDecls[ref.decl]
+        if !syntax.isFunctionDeclCode(ifRow.kind) || ifRow.genericArity == 0:
+            return out
+        if len(node.kids) != ifRow.genericArity:
+            return out
+        var ifCursor: TypeCursor = TypeCursor()
+        ifCursor.env = typeEnvOf(env = env)
+        ifCursor.file = unit.path
+        ifCursor.ast = unit.ast
+        ifCursor.bytes = bytes
+        var ifArgIds: Array<I32> = []
+        var ifArgTexts: Array<String> = []
+        var ifK: I32 = 0
+        while ifK < len(node.kids):
+            let ifResolved: TypeInsert = resolveAnnotationIn(cursor = ifCursor, pool = out.pool, node = node.kids[ifK])
+            out.pool = ifResolved.pool
+            if ifResolved.id < 0:
+                return out
+            ifArgIds = ifArgIds.append(ifResolved.id)
+            ifArgTexts = ifArgTexts.append(typeText(pool = out.pool, id = ifResolved.id))
+            ifK = ifK + 1
+        let ifKey: String = unit.path + "#" + name + "#" + joinArgTexts(parts = ifArgTexts)
+        var ifAt: I32 = findInstanceIndex(instances = out.instances, key = ifKey)
+        if ifAt < 0:
+            out = buildInterfaceInstance(env = env, row = ifRow, declIndex = ref.decl, name = name, argIds = ifArgIds, argTexts = ifArgTexts, key = ifKey, work = out)
+        let ifResolvedAt: I32 = findInstanceIndex(instances = out.instances, key = ifKey)
+        if ifResolvedAt < 0:
+            return out
+        let ifInst: GenericInstance = out.instances[ifResolvedAt]
+        var ifCall: GenericCall = GenericCall()
+        ifCall.unit = unitIndex
+        ifCall.node = callId
+        ifCall.instance = ifResolvedAt
+        out.calls = out.calls.append(ifCall)
+        out.types = writeExprType(table = out.types, unit = unitIndex, node = callId, typeId = ifInst.returnType)
         return out
     let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !syntax.isFunctionDeclCode(decl.kind) || len(decl.generic) == 0:
@@ -271,11 +373,38 @@ repinGenerics|func(env: MemberEnv, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
     var u: I32 = 0
     while u < len(env.units):
+        let repinStart: I64 = module_loader.loadClockMillis()
         let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = out.pool), unitIndex = u, types = out.types)
         out.pool = one.pool
         out.types = one.types
+        let repinMs: I32 = (module_loader.loadClockMillis() - repinStart) as I32
+        if u < len(out.unitMs):
+            out.unitMs[u] = out.unitMs[u] + repinMs
         u = u + 1
     return out
+
+; 是否有带体的特征默认方法：扫顶层特征声明、特征实现块与 Collection 方法块，没有就免逐调用查找默认体。
+hasTraitDefaultBodies|func(units: Array<module_loader.CompilationUnit>,) -> (Bool,):
+    var u: I32 = 0
+    while u < len(units):
+        let unit: module_loader.CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < unit.ast.itemCount():
+            let decl: DeclNode = unit.ast.declAt(unit.ast.itemAt(d))
+            var relevant: Bool = syntax.isTraitDeclCode(decl.kind) || syntax.isTraitImplCode(decl.kind)
+            if !relevant && syntax.isImplDeclCode(decl.kind):
+                relevant = declSpelling(unit = unit, bytes = bytes, decl = decl) == "Collection"
+            if relevant:
+                var k: I32 = 0
+                while k < len(decl.kids):
+                    let method: DeclNode = unit.ast.declAt(decl.kids[k])
+                    if syntax.isFunctionDeclCode(method.kind) && method.body >= 0:
+                        return true
+                    k = k + 1
+            d = d + 1
+        u = u + 1
+    return false
 
 ; 实例化入口：扫全工作区调用点，建实例并推实例体类型。
 ; 实例体内再调用泛型函数不在本批范围内，故不排二次扫描。
@@ -285,7 +414,9 @@ instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationU
     out.pool = fill.pool
     var u: I32 = 0
     while u < len(units):
+        let scanStart: I64 = module_loader.loadClockMillis()
         out = scanGenericCalls(env = env, unit = units[u], unitIndex = u, work = out)
+        out.unitMs = out.unitMs.append((module_loader.loadClockMillis() - scanStart) as I32)
         u = u + 1
     ; 泛型类型的实例在推导期才进池，故补推之前先算替换表：成员读据此拿到实参类型。
     var withInstances: MemberEnv = env
@@ -294,12 +425,24 @@ instantiateGenerics|func(env: MemberEnv, units: Array<module_loader.CompilationU
     withInstances.types = types
     withInstances = attachTypeInstances(env = withInstances)
     out.pool = withInstances.types.pool
-    out = repinGenerics(env = withInstances, work = out)
-    var u2: I32 = 0
-    while u2 < len(units):
-        out = scanDefaultCalls(env = withInstances, unit = units[u2], unitIndex = u2, types = out.types, work = out)
-        u2 = u2 + 1
+    ; 无泛型调用实例也无泛型类型实例时，重推与默认方法查找都不会改任何类型，跳过省整轮扫描。
+    let hasInstances: Bool = len(out.instances) > 0 || len(withInstances.types.instances) > 0
+    if hasInstances:
+        out = repinGenerics(env = withInstances, work = out)
+    if hasTraitDefaultBodies(units = units):
+        var u2: I32 = 0
+        while u2 < len(units):
+            let defaultStart: I64 = module_loader.loadClockMillis()
+            out = scanDefaultCalls(env = withInstances, unit = units[u2], unitIndex = u2, types = out.types, work = out)
+            let defaultMs: I32 = (module_loader.loadClockMillis() - defaultStart) as I32
+            if u2 < len(out.unitMs):
+                out.unitMs[u2] = out.unitMs[u2] + defaultMs
+            u2 = u2 + 1
+    let methodStart: I64 = module_loader.loadClockMillis()
     out = buildMethodInstances(env = withInstances, fill = out)
+    let methodMs: I32 = (module_loader.loadClockMillis() - methodStart) as I32
+    if len(units) > 0 && len(out.unitMs) > 0:
+        out.unitMs[0] = out.unitMs[0] + methodMs
     return out
 
 ; 默认方法实例：按接收者类型与特征实现块成员建一条 GenericInstance，同名同型只建一次。
@@ -455,6 +598,8 @@ buildMethodsOfBlock|func(env: MemberEnv, typeInst: TypeInstance, instName: Strin
 ; 单个类型实例：扫全部实现块，同名块下的方法各建一条实例。
 buildInstancesOfType|func(env: MemberEnv, typeInst: TypeInstance, work: GenericFill,) -> (GenericFill,):
     var out: GenericFill = work
+    if typeInst.unit < 0:
+        return out
     if typeInst.typeId < 0 || typeInst.typeId >= len(out.pool.entries):
         return out
     let entry: TypeEntry = out.pool.entries[typeInst.typeId]

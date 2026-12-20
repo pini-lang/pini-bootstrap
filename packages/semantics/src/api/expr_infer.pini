@@ -135,6 +135,9 @@ caseOwnerFor|func(env: MemberEnv, name: String, expected: Expectation,) -> (Stri
                 let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
                 if syntax.isVariantDeclCode(decl.kind):
                     return named
+            elif ref.decl >= 0 && ref.decl < len(env.interfaceDecls):
+                if syntax.isVariantDeclCode(env.interfaceDecls[ref.decl].kind):
+                    return named
     return uniqueCaseOwner(index = env.symbols, name = name)
 
 ; 可选限定名：`Optional` 是内建类型名，只在值的限定位出现（`Optional.some` / `Optional.none`）。
@@ -163,7 +166,19 @@ functionValueType|func(env: MemberEnv, name: String, pool: TypePool,) -> (TypeIn
         return out
     let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
-        return out
+        if ref.decl < 0 || ref.decl >= len(env.interfaceDecls):
+            return out
+        let row: InterfaceDecl = env.interfaceDecls[ref.decl]
+        if !syntax.isFunctionDeclCode(row.kind):
+            return out
+        let rowParams: Array<CallParam> = declParams(env = env, ref = ref)
+        var rowKids: Array<I32> = []
+        var rp: I32 = 0
+        while rp < len(rowParams):
+            rowKids = rowKids.append(rowParams[rp].typeId)
+            rp = rp + 1
+        let rowRet: TypeInsert = returnTypeOf(env = env, symbol = symbol, pool = pool)
+        return intern(pool = rowRet.pool, kind = .typeClassFunction, name = "", kids = rowKids, ret = rowRet.id)
     let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !syntax.isFunctionDeclCode(decl.kind) || decl.isForeign:
         return out
@@ -436,10 +451,25 @@ walkInferDecls|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInd
 
 ; 函数返回类型：按声明上的类型节点解析；顶层函数才有这一位。
 ; 异步函数的调用方看到的是任务句柄 `Future<T>`，体里要交的却是 `Result<T>`。
+; 接口引用直接取条目里的返回类型与异步标志，不再解析依赖单元的标注。
 returnTypeOf|func(env: MemberEnv, symbol: I32, pool: TypePool,) -> (TypeInsert,):
     let ref: DeclRef = symbolDecl(env = env, symbol = symbol)
     if ref.unit < 0:
-        return hitType(pool = pool, id = -1)
+        if ref.decl < 0 || ref.decl >= len(env.interfaceDecls):
+            return hitType(pool = pool, id = -1)
+        let row: InterfaceDecl = env.interfaceDecls[ref.decl]
+        var retId: I32 = row.typeId
+        let over: I32 = env.types.overrideOf(unit = -1, decl = ref.decl)
+        if over >= 0 && over < len(env.types.pool.entries):
+            let sig: TypeEntry = env.types.pool.entries[over]
+            if isTypeClass(kind = sig.kind, expected = .typeClassFunction):
+                retId = sig.ret
+        if retId < 0:
+            return hitType(pool = pool, id = -1)
+        if !row.isAsync:
+            return hitType(pool = pool, id = retId)
+        let wrapped: TypeInsert = futureType(pool = pool, payload = retId)
+        return hitType(pool = wrapped.pool, id = wrapped.id)
     let decl: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     if !syntax.isFunctionDeclCode(decl.kind):
         return hitType(pool = pool, id = -1)
@@ -1086,6 +1116,16 @@ inferMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
                         done.typeId = ret.id
                         done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = ret.id)
                     return done
+                elif ref.decl >= 0 && ref.decl < len(env.interfaceDecls):
+                    let row: InterfaceDecl = env.interfaceDecls[ref.decl]
+                    if syntax.isFunctionDeclCode(row.kind):
+                        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = declParams(env = env, ref = ref), names = names, out = done, bytes = bytes)
+                        let ret: TypeInsert = returnTypeOf(env = env, symbol = symbol, pool = done.pool)
+                        done.pool = ret.pool
+                        if ret.id >= 0:
+                            done.typeId = ret.id
+                            done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = ret.id)
+                        return done
             ; 别名限定的用例构造 `别名.圆(1.0)`：用例不是顶层符号，按归属取父枚举。
             let caseOwner: String = uniqueCaseOwner(index = env.symbols, name = qualified)
             if len(caseOwner) > 0:
@@ -1119,7 +1159,7 @@ inferMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
         return inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
     if isMemberKind(kind = result.kind, expected = .memberMethod) || isMemberKind(kind = result.kind, expected = .memberOwnMethod):
         let ref: DeclRef = symbolDecl(env = env, symbol = result.symbol)
-        if ref.unit < 0:
+        if ref.unit < 0 && ref.decl < 0:
             return inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
         let params: Array<CallParam> = substitutedParams(env = env, ref = ref, signatureId = result.typeId, pool = done.pool)
         done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = params, names = names, out = done, bytes = bytes)
@@ -1130,7 +1170,7 @@ inferMemberCall|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
             if isTypeClass(kind = sig.kind, expected = .typeClassFunction):
                 ret = sig.ret
         if ret < 0:
-            ret = env.types.typeOf(unit = ref.unit, decl = ref.decl)
+            ret = declTypeOf(env = env, ref = ref)
         if ret >= 0:
             done.typeId = ret
             done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
@@ -1320,6 +1360,8 @@ inferIndex|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: 
 (InferUnit)
 types: ExprTypes = ExprTypes()
 pool: TypePool = TypePool()
+walkMs: I32 = 0
+fallbackMs: I32 = 0
 
 ; 单元推导：逐函数按语句序推，再兜底扫一遍全池；表与池一起交回调用方。
 ; 整单元文本只转一次字节，逐节点复用；否则标识符与成员名会反复复制全文。
@@ -1335,12 +1377,15 @@ inferUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Infer
     state.types = out.types
     state.pool = out.pool
     state.bytes = bytes
+    let walkStart: I64 = module_loader.loadClockMillis()
     let walked: WalkState = walkInferDecls(env = env, unit = unit, unitIndex = unitIndex, state = state)
     out.types = walked.types
     out.pool = walked.pool
+    out.walkMs = (module_loader.loadClockMillis() - walkStart) as I32
     ; 兜底扫描：语句序走不到的节点（字段初值、处理器体、函数字面量体）在这里补一次。
     ; 空表只做「由已定型处向外传播」：漏推不会拉低覆盖面，也不会把未登记名当已知。
     let spare: NameTable = NameTable()
+    let fallbackStart: I64 = module_loader.loadClockMillis()
     var i: I32 = 0
     while i < unit.ast.exprCount():
         if exprTypeAt(table = out.types, unit = unitIndex, node = i) < 0:
@@ -1348,12 +1393,23 @@ inferUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Infer
             out.pool = one.pool
             out.types = one.types
         i = i + 1
+    out.fallbackMs = (module_loader.loadClockMillis() - fallbackStart) as I32
     return out
 
 ; 全工作区推导结果：填好的类型表与累积后的池；两者的下标必须按同一份池解释。
+; unitMs 按单元序记填表耗时（毫秒），只作画像读数，不参与判定。
 (ExprFill)
 types: ExprTypes = ExprTypes()
 pool: TypePool = TypePool()
+unitMs: Array<I32> = []
+walkMs: I32 = 0
+fallbackMs: I32 = 0
+declMs: I32 = 0
+cacheHitUnits: I32 = 0
+cacheMissUnits: I32 = 0
+cacheChainMs: I32 = 0
+cacheReadMs: I32 = 0
+cacheMergeMs: I32 = 0
 
 ; 声明标注定型：变量声明的模式节点按标注写类型，覆盖推导期按名匹配出的近似值。
 ; 只在有标注时写：无标注声明的类型由初值决定，推导表里已有初值节点的类型。
@@ -1365,10 +1421,13 @@ fillDeclaredTypes|func(env: MemberEnv, units: Array<module_loader.CompilationUni
     var types: TypeEnv = TypeEnv()
     types.units = env.units
     types.table = env.table
+    types.interfaceDecls = env.interfaceDecls
+    types.genericBindings = env.genericBindings
     var cursor: TypeCursor = TypeCursor()
     cursor.env = types
     var u: I32 = 0
     while u < len(units):
+        let declaredStart: I64 = module_loader.loadClockMillis()
         let unit: CompilationUnit = units[u]
         cursor.file = unit.path
         cursor.ast = unit.ast
@@ -1387,6 +1446,7 @@ fillDeclaredTypes|func(env: MemberEnv, units: Array<module_loader.CompilationUni
                     if resolved.id >= 0:
                         out.types = writeExprType(table = out.types, unit = u, node = pattern, typeId = resolved.id)
             s = s + 1
+        out.unitMs = out.unitMs.append((module_loader.loadClockMillis() - declaredStart) as I32)
         u = u + 1
     return out
 
@@ -1398,11 +1458,21 @@ fillExprTypes|func(env: MemberEnv, units: Array<module_loader.CompilationUnit>,)
     out.pool = env.types.pool
     var u: I32 = 0
     while u < len(units):
+        let inferStart: I64 = module_loader.loadClockMillis()
         let one: InferUnit = inferUnitExprs(env = probeEnv(env = env, pool = out.pool), unitIndex = u, types = out.types)
         out.pool = one.pool
         out.types = one.types
+        out.walkMs = out.walkMs + one.walkMs
+        out.fallbackMs = out.fallbackMs + one.fallbackMs
+        out.unitMs = out.unitMs.append((module_loader.loadClockMillis() - inferStart) as I32)
         u = u + 1
+    let declaredStart: I64 = module_loader.loadClockMillis()
     let declared: ExprFill = fillDeclaredTypes(env = env, units = units, types = out.types, pool = out.pool)
     out.types = declared.types
     out.pool = declared.pool
+    out.declMs = (module_loader.loadClockMillis() - declaredStart) as I32
+    var declaredAt: I32 = 0
+    while declaredAt < len(declared.unitMs) && declaredAt < len(out.unitMs):
+        out.unitMs[declaredAt] = out.unitMs[declaredAt] + declared.unitMs[declaredAt]
+        declaredAt = declaredAt + 1
     return out

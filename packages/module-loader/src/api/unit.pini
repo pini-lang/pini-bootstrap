@@ -32,11 +32,15 @@ error: LoadError = LoadError()
 failed: Bool = false
 cached: Bool = false
 parseMs: I32 = 0
+cacheReadMs: I32 = 0
+cacheWriteMs: I32 = 0
 
 ; 单元缓存：目录为空即不启用；身份含编译器版本与格式版本，任一变化都换键。
+; astOnly 为真时只还原语法树与诊断，词法视图三表不入内存，供检查与构建的装载路径用。
 (UnitCache)
 dir: String = ""
 identity: String = ""
+astOnly: Bool = false
 
 ; 装载结果：按路径升序的单元与装载期错误；错误非空时单元集不完整。
 (LoadResult)
@@ -45,6 +49,8 @@ errors: Array<LoadError> = []
 ; 从缓存取回的单元数：解析面读它，产物与诊断不受影响。
 cachedUnits: I32 = 0
 parseMs: I32 = 0
+cacheReadMs: I32 = 0
+cacheWriteMs: I32 = 0
 
 ((LoadResult))
 ; 可用：没有任何装载期错误。
@@ -131,15 +137,26 @@ loadNormalizedCached|func(path: String, normalized: String, bytes: Array<U8>, ca
     if len(cache.dir) == 0:
         return buildUnit(path = path, normalized = normalized, bytes = bytes)
     let key: String = unitCacheKey(cache = cache, text = normalized)
-    let hit: syntax.UnitPayload = readUnitCache(path = unitCachePath(cache = cache, key = key))
+    let readStart: I64 = loadClockMillis()
+    let hit: syntax.UnitPayload = readUnitCache(path = unitCachePath(cache = cache, key = key), astOnly = cache.astOnly)
+    let readMs: I32 = (loadClockMillis() - readStart) as I32
     if hit.ok:
         var out: UnitLoad = UnitLoad()
         out.unit = unitFromPayload(path = path, normalized = normalized, bytes = bytes, payload = hit)
         out.cached = true
+        out.cacheReadMs = readMs
         return out
-    let built: UnitLoad = buildUnit(path = path, normalized = normalized, bytes = bytes)
+    var built: UnitLoad = buildUnit(path = path, normalized = normalized, bytes = bytes)
+    built.cacheReadMs = readMs
     if !built.failed:
+        let writeStart: I64 = loadClockMillis()
         writeUnitCache(path = unitCachePath(cache = cache, key = key), unit = built.unit)
+        built.cacheWriteMs = (loadClockMillis() - writeStart) as I32
+        if cache.astOnly:
+            var trimmed: CompilationUnit = built.unit
+            trimmed.tokens = []
+            trimmed.comments = []
+            built.unit = trimmed
     return built
 
 ; 换路径：同内容不同路径命中同一槽时，改写单元路径与诊断文件名，其余结构原样保留。
@@ -185,11 +202,13 @@ loadUnitWithMemory|func(path: String, text: String, diskCache: UnitCache, memory
         memCacheStore(memory, key, loaded.unit)
     return loaded
 
-; 读缓存：缺文件、读不出、格式不符都答未命中，调用方回落解析。
-readUnitCache|func(path: String,) -> (syntax.UnitPayload,):
+; 读缓存：缺文件、读不出、格式不符都答未命中，调用方回落解析；astOnly 走轻量解码。
+readUnitCache|func(path: String, astOnly: Bool,) -> (syntax.UnitPayload,):
     let read = tryReadFile(path)
     match read:
         case .ok(text,):
+            if astOnly:
+                return syntax.decodeUnitPayloadSemantic(text = text)
             return syntax.decodeUnitPayload(text = text)
         case .err(_reason,):
             return syntax.UnitPayload()

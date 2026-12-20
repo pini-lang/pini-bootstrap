@@ -233,12 +233,12 @@ countAwaitSites|func(module: ir.IrModule, ids: Array<I32>,) -> (I32,):
     var total: I32 = 0
     var i: I32 = 0
     while i < len(ids):
-        total = total + countAwaitNode(module = module, nodeId = ids[i])
+        total = total + countAwaitNode(module = module, nodeId = ids[i], el = EmitLiterals())
         i = i + 1
     return total
 
 ; 单个节点：本节点是让出形态即计一，再逐子节点下钻。
-countAwaitNode|func(module: ir.IrModule, nodeId: I32, using el: EmitLiterals,) -> (I32,):
+countAwaitNode|func(module: ir.IrModule, nodeId: I32, el: EmitLiterals,) -> (I32,):
     if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
         return 0
     let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
@@ -247,7 +247,7 @@ countAwaitNode|func(module: ir.IrModule, nodeId: I32, using el: EmitLiterals,) -
         total = 1
     var i: I32 = 0
     while i < len(node.kids):
-        total = total + countAwaitNode(module = module, nodeId = node.kids[i])
+        total = total + countAwaitNode(module = module, nodeId = node.kids[i], el = el)
         i = i + 1
     return total
 
@@ -624,7 +624,7 @@ hasAsyncBody|func(module: ir.IrModule,) -> (Bool,):
         i = i + 1
     return false
 
-stackGuard|func(ctx: BodyCtx, using el: EmitLiterals,) -> (BodyCtx,):
+stackGuard|func(ctx: BodyCtx, el: EmitLiterals,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     let at: I32 = out.temp
     out.temp = at + 1
@@ -951,7 +951,7 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
             return emitSliceToArray(out = out, module = module, node = node)
         let row: BuiltinEntry = builtinLookup(table = out.ctx.builtins, name = callee, receiver = receiverTagOf(module = module, node = node))
         if len(row.symbol) > 0:
-            return emitBuiltinCall(out = out, module = module, node = node, row = row)
+            return emitBuiltinCall(out = out, module = module, node = node, row = row, codes = ShapeCodes())
         var symbol: String = ir.mangleName(name = callee)
         let target: I32 = findIrFunctionIndex(module = module, name = callee)
         if target >= 0:
@@ -1086,7 +1086,7 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
     if node.kind == 18:
         return emitArrayLiteral(out = out, module = module, node = node)
     if node.kind == 19:
-        return emitDictLiteral(out = out, module = module, node = node)
+        return emitDictLiteral(out = out, module = module, node = node, el = EmitLiterals())
     if node.kind == 20:
         return emitSetLiteral(out = out, module = module, node = node)
     if node.kind == 21:
@@ -1875,13 +1875,13 @@ emitConvert|func(ctx: BodyCtx, module: ir.IrModule, text: String, srcType: I32, 
     return out
 
 ; 内建调用：符号与搬参法都来自表，本函数只按形状码补指令。
-emitBuiltinCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, row: BuiltinEntry, using codes: ShapeCodes,) -> (ExprOut,):
+emitBuiltinCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, row: BuiltinEntry, codes: ShapeCodes,) -> (ExprOut,):
     var done: ExprOut = out
     if row.shape == codes.handleCount && len(node.kids) == 1:
         return emitHandleCount(ctx = done.ctx, module = module, argId = node.kids[0], symbol = row.symbol)
     if row.shape == codes.elementAppend && len(node.kids) == 2:
         let receiver: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
-        return emitElementAppend(ctx = receiver.ctx, module = module, receiverText = receiver.text, valueId = node.kids[1], symbol = row.symbol)
+        return emitElementAppend(ctx = receiver.ctx, module = module, receiverText = receiver.text, valueId = node.kids[1], symbol = row.symbol, el = EmitLiterals())
     if row.shape == codes.directCall && len(node.kids) == 1:
         return emitDirectCall(ctx = done.ctx, module = module, node = node, symbol = row.symbol)
     if row.shape == codes.pairCall && len(node.kids) == 2:
@@ -2002,7 +2002,7 @@ emitHandleCount|func(ctx: BodyCtx, module: ir.IrModule, argId: I32, symbol: Stri
 
 ; 元素追加：值先落装箱台，再连同宽度与标签交给运行时；新句柄是返回值，旧句柄不保证原地变。
 ; 接收者按值串传入，字面量接管新建的句柄时不必再造一个节点。
-emitElementAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32, symbol: String, using el: EmitLiterals,) -> (ExprOut,):
+emitElementAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32, symbol: String, el: EmitLiterals,) -> (ExprOut,):
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     let valueType: I32 = ir.irNodeAt(pool = module.nodes, id = valueId).typeId
@@ -2893,7 +2893,7 @@ emitArrayLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
     done.text = head
     var i: I32 = 0
     while i < len(node.kids):
-        let one: ExprOut = emitElementSet(ctx = done.ctx, module = module, receiverText = done.text, slot = i, valueId = node.kids[i], elementType = elementType)
+        let one: ExprOut = emitElementSet(ctx = done.ctx, module = module, receiverText = done.text, slot = i, valueId = node.kids[i], elementType = elementType, el = EmitLiterals())
         done.ctx = one.ctx
         if len(one.text) == 0:
             return done
@@ -2902,7 +2902,7 @@ emitArrayLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
     return done
 
 ; 元素写格：值先按元素类型整成同一拼写，再落装箱台交给运行时；句柄按返回值续用。
-emitElementSet|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, slot: I32, valueId: I32, elementType: I32, using el: EmitLiterals,) -> (ExprOut,):
+emitElementSet|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, slot: I32, valueId: I32, elementType: I32, el: EmitLiterals,) -> (ExprOut,):
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     let valueType: I32 = ir.irNodeAt(pool = module.nodes, id = valueId).typeId
@@ -2934,7 +2934,7 @@ emitElementSet|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, slo
 
 ; 字典字面量：先建空句柄再逐条写入，条目在 kids 里按键、值交替排。
 ; 键走独立槽、值走共享装箱台，与下标写的装箱口径同源。
-emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, using el: EmitLiterals,) -> (ExprOut,):
+emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, el: EmitLiterals,) -> (ExprOut,):
     var done: ExprOut = out
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(entry.kids) < 2:
@@ -3002,7 +3002,7 @@ emitSetLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Exp
     done.text = head
     var i: I32 = 0
     while i < len(node.kids):
-        let one: ExprOut = emitSetAppend(ctx = done.ctx, module = module, receiverText = done.text, valueId = node.kids[i])
+        let one: ExprOut = emitSetAppend(ctx = done.ctx, module = module, receiverText = done.text, valueId = node.kids[i], el = EmitLiterals())
         done.ctx = one.ctx
         if len(one.text) == 0:
             return done
@@ -3011,7 +3011,7 @@ emitSetLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Exp
     return done
 
 ; 集合追加：元素按自身类型落装箱台，宽度与标签交给运行时；新句柄即返回值。
-emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32, using el: EmitLiterals,) -> (ExprOut,):
+emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valueId: I32, el: EmitLiterals,) -> (ExprOut,):
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     let valueType: I32 = ir.irNodeAt(pool = module.nodes, id = valueId).typeId

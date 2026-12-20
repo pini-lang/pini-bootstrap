@@ -6,6 +6,7 @@ diagnosticsModule = "../../../diagnostics"
 package = "../../../package"
 module_loader = "../../../module-loader"
 semantics = "../../../semantics"
+syntax = "../../../syntax"
 ir = "../../../ir"
 backend_kit = "../../../backend-kit"
 backend_llvm = "../../../backend-llvm"
@@ -29,6 +30,46 @@ testTargetsOf|func(plan: package.BuildPlan,) -> (Array<testkit.TestTarget>,):
                 out = out.append(row)
             t = t + 1
         i = i + 1
+    return out
+
+; 筛选候选包：测试源码里含 `|test` 的文件才解析，声明名为测试且含筛选片段即记该包。
+; 只在文件干净（无装载错、无语法诊断与词法问题）时采信；扫到坏文件答空表，调用方回落整树。
+packagesMatchingFilter|func(root: String, plan: package.BuildPlan, filter: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var none: Array<String> = []
+    if len(filter) == 0:
+        return none
+    let base: String = plan.rootPath
+    var p: I32 = 0
+    while p < len(plan.packages):
+        let pkg: PackagePlan = plan.packages[p]
+        let dir: String = entryPathOf(raw = base + "/" + pkg.rootPath)
+        let files: Array<String> = module_loader.sourceFilesAt(roots = [dir])
+        var matched: Bool = false
+        var clean: Bool = true
+        var i: I32 = 0
+        while i < len(files) && !matched && clean:
+            let text: String = readFile(files[i])
+            if text.indexOf("|test") >= 0:
+                let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = files[i], text = text)
+                if loaded.failed || len(loaded.unit.diagnostics) > 0 || len(loaded.unit.issues) > 0:
+                    clean = false
+                else:
+                    let unit = loaded.unit
+                    var d: I32 = 0
+                    while d < len(unit.ast.items) && !matched:
+                        let decl: syntax.DeclNode = unit.ast.decls[unit.ast.items[d]]
+                        if decl.isTest:
+                            let name: String = semantics.decodeSpelling(bytes = unit.bytes, start = decl.nameStart, end = decl.nameEnd)
+                            if name.indexOf(filter) >= 0:
+                                matched = true
+                        d = d + 1
+            i = i + 1
+        if matched:
+            out = out.append(pkg.name)
+        elif !clean:
+            return none
+        p = p + 1
     return out
 
 ; 单元源文本：按路径精确命中，未命中答空文本 —— 该文件的语句就不带位置。
@@ -262,6 +303,70 @@ testAnchorPlan|func(root: String, raw: String,) -> (TestAnchorPlan,):
     out.anchor = testRelativeTo(anchor = raw, root = found)
     return out
 
+; 发射缓存目录：按 profile 落 .build/<profile>/emit-cache/<键>.ll。
+emitCachePath|func(root: String, profile: String, key: String,) -> (String,):
+    return root + "/.build/" + profile + "/emit-cache/" + key + ".ll"
+
+; 发射缓存身份：构建摘要戳与测试选项；缺戳（产物被搬走或未构建）答空串即不启用缓存。
+emitCacheIdentity|func(root: String, anchorAt: String, filter: String, skips: Array<String>, targetPackages: Array<String>, backend: String, stdlib: module_loader.StdlibOption,) -> (String,):
+    let stampPath: String = root + "/.build/release/sources.sha256"
+    if !exists(stampPath):
+        return ""
+    let lines: Array<String> = readFile(stampPath).split("\n")
+    if len(lines) == 0 || len(lines[0]) == 0:
+        return ""
+    var text: String = "compiler=" + package.piniVersion() + " stamp=" + lines[0] + "\n"
+    text = text + "backend=" + backend + "\nanchor=" + anchorAt + "\nfilter=" + filter + "\n"
+    var i: I32 = 0
+    while i < len(skips):
+        text = text + "skip=" + skips[i] + "\n"
+        i = i + 1
+    i = 0
+    while i < len(targetPackages):
+        text = text + "target=" + targetPackages[i] + "\n"
+        i = i + 1
+    if stdlib.enabled:
+        text = text + "stdlib=on:" + stdlib.path + "\n"
+    else:
+        text = text + "stdlib=off\n"
+    return package.sha256Hex(text)
+
+; 计划带生成步判定：构建脚本步骤产出的生成模块不在源码扫描面里，带步的计划不走发射缓存。
+planHasGeneratedSteps|func(plan: package.BuildPlan,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(plan.packages):
+        if len(plan.packages[i].steps) > 0:
+            return true
+        i = i + 1
+    return false
+
+; 发射缓存键：身份、闭包计划文本与闭包内源文件内容摘要（含标准库源）合成。
+emitCacheKey|func(root: String, keyPlan: package.BuildPlan, identity: String, stdlib: module_loader.StdlibOption,) -> (String,):
+    var text: String = "identity=" + identity + "\nplan=" + package.sha256Hex(package.planText(keyPlan)) + "\n"
+    let set: module_loader.SourceSet = module_loader.collectWorkspace(keyPlan)
+    var i: I32 = 0
+    while i < len(set.files):
+        let path: String = set.files[i].absPath
+        let read = tryReadFile(path)
+        match read:
+            case .ok(content,):
+                text = text + path + "=" + package.sha256Hex(content) + "\n"
+            case .err(_reason,):
+                text = text + path + "=missing\n"
+        i = i + 1
+    if stdlib.enabled:
+        let stdPaths: Array<String> = module_loader.stdlibSourcePaths(option = stdlib, workspaceRoot = root)
+        i = 0
+        while i < len(stdPaths):
+            let read = tryReadFile(stdPaths[i])
+            match read:
+                case .ok(content,):
+                    text = text + "stdlib:" + stdPaths[i] + "=" + package.sha256Hex(content) + "\n"
+                case .err(_reason,):
+                    text = text + "stdlib:" + stdPaths[i] + "=missing\n"
+            i = i + 1
+    return package.sha256Hex(text)
+
 ; 比较用形态：去掉前导 `./`，两侧同基准后才能按目录边界比。
 testStripDot|func(path: String,) -> (String,):
     if path.indexOf("./") == 0:
@@ -362,9 +467,31 @@ prepareTestEmit|func(root: String, anchor: String, filter: String, skips: Array<
         print("workspace-plan-failed", plan.errorCount())
         assert(false, "工作区清单未通过")
         return ""
+    var closureTargets: Array<String> = targetPackages
+    if len(anchorAt) == 0 && len(closureTargets) == 0 && len(filter) > 0 && package.hasWorkspace(assemblyRoot):
+        closureTargets = packagesMatchingFilter(root = assemblyRoot, plan = plan, filter = filter)
+    var keyPlan: package.BuildPlan = plan
+    var cacheKey: String = ""
+    if !listOnly && backend != "eval" && package.hasWorkspace(assemblyRoot):
+        let identity: String = emitCacheIdentity(root = assemblyRoot, anchorAt = anchorAt, filter = filter, skips = skips, targetPackages = closureTargets, backend = backend, stdlib = stdlib)
+        if len(identity) > 0:
+            if len(anchorAt) == 0 && len(closureTargets) > 0:
+                let closed: package.BuildPlan = package.closurePlanMany(workspace = assemblyRoot, entryNames = closureTargets)
+                if closed.packageCount() > 0:
+                    keyPlan = closed
+            keyPlan.includeTests = true
+            if !planHasGeneratedSteps(plan = keyPlan):
+                cacheKey = emitCacheKey(root = assemblyRoot, keyPlan = keyPlan, identity = identity, stdlib = stdlib)
+                let cached = tryReadFile(emitCachePath(root = assemblyRoot, profile = keyPlan.profile, key = cacheKey))
+                match cached:
+                    case .ok(cachedText,):
+                        if len(cachedText) > 0:
+                            return cachedText
+                    case .err(_reason,):
+                        let missing: I32 = 0
     var lowered: LowerOutcome = LowerOutcome()
-    if len(anchorAt) == 0 && len(targetPackages) == 1 && package.hasWorkspace(assemblyRoot):
-        lowered = assembleWorkspaceClosure(root = assemblyRoot, stdlib = stdlib, includeTests = true, closureName = targetPackages[0])
+    if len(anchorAt) == 0 && len(closureTargets) > 0 && package.hasWorkspace(assemblyRoot):
+        lowered = assembleWorkspaceClosureMany(root = assemblyRoot, stdlib = stdlib, includeTests = true, closureNames = closureTargets)
     else:
         lowered = assembleWorkspace(root = assemblyRoot, stdlib = stdlib, includeTests = true)
     if lowered.packages == 0:
@@ -378,7 +505,7 @@ prepareTestEmit|func(root: String, anchor: String, filter: String, skips: Array<
         print("test-blocked-gaps", len(lowered.module.errors))
         assert(false, "降载有缺口")
         return ""
-    let targets: Array<TestTarget> = filterByAnchor(targets = filterTargets(targets = testTargetsOf(plan = plan), want = targetPackages), anchor = anchorAt)
+    let targets: Array<TestTarget> = filterByAnchor(targets = filterTargets(targets = testTargetsOf(plan = lowered.plan), want = targetPackages), anchor = anchorAt)
     if len(anchorAt) > 0 && len(targets) == 0:
         print("test-error", "锚点 '" + anchorAt + "' 不在任何测试目标里")
         assert(false, "锚点不在任何测试目标里")
@@ -407,6 +534,13 @@ prepareTestEmit|func(root: String, anchor: String, filter: String, skips: Array<
         print("test-emit-failed", emitted.detail, backend_kit.emitGapCount(result = emitted))
         assert(false, emitted.detail)
         return ""
+    if len(cacheKey) > 0:
+        let cacheDir: String = assemblyRoot + "/.build/" + keyPlan.profile + "/emit-cache"
+        ensureDir(cacheDir)
+        let cachePath: String = emitCachePath(root = assemblyRoot, profile = keyPlan.profile, key = cacheKey)
+        let tmpPath: String = cachePath + ".tmp"
+        writeFile(tmpPath, emitted.text)
+        renameFile(tmpPath, cachePath)
     return emitted.text
 
 ; 解释通道：直接执行，输出直出；报告按 testkit 的措辞逐行打印，次序与发射通道相同。

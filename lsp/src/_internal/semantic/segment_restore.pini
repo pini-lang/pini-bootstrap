@@ -1,0 +1,462 @@
+; 包段恢复：磁盘缓存格式三的逐包载荷（独立装配态、包分片、诊断切片与出现切片）编解码与校验。
+; 载荷文件按包序命名：p-<包序>.sem、p-<包序>.shd、p-<包序>.aux，各带同一行头（键与包名）。
+; 任一段文件缺失、键不符、单元对不上或切片缺单元都判未命中，由调用方回落现场装配。
+[segment_restore|import]
+support = "../../../../packages/support"
+diagnosticsModule = "../../../../packages/diagnostics"
+module_loader = "../../../../packages/module-loader"
+semantics = "../../../../packages/semantics"
+
+; 包载荷条目：包名、装配键与三份载荷全文（含各自头行）及本次是否新编标记。
+(SegmentPayload)
+name: String = ""
+key: String = ""
+sem: String = ""
+shd: String = ""
+aux: String = ""
+fresh: Bool = false
+
+; 载荷头：键、包名与头行之后的正文。
+(SegHeader)
+ok: Bool = false
+key: String = ""
+name: String = ""
+body: String = ""
+
+; 文本读取结果：成功标志与全文。
+(SrText)
+ok: Bool = false
+text: String = ""
+
+; 辅助载荷解码结果：键、包名、逐单元诊断切片与出现切片。
+(SegmentAuxRead)
+ok: Bool = false
+key: String = ""
+name: String = ""
+diagnostics: Array<UnitDiagnosticSlice> = []
+occurrences: Array<UnitOccurrenceSlice> = []
+
+; 切片排序结果：按包内单元路径对齐后的诊断与出现切片。
+(SrOrdered)
+ok: Bool = false
+diagnostics: Array<UnitDiagnosticSlice> = []
+occurrences: Array<UnitOccurrenceSlice> = []
+
+; 包恢复结果：状态、分片、切片与可回写的原始载荷。
+(SegmentRestoreRead)
+ok: Bool = false
+state: semantics.AssemblyState = semantics.AssemblyState()
+diagnostics: Array<UnitDiagnosticSlice> = []
+occurrences: Array<UnitOccurrenceSlice> = []
+payload: SegmentPayload = SegmentPayload()
+
+; 串编码：空串写占位 ~，非空串加 x 前缀后转义反斜杠、制表符与换行。
+srStr|func(text: String,) -> (String,):
+    if len(text) == 0:
+        return "~"
+    return "x" + support.escapeFieldText(text = text)
+
+; 串解码：~ 还原为空串，x 开头去前缀反转义，其余原样保留。
+srTxt|func(field: String,) -> (String,):
+    if field == "~":
+        return ""
+    if len(field) > 0 && ord(field[0]) == 120:
+        return support.unescapeFieldText(text = field.substring(1, len(field)))
+    return field
+
+; 字段取值：越界答空串。
+srField|func(fields: Array<String>, at: I32,) -> (String,):
+    if at < 0 || at >= len(fields):
+        return ""
+    return fields[at]
+
+; 整数字段：越界答零。
+srIntOf|func(fields: Array<String>, at: I32,) -> (I32,):
+    return support.intField(text = srField(fields = fields, at = at))
+
+; 载荷封装：头行写键与包名，正文原样接在其后。
+srWrap|func(key: String, name: String, body: String,) -> (String,):
+    return "k\t" + key + "\t" + srStr(text = name) + "\n" + body
+
+; 载荷拆封：缺换行或头行格式不符答未命中。
+srUnwrap|func(text: String,) -> (SegHeader,):
+    var out: SegHeader = SegHeader()
+    let nl: I32 = text.indexOf("\n")
+    if nl < 0:
+        return out
+    let head: Array<String> = text.substring(0, nl).split("\t")
+    if srField(fields = head, at = 0) != "k" || len(head) < 3:
+        return out
+    out.key = head[1]
+    out.name = srTxt(field = srField(fields = head, at = 2))
+    out.body = text.substring(nl + 1, len(text))
+    out.ok = true
+    return out
+
+; 读盘取文本：文件不存在或读失败答未命中。
+srReadFile|func(path: String,) -> (SrText,):
+    var out: SrText = SrText()
+    let read = tryReadFile(path)
+    match read:
+        case .ok(body,):
+            out.ok = true
+            out.text = body
+        case .err(_reason,):
+            out.ok = false
+    return out
+
+; 载荷路径：按包序拼出三类文件路径。
+srPayloadPath|func(genDir: String, ps: I32, suffix: String,) -> (String,):
+    return genDir + "/p-" + support.intText(value = ps) + "." + suffix
+
+; 辅助载荷编码：逐单元诊断用回放编码转义成单行，出现切片逐行写局部条目与出现行。
+encodeSegmentAux|func(key: String, name: String, diagSlices: Array<UnitDiagnosticSlice>, occSlices: Array<UnitOccurrenceSlice>,) -> (String,):
+    var lines: Array<String> = []
+    var i: I32 = 0
+    while i < len(diagSlices):
+        let slice: UnitDiagnosticSlice = diagSlices[i]
+        let replay: String = diagnosticsModule.replayEncode(items = slice.diagnostics)
+        lines = lines.append("d\t" + srStr(text = slice.unitPath) + "\t" + srStr(text = replay))
+        i = i + 1
+    i = 0
+    while i < len(occSlices):
+        let slice: UnitOccurrenceSlice = occSlices[i]
+        lines = lines.append("u\t" + srStr(text = slice.unitPath))
+        var li: I32 = 0
+        while li < len(slice.locals):
+            let row: LocalEntry = slice.locals[li]
+            lines = lines.append("l\t" + support.intText(value = row.unit) + "\t" + srStr(text = row.name) + "\t" + support.intText(value = row.kind) + "\t" + support.intText(value = row.declStart) + "\t" + support.intText(value = row.declEnd) + "\t" + support.intText(value = row.visibleFrom) + "\t" + support.intText(value = row.scopeEnd) + "\t" + support.intText(value = row.typeId))
+            li = li + 1
+        var oi: I32 = 0
+        while oi < len(slice.occurrences):
+            let occ: Occurrence = slice.occurrences[oi]
+            var declText: String = "0"
+            if occ.isDecl:
+                declText = "1"
+            lines = lines.append("o\t" + srStr(text = occ.target) + "\t" + support.intText(value = occ.unit) + "\t" + support.intText(value = occ.start) + "\t" + support.intText(value = occ.end) + "\t" + declText + "\t" + support.intText(value = occ.kind) + "\t" + srStr(text = occ.name))
+            oi = oi + 1
+        i = i + 1
+    return srWrap(key = key, name = name, body = lines.join("\n"))
+
+; 辅助载荷解码：头行校验后按行还原诊断切片与逐单元出现切片。
+decodeSegmentAux|func(text: String,) -> (SegmentAuxRead,):
+    var out: SegmentAuxRead = SegmentAuxRead()
+    let head: SegHeader = srUnwrap(text = text)
+    if !head.ok:
+        return out
+    out.key = head.key
+    out.name = head.name
+    let lines: Array<String> = head.body.split("\n")
+    var i: I32 = 0
+    while i < len(lines):
+        if len(lines[i]) > 0:
+            let fields: Array<String> = lines[i].split("\t")
+            let tag: String = fields[0]
+            if tag == "d":
+                var slice: UnitDiagnosticSlice = UnitDiagnosticSlice()
+                slice.unitPath = srTxt(field = srField(fields = fields, at = 1))
+                let replay: String = srTxt(field = srField(fields = fields, at = 2))
+                slice.diagnostics = diagnosticsModule.replayDecode(text = replay)
+                out.diagnostics = out.diagnostics.append(slice)
+            elif tag == "u":
+                var slice: UnitOccurrenceSlice = UnitOccurrenceSlice()
+                slice.unitPath = srTxt(field = srField(fields = fields, at = 1))
+                out.occurrences = out.occurrences.append(slice)
+            elif tag == "l":
+                if len(out.occurrences) > 0:
+                    var slice: UnitOccurrenceSlice = out.occurrences[len(out.occurrences) - 1]
+                    var row: LocalEntry = LocalEntry()
+                    row.unit = srIntOf(fields = fields, at = 1)
+                    row.name = srTxt(field = srField(fields = fields, at = 2))
+                    row.kind = srIntOf(fields = fields, at = 3)
+                    row.declStart = srIntOf(fields = fields, at = 4)
+                    row.declEnd = srIntOf(fields = fields, at = 5)
+                    row.visibleFrom = srIntOf(fields = fields, at = 6)
+                    row.scopeEnd = srIntOf(fields = fields, at = 7)
+                    row.typeId = srIntOf(fields = fields, at = 8)
+                    slice.locals = slice.locals.append(row)
+                    out.occurrences[len(out.occurrences) - 1] = slice
+            elif tag == "o":
+                if len(out.occurrences) > 0:
+                    var slice: UnitOccurrenceSlice = out.occurrences[len(out.occurrences) - 1]
+                    var occ: Occurrence = Occurrence()
+                    occ.target = srTxt(field = srField(fields = fields, at = 1))
+                    occ.unit = srIntOf(fields = fields, at = 2)
+                    occ.start = srIntOf(fields = fields, at = 3)
+                    occ.end = srIntOf(fields = fields, at = 4)
+                    occ.isDecl = srField(fields = fields, at = 5) == "1"
+                    occ.kind = srIntOf(fields = fields, at = 6)
+                    occ.name = srTxt(field = srField(fields = fields, at = 7))
+                    slice.occurrences = slice.occurrences.append(occ)
+                    out.occurrences[len(out.occurrences) - 1] = slice
+        i = i + 1
+    out.ok = true
+    return out
+
+; 路径表一致：长度相同且逐项文本相等。
+srSamePaths|func(first: Array<String>, second: Array<String>,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if first[i] != second[i]:
+            return false
+        i = i + 1
+    return true
+
+; 依赖摘要一致：长度相同且按包名逐项比对摘要串。
+srSameDeps|func(first: Array<semantics.DependencyDigest>, second: Array<semantics.DependencyDigest>,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        var matched: Bool = false
+        var j: I32 = 0
+        while j < len(second):
+            if second[j].name == first[i].name && second[j].digest == first[i].digest:
+                matched = true
+            j = j + 1
+        if !matched:
+            return false
+        i = i + 1
+    return true
+
+; 装配键：按当前包源摘要、标准库摘要与直接依赖接口摘要合成，算法与包段摘要同规。
+srExpectedKey|func(group: module_loader.PackageUnits, stdlibDigest: String, ifaces: Array<semantics.PackageInterface>,) -> (String,):
+    let requires: Array<String> = semantics.summarySortedTexts(items = group.requires)
+    var rows: Array<semantics.DependencyDigest> = []
+    var d: I32 = 0
+    while d < len(requires):
+        var row: semantics.DependencyDigest = semantics.DependencyDigest()
+        row.name = requires[d]
+        let at: I32 = semantics.interfaceIndexByName(interfaces = ifaces, name = requires[d])
+        if at >= 0 && at < len(ifaces):
+            row.digest = ifaces[at].interfaceDigest
+        rows = rows.append(row)
+        d = d + 1
+    let deps: Array<semantics.DependencyDigest> = semantics.sortedDependencyDigests(items = rows)
+    var summary: semantics.PackageSummary = semantics.PackageSummary()
+    summary.sourceDigest = semantics.packageSourceDigest(units = group.units)
+    summary.stdlibDigest = stdlibDigest
+    summary.dependencyDigests = deps
+    return semantics.assemblyKeyOf(summary = summary)
+
+; 切片对齐：按包内单元路径表取出对应诊断与出现切片，任一单元缺切片答未命中。
+srOrderUnitSlices|func(diagSlices: Array<UnitDiagnosticSlice>, occSlices: Array<UnitOccurrenceSlice>, paths: Array<String>,) -> (SrOrdered,):
+    var out: SrOrdered = SrOrdered()
+    var i: I32 = 0
+    while i < len(paths):
+        let path: String = paths[i]
+        var foundDiag: Bool = false
+        var d: I32 = 0
+        while d < len(diagSlices):
+            if diagSlices[d].unitPath == path:
+                out.diagnostics = out.diagnostics.append(diagSlices[d])
+                foundDiag = true
+            d = d + 1
+        var foundOcc: Bool = false
+        var o: I32 = 0
+        while o < len(occSlices):
+            if occSlices[o].unitPath == path:
+                var slice: UnitOccurrenceSlice = occSlices[o]
+                slice.snapshotUnitPaths = paths
+                out.occurrences = out.occurrences.append(slice)
+                foundOcc = true
+            o = o + 1
+        if !foundDiag || !foundOcc:
+            out.ok = false
+            return out
+        i = i + 1
+    if len(out.diagnostics) != len(paths) || len(out.occurrences) != len(paths):
+        out.ok = false
+        return out
+    out.ok = true
+    return out
+
+; 载荷暂存：把一份载荷正文写进暂存目录的按包序文件，供缓存保存搬到新代目录。
+srStageText|func(stageDir: String, ps: I32, suffix: String, text: String,) -> (Bool,):
+    ensureDir(stageDir)
+    writeFile(stageDir + "/p-" + support.intText(value = ps) + "." + suffix, text)
+    return true
+
+; 暂存搬运：三份载荷齐备即改名移进新代目录（同卷改名免读回再写）；缺任一文件答假交回沿用旧代。
+srInstallStagedPayload|func(genDir: String, stageDir: String, ps: I32, name: String, key: String,) -> (Bool,):
+    var i: I32 = 0
+    var suffixes: Array<String> = ["sem", "shd", "aux"]
+    while i < len(suffixes):
+        let sn: String = "p-" + support.intText(value = ps) + "." + suffixes[i]
+        if !exists(stageDir + "/" + sn):
+            return false
+        i = i + 1
+    i = 0
+    while i < len(suffixes):
+        let sn: String = "p-" + support.intText(value = ps) + "." + suffixes[i]
+        renameFile(stageDir + "/" + sn, genDir + "/" + sn)
+        i = i + 1
+    return true
+
+; 载荷打包：给独立装配态与分片加头行并编码辅助切片，产出可落盘条目。
+srBuildPayload|func(name: String, key: String, state: semantics.AssemblyState, shard: semantics.PackageShard, diagSlices: Array<UnitDiagnosticSlice>, occSlices: Array<UnitOccurrenceSlice>,) -> (SegmentPayload,):
+    var out: SegmentPayload = SegmentPayload()
+    out.name = name
+    out.key = key
+    out.sem = srWrap(key = key, name = name, body = semantics.encodePackageState(state = state))
+    out.shd = srWrap(key = key, name = name, body = semantics.encodePackageShard(shard = shard))
+    out.aux = encodeSegmentAux(key = key, name = name, diagSlices = diagSlices, occSlices = occSlices)
+    out.fresh = true
+    return out
+
+; 包段恢复：读三类载荷并逐项校验，全过才还原状态、分片与有序切片。
+srRestorePackage|func(genDir: String, ps: I32, group: module_loader.PackageUnits, stdlibDigest: String, expectedKey: String,) -> (SegmentRestoreRead,):
+    var out: SegmentRestoreRead = SegmentRestoreRead()
+    let name: String = group.name
+    let semFile: SrText = srReadFile(path = srPayloadPath(genDir = genDir, ps = ps, suffix = "sem"))
+    if !semFile.ok:
+        return out
+    let semHead: SegHeader = srUnwrap(text = semFile.text)
+    if !semHead.ok || semHead.key != expectedKey || semHead.name != name:
+        return out
+    let stateRead: semantics.PackageStateRead = semantics.decodePackageState(text = semHead.body, units = group.units)
+    if !stateRead.ok:
+        return out
+    var state: semantics.AssemblyState = stateRead.state
+    if len(state.segments) != 1:
+        return out
+    state.segments[0].registerMs = 0
+    state.segments[0].resolveMs = 0
+    state.segments[0].fillMs = 0
+    state.segments[0].genericMs = 0
+    state.segments[0].bodyMs = 0
+    state.segments[0].occurrenceMs = 0
+    let seg: semantics.PackageSegment = state.segments[0]
+    if seg.name != name || seg.stdlibDigest != stdlibDigest:
+        return out
+    let sourceDigest: String = semantics.packageSourceDigest(units = group.units)
+    if seg.sourceDigest != sourceDigest:
+        return out
+    let shdFile: SrText = srReadFile(path = srPayloadPath(genDir = genDir, ps = ps, suffix = "shd"))
+    if !shdFile.ok:
+        return out
+    let shdHead: SegHeader = srUnwrap(text = shdFile.text)
+    if !shdHead.ok || shdHead.key != expectedKey || shdHead.name != name:
+        return out
+    let shardRead: semantics.PackageShardRead = semantics.decodePackageShard(text = shdHead.body, units = group.units)
+    if !shardRead.ok:
+        return out
+    let shard: semantics.PackageShard = shardRead.shard
+    if shard.name != name || !srSamePaths(first = shard.unitPaths, second = state.unitPaths):
+        return out
+    let auxFile: SrText = srReadFile(path = srPayloadPath(genDir = genDir, ps = ps, suffix = "aux"))
+    if !auxFile.ok:
+        return out
+    let aux: SegmentAuxRead = decodeSegmentAux(text = auxFile.text)
+    if !aux.ok || aux.key != expectedKey || aux.name != name:
+        return out
+    let ordered: SrOrdered = srOrderUnitSlices(diagSlices = aux.diagnostics, occSlices = aux.occurrences, paths = state.unitPaths)
+    if !ordered.ok:
+        return out
+    state.segments[0].shard = shard
+    out.state = state
+    out.diagnostics = ordered.diagnostics
+    out.occurrences = ordered.occurrences
+    var payload: SegmentPayload = SegmentPayload()
+    payload.name = name
+    payload.key = expectedKey
+    payload.sem = semFile.text
+    payload.shd = shdFile.text
+    payload.aux = auxFile.text
+    payload.fresh = false
+    out.payload = payload
+    out.ok = true
+    return out
+
+; 代数目录解析：清单头格式、身份与根键核对通过才答代数目录，否则答空串。
+srResolveGenDir|func(manifestPath: String,) -> (String,):
+    if len(manifestPath) == 0 || !exists(manifestPath):
+        return ""
+    let read: SrText = srReadFile(path = manifestPath)
+    if !read.ok:
+        return ""
+    let nl: I32 = read.text.indexOf("\n")
+    if nl < 0:
+        return ""
+    let head: Array<String> = read.text.substring(0, nl).split("\t")
+    if len(head) < 5 || head[0] != "h":
+        return ""
+    if support.intField(text = head[1]) != lspCacheFormatVersion() || head[2] != lspCacheIdentity():
+        return ""
+    let rootKey: String = head[3]
+    let gen: String = head[4]
+    var slashAt: I32 = -1
+    var i: I32 = 0
+    while i < len(manifestPath):
+        if ord(manifestPath[i]) == 47:
+            slashAt = i
+        i = i + 1
+    if slashAt <= 0:
+        return ""
+    let versionDir: String = manifestPath.substring(0, slashAt)
+    return versionDir + "/gen-" + rootKey + "-" + gen
+
+; 载荷落盘：按包序写状态、分片与辅助切片三份载荷文件。
+srWritePayloadFiles|func(genDir: String, ps: I32, payload: SegmentPayload,) -> ():
+    writeFile(srPayloadPath(genDir = genDir, ps = ps, suffix = "sem"), payload.sem)
+    writeFile(srPayloadPath(genDir = genDir, ps = ps, suffix = "shd"), payload.shd)
+    writeFile(srPayloadPath(genDir = genDir, ps = ps, suffix = "aux"), payload.aux)
+    return
+
+; 载荷沿用：旧代数目录里同包序同键同名的三份载荷整份抄到新代目录，任一不符答假。
+srCarryPayload|func(oldGenDir: String, genDir: String, ps: I32, name: String, key: String,) -> (Bool,):
+    if len(oldGenDir) == 0 || oldGenDir == genDir:
+        return false
+    let semFile: SrText = srReadFile(path = srPayloadPath(genDir = oldGenDir, ps = ps, suffix = "sem"))
+    if !semFile.ok:
+        return false
+    let semHead: SegHeader = srUnwrap(text = semFile.text)
+    if !semHead.ok || semHead.key != key || semHead.name != name:
+        return false
+    let shdFile: SrText = srReadFile(path = srPayloadPath(genDir = oldGenDir, ps = ps, suffix = "shd"))
+    if !shdFile.ok:
+        return false
+    let shdHead: SegHeader = srUnwrap(text = shdFile.text)
+    if !shdHead.ok || shdHead.key != key || shdHead.name != name:
+        return false
+    let auxFile: SrText = srReadFile(path = srPayloadPath(genDir = oldGenDir, ps = ps, suffix = "aux"))
+    if !auxFile.ok:
+        return false
+    let auxHead: SegHeader = srUnwrap(text = auxFile.text)
+    if !auxHead.ok || auxHead.key != key || auxHead.name != name:
+        return false
+    var payload: SegmentPayload = SegmentPayload()
+    payload.name = name
+    payload.key = key
+    payload.sem = semFile.text
+    payload.shd = shdFile.text
+    payload.aux = auxFile.text
+    srWritePayloadFiles(genDir = genDir, ps = ps, payload = payload)
+    return true
+
+; 旧代数目录：从现行清单头取根键与代数，拼出旧代目录；无清单答空串。
+srOldGenDir|func(manifestPath: String,) -> (String,):
+    if len(manifestPath) == 0 || !exists(manifestPath):
+        return ""
+    let read: SrText = srReadFile(path = manifestPath)
+    if !read.ok:
+        return ""
+    let nl: I32 = read.text.indexOf("\n")
+    if nl < 0:
+        return ""
+    let head: Array<String> = read.text.substring(0, nl).split("\t")
+    if len(head) < 5 || head[0] != "h":
+        return ""
+    let rootKey: String = head[3]
+    let gen: String = head[4]
+    var slashAt: I32 = -1
+    var i: I32 = 0
+    while i < len(manifestPath):
+        if ord(manifestPath[i]) == 47:
+            slashAt = i
+        i = i + 1
+    if slashAt <= 0:
+        return ""
+    return manifestPath.substring(0, slashAt) + "/gen-" + rootKey + "-" + gen

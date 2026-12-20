@@ -1,57 +1,118 @@
 [naming|import]
 unicode = "../../../unicode"
 
-; 字节区间解码：按标量取回名字原文；遇到非法序列就地收尾，返回已解出的前缀。
+; 运行时段互斥锁：并发包段同查键缓存时用的进程内锁，句柄由运行时段持有。
+[sync|foreign]
+pini_mutex_new: () -> (I64,)
+pini_mutex_lock: (I64,) -> (I32,)
+pini_mutex_unlock: (I64,) -> (I32,)
+
 decodeRange|func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
-    var out: String = ""
+    var pieces: Array<String> = []
     var i: I32 = start
-    while i < end:
+    var broken: Bool = false
+    while i < end && i < len(bytes) && !broken:
         let unit: Utf8Step = unicode.decodeScalarAt(bytes = bytes, offset = i)
         if unit.length == 0:
-            return out
-        out = out + "\(chr(unit.code))"
-        i = i + unit.length
-    return out
+            broken = true
+        else:
+            pieces = pieces.append("\(chr(unit.code))")
+            i = i + unit.length
+    if len(pieces) == 0:
+        return ""
+    return pieces.join("")
 
 ; 名字键：区间内折成 NFC 字节键。判等与查找只用键，原始拼写不参与比较。
 keyOf|func(bytes: Array<U8>, start: I32, end: I32,) -> (Array<U8>,):
     return unicode.identifierKeyBytes(bytes = bytes, start = start, end = end)
 
-; 键缓存：文本 → 规范化键。同一标识符在整轮编译里反复出现，规范化只该做一次。
-; 条目是引用类型，故命中与登记都就地改，不必回写给定实例。
-{KeyTable}
+; 键缓存分片：文本 → 规范化键，按名字长度散到八片，每片自带锁与桶表。
+; 同片内锁串行、跨片互不阻塞；条目是引用类型，故命中与登记都就地改。
+{KeyShard}
 texts: Array<String> = []
 keys: Array<Array<U8>> = []
 buckets: Array<Array<I32>> = []
+lock: I64 = unsafe pini_mutex_new()
 
-; 键缓存的落点：进程一份、跨包共用。写入的是纯函数结果，跨轮复用不会答错。
-; 取用点按「一次编译一条线程」写：并发编译要先给这张表加锁，数组写时复制不提供互斥。
+; 键缓存的落点：进程一份、跨包共用；八片固定字段，构造后不再改字段。
+{KeyTable}
+s0: KeyShard = KeyShard()
+s1: KeyShard = KeyShard()
+s2: KeyShard = KeyShard()
+s3: KeyShard = KeyShard()
+s4: KeyShard = KeyShard()
+s5: KeyShard = KeyShard()
+s6: KeyShard = KeyShard()
+s7: KeyShard = KeyShard()
+
 [KeyCache|given]
 entries: KeyTable = KeyTable()
 
+; 名字桶号：长度与首、中、尾字符混成模二百五十六，同长不同名也落不同桶。
+keySlotOf|func(text: String,) -> (I32,):
+    let n: I32 = len(text)
+    if n == 0:
+        return 0
+    var h: I32 = n * 131 + ord(text[0]) * 31
+    if n > 1:
+        h = h + ord(text[n - 1])
+    if n > 3:
+        h = h + ord(text[n / 2]) * 17
+    let slot: I32 = h % 256
+    if slot < 0:
+        return -slot
+    return slot
+
+; 取片：按名字桶号模八选片，固定字段分发。
+keyShardOf|func(table: KeyTable, slot: I32,) -> (KeyShard,):
+    if slot == 1:
+        return table.s1
+    if slot == 2:
+        return table.s2
+    if slot == 3:
+        return table.s3
+    if slot == 4:
+        return table.s4
+    if slot == 5:
+        return table.s5
+    if slot == 6:
+        return table.s6
+    if slot == 7:
+        return table.s7
+    return table.s0
+
 ; 取键：按文本长度落 256 桶，桶内逐条比文本；未命中才算一次规范化并登记。
+; 规范化与落桶分成两段：算键在锁外，锁内只查片内表与追加。
 cachedKey|func(text: String, using cache: KeyCache,) -> (Array<U8>,):
     let table: KeyTable = cache.entries
-    if len(table.buckets) == 0:
+    let slot: I32 = keySlotOf(text = text)
+    let shard: KeyShard = keyShardOf(table = table, slot = slot % 8)
+    let lock: I64 = shard.lock
+    let locked0: I32 = unsafe pini_mutex_lock(lock)
+    if len(shard.buckets) == 0:
         var b: I32 = 0
         while b < 256:
             let empty: Array<I32> = []
-            table.buckets = table.buckets.append(empty)
+            shard.buckets = shard.buckets.append(empty)
             b = b + 1
-    let slot: I32 = len(text) % 256
-    let bucket: Array<I32> = table.buckets[slot]
+    let bucket: Array<I32> = shard.buckets[slot]
     var i: I32 = 0
     while i < len(bucket):
         let at: I32 = bucket[i]
-        if table.texts[at] == text:
-            return table.keys[at]
+        if shard.texts[at] == text:
+            let hit: Array<U8> = shard.keys[at]
+            let unlocked0: I32 = unsafe pini_mutex_unlock(lock)
+            return hit
         i = i + 1
+    let unlocked1: I32 = unsafe pini_mutex_unlock(lock)
     let bytes: Array<U8> = tempUtf8Bytes(text)
     let key: Array<U8> = keyOf(bytes = bytes, start = 0, end = len(bytes))
-    let at: I32 = len(table.texts)
-    table.texts = table.texts.append(text)
-    table.keys = table.keys.append(key)
-    table.buckets[slot] = table.buckets[slot].append(at)
+    let locked1: I32 = unsafe pini_mutex_lock(lock)
+    let at: I32 = len(shard.texts)
+    shard.texts = shard.texts.append(text)
+    shard.keys = shard.keys.append(key)
+    shard.buckets[slot] = shard.buckets[slot].append(at)
+    let unlocked2: I32 = unsafe pini_mutex_unlock(lock)
     return key
 
 ; 下划线前缀：只看首字符，空串答否。

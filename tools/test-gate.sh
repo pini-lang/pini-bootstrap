@@ -357,6 +357,11 @@ if [ ! -f "$iface_fixture/.build/debug/interfaces.toml" ]; then
     fail=1
 fi
 iface_expect "记录一致时检查应通过" "workspace-ok" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
+if [ ! -f "$iface_fixture/.build/debug/check-report.cache" ]; then
+    echo " 行不通  [测试自检] 检查报告缓存未落盘" >&2
+    fail=1
+fi
+iface_expect "报告缓存命中时检查应通过" "workspace-ok" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
 cp "$iface_fixture/support/src/api.pini" "$work/iface-support.bak"
 cp "$iface_fixture/app/src/api.pini" "$work/iface-app.bak"
 cat > "$iface_fixture/support/src/api.pini" <<EOF
@@ -629,6 +634,85 @@ if [ -f "$plan_file" ]; then
     fail=1
 fi
 "$pini" "${stdlib_args[@]}" build "$fixture" > /dev/null 2>&1
+
+# 翻译腿：工作区 build 逐 target 出 .ll、interface.txt 与宿主台账；二次构建全干净报未变。
+trans_fixture="$work/build-leg"
+reset_dir "$trans_fixture"
+cp -R "$root/fixtures/interfaces-cache" "$trans_fixture"
+trans_out="$("$pini" build "$trans_fixture" --no-stdlib 2>&1)"
+if [ ! -f "$trans_fixture/.build/debug/packages/app/app.ll" ] || [ ! -f "$trans_fixture/.build/debug/packages/support/support.ll" ]; then
+    echo " 行不通  [测试自检] build 翻译未落逐包 .ll：$trans_out" >&2
+    fail=1
+fi
+if ! grep -q '^package=app$' "$trans_fixture/.build/debug/packages/app/interface.txt" || ! grep -q '^调用$' "$trans_fixture/.build/debug/packages/app/interface.txt"; then
+    echo " 行不通  [测试自检] build 接口快照内容不合" >&2
+    fail=1
+fi
+if ! grep -q 'version = 2' "$trans_fixture/.build/debug/interfaces.host.toml" || ! grep -q 'version = 2' "$trans_fixture/.build/debug/build-state.toml"; then
+    echo " 行不通  [测试自检] build 台账或构建缓存缺版本 2" >&2
+    fail=1
+fi
+case "$trans_out" in
+*"已生成"*support.ll*) ;;
+*)
+    echo " 行不通  [测试自检] build 首次应报已生成：$trans_out" >&2
+    fail=1
+    ;;
+esac
+if [ ! -f "$trans_fixture/.build/debug/interfaces.toml" ] || [ ! -f "$trans_fixture/.build/debug/packages/app/interface.api.txt" ]; then
+    echo " 行不通  [测试自检] build 应同步补齐自举接口缓存" >&2
+    fail=1
+fi
+trans_graph="$("$pini" interfaces "$trans_fixture" --graph --no-stdlib 2>&1)"
+case "$trans_graph" in
+*"node app clean"*) ;;
+*)
+    echo " 行不通  [测试自检] build 后接口图应判全干净：$trans_graph" >&2
+    fail=1
+    ;;
+esac
+case "$trans_graph" in
+*"node support clean"*) ;;
+*)
+    echo " 行不通  [测试自检] build 后接口图应判全干净：$trans_graph" >&2
+    fail=1
+    ;;
+esac
+trans_check="$("$pini" check "$trans_fixture" --no-stdlib 2>&1)"
+case "$trans_check" in
+*"workspace-ok"*) ;;
+*)
+    echo " 行不通  [测试自检] build 后首次检查应通过：$trans_check" >&2
+    fail=1
+    ;;
+esac
+if [ ! -f "$trans_fixture/.build/debug/check-report.cache" ]; then
+    echo " 行不通  [测试自检] build 后检查应落报告缓存" >&2
+    fail=1
+fi
+trans_check_again="$("$pini" check "$trans_fixture" --no-stdlib 2>&1)"
+case "$trans_check_again" in
+*"workspace-ok"*) ;;
+*)
+    echo " 行不通  [测试自检] 二次检查应命中报告缓存：$trans_check_again" >&2
+    fail=1
+    ;;
+esac
+trans_again="$("$pini" build "$trans_fixture" --no-stdlib 2>&1)"
+case "$trans_again" in
+*"未变"*support.ll*)
+    case "$trans_again" in
+    *"已生成"*)
+        echo " 行不通  [测试自检] build 二次不应重发：$trans_again" >&2
+        fail=1
+        ;;
+    esac
+    ;;
+*)
+    echo " 行不通  [测试自检] build 二次应报未变：$trans_again" >&2
+    fail=1
+    ;;
+esac
 
 shared_out="$("$pini" "${stdlib_args[@]}" build --shared "$export_fixture/pkg" -o "$work/libcalc-command.dylib" 2>&1)"
 if [ ! -f "$work/libcalc-command.dylib" ]; then

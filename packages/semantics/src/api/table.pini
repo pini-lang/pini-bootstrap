@@ -8,6 +8,8 @@ nominals: Array<NominalEntry> = []
 ; 顶层键索引：桶号 → 顶层符号下标。空数组表示未建，查找退回线性扫描。
 ; 只是范围缩小，命中后仍按 `sameKey` 复核，故索引与符号数组短暂脱节只会变慢、不会答错。
 topBuckets: Array<Array<I32>> = []
+; 成员桶索引：桶号 → 成员符号下标；空数组表示未建，查找退回线性扫描。
+memberBuckets: Array<Array<I32>> = []
 
 ; 名义类别：结构 / 对象 / 枚举 / 给定块 / 特征，与实现块形一一对位。
 [NominalKind]
@@ -79,27 +81,37 @@ topIndex|self(_key: Array<U8>,) -> (I32,):
 ; 文件内顶层查找：同一文件声明过的顶层名字，用于导入别名撞名判定。
 fileTopIndex|self(file: String, key: Array<U8>,) -> (I32,):
     var i: I32 = 0
-    while i < len(self.symbols):
-        let symbol: Symbol = self.symbols[i]
-        if symbol.file == file && len(symbol.owner) == 0 && sameKey(first = symbol.key, second = key):
+    let count: I32 = len(self.symbols)
+    while i < count:
+        if self.symbols[i].file == file && len(self.symbols[i].owner) == 0 && sameKey(first = self.symbols[i].key, second = key):
             return i
         i = i + 1
     return -1
 ; 成员查找：所有者名与键都相同；找不到答 -1。
 memberIndex|self(owner: String, key: Array<U8>,) -> (I32,):
+    if len(self.memberBuckets) > 0:
+        let bucket: Array<I32> = self.memberBuckets[memberBucketOf(owner = owner, key = key)]
+        var j: I32 = 0
+        while j < len(bucket):
+            let at: I32 = bucket[j]
+            if at >= 0 && at < len(self.symbols):
+                if self.symbols[at].owner == owner && sameKey(first = self.symbols[at].key, second = key):
+                    return at
+            j = j + 1
+        return -1
     var i: I32 = 0
-    while i < len(self.symbols):
-        let symbol: Symbol = self.symbols[i]
-        if symbol.owner == owner && sameKey(first = symbol.key, second = key):
+    let count: I32 = len(self.symbols)
+    while i < count:
+        if self.symbols[i].owner == owner && sameKey(first = self.symbols[i].key, second = key):
             return i
         i = i + 1
     return -1
 ; 导入别名查找：同一文件内按键找；找不到答 -1。
 importIndex|self(file: String, key: Array<U8>,) -> (I32,):
     var i: I32 = 0
-    while i < len(self.imports):
-        let symbol: Symbol = self.imports[i]
-        if symbol.file == file && sameKey(first = symbol.key, second = key):
+    let count: I32 = len(self.imports)
+    while i < count:
+        if self.imports[i].file == file && sameKey(first = self.imports[i].key, second = key):
             return i
         i = i + 1
     return -1
@@ -117,36 +129,58 @@ nominalIndex|self(_name: String,) -> (I32,):
 bucketOf|func(key: Array<U8>,) -> (I32,):
     var first: I32 = 0
     if len(key) > 0:
-        first = tempByteToInt(key[0])
+        first = key[0] as I32
     return (len(key) * 131 + first) % 256
+
+; 成员桶号：所有者长度与首字符、键长度与首字节混成，落 256 桶之一。
+memberBucketOf|func(owner: String, key: Array<U8>,) -> (I32,):
+    var h: I32 = len(owner) * 17 + len(key) * 131
+    if len(owner) > 0:
+        h = h + ord(owner[0]) * 7
+    if len(key) > 0:
+        h = h + (key[0] as I32) * 31
+    let slot: I32 = h % 256
+    if slot < 0:
+        return -slot
+    return slot
 
 ; 重建索引：按当前符号数组一次铺满 256 桶，只收顶层符号（owner 为空）。
 ; 外部整表替换符号数组之后走这里；逐条追加则走 `insertTopIndex`，不必整建。
 rebuildTopIndex|func(table: SymbolTable,) -> (SymbolTable,):
     var out: SymbolTable = table
     var buckets: Array<Array<I32>> = []
+    var memberBuckets: Array<Array<I32>> = []
     var b: I32 = 0
     while b < 256:
         let empty: Array<I32> = []
         buckets = buckets.append(empty)
+        memberBuckets = memberBuckets.append(empty)
         b = b + 1
     var i: I32 = 0
     while i < len(out.symbols):
         if len(out.symbols[i].owner) == 0:
             let slot: I32 = bucketOf(key = out.symbols[i].key)
             buckets[slot] = buckets[slot].append(i)
+        else:
+            let mslot: I32 = memberBucketOf(owner = out.symbols[i].owner, key = out.symbols[i].key)
+            memberBuckets[mslot] = memberBuckets[mslot].append(i)
         i = i + 1
     out.topBuckets = buckets
+    out.memberBuckets = memberBuckets
     return out
 
 ; 追加一条：索引未建即整建（含刚追加的那条），已建则只挂进对应桶。
 insertTopIndex|func(table: SymbolTable, at: I32,) -> (SymbolTable,):
-    if len(table.topBuckets) == 0:
+    if len(table.topBuckets) == 0 || len(table.memberBuckets) == 0:
         return rebuildTopIndex(table = table)
     var out: SymbolTable = table
-    if at >= 0 && at < len(out.symbols) && len(out.symbols[at].owner) == 0:
-        let slot: I32 = bucketOf(key = out.symbols[at].key)
-        out.topBuckets[slot] = out.topBuckets[slot].append(at)
+    if at >= 0 && at < len(out.symbols):
+        if len(out.symbols[at].owner) == 0:
+            let slot: I32 = bucketOf(key = out.symbols[at].key)
+            out.topBuckets[slot] = out.topBuckets[slot].append(at)
+        else:
+            let mslot: I32 = memberBucketOf(owner = out.symbols[at].owner, key = out.symbols[at].key)
+            out.memberBuckets[mslot] = out.memberBuckets[mslot].append(at)
     return out
 
 ; 定义顶层符号：同键已存在时报重复并保留先声明者，先到者即接口。

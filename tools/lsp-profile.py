@@ -179,7 +179,10 @@ def run_once(args):
             "units": result.get("units"),
             "symbols": result.get("symbols"),
             "cached_units": profile.get("cachedUnits"),
+            "restored_packages": profile.get("restoredPackages", 0),
+            "total_resident_bytes": profile.get("totalResidentBytes"),
             "stages": stages,
+            "packages": profile.get("packages", []),
         }
         report["rebuilds"].append(entry)
         while True:

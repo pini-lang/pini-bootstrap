@@ -577,6 +577,22 @@ checkDeclBodies|func(env: semantics.MemberEnv, types: semantics.ExprTypes, unitI
 (InferredEnv)
 env: semantics.MemberEnv = semantics.MemberEnv()
 types: semantics.ExprTypes = semantics.ExprTypes()
+fillMs: I32 = 0
+instMs: I32 = 0
+attachMs: I32 = 0
+fillUnitMs: Array<I32> = []
+genericUnitMs: Array<I32> = []
+walkMs: I32 = 0
+fallbackMs: I32 = 0
+declMs: I32 = 0
+fillWalkMs: I32 = 0
+fillFallbackMs: I32 = 0
+fillDeclMs: I32 = 0
+cacheHitUnits: I32 = 0
+cacheMissUnits: I32 = 0
+fillChainMs: I32 = 0
+fillReadMs: I32 = 0
+fillMergeMs: I32 = 0
 
 ; 浅链推断：逐单元推表达式类型并把新池写回成员环境；泛型重推不在这一档，深链才有。
 inferWorkspaceTypes|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>,) -> (InferredEnv,):
@@ -599,16 +615,39 @@ inferWorkspaceTypes|func(env: semantics.MemberEnv, units: Array<module_loader.Co
 ; 严格类型读数必须取这一份：浅链缺 `fillDeclaredTypes` 与泛型重推，泛型调用点下游在浅链上没有类型。
 ; 成员环境带回时池已换成实例化后的池，体检查与表达式检查共用同一份，不再各推一遍。
 inferWorkspaceDeep|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>,) -> (InferredEnv,):
-    let fill: ExprFill = semantics.fillExprTypes(env = env, units = units)
+    let fillStart: I64 = module_loader.loadClockMillis()
+    let fill: ExprFill = runParallelFill(env = env, units = units)
+    let out: InferredEnv = finishInfer(env = env, units = units, fill = fill)
+    var done: InferredEnv = out
+    done.fillMs = ((module_loader.loadClockMillis() - fillStart) as I32) - out.instMs - out.attachMs
+    done.fillWalkMs = fill.walkMs
+    done.fillFallbackMs = fill.fallbackMs
+    done.fillDeclMs = fill.declMs
+    done.cacheHitUnits = fill.cacheHitUnits
+    done.cacheMissUnits = fill.cacheMissUnits
+    done.fillChainMs = fill.cacheChainMs
+    done.fillReadMs = fill.cacheReadMs
+    done.fillMergeMs = fill.cacheMergeMs
+    return done
+
+; 推断后半段：给定填好的表达式类型与池，跑泛型实例化与类型实例挂载。
+finishInfer|func(env: semantics.MemberEnv, units: Array<module_loader.CompilationUnit>, fill: ExprFill,) -> (InferredEnv,):
+    let instStart: I64 = module_loader.loadClockMillis()
     let generics: GenericFill = semantics.instantiateGenerics(env = env, units = units, fill = fill)
     var env: MemberEnv = env
     var types: TypeTable = env.types
     types.pool = generics.pool
     env.types = types
+    let attachStart: I64 = module_loader.loadClockMillis()
     env = semantics.attachTypeInstances(env = env)
     var out: InferredEnv = InferredEnv()
     out.env = env
     out.types = generics.types
+    out.fillMs = 0
+    out.instMs = (attachStart - instStart) as I32
+    out.attachMs = (module_loader.loadClockMillis() - attachStart) as I32
+    out.fillUnitMs = fill.unitMs
+    out.genericUnitMs = generics.unitMs
     return out
 
 ; 整工作区体检查：逐单元逐顶层声明走一遍，错误按单元与声明序追加。
@@ -767,10 +806,11 @@ collectWorkspaceUnits|func(_ws: module_loader.WorkspaceUnits,) -> (Array<module_
 ; 包接口表：逐包生成接口文本，包序与工作区一致；每份只含该包自己的公开面。
 ; 标准库单元排除在外：它是并入的声明，不是本包对外发布的符号，与宿主「装配前算接口」同效。
 packageInterfaces|func(_ws: module_loader.WorkspaceUnits, env: semantics.MemberEnv,) -> (Array<semantics.InterfaceRecord>,):
-    var out: Array<InterfaceRecord> = []
+    var out: Array<semantics.InterfaceRecord> = []
+    let shapes: semantics.ShapeTable = semantics.makeShapeTable(env)
     var p: I32 = 0
     while p < len(_ws.packages):
-        out = out.append(semantics.interfaceRecord(name = _ws.packages[p].name, units = withoutStdlib(units = _ws.packages[p].units), env = env))
+        out = out.append(semantics.interfaceRecordWithShapes(name = _ws.packages[p].name, units = withoutStdlib(units = _ws.packages[p].units), env = env, shapes = shapes))
         p = p + 1
     return out
 
@@ -816,7 +856,7 @@ loadEntry|func(root: String, stdlib: module_loader.StdlibOption, includeTests: B
         out.plan = plan
         if !plan.isOK():
             return out
-        out.units = module_loader.loadWorkspaceGrouped(plan, stdlib = stdlib)
+        out.units = module_loader.loadWorkspaceGroupedSemantic(plan, stdlib = stdlib)
         out.packages = plan.packageCount()
         out.ok = true
         return out
@@ -829,31 +869,77 @@ loadEntry|func(root: String, stdlib: module_loader.StdlibOption, includeTests: B
 ; 闭包只定装载面，不定选择面：发现、筛选与报告仍按目标表走。
 ; 计划不全、目标不在成员表、目标包无测试这三种情况都回落整树，由选择面照旧报自己那条诊断。
 loadEntryTargeted|func(root: String, target: String, stdlib: module_loader.StdlibOption, includeTests: Bool,) -> (EntryUnits,):
-    if len(target) == 0 || !isDir(root) || !package.hasWorkspace(root):
+    var targets: Array<String> = []
+    if len(target) > 0:
+        targets = targets.append(target)
+    return loadEntryTargetedMany(root = root, targets = targets, stdlib = stdlib, includeTests = includeTests)
+
+; 多目标入口装载：按若干成员包取依赖并集闭包装载；空目标表或任一目标不在成员表即回落整树。
+loadEntryTargetedMany|func(root: String, targets: Array<String>, stdlib: module_loader.StdlibOption, includeTests: Bool,) -> (EntryUnits,):
+    if len(targets) == 0 || !isDir(root) || !package.hasWorkspace(root):
         return loadEntry(root = root, stdlib = stdlib, includeTests = includeTests)
-    var closure: BuildPlan = package.closurePlan(workspace = root, entryName = target)
+    var closure: BuildPlan = package.closurePlanMany(workspace = root, entryNames = targets)
     if closure.packageCount() == 0:
         return loadEntry(root = root, stdlib = stdlib, includeTests = includeTests)
     closure.includeTests = includeTests
     var out: EntryUnits = EntryUnits()
     out.plan = closure
-    out.units = module_loader.loadWorkspaceGrouped(closure, stdlib = stdlib)
+    out.units = module_loader.loadWorkspaceGroupedSemantic(closure, stdlib = stdlib)
     out.packages = closure.packageCount()
     out.ok = true
     return out
 
+; 画像落盘：环境变量 PINI_CHECK_PROFILE 非空时写构建目录，仅调试读数，不参与判定。
+writeCheckProfile|func(root: String, profile: String, lines: Array<String>,) -> ():
+    if len(bindEnvValue("PINI_CHECK_PROFILE")) == 0:
+        return
+    var text: String = ""
+    var i: I32 = 0
+    while i < len(lines):
+        text = text + lines[i] + "\n"
+        i = i + 1
+    writeFile(root + "/.build/" + profile + "/check-profile.txt", text)
+    return
+
 ; 检查入口：清单不可用时只报清单错；语法有错就短路，其余阶段按同一张包图接。
+; 非严格模式的包工作区先试全干净报告缓存：逐包输入键与诊断缓存齐备且键命中即直接返回。
 checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bool,) -> (WorkspaceReport,):
+    if !strict && isDir(root) && exists(root + "/pini.toml") && package.hasWorkspace(root):
+        let probePlan: BuildPlan = package.planEntry(root)
+        if probePlan.isOK() && probePlan.packageCount() > 0:
+            let probeStates: DirtyStates = dirtyStatesOf(root = root, plan = probePlan)
+            var keyed: Bool = probeStates.unscannable == 0 && len(probeStates.names) == probePlan.packageCount()
+            var pk: I32 = 0
+            while pk < len(probeStates.keys):
+                if len(probeStates.keys[pk]) == 0:
+                    keyed = false
+                pk = pk + 1
+            if keyed:
+                let reportKey: String = checkReportKey(root = root, plan = probePlan, stdlib = stdlib, states = probeStates)
+                let cached: CheckReportCache = readCheckReport(path = checkReportCachePath(root = root, profile = probePlan.profile))
+                if cached.ok && cached.key == reportKey:
+                    var cachedReport: WorkspaceReport = WorkspaceReport()
+                    cachedReport.root = root
+                    cachedReport.packages = cached.packages
+                    cachedReport.diagnostics = cached.diagnostics
+                    cachedReport.text = cached.text
+                    cachedReport.tsv = cached.tsv
+                    cachedReport.errorCount = cached.errorCount
+                    cachedReport.exitCode = cached.exitCode
+                    return cachedReport
+    let loadStart: I64 = module_loader.loadClockMillis()
     let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib, includeTests = false)
+    let loadMs: I32 = (module_loader.loadClockMillis() - loadStart) as I32
     if len(entry.plan.errors) > 0:
         return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
     if !entry.ok:
         return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, stdlib = stdlib, loadMs = loadMs)
 
 ; 检查主体：装载之后的全部阶段；包图由调用方给，单文件与工作区共用这一条链。
 ; `strict` 只加严格类型的缺口，其余阶段的判据与默认模式逐条相同。
-checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool,) -> (WorkspaceReport,):
+checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool, stdlib: module_loader.StdlibOption, loadMs: I32,) -> (WorkspaceReport,):
+    let totalStart: I64 = module_loader.loadClockMillis()
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
     let unitPackages: Array<String> = module_loader.unitPackagesOf(ws = ws, units = units)
     ; 缓存面：只有包图在、且不是严格模式才谈回放。严格模式的缺口不进缓存，两种口径混用会串档。
@@ -886,7 +972,10 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         i = i + 1
     if errorCountOf(items = diagnostics) > 0:
         return finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units)
+    let envStart: I64 = module_loader.loadClockMillis()
     let build: EnvBuild = buildEnv(units = units, packages = ws.packages)
+    let envMs: I32 = (module_loader.loadClockMillis() - envStart) as I32
+    let preStart: I64 = module_loader.loadClockMillis()
     var symbols: Array<Diagnostic> = symbolDiagnostics(build.table)
     i = 0
     while i < len(symbols):
@@ -956,47 +1045,103 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     while i < len(cross):
         diagnostics = diagnostics.append(cross[i])
         i = i + 1
-    let bodyTypes: InferredEnv = inferWorkspaceDeep(env = env, units = units)
-    let bodies: BodyDiagnostics = bodyPackageDiagnostics(env = bodyTypes.env, types = bodyTypes.types, units = units, strict = strict, checked = checked)
-    sliceable = appendDiags(items = sliceable, extra = bodies.diagnostics)
-    var gaps: Array<TypeGap> = bodies.gaps
-    i = 0
-    while i < len(bodies.diagnostics):
-        diagnostics = diagnostics.append(bodies.diagnostics[i])
-        i = i + 1
-    if strict:
-        let params: Array<TypeGap> = semantics.collectParamGapsAll(units = units, types = bodyTypes.types, pool = bodyTypes.env.types.pool, checked = checked)
-        var p: I32 = 0
-        while p < len(params):
-            gaps = gaps.append(params[p])
-            p = p + 1
-        var paramsDiag: Array<Diagnostic> = gapDiagnostics(items = params)
+    let preMs: I32 = (module_loader.loadClockMillis() - preStart) as I32
+    let inferStart: I64 = module_loader.loadClockMillis()
+    var bodyTypes: InferredEnv = InferredEnv()
+    if cacheable && !strict && plan.packageCount() > 1 && len(ws.packages) > 1:
+        let cachedFill: ExprFill = runCachedPackageFill(root = root, profile = plan.profile, units = units, unitPackages = unitPackages, ws = ws, env = env)
+        let fin: InferredEnv = finishInfer(env = env, units = units, fill = cachedFill)
+        var done: InferredEnv = fin
+        done.fillMs = ((module_loader.loadClockMillis() - inferStart) as I32) - fin.instMs - fin.attachMs
+        done.fillDeclMs = cachedFill.declMs
+        done.cacheHitUnits = cachedFill.cacheHitUnits
+        done.cacheMissUnits = cachedFill.cacheMissUnits
+        done.fillChainMs = cachedFill.cacheChainMs
+        done.fillReadMs = cachedFill.cacheReadMs
+        done.fillMergeMs = cachedFill.cacheMergeMs
+        bodyTypes = done
+    else:
+        bodyTypes = inferWorkspaceDeep(env = env, units = units)
+    let inferMs: I32 = (module_loader.loadClockMillis() - inferStart) as I32
+    let checkStart: I64 = module_loader.loadClockMillis()
+    var gaps: Array<TypeGap> = []
+    var macroErrors: Array<Diagnostic> = []
+    var parallelCheck: Bool = false
+    var batch: CheckBatchOut = CheckBatchOut()
+    if plan.packageCount() > 1 && len(ws.packages) > 1 && !strict:
+        batch = runPackageCheckBatch(ws = ws, units = units, unitPackages = unitPackages, envFinal = bodyTypes.env, typesFinal = bodyTypes.types, checked = checked, skips = ws.skips)
+        if batch.ok:
+            parallelCheck = true
+    if parallelCheck:
+        sliceable = appendDiags(items = sliceable, extra = batch.bodies)
+        gaps = batch.bodyGaps
         i = 0
-        while i < len(paramsDiag):
-            diagnostics = diagnostics.append(paramsDiag[i])
+        while i < len(batch.bodies):
+            diagnostics = diagnostics.append(batch.bodies[i])
             i = i + 1
-    let exprs: ExprDiagnostics = exprBundleWith(env = bodyTypes.env, units = units, types = bodyTypes.types, skips = ws.skips, unitPackages = unitPackages, strict = strict, checked = checked)
-    sliceable = appendDiags(items = sliceable, extra = exprs.diagnostics)
-    i = 0
-    while i < len(exprs.gaps):
-        gaps = gaps.append(exprs.gaps[i])
-        i = i + 1
-    i = 0
-    i = 0
-    while i < len(exprs.diagnostics):
-        diagnostics = diagnostics.append(exprs.diagnostics[i])
-        i = i + 1
-    var exprGapItems: Array<Diagnostic> = gapDiagnostics(items = exprs.gaps)
-    i = 0
-    while i < len(exprGapItems):
-        diagnostics = diagnostics.append(exprGapItems[i])
-        i = i + 1
-    var macroErrors: Array<Diagnostic> = macroDiagnostics(units = units, env = env, macros = ws.macros, skips = ws.skips, unitPackages = unitPackages, checked = checked)
-    sliceable = appendDiags(items = sliceable, extra = macroErrors)
-    i = 0
-    while i < len(macroErrors):
-        diagnostics = diagnostics.append(macroErrors[i])
-        i = i + 1
+        sliceable = appendDiags(items = sliceable, extra = batch.exprs)
+        i = 0
+        while i < len(batch.exprGaps):
+            gaps = gaps.append(batch.exprGaps[i])
+            i = i + 1
+        i = 0
+        while i < len(batch.exprs):
+            diagnostics = diagnostics.append(batch.exprs[i])
+            i = i + 1
+        var exprGapItems: Array<Diagnostic> = gapDiagnostics(items = batch.exprGaps)
+        i = 0
+        while i < len(exprGapItems):
+            diagnostics = diagnostics.append(exprGapItems[i])
+            i = i + 1
+        macroErrors = macroDiagnostics(units = units, env = env, macros = ws.macros, skips = ws.skips, unitPackages = unitPackages, checked = checked)
+        sliceable = appendDiags(items = sliceable, extra = macroErrors)
+        i = 0
+        while i < len(macroErrors):
+            diagnostics = diagnostics.append(macroErrors[i])
+            i = i + 1
+    else:
+        let bodies: BodyDiagnostics = bodyPackageDiagnostics(env = bodyTypes.env, types = bodyTypes.types, units = units, strict = strict, checked = checked)
+        sliceable = appendDiags(items = sliceable, extra = bodies.diagnostics)
+        gaps = bodies.gaps
+        i = 0
+        while i < len(bodies.diagnostics):
+            diagnostics = diagnostics.append(bodies.diagnostics[i])
+            i = i + 1
+        if strict:
+            let params: Array<TypeGap> = semantics.collectParamGapsAll(units = units, types = bodyTypes.types, pool = bodyTypes.env.types.pool, checked = checked)
+            var p: I32 = 0
+            while p < len(params):
+                gaps = gaps.append(params[p])
+                p = p + 1
+            var paramsDiag: Array<Diagnostic> = gapDiagnostics(items = params)
+            i = 0
+            while i < len(paramsDiag):
+                diagnostics = diagnostics.append(paramsDiag[i])
+                i = i + 1
+        let exprs: ExprDiagnostics = exprBundleWith(env = bodyTypes.env, units = units, types = bodyTypes.types, skips = ws.skips, unitPackages = unitPackages, strict = strict, checked = checked)
+        sliceable = appendDiags(items = sliceable, extra = exprs.diagnostics)
+        i = 0
+        while i < len(exprs.gaps):
+            gaps = gaps.append(exprs.gaps[i])
+            i = i + 1
+        i = 0
+        i = 0
+        while i < len(exprs.diagnostics):
+            diagnostics = diagnostics.append(exprs.diagnostics[i])
+            i = i + 1
+        var exprGapItems: Array<Diagnostic> = gapDiagnostics(items = exprs.gaps)
+        i = 0
+        while i < len(exprGapItems):
+            diagnostics = diagnostics.append(exprGapItems[i])
+            i = i + 1
+        macroErrors = macroDiagnostics(units = units, env = env, macros = ws.macros, skips = ws.skips, unitPackages = unitPackages, checked = checked)
+        sliceable = appendDiags(items = sliceable, extra = macroErrors)
+        i = 0
+        while i < len(macroErrors):
+            diagnostics = diagnostics.append(macroErrors[i])
+            i = i + 1
+    let checkMs: I32 = (module_loader.loadClockMillis() - checkStart) as I32
+    let driftStart: I64 = module_loader.loadClockMillis()
     var drifted: Bool = false
     if plan.packageCount() > 0:
         var drift: Array<Diagnostic> = interfaceDriftDiagnostics(root = root, records = packageInterfaces(ws, env = env), plan = plan)
@@ -1005,6 +1150,8 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         while i < len(drift):
             diagnostics = diagnostics.append(drift[i])
             i = i + 1
+    let driftMs: I32 = (module_loader.loadClockMillis() - driftStart) as I32
+    let tailStart: I64 = module_loader.loadClockMillis()
     ; 回放与落缓存：待检包之外的包取回上次的诊断；写回只写本轮实检的包。
     ; 缓存内容取 sliceable 而非全量，全局判断的那几条因此不会被打包进包缓存。
     ; 台账漂移时整轮停用：键是按台账里的依赖摘要算的，台账不可信，键就与内容对不上。
@@ -1019,4 +1166,33 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         finalGaps = dropMachineGaps(items = gaps, paths = machine)
     var report: WorkspaceReport = finishReport(root = root, packages = packages, diagnostics = final, units = units)
     report.gaps = finalGaps
+    if cacheable && !drifted && !strict:
+        let reportKey: String = checkReportKey(root = root, plan = plan, stdlib = stdlib, states = states)
+        writeCheckReport(root = root, profile = plan.profile, key = reportKey, packages = report.packages, errorCount = report.errorCount, exitCode = report.exitCode, text = report.text, tsv = report.tsv, diagnostics = report.diagnostics)
+    let tailMs: I32 = (module_loader.loadClockMillis() - tailStart) as I32
+    let totalMs: I32 = (module_loader.loadClockMillis() - totalStart) as I32
+    var lines: Array<String> = []
+    lines = lines.append("load \(loadMs)")
+    lines = lines.append("env \(envMs)")
+    lines = lines.append("pre \(preMs)")
+    lines = lines.append("infer \(inferMs)")
+    lines = lines.append("fill \(bodyTypes.fillMs)")
+    lines = lines.append("fillwalk \(bodyTypes.walkMs) fallback \(bodyTypes.fallbackMs) decl \(bodyTypes.declMs)")
+    lines = lines.append("fillcache hit \(bodyTypes.cacheHitUnits) miss \(bodyTypes.cacheMissUnits) chain \(bodyTypes.fillChainMs) read \(bodyTypes.fillReadMs) merge \(bodyTypes.fillMergeMs)")
+    lines = lines.append("inst \(bodyTypes.instMs)")
+    lines = lines.append("attach \(bodyTypes.attachMs)")
+    lines = lines.append("check \(checkMs)")
+    lines = lines.append("drift \(driftMs)")
+    lines = lines.append("tail \(tailMs)")
+    lines = lines.append("total \(totalMs + loadMs)")
+    lines = lines.append("loadparse \(ws.parseMs) cached \(ws.cachedUnits) read \(ws.cacheReadMs) write \(ws.cacheWriteMs)")
+    lines = lines.append("pool \(len(env.types.pool.entries)) -> \(len(bodyTypes.env.types.pool.entries))")
+    var fu: I32 = 0
+    while fu < len(bodyTypes.fillUnitMs) && fu < len(units):
+        var gms: I32 = 0
+        if fu < len(bodyTypes.genericUnitMs):
+            gms = bodyTypes.genericUnitMs[fu]
+        lines = lines.append("fillunit \(fu) \(units[fu].path) exprs=\(units[fu].ast.exprCount()) fill=\(bodyTypes.fillUnitMs[fu]) gen=\(gms)")
+        fu = fu + 1
+    writeCheckProfile(root = root, profile = plan.profile, lines = lines)
     return report

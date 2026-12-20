@@ -4,6 +4,7 @@
 [diskcache|import]
 support = "../../../../packages/support"
 syntax = "../../../../packages/syntax"
+diagnosticsModule = "../../../../packages/diagnostics"
 package = "../../../../packages/package"
 module_loader = "../../../../packages/module-loader"
 semantics = "../../../../packages/semantics"
@@ -11,7 +12,7 @@ hostproc = "../../../../packages/hostproc"
 
 ; 缓存格式版本：字段序、行记号或桶函数一改即升；旧目录按版本清理。
 lspCacheFormatVersion|func() -> (I32,):
-    return 1
+    return 3
 
 ; 缓存单元：清单里的单元路径、文本摘要、所属包与按需读取文本；valid 由启动校验置位。
 (CachedUnit)
@@ -30,7 +31,20 @@ unit: I32 = -1
 start: I32 = 0
 end: I32 = 0
 
-; 缓存索引状态：清单解析结果、校验后的单元文本与按需加载的源文本快照。
+; 包段缓存记录：包名、输入键、接口摘要、摘要文件行数、诊断条数、诊断切片与有效标记。
+(CachedPackage)
+name: String = ""
+envKey: String = ""
+assemblyKey: String = ""
+sourceDigest: String = ""
+interfaceDigest: String = ""
+unitCount: I32 = 0
+sumLineCount: I32 = 0
+diagCount: I32 = 0
+valid: Bool = false
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+
+; 缓存索引状态：清单解析结果、校验后的单元文本、包段记录与按需加载的源文本快照。
 {CachedIndex}
 valid: Bool = false
 rootKey: String = ""
@@ -40,6 +54,7 @@ units: Array<CachedUnit> = []
 unitOccCounts: Array<I32> = []
 bucketCounts: Array<I32> = []
 symbols: Array<CachedSymbol> = []
+packages: Array<CachedPackage> = []
 rootEntries: Array<RootEntry> = []
 sources: Array<support.SourceText> = []
 sourceReady: Array<I32> = []
@@ -253,6 +268,8 @@ atomicWriteText|func(_path: String, _text: String,) -> ():
 cacheShouldSave|func(_server: LspServer, _state: WorkspaceState,) -> (Bool,):
     if len(_state.assembly.reused) == 0:
         return true
+    if _state.payloadFreshCount > 0:
+        return true
     if len(_state.assembly.recomputed) * 4 >= len(_state.assembly.segments):
         return true
     let roots: Array<String> = cacheRootsOf(_server)
@@ -262,6 +279,33 @@ cacheShouldSave|func(_server: LspServer, _state: WorkspaceState,) -> (Bool,):
     return !exists(manifestPath)
 
 ; 保存索引缓存：写文本、单元出现、目标桶与清单，改名切换清单后清理旧代与过期版本。
+; 缓存里的 LSP 种类：与语义面同口径，直接读符号类别与声明类别，免整条符号复制。
+cacheLspKindOf|func(symKind: semantics.SymbolKind, ownerLen: I32, declKind: I32,) -> (I32,):
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolFunction):
+        if ownerLen > 0:
+            return 6
+        return 12
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolVariable):
+        return 13
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolField):
+        return 8
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolVariant):
+        return 22
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolParam):
+        return 13
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolImport):
+        return 2
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolTrait):
+        return 11
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolType):
+        if declKind >= 0:
+            if syntax.isEnumDeclCode(declKind):
+                return 10
+            if syntax.isObjectDeclCode(declKind):
+                return 5
+        return 23
+    return 13
+
 cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
     if !_server.cacheEnabled:
         return
@@ -287,6 +331,7 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
         genDir = versionDir + "/gen-" + rootKey + "-" + gen
         bump = bump + 1
     ensureDir(genDir)
+    let oldGenDir: String = srOldGenDir(manifestPath = manifestPath)
     ; 单元文本：按文本摘要命名，先于清单落盘；旧清单仍指旧代数目录，不受影响。
     let unitCount: I32 = len(_state.units)
     var ui: I32 = 0
@@ -321,8 +366,21 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
                     writeFile(genDir + "/u-" + support.intText(value = unitAt) + ".idx", lines.join("\n"))
             us = us + 1
         s = s + 1
-    ; 目标桶：按桶计数排序全局出现行，再逐桶写文件；桶数固定 256，清单记每桶行数。
-    let occCount: I32 = len(_state.occurrences)
+    ; 目标桶：从包出现切片临时摊平出现行，按桶计数排序后逐桶写盘；桶数固定 256。
+    var occRows: Array<Occurrence> = []
+    s = 0
+    while s < len(_state.packageOccurrences):
+        let pkgSlice: PackageOccurrenceSlice = _state.packageOccurrences[s]
+        var ou: I32 = 0
+        while ou < len(pkgSlice.units):
+            let unitSlice: UnitOccurrenceSlice = pkgSlice.units[ou]
+            var oi: I32 = 0
+            while oi < len(unitSlice.occurrences):
+                occRows = occRows.append(unitSlice.occurrences[oi])
+                oi = oi + 1
+            ou = ou + 1
+        s = s + 1
+    let occCount: I32 = len(occRows)
     var counts: Array<I32> = []
     var b: I32 = 0
     while b < 256:
@@ -331,7 +389,7 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
     var rowBuckets: Array<I32> = []
     var ri: I32 = 0
     while ri < occCount:
-        let bucket: I32 = cacheBucketOf(_state.occurrences[ri].target)
+        let bucket: I32 = cacheBucketOf(occRows[ri].target)
         rowBuckets = rowBuckets.append(bucket)
         counts[bucket] = counts[bucket] + 1
         ri = ri + 1
@@ -363,7 +421,7 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
             var k: I32 = starts[b]
             let end: I32 = starts[b] + n
             while k < end:
-                let row: Occurrence = _state.occurrences[order[k]]
+                let row: Occurrence = occRows[order[k]]
                 lines = lines.append(cacheOccLineOf(row, true))
                 k = k + 1
             writeFile(genDir + "/b-" + support.intText(value = b) + ".idx", lines.join("\n"))
@@ -373,24 +431,61 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
     var symCount: I32 = 0
     var si: I32 = 0
     while si < len(_state.env.table.symbols):
-        let sym: semantics.Symbol = _state.env.table.symbols[si]
-        let unitAt: I32 = unitIndexByPath(_state, sym.file)
+        let symFile: String = _state.env.table.symbols[si].file
+        let symOffset: I32 = _state.env.table.symbols[si].offset
+        let unitAt: I32 = unitIndexByPath(_state, symFile)
         if unitAt >= 0 && unitAt < unitCount:
-            let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
-            var start: I32 = sym.offset
-            var end: I32 = sym.offset
+            let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = symFile, offset = symOffset)
+            var start: I32 = symOffset
+            var end: I32 = symOffset
+            var declKind: I32 = -1
             if ref.unit >= 0 && ref.decl >= 0 && ref.unit < len(_state.units):
-                let decl: syntax.DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
-                start = decl.nameStart
-                end = decl.nameEnd
-            let kind: I32 = semLspKindOfSymbol(_state, si)
-            symLines = symLines.append("s\t" + support.intText(value = unitAt) + "\t" + support.intText(value = start) + "\t" + support.intText(value = end) + "\t" + support.intText(value = kind) + "\t" + cacheFieldEncode(sym.owner) + "\t" + cacheFieldEncode(sym.spelling))
+                start = _state.units[ref.unit].ast.decls[ref.decl].nameStart
+                end = _state.units[ref.unit].ast.decls[ref.decl].nameEnd
+                declKind = _state.units[ref.unit].ast.decls[ref.decl].kind
+            let kind: I32 = cacheLspKindOf(symKind = _state.env.table.symbols[si].kind, ownerLen = len(_state.env.table.symbols[si].owner), declKind = declKind)
+            symLines = symLines.append("s\t" + support.intText(value = unitAt) + "\t" + support.intText(value = start) + "\t" + support.intText(value = end) + "\t" + support.intText(value = kind) + "\t" + cacheFieldEncode(_state.env.table.symbols[si].owner) + "\t" + cacheFieldEncode(_state.env.table.symbols[si].spelling))
             symCount = symCount + 1
         si = si + 1
-    ; 清单：头、根、单元、桶计数、符号与尾；尾计数与解析计数逐项相符才算完整。
+    ; 包段摘要与切片：逐段写摘要文件（表面行、依赖、成员与绑定指纹、单元路径）与诊断切片文件。
+    let segCount: I32 = len(_state.assembly.segments)
+    var pkgLines: Array<String> = []
+    var ps: I32 = 0
+    while ps < segCount:
+        let seg: semantics.PackageSegment = _state.assembly.segments[ps]
+        let summary: semantics.PackageSummary = seg.summary
+        let envKey: String = semantics.packageEnvKeyOf(summary = summary)
+        let asmKey: String = semantics.assemblyKeyOf(summary = summary)
+        ; 摘要文件只留头行：包段状态已由载荷恢复，清单与读取面只校验行数与头字段，旧载荷内容不再落盘。
+        var sumLines: Array<String> = []
+        sumLines = sumLines.append("h\tsummary-1\t" + seg.name + "\t" + seg.rootPath + "\t" + summary.sourceDigest + "\t" + summary.stdlibDigest + "\t" + summary.interfaceDigest + "\t" + support.intText(value = summary.symbolCount))
+        writeFile(genDir + "/s-" + support.intText(value = ps) + ".sum", sumLines.join("\n"))
+        var unitPaths: Array<String> = seg.unitPaths
+        var diagRows: Array<diagnosticsModule.Diagnostic> = []
+        var gd: I32 = 0
+        while gd < len(_state.diagnostics):
+            if hasTextItem(unitPaths, _state.diagnostics[gd].file):
+                diagRows = diagRows.append(_state.diagnostics[gd])
+            gd = gd + 1
+        let diagText: String = diagnosticsModule.replayEncode(items = diagRows)
+        writeFile(genDir + "/d-" + support.intText(value = ps) + ".diag", "h\t" + seg.name + "\t" + support.intText(value = len(diagRows)) + "\n" + diagText)
+        var wrotePayload: Bool = false
+        if len(_state.payloadStageDir) > 0:
+            wrotePayload = srInstallStagedPayload(genDir = genDir, stageDir = _state.payloadStageDir, ps = ps, name = seg.name, key = asmKey)
+        var payAt: I32 = 0
+        while payAt < len(_state.segmentPayloads):
+            if _state.segmentPayloads[payAt].name == seg.name:
+                srWritePayloadFiles(genDir = genDir, ps = ps, payload = _state.segmentPayloads[payAt])
+                wrotePayload = true
+            payAt = payAt + 1
+        if !wrotePayload:
+            srCarryPayload(oldGenDir = oldGenDir, genDir = genDir, ps = ps, name = seg.name, key = asmKey)
+        pkgLines = pkgLines.append("p\t" + support.intText(value = ps) + "\t" + seg.name + "\t" + envKey + "\t" + asmKey + "\t" + summary.sourceDigest + "\t" + summary.interfaceDigest + "\t" + support.intText(value = len(seg.unitPaths)) + "\t" + support.intText(value = len(diagRows)) + "\t" + support.intText(value = len(sumLines)))
+        ps = ps + 1
+    ; 清单：头、根、单元、桶计数、符号、包段与尾；尾计数与解析计数逐项相符才算完整。
     var lines: Array<String> = []
     let identity: String = lspCacheIdentity()
-    lines = lines.append("h\t" + support.intText(value = lspCacheFormatVersion()) + "\t" + identity + "\t" + rootKey + "\t" + gen + "\t" + support.intText(value = unitCount) + "\t" + support.intText(value = symCount))
+    lines = lines.append("h\t" + support.intText(value = lspCacheFormatVersion()) + "\t" + identity + "\t" + rootKey + "\t" + gen + "\t" + support.intText(value = unitCount) + "\t" + support.intText(value = symCount) + "\t" + support.intText(value = segCount))
     var rline: I32 = 0
     while rline < len(roots):
         lines = lines.append("r\t" + roots[rline])
@@ -416,7 +511,11 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
     while si < len(symLines):
         lines = lines.append(symLines[si])
         si = si + 1
-    lines = lines.append("z\t" + support.intText(value = unitCount) + "\t" + support.intText(value = symCount))
+    ps = 0
+    while ps < len(pkgLines):
+        lines = lines.append(pkgLines[ps])
+        ps = ps + 1
+    lines = lines.append("z\t" + support.intText(value = unitCount) + "\t" + support.intText(value = symCount) + "\t" + support.intText(value = segCount))
     atomicWriteText(manifestPath, lines.join("\n"))
     ; 清理：改名后旧代数目录不再被任何清单指向，批量删除；过期版本目录同删。
     let genBase: String = "gen-" + rootKey + "-" + gen
@@ -453,6 +552,12 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
             hostproc.runProcess(argv = baseArgv, keepOutput = false)
     return
 
+; 清理载荷暂存目录：保存完成或早退后整目录移除，缓存树下不留中间产物。
+cacheDropStage|func(_state: WorkspaceState,) -> ():
+    if len(_state.payloadStageDir) > 0:
+        let ignored: hostproc.ProcessOutcome = hostproc.runProcess(argv = ["/bin/rm", "-rf", _state.payloadStageDir], keepOutput = false)
+    return
+
 ; 清理已加载缓存状态：保存后释放内存副本，后续查询仍走工作区快照。
 cacheClearState|func(_server: LspServer,) -> ():
     _server.cacheState = CachedIndex()
@@ -474,7 +579,7 @@ cacheLoadState|func(_server: LspServer, _roots: Array<String>, _versionDir: Stri
     if len(lines) < 2:
         return idx
     var headFields: Array<String> = lines[0].split("\t")
-    if len(headFields) < 7 || headFields[0] != "h":
+    if len(headFields) < 8 || headFields[0] != "h":
         return idx
     let format: String = support.intText(value = lspCacheFormatVersion())
     let identity: String = lspCacheIdentity()
@@ -483,12 +588,14 @@ cacheLoadState|func(_server: LspServer, _roots: Array<String>, _versionDir: Stri
     let gen: String = headFields[4]
     let wantUnits: I32 = support.intField(text = headFields[5])
     let wantSymbols: I32 = support.intField(text = headFields[6])
-    if wantUnits < 0 || wantSymbols < 0:
+    let wantPackages: I32 = support.intField(text = headFields[7])
+    if wantUnits < 0 || wantSymbols < 0 || wantPackages < 0:
         return idx
     var units: Array<CachedUnit> = []
     var unitOccCounts: Array<I32> = []
     var bucketCounts: Array<I32> = []
     var symbols: Array<CachedSymbol> = []
+    var packages: Array<CachedPackage> = []
     var sawFooter: Bool = false
     var i: I32 = 1
     while i < len(lines):
@@ -526,6 +633,22 @@ cacheLoadState|func(_server: LspServer, _roots: Array<String>, _versionDir: Stri
                 if sym.unit < 0 || sym.start < 0 || sym.end < sym.start:
                     return idx
                 symbols = symbols.append(sym)
+            elif tag == "p":
+                if len(fields) < 10:
+                    return idx
+                let pkgAt: I32 = support.intField(text = fields[1])
+                if pkgAt != len(packages):
+                    return idx
+                var pkg: CachedPackage = CachedPackage()
+                pkg.name = fields[2]
+                pkg.envKey = fields[3]
+                pkg.assemblyKey = fields[4]
+                pkg.sourceDigest = fields[5]
+                pkg.interfaceDigest = fields[6]
+                pkg.unitCount = support.intField(text = fields[7])
+                pkg.diagCount = support.intField(text = fields[8])
+                pkg.sumLineCount = support.intField(text = fields[9])
+                packages = packages.append(pkg)
             elif tag == "z":
                 sawFooter = true
             elif tag == "h" || tag == "r":
@@ -533,7 +656,7 @@ cacheLoadState|func(_server: LspServer, _roots: Array<String>, _versionDir: Stri
             else:
                 return idx
         i = i + 1
-    if !sawFooter || len(units) != wantUnits || len(symbols) != wantSymbols || len(bucketCounts) != 256:
+    if !sawFooter || len(units) != wantUnits || len(symbols) != wantSymbols || len(packages) != wantPackages || len(bucketCounts) != 256:
         return idx
     let rootEntries: Array<RootEntry> = cacheRootEntriesOf(_roots)
     let root: String = _roots[0]
@@ -589,6 +712,57 @@ cacheLoadState|func(_server: LspServer, _roots: Array<String>, _versionDir: Stri
         sources = sources.append(support.SourceText())
         sourceReady = sourceReady.append(0)
         ui = ui + 1
+    ; 包段校验：包内单元全有效、摘要头与诊断切片读回条数相符才采信该包诊断；否则只丢该包记录。
+    var pi: I32 = 0
+    while pi < len(packages):
+        var pkg: CachedPackage = packages[pi]
+        var unitOk: I32 = 0
+        var badUnit: Bool = false
+        var uj: I32 = 0
+        while uj < len(units):
+            if units[uj].packageName == pkg.name:
+                unitOk = unitOk + 1
+                if !units[uj].valid:
+                    badUnit = true
+            uj = uj + 1
+        var okPkg: Bool = !badUnit && unitOk == pkg.unitCount
+        if okPkg:
+            let sumPath: String = genDir + "/s-" + support.intText(value = pi) + ".sum"
+            let sumRead = tryReadFile(sumPath)
+            match sumRead:
+                case .ok(sumText,):
+                    let sumLines: Array<String> = sumText.split("\n")
+                    if len(sumLines) != pkg.sumLineCount || len(sumLines) == 0:
+                        okPkg = false
+                    else:
+                        let head: Array<String> = sumLines[0].split("\t")
+                        if len(head) < 8 || head[0] != "h" || head[1] != "summary-1" || head[2] != pkg.name || head[4] != pkg.sourceDigest || head[6] != pkg.interfaceDigest:
+                            okPkg = false
+                case .err(_reason,):
+                    okPkg = false
+        if okPkg:
+            let diagPath: String = genDir + "/d-" + support.intText(value = pi) + ".diag"
+            let diagRead = tryReadFile(diagPath)
+            match diagRead:
+                case .ok(diagRaw,):
+                    let nl: I32 = diagRaw.indexOf("\n")
+                    if nl <= 0:
+                        okPkg = false
+                    else:
+                        let head: Array<String> = diagRaw.substring(0, nl).split("\t")
+                        if len(head) < 3 || head[0] != "h" || head[1] != pkg.name || support.intField(text = head[2]) != pkg.diagCount:
+                            okPkg = false
+                        else:
+                            let decoded: Array<diagnosticsModule.Diagnostic> = diagnosticsModule.replayDecode(text = diagRaw.substring(nl + 1, len(diagRaw)))
+                            if len(decoded) != pkg.diagCount:
+                                okPkg = false
+                            else:
+                                pkg.diagnostics = decoded
+                case .err(_reason,):
+                    okPkg = false
+        pkg.valid = okPkg
+        packages[pi] = pkg
+        pi = pi + 1
     idx.valid = true
     idx.rootKey = _rootKey
     idx.genDir = genDir
@@ -597,6 +771,7 @@ cacheLoadState|func(_server: LspServer, _roots: Array<String>, _versionDir: Stri
     idx.unitOccCounts = unitOccCounts
     idx.bucketCounts = bucketCounts
     idx.symbols = keptSymbols
+    idx.packages = packages
     idx.rootEntries = rootEntries
     idx.sources = sources
     idx.sourceReady = sourceReady
@@ -882,3 +1057,67 @@ cacheDefinitionResponse|func(_server: LspServer, _doc: support.JsonDocument, _pa
     var items: Array<String> = []
     items = items.append(cacheLocationJson(idx, site.unit, site.start, site.end, utf16))
     return support.jsonArrayText(items)
+
+; 缓存诊断响应：快照未就绪时从包段诊断切片按文档单元取条目，编码口径与快照通道一致。
+cacheDiagnosticsArrayJson|func(_server: LspServer, _doc: DocumentState,) -> (String,):
+    cacheEnsureLoaded(_server)
+    let idx: CachedIndex = _server.cacheState
+    if !idx.valid:
+        return ""
+    let absPath: String = uriToPath(_doc.uri)
+    let root: String = idx.rootEntries[0].root
+    var unitAt: I32 = -1
+    var i: I32 = 0
+    while i < len(idx.units):
+        if idx.units[i].valid:
+            if cacheUnitAbsOf(idx.rootEntries, root, idx.units[i].path) == absPath:
+                unitAt = i
+                i = len(idx.units)
+            else:
+                i = i + 1
+        else:
+            i = i + 1
+    if unitAt < 0:
+        return ""
+    let unitPath: String = idx.units[unitAt].path
+    var rows: Array<diagnosticsModule.Diagnostic> = []
+    var pi: I32 = 0
+    while pi < len(idx.packages):
+        let pkg: CachedPackage = idx.packages[pi]
+        if pkg.valid:
+            var k: I32 = 0
+            while k < len(pkg.diagnostics):
+                if pkg.diagnostics[k].file == unitPath:
+                    rows = rows.append(pkg.diagnostics[k])
+                k = k + 1
+        pi = pi + 1
+    let source: support.SourceText = support.makeSourceText(_doc.text)
+    var lspRows: Array<LspDiagnostic> = []
+    i = 0
+    while i < len(rows):
+        let d: diagnosticsModule.Diagnostic = rows[i]
+        let span: DiagnosticSpan = labelSpanOf(d)
+        var item: LspDiagnostic = LspDiagnostic()
+        item.start = span.start
+        item.end = span.end
+        item.severity = severityCodeOf(d.severity)
+        item.code = d.code
+        item.message = d.message
+        lspRows = lspRows.append(clampedDiagnostic(item, source.byteLength()))
+        i = i + 1
+    let sorted: Array<LspDiagnostic> = sortLspDiagnostics(lspRows)
+    let utf16: Bool = _server.positionEncoding == 1
+    var encoded: Array<String> = []
+    i = 0
+    while i < len(sorted):
+        let one: LspDiagnostic = sorted[i]
+        let range: String = rangeJsonOf(source, one.start, one.end, utf16)
+        var fields: Array<support.JsonMember> = []
+        fields = fields.append(support.jsonMember("range", range))
+        fields = fields.append(support.jsonMember("severity", "\(one.severity)"))
+        fields = fields.append(support.jsonMember("code", support.jsonEscapeText(one.code)))
+        fields = fields.append(support.jsonMember("source", support.jsonEscapeText("pini")))
+        fields = fields.append(support.jsonMember("message", support.jsonEscapeText(one.message)))
+        encoded = encoded.append(support.jsonObjectText(fields))
+        i = i + 1
+    return support.jsonArrayText(encoded)

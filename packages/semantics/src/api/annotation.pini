@@ -54,11 +54,12 @@ collectTypeParams|func(units: Array<module_loader.CompilationUnit>, pool: TypePo
     return out
 
 ; 类型环境：全部编译单元与符号表；具名类型查声明、字段环查成员体都从这里取。
-; `genericBindings` 非空时解析器先认类型形参名。
+; `genericBindings` 非空时解析器先认类型形参名；`interfaceDecls` 补依赖包声明类别与泛型元数。
 (TypeEnv)
 units: Array<module_loader.CompilationUnit> = []
 table: SymbolTable = SymbolTable()
 genericBindings: Array<GenericBinding> = []
+interfaceDecls: Array<InterfaceDecl> = []
 
 ; 类型绑定：单元下标与声明下标对上类型池下标，供后续检查与降载消费。
 (TypeBinding)
@@ -232,7 +233,7 @@ containerClass|func(_name: String,) -> (TypeClass,):
         return .typeClassGeneric
     return .typeClassResult
 
-; 声明查类别码：按文件与源内偏移在单元里找顶层声明；找不到答 -1。
+; 声明查类别码：按文件与源内偏移在单元里找顶层声明；单元没有查依赖接口，找不到答 -1。
 declKindOf|func(env: TypeEnv, file: String, offset: I32,) -> (I32,):
     var i: I32 = 0
     while i < len(env.units):
@@ -244,6 +245,12 @@ declKindOf|func(env: TypeEnv, file: String, offset: I32,) -> (I32,):
                 if decl.start == offset:
                     return decl.kind
                 j = j + 1
+        i = i + 1
+    i = 0
+    while i < len(env.interfaceDecls):
+        let row: InterfaceDecl = env.interfaceDecls[i]
+        if row.file == file && row.offset == offset && row.kind >= 0:
+            return row.kind
         i = i + 1
     return -1
 
@@ -783,6 +790,22 @@ findDeclIn|func(env: TypeEnv, name: String,) -> (DeclRef,):
         u = u + 1
     return out
 
+; 泛型函数名判定：本包顶层存在同名函数声明时答真；类型解析对函数调用位留待实例化。
+findGenericFunctionIn|func(_env: TypeEnv, _name: String,) -> (Bool,):
+    var u: I32 = 0
+    while u < len(_env.units):
+        let unit: CompilationUnit = _env.units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var i: I32 = 0
+        while i < len(unit.ast.items):
+            let id: I32 = unit.ast.items[i]
+            let decl: DeclNode = unit.ast.decls[id]
+            if syntax.isFunctionDeclCode(decl.kind) && decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd) == _name:
+                return true
+            i = i + 1
+        u = u + 1
+    return false
+
 ; 声明类别到类型类别：对象归对象，枚举归枚举，结构与给定归结构。
 nominalClassOfDecl|func(_decl: syntax.DeclNode,) -> (TypeClass,):
     if syntax.isObjectDeclCode(_decl.kind):
@@ -791,21 +814,44 @@ nominalClassOfDecl|func(_decl: syntax.DeclNode,) -> (TypeClass,):
         return .typeClassEnum
     return .typeClassStruct
 
+; 声明类别码到类型类别：同 nominalClassOfDecl 的口径，供接口条目只持类别码时用。
+nominalClassOfCode|func(_code: I32,) -> (TypeClass,):
+    if syntax.isObjectDeclCode(_code):
+        return .typeClassObject
+    if syntax.isEnumDeclCode(_code):
+        return .typeClassEnum
+    return .typeClassStruct
+
 ; 用户泛型实例：实参个数须与模板形参表一致；结果驻留成带实参的名义条目。
 ; 字段与方法签名的替换不进解析期，由实例表在装配前一次算好。
+; 模板可来自本包单元或依赖接口条目：单元优先，接口补类别码、形参个数。
 resolveUserGeneric|func(cursor: TypeCursor, pool: TypePool, node: syntax.TypeNode, name: String, ids: Array<I32>,) -> (TypeResolution,):
     var out: TypeResolution = TypeResolution()
     out.pool = pool
     let base: String = bareTypeName(name = name)
     let ref: DeclRef = findDeclIn(env = cursor.env, name = base)
-    if ref.unit < 0:
+    var arity: I32 = -1
+    var declKind: I32 = -1
+    if ref.unit >= 0:
+        let decl: DeclNode = cursor.env.units[ref.unit].ast.decls[ref.decl]
+        arity = len(decl.generic)
+        declKind = decl.kind
+    else:
+        if findGenericFunctionIn(cursor.env, base):
+            return out
+        let row: InterfaceDecl = interfaceDeclOfName(decls = cursor.env.interfaceDecls, name = base)
+        if len(row.name) > 0:
+            if syntax.isFunctionDeclCode(row.kind):
+                return out
+            arity = row.genericArity
+            declKind = row.kind
+    if arity < 0:
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorUnknownName, file = cursor.file, offset = node.start, name = name))
         return out
-    let decl: DeclNode = cursor.env.units[ref.unit].ast.decls[ref.decl]
-    if len(decl.generic) != len(ids):
+    if arity != len(ids):
         out.pool = addTypeError(pool = pool, error = makeTypeError(kind = .typeErrorArityMismatch, file = cursor.file, offset = node.start, name = name))
         return out
-    let inserted: TypeInsert = intern(pool = pool, kind = nominalClassOfDecl(decl), name = base, kids = ids, ret = -1)
+    let inserted: TypeInsert = intern(pool = pool, kind = nominalClassOfCode(declKind), name = base, kids = ids, ret = -1)
     out.pool = inserted.pool
     out.root = inserted.id
     return out

@@ -1,6 +1,8 @@
 ; 后台索引用例：进度通知、取消在让出点、期间可响应、过期结果舍弃与部分诊断流。
 [background_test|import]
 support = "../../packages/support"
+diagnosticsModule = "../../packages/diagnostics"
+semantics = "../../packages/semantics"
 
 ; 后台夹具根：多包语义工作区目录。
 后台根目录|func() -> (String,):
@@ -167,6 +169,135 @@ support = "../../packages/support"
     assert(reply.contains("\"status\":\"stale\""), "在途编辑后旧结果应舍弃，实得：" + reply)
     assert(server.indexFinishedStatus == "stale", "状态应为过期，实得：" + server.indexFinishedStatus)
     assert(!server.workspace.ready && server.workspaceDirty && !server.indexActive, "过期结果不应发布或清脏")
+    return
+
+; 诊断行：文件、码与消息拼成一行，供闭包快照与整快照逐条对拍。
+后台诊断行|func(items: Array<diagnosticsModule.Diagnostic>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(items):
+        let d: diagnosticsModule.Diagnostic = items[i]
+        out = out.append(d.file + "|" + d.code + "|" + d.message)
+        i = i + 1
+    return out
+
+; 按需包段：多打开文档取闭包并集，闭包快照的诊断与全局面同整快照逐条一致。
+按需包段闭包先行|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    后台打开(server, "app/src/api/main.pini")
+    后台打开(server, "lib/src/api/main.pini")
+    let input: WorkspaceBuildInput = prepareIndexStart(server)
+    let pkgName: String = onDemandPackageForInput(root = root, docs = input.docs)
+    assert(pkgName == "app", "打开文档应归到 app 包，实得：" + pkgName)
+    let packages: Array<String> = onDemandPackagesForInput(root = root, docs = input.docs)
+    assert(len(packages) == 2 && packages[0] == "app" && packages[1] == "lib", "多打开文档应取去重包名并集，实得 " + "\(len(packages))")
+    let future = bgIndexWorker(input = input)
+    match wait future:
+        case .ok(built,):
+            assert(built.ready, "全量快照应就绪")
+            assert(len(built.assembly.segments) == 2, "夹具全量应含 app 与 lib 两段")
+            let slot: PublishSlot = publishSlot()
+            assert(slot.job == input.publishJob, "闭包波次应先写入发布槽")
+            assert(slot.state.ready && len(slot.state.assembly.segments) == 2, "发布槽应持闭包快照")
+            let earlyRows: Array<String> = 后台诊断行(items = slot.state.diagnostics)
+            let fullRows: Array<String> = 后台诊断行(items = built.diagnostics)
+            assert(len(earlyRows) == len(fullRows), "闭包与整快照诊断条数应一致")
+            var k: I32 = 0
+            while k < len(earlyRows):
+                assert(earlyRows[k] == fullRows[k], "闭包诊断应与整快照逐条一致")
+                k = k + 1
+            let earlyGlobal: Array<String> = 后台诊断行(items = slot.state.globalDiagnostics)
+            let fullGlobal: Array<String> = 后台诊断行(items = built.globalDiagnostics)
+            assert(len(earlyGlobal) == len(fullGlobal), "闭包与整快照全局诊断条数应一致")
+            k = 0
+            while k < len(earlyGlobal):
+                assert(earlyGlobal[k] == fullGlobal[k], "闭包全局诊断应与整快照逐条一致")
+                k = k + 1
+            assert(slot.state.globalDiagKey == built.globalDiagKey, "闭包与整快照全局诊断键应一致")
+        case .err(_reason,):
+            assert(false, "后台构建不应失败")
+    publishClear()
+    onDemandPlanClear()
+    parallelSeedClear()
+    return
+
+; 按需请求补齐：索引在途时请求落到闭包外新包则加入按需目标并重开未发布标记；
+; 未在索引且允许自动索引时置起索引请求；快照已含该包或关闭自动索引时不触发。
+按需请求触发闭包外补齐|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    let libUri: String = 后台文档URI("lib/src/api/main.pini")
+    let appUri: String = 后台文档URI("app/src/api/main.pini")
+    server.autoIndex = false
+    server.workspace = WorkspaceState()
+    server.indexActive = true
+    onDemandPlanClear()
+    onDemandPlanBegin(targetPackages = ["app"], job = 41, generation = 2, revision = 1, root = root)
+    let hoverReq: String = "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\"},\"position\":{\"line\":0,\"character\":0}}}"
+    let ignored: Array<String> = handleIncomingBody(server, hoverReq)
+    let od: OnDemandPlan = onDemandPlanOf()
+    assert(len(od.targetPackages) == 2 && od.targetPackages[0] == "app" && od.targetPackages[1] == "lib", "闭包外请求应把新包加入按需目标")
+    assert(!od.published, "扩目标后应重开未发布标记")
+    assert(!onDemandRequestForUri(server, appUri), "已在目标表内的包不重复加入")
+    onDemandPlanClear()
+    server.indexActive = false
+    server.autoIndex = true
+    server.indexStartRequested = false
+    var ws: WorkspaceState = WorkspaceState()
+    ws.ready = true
+    var seg: semantics.PackageSegment = semantics.PackageSegment()
+    seg.name = "app"
+    ws.assembly.segments = ws.assembly.segments.append(seg)
+    server.workspace = ws
+    assert(!onDemandRequestForUri(server, appUri), "快照已含该包不应触发补齐")
+    assert(!server.indexStartRequested, "包已可见不应起索引")
+    assert(onDemandRequestForUri(server, libUri), "快照外请求应触发按需补齐")
+    assert(server.indexStartRequested, "未在索引时应置索引请求")
+    server.autoIndex = false
+    server.indexStartRequested = false
+    assert(!onDemandRequestForUri(server, libUri), "关闭自动索引时只服务现有快照")
+    onDemandPlanClear()
+    return
+
+; 分阶段发布：非等价编辑先发成员面快照（新成员面版本、诊断与出现沿用上一版），整快照到达三面齐平。
+分阶段发布成员面先行|test() -> ():
+    let root: String = 后台根目录()
+    let server: LspServer = LspServer()
+    后台开会话(server, root, true)
+    let appText: String = 后台打开(server, "app/src/api/main.pini")
+    let driven: Array<String> = 后台重建完成(server, 71)
+    assert(server.workspace.ready, "首次构建应就绪")
+    let oldMemberRev: I32 = server.workspace.memberReadyRevision
+    let oldDiagRev: I32 = server.workspace.diagnosticReadyRevision
+    assert(oldMemberRev > 0 && oldMemberRev == oldDiagRev, "整快照三面版本应齐平")
+    let appUri: String = 后台文档URI("app/src/api/main.pini")
+    let changed: String = appText + "\n# 体改：新增函数。\n加一|func(数: I32,) -> (I32,):\n    let 值: I32 = 数 + 1\n    return 值\n"
+    let changeOut: Array<String> = 后台改文档(server, appUri, 2, changed)
+    assert(server.workspaceDirty, "编辑应置脏")
+    let input: WorkspaceBuildInput = prepareIndexStart(server)
+    let job: I32 = server.indexJobSeq
+    let future = bgIndexWorker(input = input)
+    match wait future:
+        case .ok(built,):
+            assert(!built.cancelledBuild, "构建不应被取消")
+            let slot: PublishSlot = publishSlot()
+            assert(slot.job == job, "发布槽应记本次任务号")
+            assert(slot.state.memberReadyRevision == oldMemberRev + 1, "成员面快照应带新版本")
+            assert(slot.state.diagnosticReadyRevision == oldDiagRev, "成员面快照诊断面应沿用上一版")
+            serviceStagedPublish(server)
+            assert(server.stagedJob == job, "主循环应接收成员面快照")
+            assert(server.workspace.memberReadyRevision == oldMemberRev + 1, "工作区应换到新成员面")
+            assert(server.workspace.diagnosticReadyRevision == oldDiagRev, "成员面阶段诊断面仍为上一版")
+            let finished: Array<String> = finishIndexBuilt(server, built)
+            assert(server.workspace.memberReadyRevision == oldMemberRev + 1, "整快照成员面版本应齐平")
+            assert(server.workspace.diagnosticReadyRevision == oldMemberRev + 1, "整快照诊断面版本应追上")
+            assert(server.workspace.occurrenceReadyRevision == oldMemberRev + 1, "整快照出现面版本应追上")
+            assert(len(finished) > 0, "成功收尾应回帧")
+        case .err(_reason,):
+            assert(false, "后台构建不应失败")
     return
 
 ; 部分结果流：快照就绪后带 partialResultToken 拉工作区诊断，报告经进度帧分批送达。

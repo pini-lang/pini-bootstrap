@@ -1,0 +1,338 @@
+; 包段分片：成员环境、类型池与表达式类型由包段持有，全局只留稳定符号键索引。
+; 分片从整装配状态切出：每段只收本包单元与绑定、成员、表达式类型，类型池按闭包物化成本地池。
+[shard|import]
+module_loader = "../../../module-loader"
+
+; 包分片：一个包自有的符号表、类型表、成员环境与表达式类型，下标均为包内局部坐标。
+(PackageShard)
+name: String = ""
+rootPath: String = ""
+requires: Array<String> = []
+unitPaths: Array<String> = []
+unitDigests: Array<String> = []
+stdlibDigest: String = ""
+dependencyDigests: Array<DependencyDigest> = []
+table: SymbolTable = SymbolTable()
+types: TypeTable = TypeTable()
+env: MemberEnv = MemberEnv()
+exprTypes: ExprTypes = ExprTypes()
+residentBytes: I32 = 0
+
+; 稳定符号键索引：全局符号下标对稳定键、所属包与包内符号下标；导入键另列。
+(StableSymbolIndex)
+keys: Array<String> = []
+packages: Array<String> = []
+locals: Array<I32> = []
+importKeys: Array<String> = []
+importPackages: Array<String> = []
+importLocals: Array<I32> = []
+
+; 稳定键归属：命中时给出包名、包内下标与是否导入侧；未命中答案布尔假。
+(StableOwner)
+found: Bool = false
+packageName: String = ""
+local: I32 = -1
+isImport: Bool = false
+
+; 文本字节估算：UTF-8 字节数加串头十六字节。
+textByteSize|func(_text: String,) -> (I32,):
+    return 16 + len(tempUtf8Bytes(_text))
+
+; 符号估算：定长字段四十八字节，加上拼写、键、所有者、文件与外部形状字段的字节。
+symbolByteSize|func(_symbol: Symbol,) -> (I32,):
+    var n: I32 = 48
+    n = n + textByteSize(_symbol.spelling)
+    n = n + len(_symbol.key)
+    n = n + textByteSize(_symbol.owner)
+    n = n + textByteSize(_symbol.file)
+    n = n + textByteSize(_symbol.foreignShape)
+    var i: I32 = 0
+    while i < len(_symbol.foreignFlags):
+        n = n + textByteSize(_symbol.foreignFlags[i])
+        i = i + 1
+    return n
+
+; 符号表估算：符号、导入、注册错与名义类别表逐行累加，索引桶按槽计数估算。
+symbolTableBytes|func(table: SymbolTable,) -> (I32,):
+    var n: I32 = 128
+    var i: I32 = 0
+    while i < len(table.symbols):
+        n = n + symbolByteSize(table.symbols[i])
+        i = i + 1
+    i = 0
+    while i < len(table.imports):
+        n = n + symbolByteSize(table.imports[i])
+        i = i + 1
+    i = 0
+    while i < len(table.errors):
+        let err: SymbolError = table.errors[i]
+        n = n + 24 + textByteSize(err.file) + textByteSize(err.name) + textByteSize(err.detail)
+        i = i + 1
+    i = 0
+    while i < len(table.nominals):
+        n = n + 16 + textByteSize(table.nominals[i].name)
+        i = i + 1
+    i = 0
+    while i < len(table.topBuckets):
+        n = n + 12 + 4 * len(table.topBuckets[i])
+        i = i + 1
+    i = 0
+    while i < len(table.memberBuckets):
+        n = n + 12 + 4 * len(table.memberBuckets[i])
+        i = i + 1
+    return n
+
+; 绑定表估算：每条绑定三整数字段，加表头二十四字节。
+bindingListBytes|func(bindings: Array<TypeBinding>,) -> (I32,):
+    return 24 + 12 * len(bindings)
+
+; 成员表估算：每条成员所属、成员键、文件与类型下标表；表头二十四字节。
+memberListBytes|func(members: Array<TypeMember>,) -> (I32,):
+    var n: I32 = 24
+    var i: I32 = 0
+    while i < len(members):
+        let m: TypeMember = members[i]
+        n = n + 40 + textByteSize(m.owner) + len(m.ownerKey) + textByteSize(m.file) + 4 * len(m.types)
+        i = i + 1
+    return n
+
+; 类型池估算：每条目类别、名字、键与分量表；错误逐条加文件名、名字与明细。
+typePoolBytes|func(pool: TypePool,) -> (I32,):
+    var n: I32 = 64
+    var i: I32 = 0
+    while i < len(pool.entries):
+        let entry: TypeEntry = pool.entries[i]
+        n = n + 40 + textByteSize(entry.name) + len(entry.key) + 4 * len(entry.kids)
+        i = i + 1
+    i = 0
+    while i < len(pool.errors):
+        let err: TypeError = pool.errors[i]
+        n = n + 24 + textByteSize(err.file) + textByteSize(err.name) + textByteSize(err.detail)
+        i = i + 1
+    i = 0
+    while i < len(pool.buckets):
+        n = n + 12 + 4 * len(pool.buckets[i])
+        i = i + 1
+    return n
+
+; 表达式类型表估算：每单元十六字节表头，每条槽位四字节。
+exprTypesBytes|func(table: ExprTypes,) -> (I32,):
+    var n: I32 = 16
+    var i: I32 = 0
+    while i < len(table.units):
+        n = n + 16 + 4 * len(table.units[i].types)
+        i = i + 1
+    return n
+
+; 单元估算：文本、字节视图、记号与四类语法节点表按条计数，诊断与词法报告按条累加。
+unitByteSize|func(_unit: module_loader.CompilationUnit,) -> (I32,):
+    var n: I32 = 96
+    n = n + textByteSize(_unit.path) + textByteSize(_unit.text) + textByteSize(_unit.textDigest)
+    n = n + len(_unit.bytes) + 24 * len(_unit.tokens) + 16 * len(_unit.segments) + 16 * len(_unit.comments)
+    n = n + 32 * len(_unit.ast.types) + 48 * len(_unit.ast.exprs) + 40 * len(_unit.ast.stmts) + 64 * len(_unit.ast.decls)
+    n = n + 4 * len(_unit.ast.items) + 32 * len(_unit.diagnostics) + 12 * len(_unit.issues) + 12 * len(_unit.warnings)
+    return n
+
+; 单元表估算：逐单元累加。
+unitsBytes|func(units: Array<module_loader.CompilationUnit>,) -> (I32,):
+    var n: I32 = 24
+    var i: I32 = 0
+    while i < len(units):
+        n = n + unitByteSize(units[i])
+        i = i + 1
+    return n
+
+; 分片常驻估算：分片自有符号表、绑定、成员、类型池、表达式类型、单元与两张索引逐项相加。
+shardResidentBytes|func(shard: PackageShard,) -> (I32,):
+    var n: I32 = 64
+    n = n + symbolTableBytes(table = shard.table)
+    n = n + bindingListBytes(bindings = shard.types.bindings)
+    n = n + memberListBytes(members = shard.types.members)
+    n = n + typePoolBytes(pool = shard.types.pool)
+    n = n + exprTypesBytes(table = shard.exprTypes)
+    n = n + unitsBytes(units = shard.env.units)
+    n = n + 24 * len(shard.env.symbols.slots) + 24 * len(shard.env.symbols.imports)
+    n = n + 32 * len(shard.env.decls.slots)
+    n = n + 64 * len(shard.unitPaths)
+    return n
+
+; 稳定符号键索引构造：按包段序合并符号与导入的稳定键，与全局符号表同序，记归属包与包内下标。
+buildStableSymbolIndex|func(segments: Array<PackageSegment>,) -> (StableSymbolIndex,):
+    var out: StableSymbolIndex = StableSymbolIndex()
+    var s: I32 = 0
+    while s < len(segments):
+        let seg: PackageSegment = segments[s]
+        var i: I32 = 0
+        while i < len(seg.symbolsTable.symbols):
+            out.keys = out.keys.append(symbolStableId(packageName = seg.name, symbol = seg.symbolsTable.symbols[i]))
+            out.packages = out.packages.append(seg.name)
+            out.locals = out.locals.append(i)
+            i = i + 1
+        i = 0
+        while i < len(seg.symbolsTable.imports):
+            out.importKeys = out.importKeys.append(symbolStableId(packageName = seg.name, symbol = seg.symbolsTable.imports[i]))
+            out.importPackages = out.importPackages.append(seg.name)
+            out.importLocals = out.importLocals.append(i)
+            i = i + 1
+        s = s + 1
+    return out
+
+; 稳定键查归属：按稳定键线性查符号侧或导入侧，未命中答 found 假。
+stableIndexOfKey|func(index: StableSymbolIndex, key: String, isImport: Bool,) -> (StableOwner,):
+    var out: StableOwner = StableOwner()
+    out.isImport = isImport
+    if isImport:
+        var i: I32 = 0
+        while i < len(index.importKeys):
+            if index.importKeys[i] == key:
+                out.found = true
+                out.packageName = index.importPackages[i]
+                out.local = index.importLocals[i]
+                return out
+            i = i + 1
+        return out
+    var j: I32 = 0
+    while j < len(index.keys):
+        if index.keys[j] == key:
+            out.found = true
+            out.packageName = index.packages[j]
+            out.local = index.locals[j]
+            return out
+        j = j + 1
+    return out
+
+; 分片查下标：按包名线性查分片表，未命中答负一。
+shardIndexByName|func(shards: Array<PackageShard>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(shards):
+        if shards[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 分片切出：按包段切出包自有成员环境、类型池与表达式类型；类型下标经闭包映射到本地池。
+shardOfSegment|func(state: AssemblyState, segmentIndex: I32,) -> (PackageShard,):
+    var shard: PackageShard = PackageShard()
+    if segmentIndex < 0 || segmentIndex >= len(state.segments):
+        return shard
+    let seg: PackageSegment = state.segments[segmentIndex]
+    shard.name = seg.name
+    shard.rootPath = seg.rootPath
+    shard.requires = seg.requires
+    shard.stdlibDigest = seg.stdlibDigest
+    shard.dependencyDigests = seg.dependencyDigests
+    let units: Array<module_loader.CompilationUnit> = state.env.units
+    var globalToLocalUnit: Array<I32> = []
+    var localUnits: Array<module_loader.CompilationUnit> = []
+    var gi: I32 = 0
+    while gi < len(units):
+        var mapped: I32 = -1
+        if gi < len(state.unitPackages) && state.unitPackages[gi] == seg.name:
+            mapped = len(localUnits)
+            localUnits = localUnits.append(units[gi])
+            shard.unitPaths = shard.unitPaths.append(units[gi].path)
+            shard.unitDigests = shard.unitDigests.append(units[gi].textDigest)
+        globalToLocalUnit = globalToLocalUnit.append(mapped)
+        gi = gi + 1
+    var roots: Array<I32> = []
+    var bi: I32 = 0
+    while bi < len(seg.bindings):
+        if seg.bindings[bi].typeId >= 0:
+            roots = roots.append(seg.bindings[bi].typeId)
+        bi = bi + 1
+    bi = 0
+    while bi < len(seg.members):
+        var mt: I32 = 0
+        while mt < len(seg.members[bi].types):
+            if seg.members[bi].types[mt] >= 0:
+                roots = roots.append(seg.members[bi].types[mt])
+            mt = mt + 1
+        bi = bi + 1
+    let sourcePool: TypePool = state.env.types.pool
+    gi = 0
+    while gi < len(units) && gi < len(state.exprTypes.units):
+        if gi < len(globalToLocalUnit) && globalToLocalUnit[gi] >= 0:
+            let row: Array<I32> = state.exprTypes.units[gi].types
+            var ri: I32 = 0
+            while ri < len(row):
+                if row[ri] >= 0:
+                    roots = roots.append(row[ri])
+                ri = ri + 1
+        gi = gi + 1
+    let closure: TypeClosure = typeClosure(pool = sourcePool, roots = roots)
+    let materialized: TypeMaterialize = materializeTypeClosure(pool = TypePool(), closure = closure)
+    var globalToLocalType: Array<I32> = []
+    var pi: I32 = 0
+    while pi < len(sourcePool.entries):
+        globalToLocalType = globalToLocalType.append(-1)
+        pi = pi + 1
+    pi = 0
+    while pi < len(closure.origins) && pi < len(materialized.map):
+        let origin: I32 = closure.origins[pi]
+        if origin >= 0 && origin < len(globalToLocalType):
+            globalToLocalType[origin] = materialized.map[pi]
+        pi = pi + 1
+    var localBindings: Array<TypeBinding> = []
+    bi = 0
+    while bi < len(seg.bindings):
+        let b: TypeBinding = seg.bindings[bi]
+        var nb: TypeBinding = TypeBinding()
+        nb.unit = remapTypeId(map = globalToLocalUnit, id = b.unit)
+        nb.decl = b.decl
+        nb.typeId = remapTypeId(map = globalToLocalType, id = b.typeId)
+        localBindings = localBindings.append(nb)
+        bi = bi + 1
+    var localMembers: Array<TypeMember> = []
+    bi = 0
+    while bi < len(seg.members):
+        var m: TypeMember = seg.members[bi]
+        m.types = remapTypeIds(map = globalToLocalType, ids = m.types)
+        localMembers = localMembers.append(m)
+        bi = bi + 1
+    var localExprTypes: ExprTypes = ExprTypes()
+    gi = 0
+    while gi < len(units):
+        if gi < len(globalToLocalUnit) && globalToLocalUnit[gi] >= 0:
+            var row: Array<I32> = []
+            if gi < len(state.exprTypes.units):
+                row = remapTypeIds(map = globalToLocalType, ids = state.exprTypes.units[gi].types)
+            var unitRow: UnitExprTypes = UnitExprTypes()
+            unitRow.types = row
+            localExprTypes.units = localExprTypes.units.append(unitRow)
+        gi = gi + 1
+    shard.table = rebuildTopIndex(table = seg.symbolsTable)
+    var localTypes: TypeTable = TypeTable()
+    localTypes.pool = materialized.pool
+    localTypes.bindings = localBindings
+    localTypes.members = localMembers
+    localTypes.unitStart = unitStarts(bindings = localBindings, unitCount = len(localUnits))
+    shard.exprTypes = localExprTypes
+    var builtEnv: MemberEnv = makeMemberEnv(units = localUnits, table = shard.table, types = localTypes)
+    shard.env = builtEnv
+    shard.types = builtEnv.types
+    shard.residentBytes = shardResidentBytes(shard = shard)
+    return shard
+
+; 分片表切出：逐包段切出分片，次序与段表相同。
+shardsOfState|func(state: AssemblyState,) -> (Array<PackageShard>,):
+    var out: Array<PackageShard> = []
+    var i: I32 = 0
+    while i < len(state.segments):
+        out = out.append(shardOfSegment(state = state, segmentIndex = i))
+        i = i + 1
+    return out
+
+; 分片挂载：按需重切给定包名或缺失的分片，返回挂好分片与稳定符号键索引的新状态。
+attachShardsTo|func(state: AssemblyState, dirty: Array<String>,) -> (AssemblyState,):
+    var out: AssemblyState = state
+    var i: I32 = 0
+    while i < len(out.segments):
+        let seg: PackageSegment = out.segments[i]
+        var need: Bool = len(seg.shard.name) == 0 || seg.shard.name != seg.name
+        if !need && isNameIn(items = dirty, value = seg.name):
+            need = true
+        if need:
+            out.segments[i].shard = shardOfSegment(state = out, segmentIndex = i)
+        i = i + 1
+    out.stableIndex = buildStableSymbolIndex(segments = out.segments)
+    return out

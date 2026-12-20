@@ -199,6 +199,62 @@ hostproc = "../../packages/hostproc"
     assert(syms.contains("距离"), "默认目录缓存应可被新会话读取，实得：" + syms)
     return
 
+; 诊断请求：单文档拉取式诊断。
+磁盘诊断请求|func(_id: I32, _uri: String,) -> (String,):
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + "\(_id)" + ",\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"" + _uri + "\"}}}"
+
+; 诊断条目段：取响应里的 items 数组原文，用于跨会话逐字比对（跳过结果编号差异）。
+磁盘诊断条目|func(_reply: String,) -> (String,):
+    let at: I32 = _reply.indexOf("\"items\":")
+    if at < 0:
+        return ""
+    return _reply.substring(at, len(_reply))
+
+; 包段诊断切片落盘：未重建时由缓存回文档诊断，与整快照响应逐字一致；损坏切片弃用该包记录。
+磁盘二次启动诊断切片|test() -> ():
+    let root: String = "/tmp/pini-disk-cache-diag/root"
+    let cacheDir: String = root + "/custom-cache"
+    磁盘造工作区(root)
+    let badApp: String = "[main|import]\n辅助 = \"../../../lib\"\n\n入口|func(甲: I32, 乙: I32,) -> (I32,):\n    let 差值: I32 = 辅助.距离(甲, \"错\")\n    return 差值\n"
+    writeFile(root + "/app/src/api/main.pini", badApp)
+    let first: LspServer = 磁盘记会话(root, cacheDir, true, true, badApp)
+    let rebuilt: Array<String> = 磁盘重建(first)
+    assert(first.workspace.ready && len(first.workspace.diagnostics) > 0, "错误夹具重建应带诊断")
+    let appUri: String = "file://" + root + "/app/src/api/main.pini"
+    let second: LspServer = 磁盘记会话(root, cacheDir, true, true, badApp)
+    let cachedReply: String = 磁盘首条(handleIncomingBody(second, 磁盘诊断请求(51, appUri)))
+    assert(second.cacheState.valid, "二次启动应载入缓存索引")
+    assert(len(second.cacheState.packages) >= 2, "缓存应带包段记录")
+    var validPkgs: I32 = 0
+    var pi: I32 = 0
+    while pi < len(second.cacheState.packages):
+        if second.cacheState.packages[pi].valid:
+            validPkgs = validPkgs + 1
+        pi = pi + 1
+    assert(validPkgs == len(second.cacheState.packages) && validPkgs > 0, "未改包段记录应全部校验有效")
+    assert(cachedReply.contains("E4-"), "缓存应回语义诊断，实得：" + cachedReply)
+    let genDir: String = second.cacheState.genDir
+    var badAt: I32 = 0
+    while badAt < len(second.cacheState.packages):
+        writeFile(genDir + "/d-" + "\(badAt)" + ".diag", "坏诊断文件")
+        badAt = badAt + 1
+    let third: LspServer = 磁盘记会话(root, cacheDir, true, true, badApp)
+    let staleReply: String = 磁盘首条(handleIncomingBody(third, 磁盘诊断请求(53, appUri)))
+    assert(third.cacheState.valid, "单包切片损坏不应使索引缓存整体失效")
+    var anyInvalid: Bool = false
+    pi = 0
+    while pi < len(third.cacheState.packages):
+        if !third.cacheState.packages[pi].valid:
+            anyInvalid = true
+        pi = pi + 1
+    assert(anyInvalid, "诊断切片损坏的包段记录应无效")
+    assert(!staleReply.contains("E4-"), "损坏诊断切片不应回旧诊断")
+    let full: LspServer = 磁盘记会话(root, cacheDir, true, true, badApp)
+    磁盘重建(full)
+    let fullReply: String = 磁盘首条(handleIncomingBody(full, 磁盘诊断请求(52, appUri)))
+    assert(磁盘诊断条目(cachedReply) == 磁盘诊断条目(fullReply), "缓存诊断应与整快照逐字一致")
+    return
+
 ; 原子改名原语：覆盖已有目标并移除临时名；缺失源按陷阱退出由专用用例覆盖。
 磁盘原子重命名|test() -> ():
     let dir: String = "/tmp/pini-disk-cache-rename"
