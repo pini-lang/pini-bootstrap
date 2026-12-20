@@ -109,15 +109,17 @@ found: Bool = false
 row: LocalEntry = LocalEntry()
 
 ; 局部行内查：同单元、同名且位置落在可见区间内，取最靠后的声明。
+; 先用整数条件筛（单元、可见区间），命中才比名字；逐行使按字段读，避免整行结构体复制。
 findLocalEntryInRows|func(_rows: Array<LocalEntry>, _unit: I32, _name: String, _offset: I32,) -> (LocalLookup,):
     var out: LocalLookup = LocalLookup()
+    let count: I32 = len(_rows)
     var i: I32 = 0
-    while i < len(_rows):
-        let row: LocalEntry = _rows[i]
-        if row.unit == _unit && row.name == _name:
-            if _offset >= row.visibleFrom && _offset <= row.scopeEnd:
-                out.found = true
-                out.row = row
+    while i < count:
+        if _rows[i].unit == _unit:
+            if _offset >= _rows[i].visibleFrom && _offset <= _rows[i].scopeEnd:
+                if _rows[i].name == _name:
+                    out.found = true
+                    out.row = _rows[i]
         i = i + 1
     return out
 
@@ -466,36 +468,39 @@ occResolveCase|func(_state: WorkspaceState, _unit: I32, _nodeId: I32, _name: Str
         return ""
     return occSymbolTarget(_state, symbol)
 
+; 标记缓冲：引用对象包住标记表，递归置位就地改，不回传整表免得每跳触发共享数组复制。
+{OccMarks}
+items: Array<I32> = []
+
 ; 标记模式子树：把模式节点及其后代在 marks 上置 1，供标识符扫描判是否声明位。
-occMarkPattern|func(ast: syntax.Ast, pattern: I32, marks: Array<I32>, depth: I32,) -> (Array<I32>,):
-    if pattern < 0 || pattern >= len(marks) || depth > 64:
-        return marks
-    var out: Array<I32> = marks
-    out[pattern] = 1
+occMarkPattern|func(ast: syntax.Ast, pattern: I32, marks: OccMarks, depth: I32,) -> ():
+    if pattern < 0 || pattern >= len(marks.items) || depth > 64:
+        return
+    marks.items[pattern] = 1
     let kids: Array<I32> = ast.exprAt(pattern).kids
     var i: I32 = 0
     while i < len(kids):
-        out = occMarkPattern(ast = ast, pattern = kids[i], marks = out, depth = depth + 1)
+        occMarkPattern(ast = ast, pattern = kids[i], marks = marks, depth = depth + 1)
         i = i + 1
-    return out
+    return
 
 ; 声明位标记表：一次遍历语句模式与函数形参，登记不按引用统计的表达式下标。
 occBuildDeclMarks|func(unit: module_loader.CompilationUnit,) -> (Array<I32>,):
     let ast: syntax.Ast = unit.ast
-    var marks: Array<I32> = []
+    var holder: OccMarks = OccMarks()
     var n: I32 = 0
     while n < ast.exprCount():
-        marks = marks.append(0)
+        holder.items = holder.items.append(0)
         n = n + 1
     var s: I32 = 0
     while s < ast.stmtCount():
         if ast.isVariableStmt(s) || ast.isForStmt(s) || ast.isUnrollStmt(s):
-            marks = occMarkPattern(ast = ast, pattern = ast.stmtChild(id = s, index = 0), marks = marks, depth = 0)
+            occMarkPattern(ast = ast, pattern = ast.stmtChild(id = s, index = 0), marks = holder, depth = 0)
         elif ast.isMatchStmt(s):
             let node: StmtNode = ast.stmtAt(s)
             var m: I32 = 1
             while m + 1 < len(node.kids):
-                marks = occMarkPattern(ast = ast, pattern = node.kids[m], marks = marks, depth = 0)
+                occMarkPattern(ast = ast, pattern = node.kids[m], marks = holder, depth = 0)
                 m = m + 2
         s = s + 1
     var e: I32 = 0
@@ -511,12 +516,12 @@ occBuildDeclMarks|func(unit: module_loader.CompilationUnit,) -> (Array<I32>,):
                         var k: I32 = 0
                         while k < len(param.kids):
                             let at: I32 = param.kids[k]
-                            if at >= 0 && at < len(marks):
-                                marks[at] = 1
+                            if at >= 0 && at < len(holder.items):
+                                holder.items[at] = 1
                             k = k + 1
                 i = i + 1
         e = e + 1
-    return marks
+    return holder.items
 
 ; 单元声明头条目：一次扫过符号表或导入表，只留指定文件的条目。
 occUnitDeclRefs|func(_table: semantics.SymbolTable, _file: String, _imports: Bool,) -> (Array<OccDeclRef>,):

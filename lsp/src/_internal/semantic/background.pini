@@ -178,34 +178,85 @@ prepareIndexStart|func(_server: LspServer,) -> (WorkspaceBuildInput,):
     input.publishGeneration = _server.dirtyCount
     return input
 
+; 单路径归包：按最长前缀把绝对路径归到计划里的成员包，无匹配答空串。
+onDemandPackageOfPath|func(root: String, absPath: String,) -> (String,):
+    if len(root) == 0 || len(absPath) == 0 || !exists(root + "/pini.toml"):
+        return ""
+    let plan: package.BuildPlan = package.planEntry(root)
+    if !plan.isOK() || plan.packageCount() <= 1:
+        return ""
+    var bestName: String = ""
+    var bestLen: I32 = -1
+    var i: I32 = 0
+    while i < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[i]
+        var prefix: String = root + "/" + pkg.rootPath
+        if len(pkg.rootPath) == 0 || pkg.rootPath == ".":
+            prefix = root
+        let hit: Bool = absPath == prefix || hasTextPrefix(absPath, prefix + "/")
+        if hit && len(prefix) > bestLen:
+            bestName = pkg.name
+            bestLen = len(prefix)
+        i = i + 1
+    return bestName
+
 ; 按需目标包：逐个打开文档取路径落在的成员包（最长前缀），按文档序去重；无文档、非多包工作区或无匹配答空表。
 onDemandPackagesForInput|func(root: String, docs: Array<DocOverlay>,) -> (Array<String>,):
     var out: Array<String> = []
     if len(docs) == 0 || len(root) == 0 || !exists(root + "/pini.toml"):
         return out
-    let plan: package.BuildPlan = package.planEntry(root)
-    if !plan.isOK() || plan.packageCount() <= 1:
-        return out
     var d: I32 = 0
     while d < len(docs):
         let absPath: String = uriToPath(docs[d].uri)
-        var bestName: String = ""
-        var bestLen: I32 = -1
-        var i: I32 = 0
-        while i < len(plan.packages):
-            let pkg: package.PackagePlan = plan.packages[i]
-            var prefix: String = root + "/" + pkg.rootPath
-            if len(pkg.rootPath) == 0 || pkg.rootPath == ".":
-                prefix = root
-            let hit: Bool = absPath == prefix || hasTextPrefix(absPath, prefix + "/")
-            if hit && len(prefix) > bestLen:
-                bestName = pkg.name
-                bestLen = len(prefix)
-            i = i + 1
+        let bestName: String = onDemandPackageOfPath(root = root, absPath = absPath)
         if len(bestName) > 0 && !hasTextName(items = out, value = bestName):
             out = out.append(bestName)
         d = d + 1
     return out
+
+; 快照含包判定：当前快照的段表里已有该包即真；空快照或未就绪答假。
+workspaceHasPackage|func(_state: WorkspaceState, _name: String,) -> (Bool,):
+    if !_state.ready:
+        return false
+    var i: I32 = 0
+    while i < len(_state.assembly.segments):
+        if _state.assembly.segments[i].name == _name:
+            return true
+        i = i + 1
+    return false
+
+; 按需请求：请求文档落在快照外的新包时触发补齐。
+; 索引在途且按需计划活动则把该包加入目标表（下一波闭包齐备即发布含该包的快照）；
+; 索引未起且允许自动索引则置起索引请求；快照已含该包或无法归包答假。
+onDemandRequestForUri|func(_server: LspServer, _uri: String,) -> (Bool,):
+    if len(_uri) == 0:
+        return false
+    let absPath: String = uriToPath(_uri)
+    if len(absPath) == 0:
+        return false
+    var root: String = ""
+    if len(_server.workspaceRoots) > 0:
+        root = trimTrailingSlash(_server.workspaceRoots[0])
+    if len(root) == 0:
+        root = workspaceRootFrom(absPath)
+    if _server.workspace.ready && len(root) > 0 && hasTextPrefix(absPath, root + "/"):
+        let rel: String = absPath.substring(len(root) + 1, len(absPath))
+        var u: I32 = 0
+        while u < len(_server.workspace.units):
+            if _server.workspace.units[u].path == rel:
+                return false
+            u = u + 1
+    let target: String = onDemandPackageOfPath(root = root, absPath = absPath)
+    if len(target) == 0:
+        return false
+    if workspaceHasPackage(_server.workspace, target):
+        return false
+    if _server.indexActive:
+        return onDemandPlanAddTarget(packageName = target)
+    if _server.autoIndex && !_server.indexStartRequested:
+        _server.indexStartRequested = true
+        return true
+    return false
 
 ; 按需首个目标包：兼容旧调用，取文档序首个归包结果；无匹配答空串。
 onDemandPackageForInput|func(root: String, docs: Array<DocOverlay>,) -> (String,):

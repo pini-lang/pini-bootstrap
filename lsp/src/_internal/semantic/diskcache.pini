@@ -279,6 +279,33 @@ cacheShouldSave|func(_server: LspServer, _state: WorkspaceState,) -> (Bool,):
     return !exists(manifestPath)
 
 ; 保存索引缓存：写文本、单元出现、目标桶与清单，改名切换清单后清理旧代与过期版本。
+; 缓存里的 LSP 种类：与语义面同口径，直接读符号类别与声明类别，免整条符号复制。
+cacheLspKindOf|func(symKind: semantics.SymbolKind, ownerLen: I32, declKind: I32,) -> (I32,):
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolFunction):
+        if ownerLen > 0:
+            return 6
+        return 12
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolVariable):
+        return 13
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolField):
+        return 8
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolVariant):
+        return 22
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolParam):
+        return 13
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolImport):
+        return 2
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolTrait):
+        return 11
+    if semantics.isSymbolKind(kind = symKind, expected = .symbolType):
+        if declKind >= 0:
+            if syntax.isEnumDeclCode(declKind):
+                return 10
+            if syntax.isObjectDeclCode(declKind):
+                return 5
+        return 23
+    return 13
+
 cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
     if !_server.cacheEnabled:
         return
@@ -404,18 +431,20 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
     var symCount: I32 = 0
     var si: I32 = 0
     while si < len(_state.env.table.symbols):
-        let sym: semantics.Symbol = _state.env.table.symbols[si]
-        let unitAt: I32 = unitIndexByPath(_state, sym.file)
+        let symFile: String = _state.env.table.symbols[si].file
+        let symOffset: I32 = _state.env.table.symbols[si].offset
+        let unitAt: I32 = unitIndexByPath(_state, symFile)
         if unitAt >= 0 && unitAt < unitCount:
-            let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = sym.file, offset = sym.offset)
-            var start: I32 = sym.offset
-            var end: I32 = sym.offset
+            let ref: semantics.DeclRef = semantics.lookupDecl(index = _state.env.decls, file = symFile, offset = symOffset)
+            var start: I32 = symOffset
+            var end: I32 = symOffset
+            var declKind: I32 = -1
             if ref.unit >= 0 && ref.decl >= 0 && ref.unit < len(_state.units):
-                let decl: syntax.DeclNode = _state.units[ref.unit].ast.decls[ref.decl]
-                start = decl.nameStart
-                end = decl.nameEnd
-            let kind: I32 = semLspKindOfSymbol(_state, si)
-            symLines = symLines.append("s\t" + support.intText(value = unitAt) + "\t" + support.intText(value = start) + "\t" + support.intText(value = end) + "\t" + support.intText(value = kind) + "\t" + cacheFieldEncode(sym.owner) + "\t" + cacheFieldEncode(sym.spelling))
+                start = _state.units[ref.unit].ast.decls[ref.decl].nameStart
+                end = _state.units[ref.unit].ast.decls[ref.decl].nameEnd
+                declKind = _state.units[ref.unit].ast.decls[ref.decl].kind
+            let kind: I32 = cacheLspKindOf(symKind = _state.env.table.symbols[si].kind, ownerLen = len(_state.env.table.symbols[si].owner), declKind = declKind)
+            symLines = symLines.append("s\t" + support.intText(value = unitAt) + "\t" + support.intText(value = start) + "\t" + support.intText(value = end) + "\t" + support.intText(value = kind) + "\t" + cacheFieldEncode(_state.env.table.symbols[si].owner) + "\t" + cacheFieldEncode(_state.env.table.symbols[si].spelling))
             symCount = symCount + 1
         si = si + 1
     ; 包段摘要与切片：逐段写摘要文件（表面行、依赖、成员与绑定指纹、单元路径）与诊断切片文件。
@@ -427,35 +456,9 @@ cacheSaveWorkspace|func(_server: LspServer, _state: WorkspaceState,) -> ():
         let summary: semantics.PackageSummary = seg.summary
         let envKey: String = semantics.packageEnvKeyOf(summary = summary)
         let asmKey: String = semantics.assemblyKeyOf(summary = summary)
+        ; 摘要文件只留头行：包段状态已由载荷恢复，清单与读取面只校验行数与头字段，旧载荷内容不再落盘。
         var sumLines: Array<String> = []
         sumLines = sumLines.append("h\tsummary-1\t" + seg.name + "\t" + seg.rootPath + "\t" + summary.sourceDigest + "\t" + summary.stdlibDigest + "\t" + summary.interfaceDigest + "\t" + support.intText(value = summary.symbolCount))
-        var di: I32 = 0
-        while di < len(summary.dependencyDigests):
-            sumLines = sumLines.append("d\t" + summary.dependencyDigests[di].name + "\t" + summary.dependencyDigests[di].digest)
-            di = di + 1
-        di = 0
-        while di < len(summary.surface):
-            sumLines = sumLines.append("f\t" + cacheFieldEncode(summary.surface[di]))
-            di = di + 1
-        di = 0
-        while di < len(seg.members):
-            let member: semantics.TypeMember = seg.members[di]
-            var row: String = "m\t" + cacheFieldEncode(member.owner) + "\t" + support.intText(value = member.form) + "\t" + support.intText(value = member.offset)
-            var ti: I32 = 0
-            while ti < len(member.types):
-                row = row + "\t" + semantics.typeFingerprint(pool = _state.env.types.pool, id = member.types[ti])
-                ti = ti + 1
-            sumLines = sumLines.append(row)
-            di = di + 1
-        di = 0
-        while di < len(seg.bindings):
-            let bind: semantics.TypeBinding = seg.bindings[di]
-            sumLines = sumLines.append("b\t" + support.intText(value = bind.unit) + "\t" + support.intText(value = bind.decl) + "\t" + semantics.typeFingerprint(pool = _state.env.types.pool, id = bind.typeId))
-            di = di + 1
-        di = 0
-        while di < len(seg.unitPaths):
-            sumLines = sumLines.append("u\t" + cacheFieldEncode(seg.unitPaths[di]))
-            di = di + 1
         writeFile(genDir + "/s-" + support.intText(value = ps) + ".sum", sumLines.join("\n"))
         var unitPaths: Array<String> = seg.unitPaths
         var diagRows: Array<diagnosticsModule.Diagnostic> = []

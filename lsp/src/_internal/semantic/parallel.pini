@@ -9,6 +9,12 @@ package = "../../../../packages/package"
 semantics = "../../../../packages/semantics"
 syntax = "../../../../packages/syntax"
 
+; 占槽锁：同包多单元并行检查时跨任务分配槽位，句柄由运行时段持有。
+[parallel_sync|foreign]
+pini_mutex_new: () -> (I64,)
+pini_mutex_lock: (I64,) -> (I32,)
+pini_mutex_unlock: (I64,) -> (I32,)
+
 ; 路径→包名索引：路径按字节序排列，供独立表符号生成稳定键时定位所属包。
 (FilePackageIndex)
 paths: Array<String> = []
@@ -122,11 +128,13 @@ parallelSeedClear|func() -> ():
 {OnDemandPlan}
 active: Bool = false
 published: Bool = false
+version: I32 = 0
 targetPackages: Array<String> = []
 job: I32 = 0
 generation: I32 = 0
 revision: I32 = 0
 root: String = ""
+lock: I64 = unsafe pini_mutex_new()
 
 [OnDemandPlanHolder|given]
 plan: OnDemandPlan = OnDemandPlan()
@@ -136,21 +144,84 @@ onDemandPlanOf|func(using holder: OnDemandPlanHolder,) -> (OnDemandPlan,):
 
 onDemandPlanBegin|func(targetPackages: Array<String>, job: I32, generation: I32, revision: I32, root: String,) -> ():
     let od: OnDemandPlan = onDemandPlanOf()
+    let lock: I64 = od.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    var copied: Array<String> = []
+    var i: I32 = 0
+    while i < len(targetPackages):
+        copied = copied.append(targetPackages[i])
+        i = i + 1
     od.active = true
     od.published = false
-    od.targetPackages = targetPackages
+    od.version = od.version + 1
+    od.targetPackages = copied
     od.job = job
     od.generation = generation
     od.revision = revision
     od.root = root
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
     return
 
 onDemandPlanClear|func() -> ():
     let od: OnDemandPlan = onDemandPlanOf()
+    let lock: I64 = od.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
     var none: Array<String> = []
     od.active = false
     od.published = false
+    od.version = od.version + 1
     od.targetPackages = none
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return
+
+; 扩目标：锁内把闭包外新包加入按需目标并重开未发布标记，版本加一供发布兑付比对。
+onDemandPlanAddTarget|func(packageName: String,) -> (Bool,):
+    let od: OnDemandPlan = onDemandPlanOf()
+    let lock: I64 = od.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    if !od.active:
+        let unlocked0: I32 = unsafe pini_mutex_unlock(lock)
+        return false
+    if hasTextName(items = od.targetPackages, value = packageName):
+        let unlocked1: I32 = unsafe pini_mutex_unlock(lock)
+        return false
+    od.targetPackages = od.targetPackages.append(packageName)
+    od.published = false
+    od.version = od.version + 1
+    let unlocked2: I32 = unsafe pini_mutex_unlock(lock)
+    return true
+
+; 待发目标：计划活动且未发布时拷出目标表，其余答空表。
+onDemandPendingTargets|func() -> (Array<String>,):
+    var out: Array<String> = []
+    let od: OnDemandPlan = onDemandPlanOf()
+    let lock: I64 = od.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    if od.active && !od.published:
+        var i: I32 = 0
+        while i < len(od.targetPackages):
+            out = out.append(od.targetPackages[i])
+            i = i + 1
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return out
+
+; 当前计划版本：发布前读一次，发布完成后据此兑付，版本变过就不置已发布。
+onDemandPlanVersion|func() -> (I32,):
+    let od: OnDemandPlan = onDemandPlanOf()
+    let lock: I64 = od.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    let ver: I32 = od.version
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return ver
+
+; 兑付发布：版本未变时置已发布；期间有新目标加入则保持未发布等下轮。
+onDemandMarkPublished|func(version: I32,) -> ():
+    let od: OnDemandPlan = onDemandPlanOf()
+    let lock: I64 = od.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    if od.version == version:
+        od.published = true
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
     return
 
 ; 并行构建结果：合并后的装配态、诊断与出现切片；另带逐包载荷与新编计数。
@@ -360,6 +431,215 @@ pruneAssemblyForMerge|func(asm: semantics.AssemblyState,) -> (semantics.Assembly
     out.typeMapFromPrevious = []
     return out
 
+; 单元检查槽：同包多单元并行检查各占一槽，槽内持有独立 WorkspaceState 作局部缓冲。
+{UnitCheckSlot}
+busy: Bool = false
+state: WorkspaceState = WorkspaceState()
+
+; 单元检查通道：固定槽表与占槽锁；槽表在全量构建起头物化，之后不再改字段。
+{UnitCheckChannel}
+slots: Array<UnitCheckSlot> = []
+lock: I64 = unsafe pini_mutex_new()
+
+[UnitCheckHolder|given]
+channel: UnitCheckChannel = UnitCheckChannel()
+
+unitCheckChannel|func(using holder: UnitCheckHolder,) -> (UnitCheckChannel,):
+    return holder.channel
+
+; 物化通道槽表：一次性铺满三十二槽供并发包段占槽；已有槽时不动。
+ensureUnitCheckSlots|func() -> ():
+    let ch: UnitCheckChannel = unitCheckChannel()
+    let lock: I64 = ch.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    if len(ch.slots) == 0:
+        var i: I32 = 0
+        while i < 32:
+            let slot: UnitCheckSlot = UnitCheckSlot()
+            ch.slots = ch.slots.append(slot)
+            i = i + 1
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return
+
+; 占槽：锁内找空闲槽并置忙，无空槽答 -1；占得后装共享只读字段并清局部缓冲。
+acquireUnitSlot|func(shared: WorkspaceState,) -> (I32,):
+    let ch: UnitCheckChannel = unitCheckChannel()
+    let lock: I64 = ch.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    var found: I32 = -1
+    var i: I32 = 0
+    while i < len(ch.slots):
+        if !ch.slots[i].busy && found < 0:
+            ch.slots[i].busy = true
+            found = i
+        i = i + 1
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    if found >= 0:
+        let st: WorkspaceState = ch.slots[found].state
+        st.units = shared.units
+        st.env = shared.env
+        st.types = shared.types
+        st.assembly = shared.assembly
+        st.stableSymbols = shared.stableSymbols
+        st.stableImports = shared.stableImports
+        st.locals = []
+        st.occurrences = []
+    return found
+
+; 放槽：锁内清忙标记并放掉槽内保留的共享字段与局部缓冲，免得槽表长期持有上一个包的快照。
+releaseUnitSlot|func(slot: I32,) -> ():
+    let ch: UnitCheckChannel = unitCheckChannel()
+    let lock: I64 = ch.lock
+    let locked: I32 = unsafe pini_mutex_lock(lock)
+    if slot >= 0 && slot < len(ch.slots):
+        let st: WorkspaceState = ch.slots[slot].state
+        st.units = []
+        st.env = semantics.MemberEnv()
+        st.types = semantics.ExprTypes()
+        st.assembly = semantics.AssemblyState()
+        st.stableSymbols = []
+        st.stableImports = []
+        st.locals = []
+        st.occurrences = []
+        ch.slots[slot].busy = false
+    let unlocked: I32 = unsafe pini_mutex_unlock(lock)
+    return
+
+; 单元检查分块结果：按单元序的体诊断切片或出现切片，kind 零体检查、一出现扫描。
+{UnitChunkOut}
+kind: I32 = 0
+bodyDiags: Array<UnitDiagnosticSlice> = []
+occSlices: Array<UnitOccurrenceSlice> = []
+
+; 单元检查任务：占槽后按单元区间做体检查或出现扫描，只读共享状态、局部缓冲随槽。
+unitCheckWorker|func(slot: I32, kind: I32, from: I32, to: I32, envKey: String,) => (UnitChunkOut,):
+    let ch: UnitCheckChannel = unitCheckChannel()
+    let st: WorkspaceState = ch.slots[slot].state
+    var out: UnitChunkOut = UnitChunkOut()
+    out.kind = kind
+    var u: I32 = from
+    while u < to && u < len(st.units):
+        if kind == 0:
+            let got: Array<diagnosticsModule.Diagnostic> = checkOneUnitBodies(st, u)
+            var one: UnitDiagnosticSlice = UnitDiagnosticSlice()
+            one.key = envKey + "|" + st.units[u].textDigest
+            one.unitPath = st.units[u].path
+            one.diagnostics = got
+            out.bodyDiags = out.bodyDiags.append(one)
+        else:
+            var slice: UnitOccurrenceSlice = occScanOneUnit(st, u, st.assembly.unitPaths)
+            slice.key = envKey + "|" + st.units[u].textDigest
+            out.occSlices = out.occSlices.append(slice)
+        u = u + 1
+    return ok(out)
+
+; 顺序单元检查：本线程在共享状态上逐单元跑，无空槽或小包时用。
+sequentialUnitChecks|func(shared: WorkspaceState, kind: I32, envKey: String,) -> (UnitChunkOut,):
+    var out: UnitChunkOut = UnitChunkOut()
+    out.kind = kind
+    var u: I32 = 0
+    while u < len(shared.units):
+        if kind == 0:
+            let got: Array<diagnosticsModule.Diagnostic> = checkOneUnitBodies(shared, u)
+            var one: UnitDiagnosticSlice = UnitDiagnosticSlice()
+            one.key = envKey + "|" + shared.units[u].textDigest
+            one.unitPath = shared.units[u].path
+            one.diagnostics = got
+            out.bodyDiags = out.bodyDiags.append(one)
+        else:
+            var slice: UnitOccurrenceSlice = occScanOneUnit(shared, u, shared.assembly.unitPaths)
+            slice.key = envKey + "|" + shared.units[u].textDigest
+            out.occSlices = out.occSlices.append(slice)
+        u = u + 1
+    return out
+
+; 并行单元检查：大包单元区间切四块、中包切两块并发跑，槽不足或小包顺序跑；结果按单元序。
+collectUnitChecks|func(shared: WorkspaceState, kind: I32, envKey: String,) -> (Array<UnitChunkOut>,):
+    var out: Array<UnitChunkOut> = []
+    let total: I32 = len(shared.units)
+    if total <= 0:
+        return out
+    var parts: I32 = 1
+    if total >= 12:
+        parts = 4
+    elif total >= 4:
+        parts = 2
+    if parts <= 1:
+        out = out.append(sequentialUnitChecks(shared = shared, kind = kind, envKey = envKey))
+        return out
+    var slots: Array<I32> = []
+    var p: I32 = 0
+    while p < parts:
+        let got: I32 = acquireUnitSlot(shared = shared)
+        if got >= 0:
+            slots = slots.append(got)
+        p = p + 1
+    if len(slots) < parts:
+        var r: I32 = 0
+        while r < len(slots):
+            releaseUnitSlot(slot = slots[r])
+            r = r + 1
+        out = out.append(sequentialUnitChecks(shared = shared, kind = kind, envKey = envKey))
+        return out
+    if parts == 2:
+        var cuF0 = unitCheckWorker(slot = slots[0], kind = kind, from = 0, to = total / 2, envKey = envKey)
+        var cuF1 = unitCheckWorker(slot = slots[1], kind = kind, from = total / 2, to = total, envKey = envKey)
+        let cuW0 = wait cuF0
+        match cuW0:
+            case .ok(cuV,):
+                out = out.append(cuV)
+            case .err(e,):
+                let none: Array<UnitChunkOut> = []
+                return none
+        let cuW1 = wait cuF1
+        match cuW1:
+            case .ok(cuV,):
+                out = out.append(cuV)
+            case .err(e,):
+                let none: Array<UnitChunkOut> = []
+                return none
+    else:
+        let q1: I32 = total / 4
+        let q2: I32 = total / 2
+        let q3: I32 = total - q1
+        var cuF0 = unitCheckWorker(slot = slots[0], kind = kind, from = 0, to = q1, envKey = envKey)
+        var cuF1 = unitCheckWorker(slot = slots[1], kind = kind, from = q1, to = q2, envKey = envKey)
+        var cuF2 = unitCheckWorker(slot = slots[2], kind = kind, from = q2, to = q3, envKey = envKey)
+        var cuF3 = unitCheckWorker(slot = slots[3], kind = kind, from = q3, to = total, envKey = envKey)
+        let cuW0 = wait cuF0
+        match cuW0:
+            case .ok(cuV,):
+                out = out.append(cuV)
+            case .err(e,):
+                let none: Array<UnitChunkOut> = []
+                return none
+        let cuW1 = wait cuF1
+        match cuW1:
+            case .ok(cuV,):
+                out = out.append(cuV)
+            case .err(e,):
+                let none: Array<UnitChunkOut> = []
+                return none
+        let cuW2 = wait cuF2
+        match cuW2:
+            case .ok(cuV,):
+                out = out.append(cuV)
+            case .err(e,):
+                let none: Array<UnitChunkOut> = []
+                return none
+        let cuW3 = wait cuF3
+        match cuW3:
+            case .ok(cuV,):
+                out = out.append(cuV)
+            case .err(e,):
+                let none: Array<UnitChunkOut> = []
+                return none
+    var r2: I32 = 0
+    while r2 < len(slots):
+        releaseUnitSlot(slot = slots[r2])
+        r2 = r2 + 1
+    return out
+
 ; 包段计算：独立装配本包，跑逐单元体检查与出现扫描，返回本地坐标的切片与耗时。
 包段计算|func(group: module_loader.PackageUnits, interfaces: Array<semantics.PackageInterface>, stdlibDigest: String, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool,) -> (PackageParallelOut,):
     let asm: semantics.AssemblyState = semantics.assembleIndependentBare(group = group, interfaces = interfaces, stdlibDigest = stdlibDigest)
@@ -377,16 +657,15 @@ pruneAssemblyForMerge|func(asm: semantics.AssemblyState,) -> (semantics.Assembly
     state.assembly = asm
     if runChecks:
         let bodyStart: I64 = nowMillis()
+        let bodyChunks: Array<UnitChunkOut> = collectUnitChecks(shared = state, kind = 0, envKey = envKey)
         var unitDiags: Array<UnitDiagnosticSlice> = []
-        var u: I32 = 0
-        while u < len(state.units):
-            let got: Array<diagnosticsModule.Diagnostic> = checkOneUnitBodies(state, u)
-            var one: UnitDiagnosticSlice = UnitDiagnosticSlice()
-            one.key = envKey + "|" + state.units[u].textDigest
-            one.unitPath = state.units[u].path
-            one.diagnostics = got
-            unitDiags = unitDiags.append(one)
-            u = u + 1
+        var bc: I32 = 0
+        while bc < len(bodyChunks):
+            var bi: I32 = 0
+            while bi < len(bodyChunks[bc].bodyDiags):
+                unitDiags = unitDiags.append(bodyChunks[bc].bodyDiags[bi])
+                bi = bi + 1
+            bc = bc + 1
         out.bodyMs = profileElapsed(bodyStart)
         out.unitDiagnostics = unitDiags
     let stableSyms: Array<String> = stableKeysOfSymbols(env = asm.env, filePaths = filePaths, filePackages = filePackages)
@@ -394,14 +673,15 @@ pruneAssemblyForMerge|func(asm: semantics.AssemblyState,) -> (semantics.Assembly
     state.stableSymbols = stableSyms
     state.stableImports = stableImps
     let occStart: I64 = nowMillis()
+    let occChunks: Array<UnitChunkOut> = collectUnitChecks(shared = state, kind = 1, envKey = envKey)
     var occRows: Array<UnitOccurrenceSlice> = []
-    let localPaths: Array<String> = asm.unitPaths
-    var u2: I32 = 0
-    while u2 < len(state.units):
-        var slice: UnitOccurrenceSlice = occScanOneUnit(state, u2, localPaths)
-        slice.key = envKey + "|" + state.units[u2].textDigest
-        occRows = occRows.append(slice)
-        u2 = u2 + 1
+    var oc: I32 = 0
+    while oc < len(occChunks):
+        var oi: I32 = 0
+        while oi < len(occChunks[oc].occSlices):
+            occRows = occRows.append(occChunks[oc].occSlices[oi])
+            oi = oi + 1
+        oc = oc + 1
     out.occurrenceMs = profileElapsed(occStart)
     out.unitOccurrences = occRows
     return out
@@ -1064,6 +1344,7 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
                         ifaces[gi0] = seedIn.ifaces[k]
                     k = k + 1
                 gi0 = gi0 + 1
+    ensureUnitCheckSlots()
     var wi: I32 = 0
     while wi < len(waves):
         if bgCancelled():
@@ -1139,12 +1420,14 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
                     builtFlags[idx] = true
                     perGroup[idx].assembly = pruneAssemblyForMerge(asm = perGroup[idx].assembly)
             doneIdx = doneIdx + 1
-        let odNow: OnDemandPlan = onDemandPlanOf()
-        if odNow.active && !odNow.published:
-            let closure: Array<String> = closureNamesOf(groups = groups, targets = odNow.targetPackages)
+        let pendingTargets: Array<String> = onDemandPendingTargets()
+        if len(pendingTargets) > 0:
+            let odNow: OnDemandPlan = onDemandPlanOf()
+            let pendingVer: I32 = onDemandPlanVersion()
+            let closure: Array<String> = closureNamesOf(groups = groups, targets = pendingTargets)
             let doneEarly: Bool = publishEarlyClosure(groups = groups, ws = ws, units = units, perGroup = perGroup, preRows = preRows, hasError = hasError, closure = closure, od = odNow)
             if doneEarly:
-                odNow.published = true
+                onDemandMarkPublished(version = pendingVer)
         wi = wi + 1
     if bgCancelled():
         out.cancelled = true

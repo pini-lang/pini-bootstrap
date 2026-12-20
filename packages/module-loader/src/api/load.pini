@@ -377,6 +377,258 @@ loadWorkspaceGroupedSemantic|func(_plan: BuildPlan, stdlib: StdlibOption,) -> (W
 loadWorkspaceGroupedWith|func(_plan: BuildPlan, stdlib: StdlibOption, memory: FileUnitCache,) -> (WorkspaceUnits,):
     return loadWorkspaceGroupedMode(_plan, stdlib = stdlib, memory = memory, astOnly = false)
 
+; 并行装载单文件结果：引用对象跨任务回传，带成功标志、单元或装载错误与各计时。
+{LoadFileOut}
+ok: Bool = false
+key: String = ""
+unit: CompilationUnit = CompilationUnit()
+error: LoadError = LoadError()
+cached: Bool = false
+parseMs: I32 = 0
+cacheReadMs: I32 = 0
+cacheWriteMs: I32 = 0
+
+; 并行装载分块结果：按文件序逐项结果。
+{LoadChunkOut}
+items: Array<LoadFileOut> = []
+
+; 并行装载单文件：直连磁盘缓存与解析（不碰共享内存槽），失败带装载错误。
+loadFileForTask|func(absPath: String, unitPath: String, cacheDir: String, cacheIdentity: String, astOnly: Bool,) -> (LoadFileOut,):
+    var out: LoadFileOut = LoadFileOut()
+    if !exists(absPath):
+        out.error = makeLoadError(kind = .errorFileMissing, path = unitPath, detail = "")
+        return out
+    let read = tryReadFile(absPath)
+    match read:
+        case .ok(text,):
+            var cache: UnitCache = UnitCache()
+            cache.dir = cacheDir
+            cache.identity = cacheIdentity
+            cache.astOnly = astOnly
+            var empty: FileUnitCache = FileUnitCache()
+            empty.capacity = 0
+            let parseStart: I64 = loadClockMillis()
+            let loaded: UnitLoad = loadUnitWithMemory(path = unitPath, text = text, diskCache = cache, memory = empty)
+            out.parseMs = (loadClockMillis() - parseStart) as I32
+            out.ok = !loaded.failed
+            out.unit = loaded.unit
+            out.error = loaded.error
+            out.cached = loaded.cached
+            out.cacheReadMs = loaded.cacheReadMs
+            out.cacheWriteMs = loaded.cacheWriteMs
+            if !loaded.failed:
+                out.key = package.sha256Hex(cacheIdentity + "\n" + loaded.unit.text)
+        case .err(_reason,):
+            out.error = makeLoadError(kind = .errorFileUnreadable, path = unitPath, detail = "读取内建拒绝该文件")
+    return out
+
+; 并行装载分块任务：按区间逐文件装卸载，只收数组与标量参数。
+loadFilesChunkWorker|func(absPaths: Array<String>, unitPaths: Array<String>, from: I32, to: I32, cacheDir: String, cacheIdentity: String, astOnly: Bool,) => (LoadChunkOut,):
+    var out: LoadChunkOut = LoadChunkOut()
+    var i: I32 = from
+    while i < to && i < len(absPaths) && i < len(unitPaths):
+        let one: LoadFileOut = loadFileForTask(absPath = absPaths[i], unitPath = unitPaths[i], cacheDir = cacheDir, cacheIdentity = cacheIdentity, astOnly = astOnly)
+        out.items = out.items.append(one)
+        i = i + 1
+    return ok(out)
+
+; 包并行装载：多包工作区按文件表铺至多四任务并发装卸载，按包序拼回结果并回填内存槽。
+loadWorkspacePackagesParallel|func(plan: BuildPlan, cache: UnitCache, memory: FileUnitCache, includeTests: Bool,) -> (Array<LoadResult>,):
+    var results: Array<LoadResult> = []
+    let pkgCount: I32 = len(plan.packages)
+    if pkgCount == 0:
+        return results
+    var pkgSets: Array<SourceSet> = []
+    var absPaths: Array<String> = []
+    var unitPaths: Array<String> = []
+    var starts: Array<I32> = []
+    var ends: Array<I32> = []
+    var pk: I32 = 0
+    while pk < pkgCount:
+        let planned: PackagePlan = plan.packages[pk]
+        let set: SourceSet = collectPackage(packageAbs = plan.rootPath + "/" + planned.rootPath, plan = planned, includeTests = includeTests)
+        pkgSets = pkgSets.append(set)
+        starts = starts.append(len(absPaths))
+        var f: I32 = 0
+        while f < len(set.files):
+            absPaths = absPaths.append(set.files[f].absPath)
+            unitPaths = unitPaths.append(set.files[f].unitPath)
+            f = f + 1
+        ends = ends.append(len(absPaths))
+        pk = pk + 1
+    let total: I32 = len(absPaths)
+    var fileResults: Array<LoadFileOut> = []
+    if total > 0:
+        var parts: I32 = 1
+        if total >= 64:
+            parts = 8
+        elif total >= 24:
+            parts = 4
+        elif total >= 8:
+            parts = 2
+        if parts == 1:
+            var one: LoadChunkOut = loadFileForTaskLoop(cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly, absPaths = absPaths, unitPaths = unitPaths)
+            fileResults = one.items
+        elif parts == 8:
+            let e1: I32 = total / 8
+            let e2: I32 = total / 4
+            let e3: I32 = e1 + e2
+            let e4: I32 = total / 2
+            let e5: I32 = e4 + e1
+            let e6: I32 = e4 + e2
+            let e7: I32 = e6 + e1
+            var lqF0 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = 0, to = e1, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lqF1 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = e1, to = e2, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lqF2 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = e2, to = e3, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lqF3 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = e3, to = e4, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lqF4 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = e4, to = e5, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lqF5 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = e5, to = e6, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lqF6 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = e6, to = e7, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lqF7 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = e7, to = total, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            let lqW0 = wait lqF0
+            match lqW0:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+            let lqW1 = wait lqF1
+            match lqW1:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+            let lqW2 = wait lqF2
+            match lqW2:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+            let lqW3 = wait lqF3
+            match lqW3:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+            let lqW4 = wait lqF4
+            match lqW4:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+            let lqW5 = wait lqF5
+            match lqW5:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+            let lqW6 = wait lqF6
+            match lqW6:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+            let lqW7 = wait lqF7
+            match lqW7:
+                case .ok(lqV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lqV.items)
+                case .err(lqE,):
+                    return results
+        elif parts == 2:
+            var lpF0 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = 0, to = total / 2, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lpF1 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = total / 2, to = total, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            let lpW0 = wait lpF0
+            match lpW0:
+                case .ok(lpV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lpV.items)
+                case .err(lpE,):
+                    return results
+            let lpW1 = wait lpF1
+            match lpW1:
+                case .ok(lpV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lpV.items)
+                case .err(lpE,):
+                    return results
+        else:
+            let q1: I32 = total / 4
+            let q2: I32 = total / 2
+            let q3: I32 = total - q1
+            var lpF0 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = 0, to = q1, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lpF1 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = q1, to = q2, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lpF2 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = q2, to = q3, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            var lpF3 = loadFilesChunkWorker(absPaths = absPaths, unitPaths = unitPaths, from = q3, to = total, cacheDir = cache.dir, cacheIdentity = cache.identity, astOnly = cache.astOnly)
+            let lpW0 = wait lpF0
+            match lpW0:
+                case .ok(lpV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lpV.items)
+                case .err(lpE,):
+                    return results
+            let lpW1 = wait lpF1
+            match lpW1:
+                case .ok(lpV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lpV.items)
+                case .err(lpE,):
+                    return results
+            let lpW2 = wait lpF2
+            match lpW2:
+                case .ok(lpV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lpV.items)
+                case .err(lpE,):
+                    return results
+            let lpW3 = wait lpF3
+            match lpW3:
+                case .ok(lpV,):
+                    fileResults = appendLoadItems(out = fileResults, items = lpV.items)
+                case .err(lpE,):
+                    return results
+    var pk2: I32 = 0
+    while pk2 < pkgCount:
+        var res: LoadResult = LoadResult()
+        let set2: SourceSet = pkgSets[pk2]
+        var e: I32 = 0
+        while e < len(set2.errors):
+            res.errors = res.errors.append(set2.errors[e])
+            e = e + 1
+        var at: I32 = starts[pk2]
+        while at < ends[pk2] && at < len(fileResults):
+            let one: LoadFileOut = fileResults[at]
+            if one.ok:
+                res.units = res.units.append(one.unit)
+                if one.cached:
+                    res.cachedUnits = res.cachedUnits + 1
+                res.parseMs = res.parseMs + one.parseMs
+                res.cacheReadMs = res.cacheReadMs + one.cacheReadMs
+                res.cacheWriteMs = res.cacheWriteMs + one.cacheWriteMs
+                if memory.capacity > 0:
+                    if len(one.key) > 0:
+                        memCacheStore(memory, one.key, one.unit)
+                    else:
+                        let mk: String = memCacheKey(memory, one.unit.text)
+                        memCacheStore(memory, mk, one.unit)
+            else:
+                res.errors = res.errors.append(one.error)
+            at = at + 1
+        results = results.append(res)
+        pk2 = pk2 + 1
+    return results
+
+; 单分块装载：文件数不足时分块任务不起线程，本线程按序逐文件装载。
+loadFileForTaskLoop|func(cacheDir: String, cacheIdentity: String, astOnly: Bool, absPaths: Array<String>, unitPaths: Array<String>,) -> (LoadChunkOut,):
+    var out: LoadChunkOut = LoadChunkOut()
+    var i: I32 = 0
+    while i < len(absPaths) && i < len(unitPaths):
+        out.items = out.items.append(loadFileForTask(absPath = absPaths[i], unitPath = unitPaths[i], cacheDir = cacheDir, cacheIdentity = cacheIdentity, astOnly = astOnly))
+        i = i + 1
+    return out
+
+; 装载分块拼接：把一块逐文件结果接到总表尾。
+appendLoadItems|func(out: Array<LoadFileOut>, items: Array<LoadFileOut>,) -> (Array<LoadFileOut>,):
+    var merged: Array<LoadFileOut> = out
+    var i: I32 = 0
+    while i < len(items):
+        merged = merged.append(items[i])
+        i = i + 1
+    return merged
+
 loadWorkspaceGroupedMode|func(_plan: BuildPlan, stdlib: StdlibOption, memory: FileUnitCache, astOnly: Bool,) -> (WorkspaceUnits,):
     var out: WorkspaceUnits = WorkspaceUnits()
     if !_plan.isOK():
@@ -386,10 +638,20 @@ loadWorkspaceGroupedMode|func(_plan: BuildPlan, stdlib: StdlibOption, memory: Fi
     out.skips = planRead.skips
     var cache: UnitCache = workspaceUnitCache(plan = _plan)
     cache.astOnly = astOnly
+    var loadedResults: Array<LoadResult> = []
+    if astOnly && len(_plan.packages) > 1:
+        loadedResults = loadWorkspacePackagesParallel(plan = _plan, cache = cache, memory = memory, includeTests = _plan.includeTests)
+    else:
+        var i0: I32 = 0
+        while i0 < len(_plan.packages):
+            let planned0: PackagePlan = _plan.packages[i0]
+            let oneLoad: LoadResult = loadPackageCachedWith(packageAbs = _plan.rootPath + "/" + planned0.rootPath, plan = planned0, cache = cache, includeTests = _plan.includeTests, memory = memory)
+            loadedResults = loadedResults.append(oneLoad)
+            i0 = i0 + 1
     var i: I32 = 0
     while i < len(_plan.packages):
         let planned: PackagePlan = _plan.packages[i]
-        let loaded: LoadResult = loadPackageCachedWith(packageAbs = _plan.rootPath + "/" + planned.rootPath, plan = planned, cache = cache, includeTests = _plan.includeTests, memory = memory)
+        let loaded: LoadResult = loadedResults[i]
         out.cachedUnits = out.cachedUnits + loaded.cachedUnits
         out.parseMs = out.parseMs + loaded.parseMs
         out.cacheReadMs = out.cacheReadMs + loaded.cacheReadMs

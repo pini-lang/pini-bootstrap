@@ -28,14 +28,84 @@ surface: Array<String> = []
 declarations: Array<DeclarationDigest> = []
 symbolCount: I32 = 0
 
-; 文本表排序：按字节序归并排序，重复项保留；大包表面行数量级下避免平方开销。
-summarySortedTexts|func(items: Array<String>,) -> (Array<String>,):
+; 排序行：原文与预算好的 UTF-8 字节，比较时不再每轮现转。
+(SummarySortRow)
+text: String = ""
+bytes: Array<U8> = []
+
+; 排序行比较：逐字节无符号比，短者在前；与字节序比较口径一致。
+compareSummaryRows|func(a: SummarySortRow, b: SummarySortRow,) -> (I32,):
+    var i: I32 = 0
+    let la: I32 = len(a.bytes)
+    let lb: I32 = len(b.bytes)
+    while i < la && i < lb:
+        let x: I32 = a.bytes[i] as I32
+        let y: I32 = b.bytes[i] as I32
+        if x < y:
+            return -1
+        if x > y:
+            return 1
+        i = i + 1
+    if la < lb:
+        return -1
+    if la > lb:
+        return 1
+    return 0
+
+; 排序行归并：两侧同序时取左，保稳定。
+mergeSummaryRows|func(left: Array<SummarySortRow>, right: Array<SummarySortRow>,) -> (Array<SummarySortRow>,):
+    var out: Array<SummarySortRow> = []
+    var i: I32 = 0
+    var j: I32 = 0
+    while i < len(left) && j < len(right):
+        if compareSummaryRows(a = left[i], b = right[j]) <= 0:
+            out = out.append(left[i])
+            i = i + 1
+        else:
+            out = out.append(right[j])
+            j = j + 1
+    while i < len(left):
+        out = out.append(left[i])
+        i = i + 1
+    while j < len(right):
+        out = out.append(right[j])
+        j = j + 1
+    return out
+
+sortSummaryRows|func(items: Array<SummarySortRow>,) -> (Array<SummarySortRow>,):
     if len(items) <= 1:
         return items
     let mid: I32 = len(items) / 2
-    let left: Array<String> = summarySortedTexts(items = items.slice(0, mid).toArray())
-    let right: Array<String> = summarySortedTexts(items = items.slice(mid, len(items)).toArray())
-    return mergeSortedTexts(left = left, right = right)
+    var left: Array<SummarySortRow> = []
+    var right: Array<SummarySortRow> = []
+    var i: I32 = 0
+    while i < len(items):
+        if i < mid:
+            left = left.append(items[i])
+        else:
+            right = right.append(items[i])
+        i = i + 1
+    return mergeSummaryRows(left = sortSummaryRows(items = left), right = sortSummaryRows(items = right))
+
+; 文本表排序：按字节序归并排序，重复项保留；转字节一次，比较只读字节。
+summarySortedTexts|func(items: Array<String>,) -> (Array<String>,):
+    if len(items) <= 1:
+        return items
+    var rows: Array<SummarySortRow> = []
+    var i: I32 = 0
+    while i < len(items):
+        var row: SummarySortRow = SummarySortRow()
+        row.text = items[i]
+        row.bytes = tempUtf8Bytes(items[i])
+        rows = rows.append(row)
+        i = i + 1
+    let ordered: Array<SummarySortRow> = sortSummaryRows(items = rows)
+    var out: Array<String> = []
+    i = 0
+    while i < len(ordered):
+        out = out.append(ordered[i].text)
+        i = i + 1
+    return out
 
 ; 归并有序文本表：两侧同序时取左表首项，保稳定；尾部按序遍历。
 mergeSortedTexts|func(left: Array<String>, right: Array<String>,) -> (Array<String>,):
@@ -248,12 +318,70 @@ genericParamText|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, dec
     return out + ">"
 
 ; 绑定查类型：按单元与声明下标线性查绑定表，未命中答 -1。
-bindingTypeOf|func(bindings: Array<TypeBinding>, unit: I32, decl: I32,) -> (I32,):
+bindingCompare|func(first: TypeBinding, second: TypeBinding,) -> (I32,):
+    if first.unit != second.unit:
+        if first.unit < second.unit:
+            return -1
+        return 1
+    if first.decl != second.decl:
+        if first.decl < second.decl:
+            return -1
+        return 1
+    return 0
+
+; 绑定归并：按单元与声明下标升序排序，供查找二分。
+bindingMerge|func(left: Array<TypeBinding>, right: Array<TypeBinding>,) -> (Array<TypeBinding>,):
+    var out: Array<TypeBinding> = []
     var i: I32 = 0
-    while i < len(bindings):
-        if bindings[i].unit == unit && bindings[i].decl == decl:
-            return bindings[i].typeId
+    var j: I32 = 0
+    while i < len(left) && j < len(right):
+        if bindingCompare(first = left[i], second = right[j]) <= 0:
+            out = out.append(left[i])
+            i = i + 1
+        else:
+            out = out.append(right[j])
+            j = j + 1
+    while i < len(left):
+        out = out.append(left[i])
         i = i + 1
+    while j < len(right):
+        out = out.append(right[j])
+        j = j + 1
+    return out
+
+sortBindings|func(items: Array<TypeBinding>,) -> (Array<TypeBinding>,):
+    if len(items) <= 1:
+        return items
+    let mid: I32 = len(items) / 2
+    var left: Array<TypeBinding> = []
+    var right: Array<TypeBinding> = []
+    var i: I32 = 0
+    while i < len(items):
+        if i < mid:
+            left = left.append(items[i])
+        else:
+            right = right.append(items[i])
+        i = i + 1
+    return bindingMerge(left = sortBindings(items = left), right = sortBindings(items = right))
+
+; 绑定类型查询：输入须按单元与声明升序，二分定位；未命中答 -1。
+bindingTypeOf|func(bindings: Array<TypeBinding>, unit: I32, decl: I32,) -> (I32,):
+    var lo: I32 = 0
+    var hi: I32 = len(bindings) - 1
+    while lo <= hi:
+        let mid: I32 = (lo + hi) / 2
+        let one: TypeBinding = bindings[mid]
+        if one.unit == unit:
+            if one.decl == decl:
+                return one.typeId
+            if one.decl < decl:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        elif one.unit < unit:
+            lo = mid + 1
+        else:
+            hi = mid - 1
     return -1
 
 ; 子节点是否声明：只有容器类声明的 kids 全是声明下标，字段、形参与导入项的 kids 带表达式下标。
@@ -339,6 +467,7 @@ symbolRowEntries|func(packageName: String, table: SymbolTable,) -> (Array<Symbol
 ; 包表面：声明行与符号行合成并按字节序排序，同时按顶层声明跨度归组符号行取声明键。
 packageSurfaceBundle|func(packageName: String, allUnits: Array<module_loader.CompilationUnit>, unitIndices: Array<I32>, bindings: Array<TypeBinding>, pool: TypePool, table: SymbolTable,) -> (SurfaceBundle,):
     var out: SurfaceBundle = SurfaceBundle()
+    let sortedBind: Array<TypeBinding> = sortBindings(items = bindings)
     let entries: Array<SymbolRowEntry> = symbolRowEntries(packageName = packageName, table = table)
     var allRows: Array<String> = []
     var e: I32 = 0
@@ -360,7 +489,7 @@ packageSurfaceBundle|func(packageName: String, allUnits: Array<module_loader.Com
             var i: I32 = 0
             while i < len(unit.ast.items):
                 let itemId: I32 = unit.ast.items[i]
-                let rows: Array<String> = surfaceRowsForDecl(unit = unit, unitIndex = index, bytes = bytes, bindings = bindings, pool = pool, declId = itemId, address = "i" + "\(i)")
+                let rows: Array<String> = surfaceRowsForDecl(unit = unit, unitIndex = index, bytes = bytes, bindings = sortedBind, pool = pool, declId = itemId, address = "i" + "\(i)")
                 var r: I32 = 0
                 while r < len(rows):
                     allRows = allRows.append(rows[r])
@@ -421,7 +550,7 @@ packageDeclSurfaceHash|func(units: Array<module_loader.CompilationUnit>,) -> (St
         let bytes: Array<U8> = tempUtf8Bytes(lines[i])
         var b: I32 = 0
         while b < len(bytes):
-            let code: I64 = (tempByteToInt(bytes[b]) as I64) + 1
+            let code: I64 = ((bytes[b] as I32) as I64) + 1
             h1 = (h1 * 131 + code) % 1000000007
             h2 = (h2 * 137 + code) % 1000000009
             b = b + 1
