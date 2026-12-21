@@ -159,12 +159,12 @@ pending: Array<String> = []
 splitTextLines|func(_text: String,) -> (Array<String>,):
     var out: Array<String> = []
     var rest: String = _text
-    while true:
-        let at: I32 = rest.indexOf("\n")
-        if at < 0:
-            return out.append(rest)
+    var at: I32 = rest.indexOf("\n")
+    while at >= 0:
         out = out.append(rest.slice(0, at))
         rest = rest.slice(at + 1, len(rest))
+        at = rest.indexOf("\n")
+    return out.append(rest)
 
 ; 转录夹具：按 C 行发消息、S 行比对响应，顺序与内容逐字一致。
 转录夹具回放|test() -> ():
@@ -538,6 +538,113 @@ watchRootDir|func() -> (String,):
     assert(len(server.workspaceRoots) == 1, "移除文件夹后根表应只剩一根")
     sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[{\"uri\":\"file://" + otherRoot + "\",\"name\":\"other\"}],\"removed\":[]}}}")
     assert(len(server.workspaceRoots) == 2, "加回文件夹后根表应恢复两根")
+    return
+
+; 伞形夹具根：自身无清单，内含多个带 pini.toml 的工作区。
+清单伞根|func() -> (String,):
+    return moduleRoot() + "/../fixtures/lsp/workspaces"
+
+; 清单定根：伞形根无清单时按打开文档最近 pini.toml 派生工作区根，跨包功能可用。
+清单定根派生根|test() -> ():
+    let umbrella: String = 清单伞根()
+    let server: LspServer = LspServer()
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + umbrella + "\"}}"
+    sendBody(server, initReq)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let root: String = semRootDir()
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(appText) + "}}}")
+    sendRebuild(server, 96)
+    assert(server.workspace.ready && !server.workspaceDirty, "伞形根下重建后应就绪")
+    assert(server.workspace.root.contains("workspaces/semantic"), "应派生到最近 pini.toml 工作区根，实得：" + server.workspace.root)
+    var bad: I32 = 0
+    var i: I32 = 0
+    while i < len(server.workspace.diagnostics):
+        let code: String = server.workspace.diagnostics[i].code
+        if code == "E3-005" || code == "E3-003":
+            bad = bad + 1
+        i = i + 1
+    assert(bad == 0, "派生根后不应有跨包未声明诊断，实得 " + "\(bad)" + " 条")
+    let usagePos: String = pTestPosJson(appText, "辅助.距离", 7)
+    let hover: String = firstOutput(handleIncomingBody(server, pTestRequest(10, "textDocument/hover", appUri, usagePos)))
+    assert(hover.contains("距离：库侧函数"), "跨包悬停应命中，实得：" + hover)
+    return
+
+; 包根升级：客户端根指向成员包目录时升到所属工作区根，包内与跨包语义完整。
+清单定根包根升级|test() -> ():
+    let root: String = semRootDir()
+    let server: LspServer = LspServer()
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + root + "/app\"}}"
+    sendBody(server, initReq)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(appText) + "}}}")
+    sendRebuild(server, 98)
+    assert(server.workspace.root.contains("workspaces/semantic"), "包根应升级到所属工作区根，实得：" + server.workspace.root)
+    var bad: I32 = 0
+    var i: I32 = 0
+    while i < len(server.workspace.diagnostics):
+        let code: String = server.workspace.diagnostics[i].code
+        if code == "E3-005" || code == "E3-003" || code == "E3-002":
+            bad = bad + 1
+        i = i + 1
+    assert(bad == 0, "包根升级后不应有未声明诊断，实得 " + "\(bad)" + " 条")
+    let usagePos: String = pTestPosJson(appText, "辅助.距离", 7)
+    let hover: String = firstOutput(handleIncomingBody(server, pTestRequest(10, "textDocument/hover", appUri, usagePos)))
+    assert(hover.contains("距离：库侧函数"), "跨包悬停应命中，实得：" + hover)
+    return
+
+; 多根并存：伞形根下打开两个嵌套工作区文档，派生两根并各自可用。
+清单定根多根并存|test() -> ():
+    let umbrella: String = 清单伞根()
+    let server: LspServer = LspServer()
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + umbrella + "\"}}"
+    sendBody(server, initReq)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let root: String = semRootDir()
+    let otherRoot: String = otherRootDir()
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let otherText: String = normalizeLineEndings(readFile(otherRoot + "/other/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    let otherUri: String = "file://" + otherRoot + "/other/src/api/main.pini"
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(appText) + "}}}")
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + otherUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(otherText) + "}}}")
+    sendRebuild(server, 97)
+    assert(len(server.workspace.rootEntries) == 2, "两个嵌套工作区应派生两根，实得 " + "\(len(server.workspace.rootEntries))")
+    let usagePos: String = pTestPosJson(appText, "辅助.距离", 7)
+    let hover: String = firstOutput(handleIncomingBody(server, pTestRequest(10, "textDocument/hover", appUri, usagePos)))
+    assert(hover.contains("距离：库侧函数"), "第一根跨包悬停应命中，实得：" + hover)
+    let otherPos: String = pTestPosJson(otherText, "甲|func", 0)
+    let hoverOther: String = firstOutput(handleIncomingBody(server, pTestRequest(11, "textDocument/hover", otherUri, otherPos)))
+    assert(hoverOther.contains("根二函数"), "第二根悬停应命中，实得：" + hoverOther)
+    return
+
+; 单文件通道边界：文档向上找不到 pini.toml 时仍按独立文件装载，不派生根。
+清单定根独立文件|test() -> ():
+    let looseDir: String = "/tmp/pini-lsp-manifest-root-loose"
+    ensureDir(looseDir)
+    let loosePath: String = looseDir + "/main.pini"
+    let looseText: String = "独立|func() -> (I32,):\n    return 1\n"
+    writeFile(loosePath, looseText)
+    let umbrella: String = 清单伞根()
+    let server: LspServer = LspServer()
+    let initReq: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}},\"rootUri\":\"file://" + umbrella + "\"}}"
+    sendBody(server, initReq)
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    let looseUri: String = "file://" + loosePath
+    sendBody(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + looseUri + "\",\"languageId\":\"pini\",\"version\":1,\"text\":" + support.jsonEscapeText(looseText) + "}}}")
+    sendRebuild(server, 98)
+    assert(server.workspace.ready, "独立文件重建后应就绪")
+    assert(server.workspace.root == "" && len(server.workspace.rootEntries) == 0, "无清单祖先不应派生根，实得：" + server.workspace.root)
+    var looseLoaded: Bool = false
+    var k: I32 = 0
+    while k < len(server.workspace.units):
+        if server.workspace.units[k].path == loosePath:
+            looseLoaded = true
+        k = k + 1
+    assert(looseLoaded, "独立文件应经单文件通道装入单元表")
     return
 
 ; 文件监视与导入改写：外部改盘触发失效重建，目录改名重写导入路径，改名事件更新打开文档。

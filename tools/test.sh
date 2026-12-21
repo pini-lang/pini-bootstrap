@@ -103,7 +103,11 @@ CACHEPY
 fi
 
 if ! "$pini" test "$workspace" "$@" > "$ll"; then
-    echo " 行不通  [测试] 清单或发射失败；原因见上一行标准错误" >&2
+    if [ -s "$ll" ]; then
+        cat "$ll" >&2
+    fi
+    rm -f "$ll" 2>/dev/null || true
+    echo " 行不通  [测试] 清单、语义检查或发射失败；原因见上方诊断" >&2
     exit 1
 fi
 

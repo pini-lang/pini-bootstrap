@@ -268,6 +268,61 @@ workspaceRootFrom|func(_start: String,) -> (String,):
         return workspaceRoot
     return packageRoot
 
+; 派生根：从打开文档路径向上取最近清单根，去重后按路径字节序排。
+; 与编译器侧同规：工作区根优先，无工作区退最近含清单的包根。
+derivedRootsOfUris|func(_uris: Array<String>,) -> (Array<String>,):
+    var roots: Array<String> = []
+    var i: I32 = 0
+    while i < len(_uris):
+        let derived: String = workspaceRootFrom(uriToPath(_uris[i]))
+        if len(derived) > 0 && exists(derived + "/pini.toml") && !hasTextItem(roots, derived):
+            roots = roots.append(derived)
+        i = i + 1
+    return sortRootPaths(roots)
+
+; 根表排序：按路径字节序插入，使派生根次序不随文档打开顺序变化。
+sortRootPaths|func(_roots: Array<String>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(_roots):
+        let value: String = _roots[i]
+        var next: Array<String> = []
+        var placed: Bool = false
+        var j: I32 = 0
+        while j < len(out):
+            if !placed && module_loader.compareSourcePaths(first = value, second = out[j]) < 0:
+                next = next.append(value)
+                placed = true
+            next = next.append(out[j])
+            j = j + 1
+        if !placed:
+            next = next.append(value)
+        out = next
+        i = i + 1
+    return out
+
+; 有效根：客户端根只认自身含 pini.toml 的目录，保持次序并去重。
+; 一个都不认时按打开文档派生最近清单根；仍为空则交单文件通道。
+effectiveWorkspaceRoots|func(_server: LspServer,) -> (Array<String>,):
+    var roots: Array<String> = []
+    var i: I32 = 0
+    while i < len(_server.workspaceRoots):
+        let cleaned: String = trimTrailingSlash(_server.workspaceRoots[i])
+        if len(cleaned) > 0 && exists(cleaned + "/pini.toml"):
+            let root: String = workspaceRootFrom(cleaned)
+            if len(root) > 0 && exists(root + "/pini.toml") && !hasTextItem(roots, root):
+                roots = roots.append(root)
+        i = i + 1
+    if len(roots) > 0:
+        return roots
+    var uris: Array<String> = []
+    var d: I32 = 0
+    while d < len(_server.documents):
+        uris = uris.append(_server.documents[d].uri)
+        d = d + 1
+    return derivedRootsOfUris(uris)
+
+; 有效根：客户端根先升到最近工作区根；包根落在工作区内时按工作区装载，避免漏跨包与包内文件。
 ; 十六进制值：单个字符按数字或大小写字母取值，非法答负一。
 hexValueOf|func(_code: I32,) -> (I32,):
     if _code >= 48 && _code <= 57:
@@ -804,9 +859,16 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
             roots = roots.append(cleaned)
         ri = ri + 1
     if len(roots) == 0 && len(input.docs) > 0:
-        let derived: String = workspaceRootFrom(uriToPath(input.docs[0].uri))
-        if len(derived) > 0:
-            roots = roots.append(derived)
+        var uris: Array<String> = []
+        var di: I32 = 0
+        while di < len(input.docs):
+            uris = uris.append(input.docs[di].uri)
+            di = di + 1
+        let derived: Array<String> = derivedRootsOfUris(uris)
+        var dj: I32 = 0
+        while dj < len(derived):
+            roots = roots.append(derived[dj])
+            dj = dj + 1
     var root: String = ""
     if len(roots) > 0:
         root = roots[0]
@@ -1195,7 +1257,7 @@ buildInputOf|func(_server: LspServer,) -> (WorkspaceBuildInput,):
     var input: WorkspaceBuildInput = WorkspaceBuildInput()
     input.profileEnabled = _server.profileEnabled
     input.memoryBudgetMb = _server.memoryBudgetMb
-    input.roots = _server.workspaceRoots
+    input.roots = effectiveWorkspaceRoots(_server)
     var docs: Array<DocOverlay> = []
     var d: I32 = 0
     while d < len(_server.documents):
