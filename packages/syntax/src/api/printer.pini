@@ -1,5 +1,5 @@
 ; 源码打印器：语法树到源码。`fmt` 与 `expand` 共用这一条映射，只从树重建。
-; 版面：缩进取文件级步长；块间空行按源行还原；行内空白归一，不折行、不对齐列。
+; 版面：缩进取文件级步长；块间空行按源行还原；行内空白归一，不折行、不对齐列；仅超过五个参数的函数签名逐项换行。
 ; 原文字面量与行前空白按节点跨度取回，故十六进制、下划线与指数写法原样保留。
 [printer|import]
 support = "../../../support"
@@ -377,7 +377,14 @@ printNeedsParen|func(ast: Ast, id: I32,) -> (Bool,):
     return false
 
 ; 原子文本：按原子优先级取文本，需要时套一层括号。
-printAtomText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, id: I32, column: I32, indent: I32,) -> (String,):
+printAtomText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    id: I32,
+    column: I32,
+    indent: I32,
+) -> (String,):
     let text: String = printExprText(ast = ast, bytes = bytes, source = source, id = id, column = column, indent = indent)
     if printNeedsParen(ast = ast, id = id):
         return "(" + text + ")"
@@ -726,7 +733,7 @@ printRawString|func(ast: Ast, bytes: Array<U8>, id: I32,) -> (String,):
         return "\"\""
     return printTextOf(bytes = bytes, start = ast.exprs[id].start, end = ast.exprs[id].end)
 
-; 函数声明：头 + 冒号 + 块；无体只写头。
+; 函数声明：头 + 冒号 + 块；无体只写头。参数超过五个时逐项换行，收尾括号回函数所在列。
 printWriteFunction|func(out: Source, ast: Ast, node: DeclNode,) -> (Source,):
     var state: Source = out
     var head: String = printNameOf(bytes = state.bytes, start = node.nameStart, end = node.nameEnd)
@@ -743,7 +750,18 @@ printWriteFunction|func(out: Source, ast: Ast, node: DeclNode,) -> (Source,):
     if node.isFunc:
         head = head + "|func"
     head = head + printGenericText(ast = ast, bytes = state.bytes, kids = node.generic)
-    head = head + "(" + printParamsText(ast = ast, bytes = state.bytes, source = state.text, kids = node.kids) + ")"
+    let params: Array<String> = printParamTexts(ast = ast, bytes = state.bytes, source = state.text, kids = node.kids)
+    if len(params) > 5:
+        var list: String = "(\n"
+        let pad: String = printPadOf(count = state.column + state.indent)
+        var pi: I32 = 0
+        while pi < len(params):
+            list = list + pad + params[pi] + ",\n"
+            pi = pi + 1
+        list = list + printPadOf(count = state.column) + ")"
+        head = head + list
+    else:
+        head = head + "(" + printParamsText(ast = ast, bytes = state.bytes, source = state.text, kids = node.kids) + ")"
     if !node.returnOmitted:
         if node.isAsync:
             head = head + " => "
@@ -756,25 +774,37 @@ printWriteFunction|func(out: Source, ast: Ast, node: DeclNode,) -> (Source,):
     state.put(text = head + ":")
     return printWriteNested(out = state, ast = ast, block = node.body)
 
-; 参数表：`using` 前缀、名字、类型与缺省值；末项带逗号。
-printParamsText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, kids: Array<I32>,) -> (String,):
-    var out: String = ""
+; 参数逐项文本：`using` 前缀、名字、类型与缺省值；不含分隔逗号。
+printParamTexts|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, kids: Array<I32>,) -> (Array<String>,):
+    var out: Array<String> = []
     var i: I32 = 0
     while i < len(kids):
         let param: DeclNode = ast.decls[kids[i]]
+        var one: String = ""
+        if param.isUsing:
+            one = one + "using "
+        one = one + printParamNameOf(bytes = bytes, start = param.nameStart, end = param.nameEnd)
+        if param.typeId >= 0:
+            one = one + ": " + printTypeText(ast = ast, bytes = bytes, id = param.typeId)
+        if param.body >= 0:
+            one = one + " = " + printExprText(ast = ast, bytes = bytes, source = source, id = param.body, column = 0, indent = 4)
+        out = out.append(one)
+        i = i + 1
+    return out
+
+; 参数表：逐项以逗号空格分隔，末项带逗号。
+printParamsText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, kids: Array<I32>,) -> (String,):
+    let parts: Array<String> = printParamTexts(ast = ast, bytes = bytes, source = source, kids = kids)
+    if len(parts) == 0:
+        return ""
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(parts):
         if i > 0:
             out = out + ", "
-        if param.isUsing:
-            out = out + "using "
-        out = out + printParamNameOf(bytes = bytes, start = param.nameStart, end = param.nameEnd)
-        if param.typeId >= 0:
-            out = out + ": " + printTypeText(ast = ast, bytes = bytes, id = param.typeId)
-        if param.body >= 0:
-            out = out + " = " + printExprText(ast = ast, bytes = bytes, source = source, id = param.body, column = 0, indent = 4)
+        out = out + parts[i]
         i = i + 1
-    if len(kids) > 0:
-        out = out + ","
-    return out
+    return out + ","
 
 ; 返回表：类型元组的标签与分量；空表答空串。
 printReturnsText|func(ast: Ast, bytes: Array<U8>, typeId: I32, nested: Bool,) -> (String,):
@@ -1137,7 +1167,14 @@ printPadOf|func(count: I32,) -> (String,):
     return out
 
 ; 表达式：每个类别一支；容器与函数字面量可跨行，跨行时自带缩进。
-printExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, id: I32, column: I32, indent: I32,) -> (String,):
+printExprText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    id: I32,
+    column: I32,
+    indent: I32,
+) -> (String,):
     if id < 0 || id >= len(ast.exprs):
         return ""
     let node: ExprNode = ast.exprs[id]
@@ -1211,13 +1248,29 @@ printExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, id: I
     return ""
 
 ; 切片端：缺省答空串。
-printSlicePart|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, kids: Array<I32>, index: I32, column: I32, indent: I32,) -> (String,):
+printSlicePart|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    kids: Array<I32>,
+    index: I32,
+    column: I32,
+    indent: I32,
+) -> (String,):
     if index >= len(kids) || kids[index] < 0:
         return ""
     return printExprText(ast = ast, bytes = bytes, source = source, id = kids[index], column = column, indent = indent)
 
 ; 实参表：标签实参写 `名字 = 值`，其余按表达式。
-printArgsText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, kids: Array<I32>, from: I32, column: I32, indent: I32,) -> (String,):
+printArgsText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    kids: Array<I32>,
+    from: I32,
+    column: I32,
+    indent: I32,
+) -> (String,):
     var out: String = ""
     var i: I32 = from
     while i < len(kids):
@@ -1239,13 +1292,27 @@ printWrapText|func(head: String, body: String, tail: String, column: I32,) -> (S
     return head + body + "\n" + printPadOf(count = column) + tail
 
 ; 标签实参的值：节点只有一个子，就是 `= 右值`；缺子答空串。
-printChildExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+printChildExprText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+) -> (String,):
     if len(node.kids) == 0:
         return ""
     return printExprText(ast = ast, bytes = bytes, source = source, id = node.kids[0], column = column, indent = indent)
 
 ; 一元：前后缀按记号种类，操作数非原子时加括号。
-printUnaryExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+printUnaryExprText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+) -> (String,):
     if len(node.kids) == 0:
         return ""
     ; 前后缀同用一枚记号：节点起点不晚于操作数即后缀，否则是前缀。
@@ -1259,12 +1326,27 @@ printUnaryExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, 
     return mark + printAtomText(ast = ast, bytes = bytes, source = source, id = node.kids[0], column = column, indent = indent)
 
 ; 二元：左子优先级更低才加括号，右子同层即加括号；标签实参在此还原成 `名 = 值`。
-printBinaryExprText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+printBinaryExprText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+) -> (String,):
     return printBinaryTailText(ast = ast, bytes = bytes, source = source, node = node, column = column, indent = indent, tail = true)
 
 ; 二元体：`tail` 表示本串右端是否就是行尾，转换靠它判断要不要套括号。
 ; 左子永远不是行尾；右子继承父节点的身份，只有沿右侧链走到尽头的那个才裸写。
-printBinaryTailText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32, tail: Bool,) -> (String,):
+printBinaryTailText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+    tail: Bool,
+) -> (String,):
     if len(node.kids) < 2:
         return ""
     let level: I32 = printPrecedenceOf(tag = node.op)
@@ -1296,7 +1378,15 @@ printRightNeedsParen|func(ast: Ast, id: I32, level: I32,) -> (Bool,):
     return printPrecedenceOf(tag = child.op) <= level
 
 ; 二元子项：转换只在行尾可裸写，其余位置套括号；嵌套二元把尾位身份继续往下传。
-printOperandText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, id: I32, column: I32, indent: I32, tail: Bool,) -> (String,):
+printOperandText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    id: I32,
+    column: I32,
+    indent: I32,
+    tail: Bool,
+) -> (String,):
     if id < 0 || id >= len(ast.exprs):
         return ""
     let child: ExprNode = ast.exprs[id]
@@ -1347,7 +1437,14 @@ printBinaryMark|func(tag: I32,) -> (String,):
     return ""
 
 ; 元组：单行带尾逗号；有分量落在别的源行时按行展开。
-printTupleText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+printTupleText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+) -> (String,):
     if len(node.kids) == 0:
         return "()"
     let literalLine: I32 = printLineOf(source = source, offset = node.start)
@@ -1390,7 +1487,17 @@ printTupleText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node
     return out + printPadOf(count = column) + ")"
 
 ; 容器：单行按逗号连写；有元素跨行则逐行展开，收尾回父列。
-printCollectionText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, open: String, close: String, column: I32, indent: I32, dictMode: Bool,) -> (String,):
+printCollectionText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    open: String,
+    close: String,
+    column: I32,
+    indent: I32,
+    dictMode: Bool,
+) -> (String,):
     if len(node.kids) == 0:
         return open + close
     let literalLine: I32 = printLineOf(source = source, offset = node.start)
@@ -1432,7 +1539,14 @@ printCollectionText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText,
     return out + printPadOf(count = column) + close
 
 ; 字典条目：带值类型标注时写 `键: 类型 = 值`，否则 `键 = 值`。
-printDictEntryText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+printDictEntryText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+) -> (String,):
     if node.kind != exprKindTag(.exprDictEntry) || len(node.kids) < 2:
         return ""
     let key: String = printExprText(ast = ast, bytes = bytes, source = source, id = node.kids[0], column = column, indent = indent)
@@ -1442,7 +1556,14 @@ printDictEntryText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, 
     return key + " = " + value
 
 ; 函数字面量：单语句体同行；多语句体另起缩进块。
-printFuncLiteralText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+printFuncLiteralText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+) -> (String,):
     let last: I32 = len(node.kids) - 1
     var params: Array<I32> = []
     var i: I32 = 0
@@ -1484,7 +1605,14 @@ printFuncLiteralText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText
     return out.slice(0, len(out) - 1)
 
 ; try 表达式：`try 操作数 else 错误名:` 后接处理器块；`^` 糖的处理器为空，按操作数写回。
-printTryText|func(ast: Ast, bytes: Array<U8>, source: support.SourceText, node: ExprNode, column: I32, indent: I32,) -> (String,):
+printTryText|func(
+    ast: Ast,
+    bytes: Array<U8>,
+    source: support.SourceText,
+    node: ExprNode,
+    column: I32,
+    indent: I32,
+) -> (String,):
     let operand: String = printAtomText(ast = ast, bytes = bytes, source = source, id = node.kids[0], column = column, indent = indent)
     if node.body < 0:
         return "^" + operand
@@ -1680,7 +1808,15 @@ printJoinSlots|func(slots: Array<CommentSlot>, from: I32, to: I32,) -> (String,)
     return out
 
 ; 落一组注释：原文相隔空行的两段之间、整段上方的空行都补一行；块首上方那行按块内规则丢弃。
-printEmitSlots|func(out: Array<OutLine>, slots: Array<CommentSlot>, from: I32, to: I32, dropLeading: Bool, source: support.SourceText, bytes: Array<U8>,) -> (Array<OutLine>,):
+printEmitSlots|func(
+    out: Array<OutLine>,
+    slots: Array<CommentSlot>,
+    from: I32,
+    to: I32,
+    dropLeading: Bool,
+    source: support.SourceText,
+    bytes: Array<U8>,
+) -> (Array<OutLine>,):
     var lines: Array<OutLine> = out
     var previous: I32 = -1
     var i: I32 = from
