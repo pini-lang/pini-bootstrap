@@ -189,6 +189,13 @@ advance|self() -> ():
     if self.pos < self.total:
         self.pos = self.pos + 1
     return
+; 实现行判定：当前是 `实现`（标识符或中文关键字 `kwImpl`）且下一格是冒号。
+isImplementsLine|self() -> (Bool,):
+    if !self.isKindAt(offset = 1, kind = .colon):
+        return false
+    if self.at(.kwImpl):
+        return true
+    return self.at(.identifier) && self.isIdentifierWord("实现")
 ; 上下文关键字：当前记号是标识符且拼写等于给定词；不查关键字表，故它仍可作名字。
 isIdentifierWord|self(_word: String,) -> (Bool,):
     let token: Token = self.current()
@@ -497,8 +504,71 @@ acceptBlockName|self(what: String, code: String,) -> (Bool,):
         return false
     self.report(code = code, message = "缺少" + what)
     return false
-; 方括号声明：`[名|import]`、`[名|export]`、`[名|foreign]`、`[名|given]`、`[名|object]`、
-; `[名]` 枚举与 `[[名]]` 通用实现块；名字后可带类型形参表，修饰符按词区分。
+; 通用实现块头特征列表：`A+B+C`，每个名字登记一个 `declImplements` 子节点。
+parseImplFeatures|self() -> (Array<I32>,):
+    var out: Array<I32> = []
+    var going: Bool = true
+    while going:
+        let start: I32 = self.current().start
+        let nameStart: I32 = self.current().nameStart
+        let nameEnd: I32 = self.current().nameEnd
+        if !self.expect(kind = .identifier, what = "特征名"):
+            self.recover()
+            return out
+        let id: I32 = self.newDecl(kind = .declImplements, start = start, end = self.previousEnd())
+        self.setDeclName(id = id, start = nameStart, end = nameEnd)
+        out = out.append(id)
+        if self.at(.opAdd):
+            self.advance()
+        else:
+            going = false
+    return out
+; 通用实现块头泛型约束列表：`T: 特征, U: 特征`。
+parseImplConstraints|self() -> (Array<I32>,):
+    var out: Array<I32> = []
+    var going: Bool = true
+    while going:
+        if self.at(.rightBracket) || self.atEnd():
+            self.report(code = "E2-005", message = "泛型约束缺少形参名")
+            return out
+        let start: I32 = self.current().start
+        let nameStart: I32 = self.current().nameStart
+        let nameEnd: I32 = self.current().nameEnd
+        if !self.expect(kind = .identifier, what = "泛型约束名"):
+            self.recover()
+            return out
+        let id: I32 = self.newDecl(kind = .declImplConstraint, start = start, end = self.previousEnd())
+        self.setDeclName(id = id, start = nameStart, end = nameEnd)
+        if !self.expect(kind = .colon, what = "`:`"):
+            return out
+        let typeId: I32 = self.parseType()
+        self.setDeclType(id = id, typeId = typeId)
+        out = out.append(id)
+        if self.at(.comma):
+            self.advance()
+        else:
+            going = false
+    return out
+; 约束名须是本块泛型形参表里声明的名字；悬空名字在解析期报错。
+checkImplConstraints|self(generics: Array<I32>, constraints: Array<I32>,) -> ():
+    var ci: I32 = 0
+    while ci < len(constraints):
+        let cnode: DeclNode = self.ast.decls[constraints[ci]]
+        let cname: String = spellOf(bytes = self.bytes, start = cnode.nameStart, end = cnode.nameEnd)
+        var found: Bool = false
+        var gi: I32 = 0
+        while gi < len(generics):
+            let gnode: DeclNode = self.ast.decls[generics[gi]]
+            let gname: String = spellOf(bytes = self.bytes, start = gnode.nameStart, end = gnode.nameEnd)
+            if gname == cname:
+                found = true
+            gi = gi + 1
+        if !found:
+            self.reportAt(code = "E2-005", message = "泛型约束 `" + cname + "` 不是本实现块声明的泛型形参", start = cnode.start, end = cnode.end)
+        ci = ci + 1
+    return
+; 方括号声明：类型块 `[名|struct]`、`[名|object]`、`[名|enum]`、`[名|trait]`、`[名|given]`、
+; `[名]` 枚举，通用实现块 `[[名|struct|object|impl|trait]]` 与 `[[名]]`，以及 import/export/foreign 块。
 parseBracketDecl|self() -> (I32,):
     let start: I32 = self.current().start
     if self.isKindAt(offset = 1, kind = .leftBracket):
@@ -510,13 +580,67 @@ parseBracketDecl|self() -> (I32,):
             self.recover()
             return -1
         let generics: Array<I32> = self.parseGenericParams()
-        self.expectAs(kind = .rightBracket, what = "`]]`", code = "E2-010")
-        self.expectAs(kind = .rightBracket, what = "`]]`", code = "E2-010")
+        var form: ImplForm = .implFormUniversal
+        var header: ImplHeaderKind = .implHeaderSugar
+        var traits: Array<I32> = []
+        var constraints: Array<I32> = []
+        if self.at(.opBitOr):
+            self.advance()
+            if self.at(.kwStruct):
+                self.advance()
+                form = .implFormStruct
+                header = .implHeaderStruct
+            elif self.at(.kwObject):
+                self.advance()
+                form = .implFormObject
+                header = .implHeaderObject
+            elif self.at(.kwTrait):
+                self.advance()
+                form = .implFormTrait
+                header = .implHeaderTrait
+            elif self.at(.kwImpl):
+                self.advance()
+                header = .implHeaderImpl
+                if self.at(.identifier) && self.isKindAt(offset = 1, kind = .colon):
+                    constraints = self.parseImplConstraints()
+                elif self.at(.comma):
+                    self.advance()
+                    constraints = self.parseImplConstraints()
+                elif self.at(.identifier):
+                    traits = self.parseImplFeatures()
+                    if self.at(.comma):
+                        self.advance()
+                        constraints = self.parseImplConstraints()
+            else:
+                self.report(code = "E2-005", message = "无效的实现块头修饰符")
+                self.recover()
+                return -1
+            self.checkImplConstraints(generics = generics, constraints = constraints)
+        if !self.expectAs(kind = .rightBracket, what = "`]]`", code = "E2-010"):
+            self.recover()
+            return -1
+        if !self.expectAs(kind = .rightBracket, what = "`]]`", code = "E2-010"):
+            self.recover()
+            return -1
+        if form == .implFormTrait:
+            let traitNode: I32 = self.newDecl(kind = .declTraitImpl, start = start, end = self.previousEnd())
+            self.setDeclName(id = traitNode, start = nameStart, end = nameEnd)
+            self.setDeclGeneric(id = traitNode, kids = generics)
+            self.setDeclBlockForm(id = traitNode, form = .implFormTrait)
+            self.setDeclImplHeader(id = traitNode, header = implHeaderTag(header))
+            self.setDeclImplTraits(id = traitNode, kids = traits)
+            self.setDeclImplConstraints(id = traitNode, kids = constraints)
+            self.setDeclKids(id = traitNode, kids = self.parseTraitBody(true))
+            return traitNode
         let id: I32 = self.newDecl(kind = .declImpl, start = start, end = self.previousEnd())
         self.setDeclName(id = id, start = nameStart, end = nameEnd)
         self.setDeclGeneric(id = id, kids = generics)
-        self.setDeclBlockForm(id = id, form = .implFormUniversal)
-        self.setDeclKids(id = id, kids = self.parseMethodBlock(allowEmptyBody = true))
+        self.setDeclBlockForm(id = id, form = form)
+        self.setDeclImplHeader(id = id, header = implHeaderTag(header))
+        self.setDeclImplTraits(id = id, kids = traits)
+        self.setDeclImplConstraints(id = id, kids = constraints)
+        let allowEmpty: Bool = form == .implFormUniversal
+        self.setDeclKids(id = id, kids = self.parseMethodBlock(allowEmptyBody = allowEmpty))
         return id
     self.advance()
     let nameStart: I32 = self.current().nameStart
@@ -549,6 +673,12 @@ parseBracketDecl|self() -> (I32,):
         elif self.at(.kwEnum):
             self.advance()
             modifier = 3
+        elif self.at(.kwStruct):
+            self.advance()
+            modifier = 4
+        elif self.at(.kwTrait):
+            self.advance()
+            modifier = 5
         else:
             self.report(code = "E2-005", message = "无效的方括号声明修饰符")
             self.recover()
@@ -566,11 +696,28 @@ parseBracketDecl|self() -> (I32,):
         let objectNode: I32 = self.newDecl(kind = .declObject, start = start, end = self.previousEnd())
         self.setDeclName(id = objectNode, start = nameStart, end = nameEnd)
         self.setDeclGeneric(id = objectNode, kids = generics)
+        self.setDeclGeneralForm(id = objectNode, value = true)
         self.setDeclKids(id = objectNode, kids = self.parseFieldBlock())
         return objectNode
+    if modifier == 4:
+        let structNode: I32 = self.newDecl(kind = .declStruct, start = start, end = self.previousEnd())
+        self.setDeclName(id = structNode, start = nameStart, end = nameEnd)
+        self.setDeclGeneric(id = structNode, kids = generics)
+        self.setDeclGeneralForm(id = structNode, value = true)
+        self.setDeclKids(id = structNode, kids = self.parseStructBlock())
+        return structNode
+    if modifier == 5:
+        let traitNode: I32 = self.newDecl(kind = .declTrait, start = start, end = self.previousEnd())
+        self.setDeclName(id = traitNode, start = nameStart, end = nameEnd)
+        self.setDeclGeneric(id = traitNode, kids = generics)
+        self.setDeclGeneralForm(id = traitNode, value = true)
+        self.setDeclKids(id = traitNode, kids = self.parseTraitBody(false))
+        return traitNode
     let id: I32 = self.newDecl(kind = .declEnum, start = start, end = self.previousEnd())
     self.setDeclName(id = id, start = nameStart, end = nameEnd)
     self.setDeclGeneric(id = id, kids = generics)
+    if modifier == 3:
+        self.setDeclGeneralForm(id = id, value = true)
     self.setDeclKids(id = id, kids = self.parseVariantBlock())
     return id
 ; 导入体：`[名|import]` 的 `]` 已被消费；条目形如 `别名 = "包路径"`，遇到非条目行即收尾。
@@ -787,7 +934,7 @@ parseFieldLines|self() -> (Array<I32>,):
     var fields: Array<I32> = []
     self.skipNewlines()
     while self.at(.identifier) && self.isKindAt(offset = 1, kind = .colon):
-        if self.isIdentifierWord("实现") && self.isKindAt(offset = 1, kind = .colon):
+        if self.isImplementsLine():
             fields = fields.append(self.parseImplementsLine())
             self.skipNewlines()
             continue
@@ -906,7 +1053,7 @@ parseVariantLines|self() -> (Array<I32>,):
     var variants: Array<I32> = []
     self.skipNewlines()
     while self.at(.identifier):
-        if self.isIdentifierWord("实现") && self.isKindAt(offset = 1, kind = .colon):
+        if self.isImplementsLine():
             variants = variants.append(self.parseImplementsLine())
             self.skipNewlines()
             continue
@@ -2493,6 +2640,29 @@ setDeclKids|self(id: I32, kids: Array<I32>,) -> ():
 setDeclBlockForm|self(id: I32, form: ImplForm,) -> ():
     var node: DeclNode = self.ast.decls[id]
     node.blockForm = implFormTag(form)
+    self.ast.decls[id] = node
+    return
+; 类型块是否写通用形：打印按它保留 `[名|关键字]` 或糖形。
+setDeclGeneralForm|self(id: I32, value: Bool,) -> ():
+    var node: DeclNode = self.ast.decls[id]
+    node.generalForm = value
+    self.ast.decls[id] = node
+    return
+; 通用实现块头关键字类别写回：0 为糖形，其余为 `|` 后的关键字。
+setDeclImplHeader|self(id: I32, header: I32,) -> ():
+    var node: DeclNode = self.ast.decls[id]
+    node.implHeader = header
+    self.ast.decls[id] = node
+    return
+; 通用实现块头特征遵循与泛型约束子节点写回。
+setDeclImplTraits|self(id: I32, kids: Array<I32>,) -> ():
+    var node: DeclNode = self.ast.decls[id]
+    node.implTraits = kids
+    self.ast.decls[id] = node
+    return
+setDeclImplConstraints|self(id: I32, kids: Array<I32>,) -> ():
+    var node: DeclNode = self.ast.decls[id]
+    node.implConstraints = kids
     self.ast.decls[id] = node
     return
 pushDeclKid|self(id: I32, kid: I32,) -> ():
