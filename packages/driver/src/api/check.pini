@@ -934,11 +934,23 @@ checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bo
         return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
     if !entry.ok:
         return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, stdlib = stdlib, loadMs = loadMs)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, withDrift = true, stdlib = stdlib, loadMs = loadMs)
+
+; 构建与测试门禁：按同一套检查链判语义和类型，不判接口台账漂移；台账由构建自己改写。
+; 目标非空时只装这些包的依赖闭包，与测试装配的收窄范围一致。
+checkWorkspaceForGate|func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool, targets: Array<String>,) -> (WorkspaceReport,):
+    let loadStart: I64 = module_loader.loadClockMillis()
+    let entry: EntryUnits = loadEntryTargetedMany(root = root, targets = targets, stdlib = stdlib, includeTests = includeTests)
+    let loadMs: I32 = (module_loader.loadClockMillis() - loadStart) as I32
+    if len(entry.plan.errors) > 0:
+        return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
+    if !entry.ok:
+        return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = false, withDrift = false, stdlib = stdlib, loadMs = loadMs)
 
 ; 检查主体：装载之后的全部阶段；包图由调用方给，单文件与工作区共用这一条链。
 ; `strict` 只加严格类型的缺口，其余阶段的判据与默认模式逐条相同。
-checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool, stdlib: module_loader.StdlibOption, loadMs: I32,) -> (WorkspaceReport,):
+checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, plan: package.BuildPlan, strict: Bool, withDrift: Bool, stdlib: module_loader.StdlibOption, loadMs: I32,) -> (WorkspaceReport,):
     let totalStart: I64 = module_loader.loadClockMillis()
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
     let unitPackages: Array<String> = module_loader.unitPackagesOf(ws = ws, units = units)
@@ -1143,7 +1155,7 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
     let checkMs: I32 = (module_loader.loadClockMillis() - checkStart) as I32
     let driftStart: I64 = module_loader.loadClockMillis()
     var drifted: Bool = false
-    if plan.packageCount() > 0:
+    if plan.packageCount() > 0 && withDrift:
         var drift: Array<Diagnostic> = interfaceDriftDiagnostics(root = root, records = packageInterfaces(ws, env = env), plan = plan)
         drifted = len(drift) > 0
         i = 0
@@ -1166,7 +1178,7 @@ checkUnits|func(root: String, ws: module_loader.WorkspaceUnits, packages: I32, p
         finalGaps = dropMachineGaps(items = gaps, paths = machine)
     var report: WorkspaceReport = finishReport(root = root, packages = packages, diagnostics = final, units = units)
     report.gaps = finalGaps
-    if cacheable && !drifted && !strict:
+    if cacheable && !drifted && !strict && withDrift:
         let reportKey: String = checkReportKey(root = root, plan = plan, stdlib = stdlib, states = states)
         writeCheckReport(root = root, profile = plan.profile, key = reportKey, packages = report.packages, errorCount = report.errorCount, exitCode = report.exitCode, text = report.text, tsv = report.tsv, diagnostics = report.diagnostics)
     let tailMs: I32 = (module_loader.loadClockMillis() - tailStart) as I32
