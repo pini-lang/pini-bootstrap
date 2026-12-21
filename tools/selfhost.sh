@@ -42,6 +42,18 @@ runtime_dir="$(dirname "$runtime")"
 link_args=(-o "$work/gen2" "$work/gen2.ll" -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir")
 lsp_link_args=(-o "$work/gen2-lsp" "$work/gen2-lsp.ll" -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir")
 
+# 便宜的根本前提先查：种子清单、夹具缓存与首代门禁都在秒级到几十秒内出结果；
+# 耗时的发射与链接排在它们之后，前提不成立时不会白跑几分钟。
+if ! python3 "$root/tools/seed-bin-check.py"; then
+    echo " 行不通  [自洽] 首代产物与 seed/bin.toml 不符；先 PINI_FORCE_BUILD=1 bash tools/build.sh" >&2
+    exit 1
+fi
+reset_fixture_cache || exit 1
+if ! PINI_BOOTSTRAP_BIN="$gen1" bash "$root/tools/test-gate.sh" > "$work/gate1.txt" 2>&1; then
+    echo " 行不通  [自洽] 首代跑门禁自检失败；报告见 $work/gate1.txt" >&2
+    exit 1
+fi
+
 # 首代发射整图；先两行读数，其后才是 LLVM 文本。工作区有多个可执行入口，按闭包分别发射。
 if ! "$gen1" emit "$root" --no-stdlib --closure=driver > "$work/gen2.txt"; then
     echo " 行不通  [自洽] 首代发射整图失败" >&2
@@ -74,12 +86,7 @@ fi
 
 # 次代能否启动不单跑冒烟：下面各段都用它执行，启动失败即在那一段报错。
 
-# 门禁接线：两代各跑同一套自检，报告逐字节比；生成模块夹具与三类定向诊断由次代执行。
-reset_fixture_cache || exit 1
-if ! PINI_BOOTSTRAP_BIN="$gen1" bash "$root/tools/test-gate.sh" > "$work/gate1.txt" 2>&1; then
-    echo " 行不通  [自洽] 首代跑门禁自检失败；报告见 $work/gate1.txt" >&2
-    exit 1
-fi
+# 次代门禁：首代门禁已先跑过；同一套自检由次代执行，报告逐字节比。
 reset_fixture_cache || exit 1
 if ! PINI_BOOTSTRAP_BIN="$work/gen2" PINI_BOOTSTRAP_LSP_BIN="$work/gen2-lsp" bash "$root/tools/test-gate.sh" > "$work/gate2.txt" 2>&1; then
     echo " 行不通  [自洽] 次代跑门禁自检失败；报告见 $work/gate2.txt" >&2
@@ -106,11 +113,15 @@ if ! cmp -s "$work/plan1.txt" "$work/plan2.txt"; then
 fi
 
 # 自产 build 不靠宿主：净化 PATH 后仍退出 0，且构建不在源码树留新文件。
+# 构建会改写 .build/release 产物；先备份两件二进制，验完恢复，免得下次自洽被种子清单拦下。
 clean_path="/usr/bin:/bin:/usr/sbin:/sbin"
 if PATH="$clean_path" command -v pini > /dev/null 2>&1; then
     echo " 行不通  [自洽] 净化 PATH 后仍可见宿主 pini" >&2
     exit 1
 fi
+mkdir -p "$work/gen1-bin" || exit 1
+cp "$root/.build/release/bin/pini" "$work/gen1-bin/pini" || exit 1
+cp "$root/.build/release/bin/pini-lsp" "$work/gen1-bin/pini-lsp" || exit 1
 git status --porcelain > "$work/status-before.txt"
 if ! PATH="$clean_path" "$work/gen2" build "$root" --no-stdlib > "$work/build2.txt" 2>&1; then
     echo " 行不通  [自洽] 次代 build 失败；报告见 $work/build2.txt" >&2
@@ -121,6 +132,8 @@ if ! cmp -s "$work/status-before.txt" "$work/status-after.txt"; then
     echo " 行不通  [自洽] 次代构建改动了源码树；差异见 $work/status-after.txt" >&2
     exit 1
 fi
+cp "$work/gen1-bin/pini" "$root/.build/release/bin/pini" || exit 1
+cp "$work/gen1-bin/pini-lsp" "$root/.build/release/bin/pini-lsp" || exit 1
 
 # 两代各跑同一份语料，报告逐字节比对；各用一份空工作目录，免得清理上一代残留。
 conf_root="$(mktemp -d "$work/conf.XXXXXX")" || exit 1
