@@ -43,7 +43,31 @@ findTraitDefault|func(env: MemberEnv, traitName: String, name: String,) -> (Trai
 findCollectionDefault|func(env: MemberEnv, name: String,) -> (TraitImplRef,):
     return findTraitDefault(env = env, traitName = "Collection", name = name)
 
-; 接收者遵循的特征名：内建集合归 Collection，名义类型读 `实现:` 行。
+; 通用实现块头 `[[名|impl 特征+特征]]` 声明的遵循：按目标名跨单元收集。
+implTraitsForType|func(env: MemberEnv, typeName: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var u: I32 = 0
+    while u < len(env.units):
+        let unit: CompilationUnit = env.units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < len(unit.ast.items):
+            let decl: DeclNode = unit.ast.decls[unit.ast.items[d]]
+            if syntax.isImplDeclCode(decl.kind) && syntax.isImplFormUniversal(decl.blockForm):
+                let target: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                if target == typeName:
+                    var k: I32 = 0
+                    while k < len(decl.implTraits):
+                        let node: DeclNode = unit.ast.decls[decl.implTraits[k]]
+                        let name: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
+                        if len(name) > 0:
+                            out = out.append(name)
+                        k = k + 1
+            d = d + 1
+        u = u + 1
+    return out
+
+; 接收者遵循的特征名：内建集合归 Collection，名义类型读 `实现:` 行与通用实现块头。
 implementedTraitsOf|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (Array<String>,):
     var out: Array<String> = []
     if typeId < 0 || typeId >= len(pool.entries):
@@ -64,7 +88,20 @@ implementedTraitsOf|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (Array
     let unit: CompilationUnit = env.units[ref.unit]
     let decl: DeclNode = unit.ast.decls[ref.decl]
     let bytes: Array<U8> = module_loader.unitBytes(unit)
-    return implementsOf(unit = unit, decl = decl, bytes = bytes)
+    out = implementsOf(unit = unit, decl = decl, bytes = bytes)
+    let extra: Array<String> = implTraitsForType(env = env, typeName = entry.name)
+    var i: I32 = 0
+    while i < len(extra):
+        var present: Bool = false
+        var j: I32 = 0
+        while j < len(out):
+            if out[j] == extra[i]:
+                present = true
+            j = j + 1
+        if !present:
+            out = out.append(extra[i])
+        i = i + 1
+    return out
 
 ; 接收者默认方法：按遵循的特征逐个找带体默认方法，命中第一个即返回。
 findReceiverDefault|func(env: MemberEnv, pool: TypePool, typeId: I32, name: String,) -> (TraitImplRef,):
@@ -121,7 +158,10 @@ collectionElementType|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (Typ
         let unit: CompilationUnit = env.units[ref.unit]
         let decl: DeclNode = unit.ast.decls[ref.decl]
         let bytes: Array<U8> = module_loader.unitBytes(unit)
-        if !declaresCollection(unit = unit, decl = decl, bytes = bytes):
+        var isCollection: Bool = declaresCollection(unit = unit, decl = decl, bytes = bytes)
+        if !isCollection:
+            isCollection = hasTextIn(items = implTraitsForType(env = env, typeName = entry.name), value = "Collection")
+        if !isCollection:
             return out
         let symbol: I32 = lookupMemberByName(index = env.symbols, owner = entry.name, name = "toArray")
         if symbol < 0:
