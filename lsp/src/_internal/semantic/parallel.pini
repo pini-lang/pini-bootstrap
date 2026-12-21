@@ -370,7 +370,8 @@ packageDependencyWaves|func(groups: Array<module_loader.PackageUnits>,) -> (Arra
     return waves
 
 ; 取依赖接口表：按本包直接依赖名到已完成的包接口表里收，缺项省略以保条目为空。
-interfacesForGroup|func(groups: Array<module_loader.PackageUnits>, groupIndex: I32, ifaces: Array<semantics.PackageInterface>,) -> (Array<semantics.PackageInterface>,):
+; 标准库接口附在表尾，不占依赖名；本包环境据此解析标准库公开名。
+interfacesForGroup|func(groups: Array<module_loader.PackageUnits>, groupIndex: I32, ifaces: Array<semantics.PackageInterface>, stdlibIface: semantics.PackageInterface,) -> (Array<semantics.PackageInterface>,):
     var out: Array<semantics.PackageInterface> = []
     var d: I32 = 0
     while d < len(groups[groupIndex].requires):
@@ -379,7 +380,19 @@ interfacesForGroup|func(groups: Array<module_loader.PackageUnits>, groupIndex: I
             if len(ifaces[depIdx].name) > 0:
                 out = out.append(ifaces[depIdx])
         d = d + 1
+    if len(stdlibIface.name) > 0:
+        out = out.append(stdlibIface)
     return out
+
+; 标准库接口：在包组里找携带虚拟标准库单元的组，取其接口摘要；无标准库答空接口。
+parallelStdlibInterface|func(groups: Array<module_loader.PackageUnits>,) -> (semantics.PackageInterface,):
+    var i: I32 = 0
+    while i < len(groups):
+        let iface: semantics.PackageInterface = semantics.stdlibInterfaceOfGroup(group = groups[i])
+        if len(iface.name) > 0:
+            return iface
+        i = i + 1
+    return semantics.PackageInterface()
 
 ; 字符串表拷贝：逐项复制成独立数组，免任务间共享同一句柄。
 copyStrings|func(items: Array<String>,) -> (Array<String>,):
@@ -730,14 +743,14 @@ packageWorker|func(meta: Array<String>, unitsIn: Array<ParallelUnit>, interfaces
 
 ; 波次分块：同步体内最多八任务并发，按块内序逐个等待收取结果；任一失败答短表交回回退。
 ; 任务只收数组与标量参数：容器参数由派发保留份额，任务体读完前引用有效。
-runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, base: I32, count: I32, ifaces: Array<semantics.PackageInterface>, stdlibDigest: String, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool, stageDir: String,) -> (Array<PackageParallelOut>,):
+runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, base: I32, count: I32, ifaces: Array<semantics.PackageInterface>, stdlibIface: semantics.PackageInterface, stdlibDigest: String, filePaths: Array<String>, filePackages: Array<String>, runChecks: Bool, stageDir: String,) -> (Array<PackageParallelOut>,):
     var out: Array<PackageParallelOut> = []
     if count <= 0:
         return out
     let g0: module_loader.PackageUnits = groups[wave[base + 0]]
     let r0: Array<String> = copyStrings(items = g0.requires)
     let u0: Array<ParallelUnit> = parallelUnitsOf(units = g0.units)
-    var d0: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 0], ifaces = ifaces)
+    var d0: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 0], ifaces = ifaces, stdlibIface = stdlibIface)
     let m0: Array<String> = metaOf(name = g0.name, rootPath = g0.rootPath, requires = r0, stdlibDigest = stdlibDigest)
     var f0 = packageWorker(meta = m0, unitsIn = u0, interfaces = d0, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 0])
     if count == 1:
@@ -752,7 +765,7 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
     let g1: module_loader.PackageUnits = groups[wave[base + 1]]
     let r1: Array<String> = copyStrings(items = g1.requires)
     let u1: Array<ParallelUnit> = parallelUnitsOf(units = g1.units)
-    var d1: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 1], ifaces = ifaces)
+    var d1: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 1], ifaces = ifaces, stdlibIface = stdlibIface)
     let m1: Array<String> = metaOf(name = g1.name, rootPath = g1.rootPath, requires = r1, stdlibDigest = stdlibDigest)
     var f1 = packageWorker(meta = m1, unitsIn = u1, interfaces = d1, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 1])
     if count == 2:
@@ -773,7 +786,7 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
     let g2: module_loader.PackageUnits = groups[wave[base + 2]]
     let r2: Array<String> = copyStrings(items = g2.requires)
     let u2: Array<ParallelUnit> = parallelUnitsOf(units = g2.units)
-    var d2: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 2], ifaces = ifaces)
+    var d2: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 2], ifaces = ifaces, stdlibIface = stdlibIface)
     let m2: Array<String> = metaOf(name = g2.name, rootPath = g2.rootPath, requires = r2, stdlibDigest = stdlibDigest)
     var f2 = packageWorker(meta = m2, unitsIn = u2, interfaces = d2, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 2])
     if count == 3:
@@ -800,7 +813,7 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
     let g3: module_loader.PackageUnits = groups[wave[base + 3]]
     let r3: Array<String> = copyStrings(items = g3.requires)
     let u3: Array<ParallelUnit> = parallelUnitsOf(units = g3.units)
-    var d3: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 3], ifaces = ifaces)
+    var d3: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 3], ifaces = ifaces, stdlibIface = stdlibIface)
     let m3: Array<String> = metaOf(name = g3.name, rootPath = g3.rootPath, requires = r3, stdlibDigest = stdlibDigest)
     var f3 = packageWorker(meta = m3, unitsIn = u3, interfaces = d3, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 3])
     if count == 4:
@@ -833,7 +846,7 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
     let g4: module_loader.PackageUnits = groups[wave[base + 4]]
     let r4: Array<String> = copyStrings(items = g4.requires)
     let u4: Array<ParallelUnit> = parallelUnitsOf(units = g4.units)
-    var d4: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 4], ifaces = ifaces)
+    var d4: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 4], ifaces = ifaces, stdlibIface = stdlibIface)
     let m4: Array<String> = metaOf(name = g4.name, rootPath = g4.rootPath, requires = r4, stdlibDigest = stdlibDigest)
     var f4 = packageWorker(meta = m4, unitsIn = u4, interfaces = d4, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 4])
     if count == 5:
@@ -872,7 +885,7 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
     let g5: module_loader.PackageUnits = groups[wave[base + 5]]
     let r5: Array<String> = copyStrings(items = g5.requires)
     let u5: Array<ParallelUnit> = parallelUnitsOf(units = g5.units)
-    var d5: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 5], ifaces = ifaces)
+    var d5: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 5], ifaces = ifaces, stdlibIface = stdlibIface)
     let m5: Array<String> = metaOf(name = g5.name, rootPath = g5.rootPath, requires = r5, stdlibDigest = stdlibDigest)
     var f5 = packageWorker(meta = m5, unitsIn = u5, interfaces = d5, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 5])
     if count == 6:
@@ -917,7 +930,7 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
     let g6: module_loader.PackageUnits = groups[wave[base + 6]]
     let r6: Array<String> = copyStrings(items = g6.requires)
     let u6: Array<ParallelUnit> = parallelUnitsOf(units = g6.units)
-    var d6: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 6], ifaces = ifaces)
+    var d6: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 6], ifaces = ifaces, stdlibIface = stdlibIface)
     let m6: Array<String> = metaOf(name = g6.name, rootPath = g6.rootPath, requires = r6, stdlibDigest = stdlibDigest)
     var f6 = packageWorker(meta = m6, unitsIn = u6, interfaces = d6, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 6])
     if count == 7:
@@ -968,7 +981,7 @@ runWaveChunk|func(groups: Array<module_loader.PackageUnits>, wave: Array<I32>, b
     let g7: module_loader.PackageUnits = groups[wave[base + 7]]
     let r7: Array<String> = copyStrings(items = g7.requires)
     let u7: Array<ParallelUnit> = parallelUnitsOf(units = g7.units)
-    var d7: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 7], ifaces = ifaces)
+    var d7: Array<semantics.PackageInterface> = interfacesForGroup(groups = groups, groupIndex = wave[base + 7], ifaces = ifaces, stdlibIface = stdlibIface)
     let m7: Array<String> = metaOf(name = g7.name, rootPath = g7.rootPath, requires = r7, stdlibDigest = stdlibDigest)
     var f7 = packageWorker(meta = m7, unitsIn = u7, interfaces = d7, filePaths = copyStrings(items = filePaths), filePackages = copyStrings(items = filePackages), runChecks = runChecks, stageDir = stageDir, stageIndex = wave[base + 7])
     if count == 8:
@@ -1315,6 +1328,7 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
         ifaces = ifaces.append(semantics.PackageInterface())
         i = i + 1
     let runChecks: Bool = !hasError
+    let stdlibIface: semantics.PackageInterface = parallelStdlibInterface(groups = groups)
     let genDir: String = srResolveGenDir(manifestPath = cacheManifest)
     var stageDir: String = ""
     if seedMode == 0 && len(cacheManifest) > 0:
@@ -1388,7 +1402,7 @@ parallelBuildWorkspaceWithCache|func(groups: Array<module_loader.PackageUnits>, 
             var cnt: I32 = len(todo) - base
             if cnt > 8:
                 cnt = 8
-            let batch: Array<PackageParallelOut> = runWaveChunk(groups = groups, wave = todo, base = base, count = cnt, ifaces = ifaces, stdlibDigest = stdlibDigest, filePaths = fileIndex.paths, filePackages = fileIndex.packages, runChecks = runChecks, stageDir = stageDir)
+            let batch: Array<PackageParallelOut> = runWaveChunk(groups = groups, wave = todo, base = base, count = cnt, ifaces = ifaces, stdlibIface = stdlibIface, stdlibDigest = stdlibDigest, filePaths = fileIndex.paths, filePackages = fileIndex.packages, runChecks = runChecks, stageDir = stageDir)
             if len(batch) != cnt:
                 out.fallback = true
                 return out

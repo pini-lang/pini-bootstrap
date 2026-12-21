@@ -1255,6 +1255,39 @@ assemblePackages|func(groups: Array<module_loader.PackageUnits>, previous: Assem
 assembleFresh|func(groups: Array<module_loader.PackageUnits>,) -> (AssemblyState,):
     return assemblePackages(groups = groups, previous = AssemblyState())
 
+; 接口并入结果：增长后的池、查找表、声明表与成员表；标准库与依赖接口共用同一套译码。
+(InterfaceMerge)
+pool: TypePool = TypePool()
+table: SymbolTable = SymbolTable()
+decls: Array<InterfaceDecl> = []
+members: Array<TypeMember> = []
+
+; 并入一份包接口：类型闭包物化进本池，符号并入查找表，声明与成员译到本池坐标。
+mergeInterfaceInto|func(pool: TypePool, table: SymbolTable, decls: Array<InterfaceDecl>, members: Array<TypeMember>, iface: PackageInterface,) -> (InterfaceMerge,):
+    var out: InterfaceMerge = InterfaceMerge()
+    let materialized: TypeMaterialize = materializeInterface(pool = pool, iface = iface)
+    out.pool = materialized.pool
+    out.table = mergeInterfaceSymbols(table = table, iface = iface)
+    var i: I32 = 0
+    while i < len(decls):
+        out.decls = out.decls.append(decls[i])
+        i = i + 1
+    let translatedDecls: Array<InterfaceDecl> = translateInterfaceDecls(iface = iface, mapping = materialized.map)
+    i = 0
+    while i < len(translatedDecls):
+        out.decls = out.decls.append(translatedDecls[i])
+        i = i + 1
+    i = 0
+    while i < len(members):
+        out.members = out.members.append(members[i])
+        i = i + 1
+    let translatedMembers: Array<TypeMember> = translateInterfaceMembers(iface = iface, mapping = materialized.map)
+    i = 0
+    while i < len(translatedMembers):
+        out.members = out.members.append(translatedMembers[i])
+        i = i + 1
+    return out
+
 ; 单包独立装配（不挂分片）：只装一个包，依赖以接口摘要为输入，不读依赖单元与整工作区环境。
 ; 依赖符号只并入查找表，类型闭包物化进本池，依赖摘要进包摘要键；结果状态只含本包包段。
 ; 并行包段用这一条：分片由合并后统一切出，免得任务内切出的分片持有重装载单元副本。
@@ -1291,21 +1324,20 @@ assembleIndependentBare|func(group: module_loader.PackageUnits, interfaces: Arra
         if at >= 0:
             let iface: PackageInterface = interfaces[at]
             row.digest = iface.interfaceDigest
-            let materialized: TypeMaterialize = materializeInterface(pool = pool, iface = iface)
-            pool = materialized.pool
-            lookupTable = mergeInterfaceSymbols(table = lookupTable, iface = iface)
-            let translatedDecls: Array<InterfaceDecl> = translateInterfaceDecls(iface = iface, mapping = materialized.map)
-            var td: I32 = 0
-            while td < len(translatedDecls):
-                ifaceDecls = ifaceDecls.append(translatedDecls[td])
-                td = td + 1
-            let translatedMembers: Array<TypeMember> = translateInterfaceMembers(iface = iface, mapping = materialized.map)
-            td = 0
-            while td < len(translatedMembers):
-                ifaceMembers = ifaceMembers.append(translatedMembers[td])
-                td = td + 1
+            let merged: InterfaceMerge = mergeInterfaceInto(pool = pool, table = lookupTable, decls = ifaceDecls, members = ifaceMembers, iface = iface)
+            pool = merged.pool
+            lookupTable = merged.table
+            ifaceDecls = merged.decls
+            ifaceMembers = merged.members
         depRows = depRows.append(row)
         d = d + 1
+    let stdAt: I32 = interfaceIndexByName(interfaces = interfaces, name = module_loader.stdlibUnitPath())
+    if stdAt >= 0:
+        let mergedStd: InterfaceMerge = mergeInterfaceInto(pool = pool, table = lookupTable, decls = ifaceDecls, members = ifaceMembers, iface = interfaces[stdAt])
+        pool = mergedStd.pool
+        lookupTable = mergedStd.table
+        ifaceDecls = mergedStd.decls
+        ifaceMembers = mergedStd.members
     let deps: Array<DependencyDigest> = sortedDependencyDigests(items = depRows)
     let params: TypeParams = collectTypeParams(units = units, pool = pool)
     pool = params.pool
@@ -1408,6 +1440,21 @@ assembleIndependentBare|func(group: module_loader.PackageUnits, interfaces: Arra
         state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
         state.segments[0].genericMs = state.genericMs
     return state
+
+; 标准库接口：从含虚拟标准库单元的包组单取该单元，独立装配出接口摘要供各包注入。
+stdlibInterfaceOfGroup|func(group: module_loader.PackageUnits,) -> (PackageInterface,):
+    var only: module_loader.PackageUnits = module_loader.PackageUnits()
+    only.name = module_loader.stdlibUnitPath()
+    only.rootPath = "."
+    var i: I32 = 0
+    while i < len(group.units):
+        if group.units[i].path == module_loader.stdlibUnitPath():
+            only.units = only.units.append(group.units[i])
+        i = i + 1
+    if len(only.units) == 0:
+        return PackageInterface()
+    let asm: AssemblyState = assembleIndependentBare(group = only, interfaces = [], stdlibDigest = "")
+    return packageInterfaceOf(state = asm, packageName = only.name)
 
 ; 单包独立装配：只装一个包，依赖以接口摘要为输入，不读依赖单元与整工作区环境。
 ; 依赖符号只并入查找表，类型闭包物化进本池，依赖摘要进包摘要键；结果状态挂好本包分片。
