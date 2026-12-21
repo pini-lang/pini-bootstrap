@@ -7,9 +7,10 @@
 
 
 def pini_string(data):
-    """UTF-8 字节转 Pini 字符串字面量内容（不含两侧引号）。"""
+    """UTF-8 字节转 Pini 字符串字面量内容（不含两侧引号）。`$` 后跟 `{` 时转义，防被读成插值。"""
+    text = data.decode("utf-8")
     out = []
-    for ch in data.decode("utf-8"):
+    for index, ch in enumerate(text):
         if ch == "\\":
             out.append("\\\\")
         elif ch == '"':
@@ -20,6 +21,8 @@ def pini_string(data):
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
+        elif ch == "$" and index + 1 < len(text) and text[index + 1] == "{":
+            out.append("\\$")
         elif ord(ch) < 0x20 or ord(ch) == 0x7F:
             raise SystemExit("生成器：目标串含无法内联的控制字符 U+%04X" % ord(ch))
         else:
