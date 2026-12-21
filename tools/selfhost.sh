@@ -28,6 +28,15 @@ if ! mkdir -p "$work"; then
     exit 1
 fi
 
+# 共享夹具复位：两代门禁都用 fixtures/test-basic，首代运行会在其中留下 .build 缓存，
+# 宿主 check 的通过文案随接口记录是否存在而变；每代开跑前移走缓存，两代输入才一致。
+reset_fixture_cache() {
+    local target="$root/fixtures/test-basic/.build"
+    [ -e "$target" ] || return 0
+    mkdir -p "$work/trash" || return 1
+    mv "$target" "$work/trash/test-basic-build-$RANDOM" || return 1
+}
+
 runtime="$PINI_RUNTIME_LIB"
 runtime_dir="$(dirname "$runtime")"
 link_args=(-o "$work/gen2" "$work/gen2.ll" -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir")
@@ -66,10 +75,12 @@ fi
 # 次代能否启动不单跑冒烟：下面各段都用它执行，启动失败即在那一段报错。
 
 # 门禁接线：两代各跑同一套自检，报告逐字节比；生成模块夹具与三类定向诊断由次代执行。
+reset_fixture_cache || exit 1
 if ! PINI_BOOTSTRAP_BIN="$gen1" bash "$root/tools/test-gate.sh" > "$work/gate1.txt" 2>&1; then
     echo " 行不通  [自洽] 首代跑门禁自检失败；报告见 $work/gate1.txt" >&2
     exit 1
 fi
+reset_fixture_cache || exit 1
 if ! PINI_BOOTSTRAP_BIN="$work/gen2" PINI_BOOTSTRAP_LSP_BIN="$work/gen2-lsp" bash "$root/tools/test-gate.sh" > "$work/gate2.txt" 2>&1; then
     echo " 行不通  [自洽] 次代跑门禁自检失败；报告见 $work/gate2.txt" >&2
     exit 1
