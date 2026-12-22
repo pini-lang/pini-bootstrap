@@ -17,7 +17,7 @@ checkCondition|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInd
     if isBoolType(pool = working.pool, id = typed.typeId):
         return working
     let got: String = storeTypeText(pool = working.pool, id = typed.typeId)
-    let offset: I32 = unit.ast.exprAt(node).start
+    let offset: I32 = unit.ast.exprs[node].start
     return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeConditionNotBool, name = "", op = "", expected = "Bool", got = got)
 
 ; 遍历元素：字典按键、值两字段，数组与集合按一个元素字段；其余形态答空表。
@@ -82,13 +82,13 @@ loopPatternFields|func(unit: module_loader.CompilationUnit, pattern: I32,) -> (A
     if pattern < 0 || pattern >= unit.ast.exprCount():
         return out
     if unit.ast.isTupleExpr(pattern):
-        return unit.ast.exprAt(pattern).kids
+        return unit.ast.exprs[pattern].kids
     return out.append(pattern)
 
 ; 声明一个遍历字段：只收名字与 `_`，占位不占局部；名字按元素类型入循环帧。
 declareLoopField|func(out: StoreCheck, unit: module_loader.CompilationUnit, kid: I32, typeId: I32,) -> (StoreCheck,):
     if !unit.ast.isIdentifierExpr(kid):
-        let offset: I32 = unit.ast.exprAt(kid).start
+        let offset: I32 = unit.ast.exprs[kid].start
         return appendStoreError(out = out, unit = unit, offset = offset, kind = .storeBadLoopPattern, name = "", op = "", expected = "名字或占位", got = "其他形态")
     let expr: ExprNode = unit.ast.exprAt(kid)
     let name: String = decodeRange(bytes = module_loader.unitBytes(unit), start = expr.nameStart, end = expr.nameEnd)
@@ -98,7 +98,7 @@ declareLoopField|func(out: StoreCheck, unit: module_loader.CompilationUnit, kid:
 
 ; 条件语句：逐个分支查条件再走块；末位落单的是 else 块，没有条件可查。
 walkIfStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
-    let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
+    let kids: Array<I32> = unit.ast.stmts[stmtId].kids
     let count: I32 = len(kids)
     var done: StoreCheck = out
     if count > 0:
@@ -118,9 +118,9 @@ walkIfStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: 
 
 ; 循环语句：条件在循环外判，体与 step 块都在循环帧内走。
 walkWhileStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
-    let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
+    let kids: Array<I32> = unit.ast.stmts[stmtId].kids
     var done: StoreCheck = checkCondition(env = env, unit = unit, unitIndex = unitIndex, node = kids[0], out = out)
-    done.scope = enterScope(stack = done.scope, kind = .scopeLoop, file = unit.path, offset = unit.ast.stmtAt(stmtId).start)
+    done.scope = enterScope(stack = done.scope, kind = .scopeLoop, file = unit.path, offset = unit.ast.stmts[stmtId].start)
     done.loopDepth = out.loopDepth + 1
     if len(kids) > 1:
         done = walkStoreStmt(env = env, unit = unit, unitIndex = unitIndex, stmtId = kids[1], out = done)
@@ -132,7 +132,7 @@ walkWhileStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInde
 
 ; 遍历语句：集合定型后按字段个数绑定循环变量，体与 step 块共用同一个循环帧。
 walkForStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
-    let kids: Array<I32> = unit.ast.stmtAt(stmtId).kids
+    let kids: Array<I32> = unit.ast.stmts[stmtId].kids
     if len(kids) < 2:
         return out
     let pattern: I32 = kids[0]
@@ -149,14 +149,14 @@ walkForStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex:
         components = bound.ids
         if len(components) == 0:
             let got: String = storeTypeText(pool = done.pool, id = typed.typeId)
-            let offset: I32 = unit.ast.exprAt(iter).start
+            let offset: I32 = unit.ast.exprs[iter].start
             done = appendStoreError(out = done, unit = unit, offset = offset, kind = .storeNotIterable, name = "", op = "", expected = "数组、切片、字典、集合、字符串或字典单字段", got = got)
     if len(components) > 0 && len(fields) != len(components):
         let expected: String = countText(len(components))
         let got: String = countText(len(fields))
-        let offset: I32 = unit.ast.exprAt(pattern).start
+        let offset: I32 = unit.ast.exprs[pattern].start
         done = appendStoreError(out = done, unit = unit, offset = offset, kind = .storeIterableArity, name = "", op = "", expected = expected, got = got)
-    done.scope = enterScope(stack = done.scope, kind = .scopeLoop, file = unit.path, offset = unit.ast.stmtAt(stmtId).start)
+    done.scope = enterScope(stack = done.scope, kind = .scopeLoop, file = unit.path, offset = unit.ast.stmts[stmtId].start)
     done.loopDepth = out.loopDepth + 1
     var i: I32 = 0
     while i < len(fields):
@@ -177,7 +177,7 @@ walkForStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex:
 checkLoopControl|func(unit: module_loader.CompilationUnit, stmtId: I32, keyword: String, out: StoreCheck,) -> (StoreCheck,):
     if out.loopDepth > 0:
         return out
-    return appendStoreError(out = out, unit = unit, offset = unit.ast.stmtAt(stmtId).start, kind = .storeLoopControlOutside, name = "", op = keyword, expected = "循环内", got = "循环外")
+    return appendStoreError(out = out, unit = unit, offset = unit.ast.stmts[stmtId].start, kind = .storeLoopControlOutside, name = "", op = keyword, expected = "循环内", got = "循环外")
 
 ; 合并臂错误：把补报的几条接在匹配面记录之后，顺序按臂的源序。
 appendArmErrors|func(left: Array<MatchError>, right: Array<MatchError>,) -> (Array<MatchError>,):
@@ -202,7 +202,7 @@ recordArmLocals|func(declared: Array<LocalSymbol>, scope: ScopeStack, from: I32,
 ; 同一错误只报一次：臂绑定只在匹配面待定时补报，其余情况以匹配面的记录为准。
 walkMatchStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmtId: I32, out: StoreCheck,) -> (StoreCheck,):
     let ast: Ast = unit.ast
-    let kids: Array<I32> = ast.stmtAt(stmtId).kids
+    let kids: Array<I32> = ast.stmts[stmtId].kids
     var working: StoreCheck = out
     if len(kids) < 1:
         return working
