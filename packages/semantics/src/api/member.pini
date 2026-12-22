@@ -69,6 +69,8 @@ compositions: Array<TypeComposition> = []
 nominalNames: Array<String> = []
 nominalIds: Array<I32> = []
 interfaceDecls: Array<InterfaceDecl> = []
+; 写自身方法标记：键形如「类型<TAB>方法」，值位判定与只读接收者守卫共用。
+writeSelfMarks: Array<String> = []
 
 ; 成员类别名：诊断、测试与回执共用一份拼写。
 memberKindName|func(_kind: MemberKind,) -> (String,):
@@ -227,7 +229,9 @@ makeMemberEnv|func(units: Array<module_loader.CompilationUnit>, table: SymbolTab
     out = attachTypeParams(env = out)
     out = preinternTypeInstances(env = out)
     out = attachTypeInstances(env = out)
-    return attachNominalIndex(env = ensureCollectionScalars(env = out))
+    out = attachNominalIndex(env = ensureCollectionScalars(env = out))
+    out.writeSelfMarks = collectWriteSelfMarks(env = out)
+    return out
 
 ; 类型形参绑定：泛型声明的每个形参名驻留成不透明类型，模板体因此有型可解。
 ; 与签名解析共用同一张收集表：同名形参解析到同一条条目，签名与体不会各认一型。
@@ -691,3 +695,215 @@ checkMember|func(env: MemberEnv, access: MemberAccess,) -> (MemberResult,):
     if isNominalClass(entry.kind):
         return checkNominalMember(env = env, out = out, entry = entry, access = access)
     return failMember(out = out, access = access, kind = .memberUnknown, typeName = typeText(pool = out.pool, id = access.receiver))
+
+; 写自身扫描结果：是否直接写 self，以及调用的自身方法名。
+(WriteScan)
+direct: Bool = false
+deps: Array<String> = []
+
+; 写自身标记键：类型名与方法名以制表符分隔。
+writeSelfKey|func(owner: String, method: String,) -> (String,):
+    return owner + "\t" + method
+
+; 文本表包含：线性查找，供依赖与标记去重使用。
+wsHasText|func(items: Array<String>, value: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 重名添加：已存在则原样返回。
+wsAddText|func(items: Array<String>, value: String,) -> (Array<String>,):
+    if wsHasText(items = items, value = value):
+        return items
+    return items.append(value)
+
+; 表达式根是否 self：标识符按原文比，成员与下标沿首子回溯。
+exprRootAtSelf|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, node: I32,) -> (Bool,):
+    if node < 0 || node >= unit.ast.exprCount():
+        return false
+    if unit.ast.isIdentifierExpr(node):
+        let expr: ExprNode = unit.ast.exprAt(node)
+        return decodeRange(bytes = bytes, start = expr.nameStart, end = expr.nameEnd) == "self"
+    if unit.ast.isMemberExpr(node) || unit.ast.isSubscriptExpr(node):
+        return exprRootAtSelf(unit = unit, bytes = bytes, node = unit.ast.childOf(id = node, index = 0))
+    return false
+
+; 扫描表达式：记录 self 字段写与经 self 调用的方法依赖。
+scanWriteExpr|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, node: I32, owner: String, scan: WriteScan,) -> (WriteScan,):
+    var out: WriteScan = scan
+    if node < 0 || node >= unit.ast.exprCount():
+        return out
+    let ast: Ast = unit.ast
+    let expr: ExprNode = ast.exprAt(node)
+    if ast.isCallExpr(node):
+        let callee: I32 = ast.childOf(id = node, index = 0)
+        if ast.isMemberExpr(callee):
+            let member: ExprNode = ast.exprAt(callee)
+            let receiver: I32 = ast.childOf(id = callee, index = 0)
+            let methodName: String = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+            if exprRootAtSelf(unit = unit, bytes = bytes, node = receiver):
+                out.deps = wsAddText(items = out.deps, value = methodName)
+            else:
+                out = scanWriteExpr(unit = unit, bytes = bytes, node = receiver, owner = owner, scan = out)
+        var i: I32 = 1
+        while i < len(expr.kids):
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = expr.kids[i], owner = owner, scan = out)
+            i = i + 1
+        return out
+    if ast.isFunctionExpr(node):
+        return out
+    if ast.isBinaryExpr(node) || ast.isSubscriptExpr(node) || ast.isSliceExpr(node) || ast.isDictionaryExpr(node):
+        var i: I32 = 0
+        while i < len(expr.kids):
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = expr.kids[i], owner = owner, scan = out)
+            i = i + 1
+        return out
+    if ast.isUnaryExpr(node) || ast.isMemberExpr(node) || ast.isCastExpr(node) || ast.isUnsafeExpr(node) || ast.isWeakRefExpr(node) || ast.isJoinExpr(node) || ast.isTryExpr(node):
+        out = scanWriteExpr(unit = unit, bytes = bytes, node = ast.childOf(id = node, index = 0), owner = owner, scan = out)
+        return out
+    if ast.isTupleExpr(node) || ast.isArrayExpr(node) || ast.isSetExpr(node) || ast.isGenericExpr(node):
+        var i: I32 = 0
+        while i < len(expr.kids):
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = expr.kids[i], owner = owner, scan = out)
+            i = i + 1
+    return out
+
+; 扫描语句：直接写 self 字段或下标标直接写，调用与嵌套语句递归。
+scanWriteStmt|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, stmtId: I32, owner: String, scan: WriteScan,) -> (WriteScan,):
+    var out: WriteScan = scan
+    if stmtId < 0 || stmtId >= unit.ast.stmtCount():
+        return out
+    let ast: Ast = unit.ast
+    let kids: Array<I32> = ast.stmtAt(stmtId).kids
+    if ast.isAssignStmt(stmtId):
+        if len(kids) > 0 && exprRootAtSelf(unit = unit, bytes = bytes, node = kids[0]):
+            out.direct = true
+        if len(kids) > 1:
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = kids[1], owner = owner, scan = out)
+        return out
+    if ast.isVariableStmt(stmtId):
+        if len(kids) > 1:
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = kids[1], owner = owner, scan = out)
+        return out
+    if ast.isExpressionStmt(stmtId) || ast.isReturnStmt(stmtId) || ast.isDetachStmt(stmtId) || ast.isUnrollStmt(stmtId):
+        if len(kids) > 0:
+            var idx: I32 = 0
+            if ast.isUnrollStmt(stmtId) && len(kids) > 1:
+                idx = 1
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = kids[idx], owner = owner, scan = out)
+            if ast.isUnrollStmt(stmtId) && len(kids) > 2:
+                out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[2], owner = owner, scan = out)
+        return out
+    if ast.isBlockStmt(stmtId):
+        var i: I32 = 0
+        while i < len(kids):
+            out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[i], owner = owner, scan = out)
+            i = i + 1
+        return out
+    if ast.isDeferStmt(stmtId):
+        if len(kids) > 0:
+            out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[0], owner = owner, scan = out)
+        return out
+    if ast.isIfStmt(stmtId):
+        var i: I32 = 0
+        while i < len(kids):
+            if i + 1 < len(kids) && (i == 0 || i % 2 == 0) && i < len(kids) - 1:
+                out = scanWriteExpr(unit = unit, bytes = bytes, node = kids[i], owner = owner, scan = out)
+                out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[i + 1], owner = owner, scan = out)
+                i = i + 2
+            else:
+                out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[i], owner = owner, scan = out)
+                i = i + 1
+        return out
+    if ast.isWhileStmt(stmtId):
+        if len(kids) > 0:
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = kids[0], owner = owner, scan = out)
+        if len(kids) > 1:
+            out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[1], owner = owner, scan = out)
+        if len(kids) > 2:
+            out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[2], owner = owner, scan = out)
+        return out
+    if ast.isForStmt(stmtId):
+        if len(kids) > 1:
+            out = scanWriteExpr(unit = unit, bytes = bytes, node = kids[1], owner = owner, scan = out)
+        if len(kids) > 2:
+            out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[2], owner = owner, scan = out)
+        if len(kids) > 3:
+            out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[3], owner = owner, scan = out)
+        return out
+    if ast.isMatchStmt(stmtId):
+        var i: I32 = 0
+        while i < len(kids):
+            if i == 0:
+                out = scanWriteExpr(unit = unit, bytes = bytes, node = kids[i], owner = owner, scan = out)
+            elif i % 2 == 0:
+                out = scanWriteStmt(unit = unit, bytes = bytes, stmtId = kids[i], owner = owner, scan = out)
+            i = i + 1
+        return out
+    return out
+
+; 方法体扫描：汇总直接写 self 与调用自身方法的依赖表。
+scanMethodBody|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, body: I32, owner: String,) -> (WriteScan,):
+    var out: WriteScan = WriteScan()
+    return scanWriteStmt(unit = unit, bytes = bytes, stmtId = body, owner = owner, scan = out)
+
+; 方法声明引用：收集所有带宿主类型且有方法体的方法，供写自身定点迭代。
+(MethodBodyRef)
+unit: I32 = -1
+decl: I32 = -1
+owner: String = ""
+name: String = ""
+
+; 收集写自身标记：方法体直接写 self 或调用已标写自身方法的，标为写自身。
+collectWriteSelfMarks|func(env: MemberEnv,) -> (Array<String>,):
+    var refs: Array<MethodBodyRef> = []
+    var i: I32 = 0
+    while i < len(env.table.symbols):
+        let sym: Symbol = env.table.symbols[i]
+        if len(sym.owner) > 0 && isSymbolKind(kind = sym.kind, expected = .symbolFunction):
+            let ref: DeclRef = symbolDecl(env = env, symbol = i)
+            if ref.unit >= 0 && ref.decl >= 0:
+                let unit: CompilationUnit = env.units[ref.unit]
+                let decl: DeclNode = unit.ast.decls[ref.decl]
+                if syntax.isFunctionDeclCode(decl.kind) && decl.body >= 0 && decl.isSelf:
+                    var one: MethodBodyRef = MethodBodyRef()
+                    one.unit = ref.unit
+                    one.decl = ref.decl
+                    one.owner = sym.owner
+                    one.name = sym.spelling
+                    refs = refs.append(one)
+        i = i + 1
+    var marks: Array<String> = []
+    var changed: Bool = true
+    var round: I32 = 0
+    while changed && round < 8:
+        changed = false
+        var r: I32 = 0
+        while r < len(refs):
+            let one: MethodBodyRef = refs[r]
+            let key: String = writeSelfKey(owner = one.owner, method = one.name)
+            if !wsHasText(items = marks, value = key):
+                let unit: CompilationUnit = env.units[one.unit]
+                let bytes: Array<U8> = module_loader.unitBytes(unit)
+                let body: I32 = unit.ast.decls[one.decl].body
+                let scan: WriteScan = scanMethodBody(unit = unit, bytes = bytes, body = body, owner = one.owner)
+                var hit: Bool = scan.direct
+                var d: I32 = 0
+                while !hit && d < len(scan.deps):
+                    let dep: String = writeSelfKey(owner = one.owner, method = scan.deps[d])
+                    if wsHasText(items = marks, value = dep):
+                        hit = true
+                    d = d + 1
+                if hit:
+                    marks = marks.append(key)
+                    changed = true
+            r = r + 1
+        round = round + 1
+    return marks
+
+; 写自身判定：标记表命中即真。
+methodWritesSelf|func(env: MemberEnv, typeName: String, methodName: String,) -> (Bool,):
+    return wsHasText(items = env.writeSelfMarks, value = writeSelfKey(owner = typeName, method = methodName))
