@@ -1657,6 +1657,53 @@ lowerEmptyContainer|func(
     done.id = inserted.id
     return done
 
+; 通道构造：`Chan<T>()` 无界、`Chan<T>(capacity = n)` 有界；实参零或一个，起点由调用形态定。
+; 句柄句法入 IR 后按内建名 `Chan` 走发射面，元素类型留在结果类型里。
+lowerChanConstruct|func(
+    out: LowerExpr,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    id: I32,
+    start: I32,
+) -> (LowerExpr,):
+    var done: LowerExpr = out
+    let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+    if typeId < 0:
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    if typeId >= irTypeCount(map.pool):
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    if irTypeTag(irTypeAt(pool = map.pool, id = typeId).kind) != irTypeTag(.irTypeChan):
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    let expr: ExprNode = unit.ast.exprAt(id)
+    if len(expr.kids) - start > 1:
+        return missNeed(out = done, unit = unit, id = id, what = "Chan 构造至多一个 capacity 实参")
+    var kids: Array<I32> = []
+    var i: I32 = start
+    while i < len(expr.kids):
+        var argId: I32 = expr.kids[i]
+        if unit.ast.isLabeledArgument(argId):
+            argId = unit.ast.childOf(id = argId, index = 0)
+        let one: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = argId)
+        done.pool = one.pool
+        done.texts = one.texts
+        done.frame = one.frame
+        if one.failed:
+            return takeFailure(out = done, one = one)
+        kids = kids.append(one.id)
+        i = i + 1
+    let placed: TextInsert = internText(texts = done.texts, value = "Chan")
+    var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = typeId)
+    node.text = placed.id
+    node.kids = kids
+    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+    done.texts = placed.texts
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
+
 ; 惰性引用构造：`LazyRef<T>(closure)` 只认一个初值闭包，返回 `T` 的句柄。
 ; 元素类型取自类型实参，初值闭包的返回须与它同型；不同型即缺口，不做隐式转换。
 lowerLazyRefConstruct|func(
@@ -2009,6 +2056,9 @@ lowerCall|func(
         let name: String = semantics.decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
         if name == "ok" || name == "err":
             return lowerResultConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, isOk = name == "ok")
+        ; 裸名 `Chan()` / `Chan(capacity = n)`：实参从被调名之后起。
+        if name == "Chan":
+            return lowerChanConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, start = 1)
         ; 省略类型实参的构造：元素类型取自初值闭包的返回。
         if name == "LazyRef" && len(expr.kids) == 2:
             return lowerLazyRefConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = -1)
@@ -2247,7 +2297,11 @@ isSyncReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
         return true
     if tag == irTypeTag(.irTypeAtomicI64):
         return true
-    return tag == irTypeTag(.irTypeAtomicBool)
+    if tag == irTypeTag(.irTypeAtomicBool):
+        return true
+    if tag == irTypeTag(.irTypeChan):
+        return true
+    return tag == irTypeTag(.irTypeCondvar)
 
 ; 锁判定：类别是锁才答真，越界答假。
 isMutexReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
@@ -2256,12 +2310,31 @@ isMutexReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
     return irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind) == irTypeTag(.irTypeMutex)
 
 ; 同步成员判定：原子四法各一条，布尔没有 `add`；锁只有 `withLock` 一个入口，两族不互串。
+; 通道与条件变量按类别认，名字相互独立；成员名是否成立由发射表再判，这里只放族内成员。
 isSyncMember|func(memberName: String, receiverType: I32, map: TypeMap,) -> (Bool,):
     if memberName == "withLock":
         return isMutexReceiver(receiverType = receiverType, map = map)
+    if isChanReceiver(receiverType = receiverType, map = map):
+        if memberName == "send" || memberName == "recv" || memberName == "trySend" || memberName == "tryRecv":
+            return true
+        return memberName == "sendWithin" || memberName == "recvWithin" || memberName == "close" || memberName == "isClosed" || memberName == "len"
+    if isCondvarReceiver(receiverType = receiverType, map = map):
+        return memberName == "wait" || memberName == "waitWithin" || memberName == "notify" || memberName == "notifyAll"
     if memberName != "load" && memberName != "store" && memberName != "add" && memberName != "cas":
         return false
     return isSyncReceiver(receiverType = receiverType, map = map)
+
+; 通道接收者判定：类别是通道才答真，越界答假。
+isChanReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
+    if receiverType < 0 || receiverType >= irTypeCount(map.pool):
+        return false
+    return irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind) == irTypeTag(.irTypeChan)
+
+; 条件变量接收者判定：类别是条件变量才答真，越界答假。
+isCondvarReceiver|func(receiverType: I32, map: TypeMap,) -> (Bool,):
+    if receiverType < 0 || receiverType >= irTypeCount(map.pool):
+        return false
+    return irTypeTag(irTypeAt(pool = map.pool, id = receiverType).kind) == irTypeTag(.irTypeCondvar)
 
 ; 同步成员降载：四法各发一条命名调用，接收者作首个实参，实参按序跟在它后面。
 ; 带锁调用同形：闭包作第二个实参，取锁与释锁由后端在调用前后补，故这里只发一条普通调用。
@@ -2279,12 +2352,24 @@ lowerSyncMember|func(
     actuals: Array<IrActual>,
 ) -> (LowerExpr,):
     var done: LowerExpr = out
-    if member != "withLock" && member != "load" && member != "store" && member != "add" && member != "cas":
+    let recvType: I32 = irNodeAt(pool = done.pool, id = receiver).typeId
+    let chanRecv: Bool = isChanReceiver(receiverType = recvType, map = map)
+    let condRecv: Bool = isCondvarReceiver(receiverType = recvType, map = map)
+    var callName: String = member
+    if chanRecv:
+        if !isSyncMember(memberName = member, receiverType = recvType, map = map):
+            return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + member)
+        callName = "Chan." + member
+    elif condRecv:
+        if !isSyncMember(memberName = member, receiverType = recvType, map = map):
+            return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + member)
+        callName = "Condvar." + member
+    elif member != "withLock" && member != "load" && member != "store" && member != "add" && member != "cas":
         return missExpr(out = done, unit = unit, id = id, what = "成员被调 " + member)
     let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
     if typeId < 0:
         return missType(out = done, unit = unit, id = id, bytes = bytes)
-    let placed: TextInsert = internText(texts = done.texts, value = member)
+    let placed: TextInsert = internText(texts = done.texts, value = callName)
     var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = typeId)
     node.text = placed.id
     var kids: Array<I32> = []
@@ -3198,6 +3283,8 @@ lowerExpr|func(
         if empty.failed || empty.id >= 0:
             return empty
         let ctorType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = frame, bytes = bytes, id = id)
+        if ctorType >= 0 && ctorType < irTypeCount(map.pool) && irTypeTag(irTypeAt(pool = map.pool, id = ctorType).kind) == irTypeTag(.irTypeChan):
+            return lowerChanConstruct(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, start = 0)
         if ctorType >= 0 && ctorType < irTypeCount(map.pool) && len(unit.ast.exprAt(id).kids) == 0:
             let ctorTag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = ctorType).kind)
             if ctorTag == irTypeTag(.irTypeNominal) || ctorTag == irTypeTag(.irTypeEnumeration):

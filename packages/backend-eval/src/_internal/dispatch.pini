@@ -107,6 +107,8 @@ closures: Array<EvalClosure> = []
 cells: Array<EvalCell> = []
 lazyRefs: Array<EvalLazyRef> = []
 futures: Array<EvalFuture> = []
+; 通道表：句柄是下标；运行时段通道与负载表各一份。
+chans: Array<EvalChan> = []
 ; 原子格表：格按下标进这里，句柄就是下标；只增不减，进程收尾一并弃掉。
 atomics: Array<EvalAtomicCell> = []
 ; 析构队列存待跑析构的记录下标；对象表按下标存名义记录。
@@ -180,6 +182,8 @@ cancelRequested: Bool = false
 retryPc: I32 = -1
 ; 本机在任务表里的下标：派发子任务时填进子任务的父位；未登记的机器为 -1。
 taskIndex: I32 = -1
+; 取消令牌句柄：任务入口造并绑到线程，取消方触发它唤醒阻塞中的通道等待；未绑定为零。
+cancelToken: I64 = 0
 ; 已持有的锁组位掩码：组号减一即位序，取锁置位、放锁清位；逆序即计一次违例。
 heldGroups: I32 = 0
 ; 已持有的用户锁句柄：`withLock` 取到就入栈，释锁出栈，收场时按栈补齐。
@@ -1194,7 +1198,13 @@ evalTaskEntry|func(index: I64,) -> ():
     if id < 0 || id >= evalTasksLen(machine = probe):
         return
     let machine: EvalMachine = evalTasksAt(machine = probe, id = id).machine
+    ; 取消令牌绑到本线程：运行时通道阻塞据此被取消方唤醒。
+    let token: I64 = unsafe pini_cancel_token_new()
+    machine.cancelToken = token
+    unsafe pini_cancel_token_bind(token)
     let _ = evalTaskDrive(machine = machine, index = id)
+    unsafe pini_cancel_token_bind(0)
+    unsafe pini_cancel_token_free(token)
     return
 
 ; 推进一条任务：取活与结算都不持整片锁，表访问各经访问器取放。
@@ -1426,6 +1436,8 @@ evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String, using 
         var one: EvalTask = evalTasksAt(machine = out, id = i)
         if one.handle == handle && one.state != .evalTaskDone:
             one.machine.cancelRequested = true
+            if one.machine.cancelToken != 0:
+                unsafe pini_cancel_token_trigger(one.machine.cancelToken)
             evalTasksSet(machine = out, id = i, value = one)
         i = i + 1
     evalSignal(panel = out.shared)
