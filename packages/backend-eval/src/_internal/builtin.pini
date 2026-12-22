@@ -52,6 +52,23 @@ atomicCas: I32 = 35
 mutex: I32 = 36
 ; 同步族分界：与首码同值，供按段判定的调用方用。
 syncFirst: I32 = 28
+; 通道与条件变量码段：接在同步族之后；构造、成员与多路等待各占一码。
+condvar: I32 = 37
+chanNew: I32 = 38
+chanSelect: I32 = 39
+chanSend: I32 = 40
+chanRecv: I32 = 41
+chanTrySend: I32 = 42
+chanTryRecv: I32 = 43
+chanSendWithin: I32 = 44
+chanRecvWithin: I32 = 45
+chanClose: I32 = 46
+chanIsClosed: I32 = 47
+chanLen: I32 = 48
+condvarWait: I32 = 49
+condvarWaitWithin: I32 = 50
+condvarNotify: I32 = 51
+condvarNotifyAll: I32 = 52
 
 ; 字节值：取低八位后按有符号解释，范围落 -128..127。
 ; 发射通道的字节是 i8，打印又走 %d，故这里只能同口径，否则同一条读数两通道分叉。
@@ -130,6 +147,49 @@ evalSyncBuiltinOf|func(module: ir.IrModule, node: ir.IrNode, name: String, using
         if evalIsTypeClass(module = module, id = node.typeId, want = ir.irTypeTag(.irTypeAtomicBool)):
             return codes.atomicBool
         return -1
+    ; 条件变量与通道：构造看结果类型，成员看首实参类别；名字再普通也不吞用户函数。
+    if name == "Condvar":
+        if evalIsTypeClass(module = module, id = node.typeId, want = ir.irTypeTag(.irTypeCondvar)):
+            return codes.condvar
+        return -1
+    if name == "Chan":
+        if evalIsTypeClass(module = module, id = node.typeId, want = ir.irTypeTag(.irTypeChan)):
+            return codes.chanNew
+        return -1
+    if name == "select":
+        return codes.chanSelect
+    if len(node.kids) > 0:
+        let receiverType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+        if evalIsTypeClass(module = module, id = receiverType, want = ir.irTypeTag(.irTypeChan)):
+            if name == "Chan.send":
+                return codes.chanSend
+            if name == "Chan.recv":
+                return codes.chanRecv
+            if name == "Chan.trySend":
+                return codes.chanTrySend
+            if name == "Chan.tryRecv":
+                return codes.chanTryRecv
+            if name == "Chan.sendWithin":
+                return codes.chanSendWithin
+            if name == "Chan.recvWithin":
+                return codes.chanRecvWithin
+            if name == "Chan.close":
+                return codes.chanClose
+            if name == "Chan.isClosed":
+                return codes.chanIsClosed
+            if name == "Chan.len":
+                return codes.chanLen
+            return -1
+        if evalIsTypeClass(module = module, id = receiverType, want = ir.irTypeTag(.irTypeCondvar)):
+            if name == "Condvar.wait":
+                return codes.condvarWait
+            if name == "Condvar.waitWithin":
+                return codes.condvarWaitWithin
+            if name == "Condvar.notify":
+                return codes.condvarNotify
+            if name == "Condvar.notifyAll":
+                return codes.condvarNotifyAll
+            return -1
     if name != "load" && name != "loadBool" && name != "store" && name != "add" && name != "cas":
         return -1
     if len(node.kids) == 0:
@@ -565,6 +625,9 @@ evalSyncBuiltin|func(machine: EvalMachine, code: I32, args: Array<EvalValue>, ta
         if handle == 0:
             return evalBuiltinBad(machine = out, name = "Mutex")
         return evalSetSlot(machine = out, address = target, value = int64(handle))
+    ; 通道与条件变量码段：码值在锁构造之后，走同一条同步分派口。
+    if code > codes.mutex:
+        return evalChanBuiltin(machine = out, code = code, args = args, target = target)
     if code == codes.atomicI32:
         if len(args) < 1:
             return evalBuiltinBad(machine = out, name = "AtomicI32")
@@ -642,6 +705,295 @@ evalAtomicTruncate|func(bits: I32, raw: I64,) -> (I64,):
             return 0
         return 1
     return raw
+
+; 通道下标：句柄是通道表下标；越界或非整数答 -1。
+evalChanIndexOf|func(machine: EvalMachine, value: EvalValue,) -> (I32,):
+    match value:
+        case .int64(handle,):
+            let total: I64 = len(machine.shared.chans) as I64
+            if handle < 0 || handle >= total:
+                return -1
+            return handle as I32
+        case _:
+            return -1
+    return -1
+
+; 通道错误结果：取消类与否按错误用例标签分，外层面是结果聚合。
+evalChanErr|func(cancelled: Bool, message: String, using dk: DispatchCodes,) -> (EvalValue,):
+    var tag: I32 = 0
+    if cancelled:
+        tag = 1
+    return tagged(dk.resultErrTag, [tagged(tag, [text(message)])])
+
+; 造通道：运行时段按八字节槽建通道，负载表留在本层；答表下标。
+evalChanMake|func(machine: EvalMachine, capacity: I32, target: I32, using dk: DispatchCodes,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let runtime: I64 = unsafe pini_chan_create(8, 6, capacity)
+    if runtime == 0:
+        return evalBuiltinBad(machine = out, name = "Chan")
+    var entry: EvalChan = EvalChan()
+    entry.runtime = runtime
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
+    let id: I32 = len(out.shared.chans)
+    out.shared.chans = out.shared.chans.append(entry)
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
+    return evalSetSlot(machine = out, address = target, value = int64(id as I64))
+
+; 负载槽放入：值已由调用方留份；空闲槽复用，否则追加；答槽号。
+evalChanSlotPut|func(machine: EvalMachine, index: I32, value: EvalValue, using dk: DispatchCodes,) -> (I32,):
+    var out: EvalMachine = machine
+    var slot: I32 = -1
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
+    if index >= 0 && index < len(out.shared.chans):
+        var entry: EvalChan = out.shared.chans[index]
+        if len(entry.free) > 0:
+            let last: I32 = len(entry.free) - 1
+            slot = entry.free[last]
+            var kept: Array<I32> = []
+            var i: I32 = 0
+            while i < last:
+                kept = kept.append(entry.free[i])
+                i = i + 1
+            entry.free = kept
+            entry.payloads[slot] = value
+            out.shared.chans[index] = entry
+        else:
+            slot = len(entry.payloads)
+            entry.payloads = entry.payloads.append(value)
+            out.shared.chans[index] = entry
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
+    return slot
+
+; 负载槽取出：清空该位并登记为空闲槽，份额随之交给接收方。
+evalChanSlotTake|func(machine: EvalMachine, index: I32, slot: I32, using dk: DispatchCodes,) -> (EvalValue,):
+    var out: EvalMachine = machine
+    var value: EvalValue = EvalValue.none
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
+    if index >= 0 && index < len(out.shared.chans):
+        var entry: EvalChan = out.shared.chans[index]
+        if slot >= 0 && slot < len(entry.payloads):
+            value = entry.payloads[slot]
+            entry.payloads[slot] = EvalValue.none
+            entry.free = entry.free.append(slot)
+            out.shared.chans[index] = entry
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
+    return value
+
+; 负载槽退回：发送失败时清空该位并归还槽号，份额由调用方还。
+evalChanSlotDrop|func(machine: EvalMachine, index: I32, slot: I32, using dk: DispatchCodes,) -> ():
+    var out: EvalMachine = machine
+    evalLockGroup(machine = out, group = dk.lockRegGroup)
+    if index >= 0 && index < len(out.shared.chans):
+        var entry: EvalChan = out.shared.chans[index]
+        if slot >= 0 && slot < len(entry.payloads):
+            entry.payloads[slot] = EvalValue.none
+            entry.free = entry.free.append(slot)
+            out.shared.chans[index] = entry
+    evalUnlockGroup(machine = out, group = dk.lockRegGroup)
+    return
+
+; 发送：先留份放负载槽，再走运行时；成功才交出份额，失败回滚槽位与份额。
+evalChanSendDo|func(machine: EvalMachine, args: Array<EvalValue>, target: I32, mode: I32, using dk: DispatchCodes,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if len(args) < 2:
+        return evalBuiltinBad(machine = out, name = "Chan.send")
+    let index: I32 = evalChanIndexOf(machine = out, value = args[0])
+    if index < 0:
+        return evalBuiltinBad(machine = out, name = "Chan.send")
+    let runtime: I64 = out.shared.chans[index].runtime
+    let value: EvalValue = args[1]
+    out = evalRetainValue(machine = out, value = value)
+    let slot: I32 = evalChanSlotPut(machine = out, index = index, value = value)
+    var token: I64 = slot as I64
+    var errBuf: I64 = 0
+    var raw: I32 = 0
+    if mode == 1:
+        raw = unsafe pini_chan_try_send(runtime, &token, 6)
+    elif mode == 2:
+        let ms: I32 = evalIntOf(value = args[2]) as I32
+        raw = unsafe pini_chan_send_within(runtime, &token, 6, ms, &errBuf)
+    else:
+        raw = unsafe pini_chan_send(runtime, &token, 6, &errBuf)
+    if raw == 0:
+        if mode == 1:
+            return evalSetSlot(machine = out, address = target, value = boolean(true))
+        return evalSetSlot(machine = out, address = target, value = tagged(dk.resultOkTag, [EvalValue.none]))
+    evalChanSlotDrop(machine = out, index = index, slot = slot)
+    out = evalReleaseValue(machine = out, value = value)
+    if mode == 1:
+        return evalSetSlot(machine = out, address = target, value = boolean(false))
+    if raw == 2:
+        return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = true, message = "任务已取消"))
+    return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = false, message = "通道已关闭"))
+
+; 接收：成功取出负载并交出一份份额；阻塞超时与取消同归取消类错误。
+evalChanRecvDo|func(machine: EvalMachine, args: Array<EvalValue>, target: I32, mode: I32, using dk: DispatchCodes,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if len(args) < 1:
+        return evalBuiltinBad(machine = out, name = "Chan.recv")
+    let index: I32 = evalChanIndexOf(machine = out, value = args[0])
+    if index < 0:
+        return evalBuiltinBad(machine = out, name = "Chan.recv")
+    let runtime: I64 = out.shared.chans[index].runtime
+    var token: I64 = 0
+    var errBuf: I64 = 0
+    var raw: I32 = 0
+    if mode == 1:
+        let ms: I32 = evalIntOf(value = args[1]) as I32
+        raw = unsafe pini_chan_recv_within(runtime, &token, ms, &errBuf)
+    elif mode == 2:
+        raw = unsafe pini_chan_try_recv(runtime, &token)
+    else:
+        raw = unsafe pini_chan_recv(runtime, &token, &errBuf)
+    if mode == 2:
+        if raw != 0:
+            return evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = dk.optionalNoneTag, payload = []))
+        let got: EvalValue = evalChanSlotTake(machine = out, index = index, slot = token as I32)
+        let opt: EvalValue = evalMakeTagged(tag = dk.optionalSomeTag, payload = [got])
+        out = evalSetSlot(machine = out, address = target, value = opt)
+        return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+    if raw == 0:
+        let got: EvalValue = evalChanSlotTake(machine = out, index = index, slot = token as I32)
+        out = evalSetSlot(machine = out, address = target, value = tagged(dk.resultOkTag, [got]))
+        return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+    if raw == 2:
+        return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = true, message = "任务已取消"))
+    return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = false, message = "通道已关闭"))
+
+; 多路等待：逐通道按序试取，就绪取下标最小者；关闭排空答无值，无就绪则按毫秒轮询。
+evalChanSelectDo|func(machine: EvalMachine, args: Array<EvalValue>, target: I32, using dk: DispatchCodes, using vk: KindCodes,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if len(args) < 2:
+        return evalBuiltinBad(machine = out, name = "select")
+    let timeoutMs: I32 = evalIntOf(value = args[1]) as I32
+    var items: Array<EvalValue> = []
+    match args[0]:
+        case .collection(id,):
+            items = evalVisibleItems(machine = out, id = id)
+        case _:
+            return evalBuiltinBad(machine = out, name = "select")
+    let count: I32 = len(items)
+    if count <= 0:
+        return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = false, message = "select 没有通道"))
+    let beginMs: I64 = unsafe pini_monotonic_millis()
+    while true:
+        var k: I32 = 0
+        while k < count:
+            let cid: I32 = evalChanIndexOf(machine = out, value = items[k])
+            if cid < 0:
+                return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = false, message = "select 通道句柄无效"))
+            let runtime: I64 = out.shared.chans[cid].runtime
+            var token: I64 = 0
+            let raw: I32 = unsafe pini_chan_try_recv(runtime, &token)
+            var ready: Bool = false
+            var opt: EvalValue = evalMakeTagged(tag = dk.optionalNoneTag, payload = [])
+            if raw == 0:
+                ready = true
+                let got: EvalValue = evalChanSlotTake(machine = out, index = cid, slot = token as I32)
+                opt = evalMakeTagged(tag = dk.optionalSomeTag, payload = [got])
+            else:
+                let closed: I32 = unsafe pini_chan_is_closed(runtime)
+                if closed != 0:
+                    ready = true
+            if ready:
+                var pairItems: Array<EvalValue> = [int64(k as I64), opt]
+                let pair: EvalValue = evalCollection(machine = out, kind = vk.kindTuple, items = pairItems)
+                out = evalSetSlot(machine = out, address = target, value = tagged(dk.resultOkTag, [pair]))
+                return evalMarkFresh(machine = out, address = target, id = dk.freshAggregateId)
+            k = k + 1
+        if out.cancelRequested:
+            return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = true, message = "任务已取消"))
+        if timeoutMs == 0:
+            return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = true, message = "等待 select 超时"))
+        if timeoutMs > 0 && unsafe pini_monotonic_millis() - beginMs >= timeoutMs as I64:
+            return evalSetSlot(machine = out, address = target, value = evalChanErr(cancelled = true, message = "等待 select 超时"))
+        unsafe pini_sleep(1)
+    return out
+
+; 通道与条件变量分派：构造、成员与多路等待都落在这里，句柄按运行时段接口收发。
+evalChanBuiltin|func(
+    machine: EvalMachine,
+    code: I32,
+    args: Array<EvalValue>,
+    target: I32,
+    using codes: BuiltinCodes,
+    using dk: DispatchCodes,
+) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if code == codes.condvar:
+        let handle: I64 = unsafe pini_cond_new()
+        if handle == 0:
+            return evalBuiltinBad(machine = out, name = "Condvar")
+        return evalSetSlot(machine = out, address = target, value = int64(handle))
+    if code == codes.chanNew:
+        var cap: I32 = 0
+        if len(args) > 0:
+            cap = evalIntOf(value = args[0]) as I32
+        return evalChanMake(machine = out, capacity = cap, target = target)
+    if code == codes.chanSelect:
+        return evalChanSelectDo(machine = out, args = args, target = target)
+    if code == codes.chanSend:
+        return evalChanSendDo(machine = out, args = args, target = target, mode = 0)
+    if code == codes.chanTrySend:
+        return evalChanSendDo(machine = out, args = args, target = target, mode = 1)
+    if code == codes.chanSendWithin:
+        return evalChanSendDo(machine = out, args = args, target = target, mode = 2)
+    if code == codes.chanRecv:
+        return evalChanRecvDo(machine = out, args = args, target = target, mode = 0)
+    if code == codes.chanRecvWithin:
+        return evalChanRecvDo(machine = out, args = args, target = target, mode = 1)
+    if code == codes.chanTryRecv:
+        return evalChanRecvDo(machine = out, args = args, target = target, mode = 2)
+    if code == codes.chanClose:
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "Chan.close")
+        let index: I32 = evalChanIndexOf(machine = out, value = args[0])
+        if index < 0:
+            return evalBuiltinBad(machine = out, name = "Chan.close")
+        unsafe pini_chan_close(out.shared.chans[index].runtime)
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    if code == codes.chanIsClosed:
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "Chan.isClosed")
+        let index: I32 = evalChanIndexOf(machine = out, value = args[0])
+        if index < 0:
+            return evalBuiltinBad(machine = out, name = "Chan.isClosed")
+        let raw: I32 = unsafe pini_chan_is_closed(out.shared.chans[index].runtime)
+        return evalSetSlot(machine = out, address = target, value = boolean(raw != 0))
+    if code == codes.chanLen:
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "Chan.len")
+        let index: I32 = evalChanIndexOf(machine = out, value = args[0])
+        if index < 0:
+            return evalBuiltinBad(machine = out, name = "Chan.len")
+        let raw: I32 = unsafe pini_chan_len(out.shared.chans[index].runtime)
+        return evalSetSlot(machine = out, address = target, value = int64(raw as I64))
+    if code == codes.condvarWait:
+        if len(args) < 2:
+            return evalBuiltinBad(machine = out, name = "Condvar.wait")
+        let cond: I64 = evalIntOf(value = args[0])
+        let mutex: I64 = evalIntOf(value = args[1])
+        let _: I32 = unsafe pini_cond_wait(cond, mutex)
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    if code == codes.condvarWaitWithin:
+        if len(args) < 3:
+            return evalBuiltinBad(machine = out, name = "Condvar.waitWithin")
+        let cond: I64 = evalIntOf(value = args[0])
+        let mutex: I64 = evalIntOf(value = args[1])
+        let ms: I32 = evalIntOf(value = args[2]) as I32
+        let raw: I32 = unsafe pini_cond_timedwait(cond, mutex, ms)
+        return evalSetSlot(machine = out, address = target, value = boolean(raw == 0))
+    if code == codes.condvarNotify:
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "Condvar.notify")
+        unsafe pini_cond_signal(evalIntOf(value = args[0]))
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    if code == codes.condvarNotifyAll:
+        if len(args) < 1:
+            return evalBuiltinBad(machine = out, name = "Condvar.notifyAll")
+        unsafe pini_cond_broadcast(evalIntOf(value = args[0]))
+        return evalSetSlot(machine = out, address = target, value = EvalValue.none)
+    return evalBuiltinBad(machine = out, name = "通道码 " + evalTextOfInt(value = code))
 
 ; 任务族缺口：名字与卡点一起报，与类别码、指令码的缺口措辞分开。
 evalTaskGap|func(machine: EvalMachine, name: String, reason: String,) -> (EvalMachine,):

@@ -1,0 +1,129 @@
+有界生产者|func(道: Chan<I32>,) => ():
+    var i = 0
+    while i < 3:
+        match 道.send(i):
+            case .ok(v,):
+                pass
+            case .err(e,):
+                assert(false, "发送失败")
+        i = i + 1
+    道.close()
+    return
+
+通道基础|test() -> ():
+    let 道 = Chan<I32>(capacity = 2)
+    let 手 = 有界生产者(道 = 道)
+    var 和 = 0
+    while true:
+        match 道.recv():
+            case .ok(v,):
+                和 = 和 + v
+            case .err(e,):
+                assert(!isCancel(e), "关闭应非取消")
+                break
+    wait 手
+    assert(和 == 3, "元素和")
+    assert(道.isClosed(), "已关闭")
+    assert(道.len() == 0, "队列排空")
+    return
+
+非阻塞与关闭|test() -> ():
+    let 道 = Chan<I32>(capacity = 1)
+    assert(道.trySend(1), "首条入队")
+    assert(!道.trySend(2), "满答假")
+    assert(道.len() == 1, "长度一")
+    match 道.tryRecv():
+        case .some(v,):
+            assert(v == 1, "取一")
+        case .none:
+            assert(false, "应有值")
+    道.close()
+    assert(!道.trySend(3), "关闭发送假")
+    match 道.tryRecv():
+        case .some(v,):
+            assert(false, "空应 nil")
+        case .none:
+            pass
+    match 道.recv():
+        case .ok(v,):
+            assert(false, "空应关闭错")
+        case .err(e,):
+            assert(!isCancel(e), "关闭非取消")
+    return
+
+超时口径|test() -> ():
+    let 道 = Chan<I32>()
+    match 道.recvWithin(0):
+        case .ok(v,):
+            assert(false, "零值应超时")
+        case .err(e,):
+            assert(isCancel(e), "超时取消类")
+    let 满 = Chan<I32>(capacity = 1)
+    满.send(1)
+    match 满.sendWithin(2, 0):
+        case .ok(v,):
+            assert(false, "满应超时")
+        case .err(e,):
+            assert(isCancel(e), "满超时取消类")
+    let 锁 = Mutex()
+    let 条 = Condvar()
+    assert(!条.waitWithin(锁, 0), "零毫秒不等待答假")
+    return
+
+多路就绪|test() -> ():
+    let 甲 = Chan<String>()
+    let 乙 = Chan<String>()
+    甲.send("甲")
+    乙.send("乙")
+    match select([甲, 乙], 50):
+        case .ok(v,):
+            assert(v.0 == 0, "最小下标")
+            match v.1:
+                case .some(文,):
+                    assert(文 == "甲", "值")
+                case .none:
+                    assert(false, "应有值")
+        case .err(e,):
+            assert(false, "应就绪")
+    let 空 = Chan<I32>()
+    match select([空], 0):
+        case .ok(v,):
+            assert(false, "无就绪应超时")
+        case .err(e,):
+            assert(isCancel(e), "超时取消类")
+    甲.close()
+    乙.close()
+    甲.recv()
+    乙.recv()
+    match select([甲, 乙], 0):
+        case .ok(v,):
+            assert(v.0 == 0, "关闭取最小")
+            match v.1:
+                case .some(文,):
+                    assert(false, "排空答 nil")
+                case .none:
+                    pass
+        case .err(e,):
+            assert(false, "关闭排空应 ok")
+    return
+
+同步构件|test() -> ():
+    let 组 = WaitGroup()
+    组.add()
+    let 手 = 加一(计 = 组)
+    wait 手
+    组.`wait`()
+    let 标 = makeSemaphore(1)
+    assert(标.tryAcquire(), "取许可")
+    assert(!标.tryAcquire(), "耗尽答假")
+    标.release()
+    标.acquire()
+    标.release()
+    let 只 = Once()
+    var 次 = 0
+    只.run(func () -> ():
+        capture 次
+        次 = 次 + 1
+    )
+    assert(次 == 1, "只执行一次")
+    return

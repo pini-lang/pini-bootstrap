@@ -454,6 +454,8 @@ checkBuiltinCall|func(env: MemberEnv, out: CallResult, site: CallSite,) -> (Call
         return checkJoinAll(out = out, site = site)
     if function.name == "joinWithin":
         return checkJoinWithin(out = out, site = site)
+    if function.name == "select":
+        return checkSelect(out = out, site = site)
     let typed: BuiltinArgs = builtinParams(pool = out.pool, params = function.params)
     let ret: TypeInsert = builtinShapeType(pool = typed.pool, shape = function.ret, kids = [])
     var ready: CallResult = out
@@ -503,6 +505,42 @@ checkJoinWithin|func(out: CallResult, site: CallSite,) -> (CallResult,):
         return failCall(out = out, site = site, offset = arg.offset, kind = .callArgType, expected = "Future", got = typeText(pool = out.pool, id = arg.typeId))
     let errorType: TypeInsert = errorValueType(pool = out.pool)
     let result: TypeInsert = intern(pool = errorType.pool, kind = .typeClassResult, name = "Result", kids = [future.kids[0], errorType.id], ret = -1)
+    var done: CallResult = out
+    done.pool = result.pool
+    done.typeId = result.id
+    return done
+
+; 多路等待：`select(channels, timeoutMs)` 的通道数组元素须为 Chan<T>；
+; 结果 `Result<(I32, Optional<T>), ErrorValue>`，元素取通道元素。
+checkSelect|func(out: CallResult, site: CallSite,) -> (CallResult,):
+    if len(site.args) != 2:
+        return failCall(out = out, site = site, offset = site.offset, kind = .callArity, expected = "2 个实参", got = countText(len(site.args)))
+    let arg: CallArg = site.args[0]
+    if arg.typeId < 0 || arg.typeId >= len(out.pool.entries):
+        return deferCall(out)
+    let list: TypeEntry = out.pool.entries[arg.typeId]
+    if !isTypeClass(kind = list.kind, expected = .typeClassCollection) || len(list.kids) != 1:
+        return failCall(out = out, site = site, offset = arg.offset, kind = .callArgType, expected = "Chan 数组", got = typeText(pool = out.pool, id = arg.typeId))
+    if len(out.pool.entries[arg.typeId].name) > 0 && out.pool.entries[arg.typeId].name != "Array":
+        return failCall(out = out, site = site, offset = arg.offset, kind = .callArgType, expected = "Chan 数组", got = typeText(pool = out.pool, id = arg.typeId))
+    let channel: TypeEntry = out.pool.entries[list.kids[0]]
+    if !isChanType(pool = out.pool, id = list.kids[0]):
+        return failCall(out = out, site = site, offset = arg.offset, kind = .callArgType, expected = "Chan 元素", got = typeText(pool = out.pool, id = list.kids[0]))
+    let element: I32 = channel.kids[0]
+    let timeout: CallArg = site.args[1]
+    if timeout.typeId >= 0 && !isAssignable(pool = out.pool, from = timeout.typeId, to = scalarType(pool = out.pool, name = "I32").id):
+        return failCall(out = out, site = site, offset = timeout.offset, kind = .callArgType, expected = "I32", got = typeText(pool = out.pool, id = timeout.typeId))
+    let i32: TypeInsert = scalarType(pool = out.pool, name = "I32")
+    let opt: TypeInsert = optionalType(pool = i32.pool, wrapped = element)
+    var pairKids: Array<I32> = []
+    pairKids = pairKids.append(i32.id)
+    pairKids = pairKids.append(opt.id)
+    let pair: TypeInsert = intern(pool = opt.pool, kind = .typeClassTuple, name = "", kids = pairKids, ret = -1)
+    let errorType: TypeInsert = errorValueType(pool = pair.pool)
+    var resultKids: Array<I32> = []
+    resultKids = resultKids.append(pair.id)
+    resultKids = resultKids.append(errorType.id)
+    let result: TypeInsert = intern(pool = errorType.pool, kind = .typeClassResult, name = "Result", kids = resultKids, ret = -1)
     var done: CallResult = out
     done.pool = result.pool
     done.typeId = result.id
