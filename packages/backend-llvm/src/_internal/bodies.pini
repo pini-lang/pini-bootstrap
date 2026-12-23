@@ -2450,6 +2450,29 @@ emitAtomicCas|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: S
     out.text = name
     return out
 
+; 显式通道容量守卫：非正值走陷阱，不能落进运行时 `0 = 无界` 的口径。
+guardPositiveCapacity|func(ctx: BodyCtx, capacity: String,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    useExtern(use = out.externs, name = "pini_panic")
+    let at: I32 = out.label
+    out.label = at + 1
+    let failLabel: String = labelName(prefix = "chan.capacity.fail.", index = at)
+    let okLabel: String = labelName(prefix = "chan.capacity.ok.", index = at)
+    let validAt: I32 = out.temp
+    out.temp = validAt + 1
+    let valid: String = tempName(index = validAt)
+    appendLine(sink = out.lines, text = "  " + valid + " = icmp sgt i32 " + capacity + ", 0")
+    appendLine(sink = out.lines, text = "  br i1 " + valid + ", label %" + okLabel + ", label %" + failLabel)
+    appendLine(sink = out.lines, text = failLabel + ":")
+    let msgAt: I32 = internString(pool = out.strings, value = "Pini runtime error: channel capacity must be positive")
+    let msgId: I32 = out.temp
+    out.temp = msgId + 1
+    let msg: String = stringValue(lines = out.lines, pool = out.strings, index = msgAt, temp = msgId)
+    appendLine(sink = out.lines, text = "  call void @pini_panic(ptr " + msg + ")")
+    appendLine(sink = out.lines, text = "  unreachable")
+    appendLine(sink = out.lines, text = okLabel + ":")
+    return out
+
 ; 通道构造：`Chan<T>()` 无界、`Chan<T>(capacity = n)` 有界；元素宽度与标签录入句柄。
 ; 聚合元素在首次写入前登记成员钩子，与数组同规。
 emitChanNew|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
@@ -2473,6 +2496,7 @@ emitChanNew|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOu
         let cap: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
         out.ctx = cap.ctx
         capText = cap.text
+        out.ctx = guardPositiveCapacity(ctx = out.ctx, capacity = capText)
     useExtern(use = out.ctx.externs, name = "pini_chan_create")
     let id: I32 = out.ctx.temp
     out.ctx.temp = id + 1
