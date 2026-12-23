@@ -1,0 +1,244 @@
+; Raw 结构判据：`[[类型|impl Raw]]` 只是遵循入口，字段 / 成员须逐层为 Raw 类型。
+; 与宿主 RawConformance 同口径；遵循校验与泛型约束共用这一份。
+[raw_type|import]
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 类型所在位置：单元下标与声明节点下标（decls 池下标）；未找到时 unit 为 -1。
+(RawTypeLoc)
+unit: I32 = -1
+decl: I32 = -1
+
+rawTraitName|func() -> (String,):
+    return "Raw"
+
+isRawScalarName|func(_name: String,) -> (Bool,):
+    if _name == "I8" || _name == "U8" || _name == "I32" || _name == "I64" || _name == "U64" || _name == "F64" || _name == "Bool":
+        return true
+    return false
+
+rawMemberJoin|func(prefix: String, name: String,) -> (String,):
+    if len(prefix) == 0:
+        return name
+    return prefix + "." + name
+
+; 失败文案：与宿主 rawFailureDetail 同形，路径为空指类型自身不成立。
+rawFailureText|func(path: String, typeName: String,) -> (String,):
+    if len(path) == 0:
+        return "成员类型 " + typeName + " 不是 Raw 类型"
+    return "字段 / 成员 " + path + " 的类型 " + typeName + " 不是 Raw 类型"
+
+; 按名字找名义类型声明（结构 / 对象 / 枚举 / 给定）；跨单元同包查找。
+rawFindTypeDecl|func(units: Array<module_loader.CompilationUnit>, name: String,) -> (RawTypeLoc,):
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < len(unit.ast.items):
+            let decl: DeclNode = unit.ast.decls[unit.ast.items[d]]
+            if syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isEnumDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind):
+                let dn: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                if dn == name:
+                    var out: RawTypeLoc = RawTypeLoc()
+                    out.unit = u
+                    out.decl = unit.ast.items[d]
+                    return out
+            d = d + 1
+        u = u + 1
+    return RawTypeLoc()
+
+rawBodyDeclares|func(unit: CompilationUnit, decl: DeclNode, bytes: Array<U8>, traitName: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isImplementsDeclCode(kid.kind):
+            let tn: String = declaredTypeName(unit = unit, typeId = kid.typeId)
+            if tn == traitName:
+                return true
+        i = i + 1
+    return false
+
+rawBlocksDeclare|func(units: Array<CompilationUnit>, typeName: String, traitName: String,) -> (Bool,):
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var d: I32 = 0
+        while d < len(unit.ast.items):
+            let item: DeclNode = unit.ast.decls[unit.ast.items[d]]
+            if syntax.isImplDeclCode(item.kind) && syntax.isImplFormUniversal(item.blockForm):
+                let owner: String = decodeRange(bytes = bytes, start = item.nameStart, end = item.nameEnd)
+                if owner == typeName:
+                    var t: I32 = 0
+                    while t < len(item.implTraits):
+                        let tn: DeclNode = unit.ast.decls[item.implTraits[t]]
+                        let traitNameText: String = decodeRange(bytes = bytes, start = tn.nameStart, end = tn.nameEnd)
+                        if traitNameText == traitName:
+                            return true
+                        t = t + 1
+            d = d + 1
+        u = u + 1
+    return false
+
+; 该类型是否声明实现 Raw：类型体 `实现:` 行或通用实现块头两处都收。
+rawDeclaresRaw|func(units: Array<CompilationUnit>, typeName: String, loc: RawTypeLoc,) -> (Bool,):
+    if loc.unit < 0 || loc.unit >= len(units):
+        return false
+    let unit: CompilationUnit = units[loc.unit]
+    let decl: DeclNode = unit.ast.decls[loc.decl]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    if rawBodyDeclares(unit = unit, decl = decl, bytes = bytes, traitName = "Raw"):
+        return true
+    return rawBlocksDeclare(units = units, typeName = typeName, traitName = "Raw")
+
+; 指针目标是否可作 `*T`：标量或另一层指针（聚合值指针未落地）。
+rawPointerTargetNode|func(unit: CompilationUnit, bytes: Array<U8>, node: I32,) -> (Bool,):
+    if node < 0 || node >= len(unit.ast.types):
+        return false
+    let n: TypeNode = unit.ast.typeAt(node)
+    if syntax.isNamedTypeCode(n.kind):
+        let name: String = decodeRange(bytes = bytes, start = n.nameStart, end = n.nameEnd)
+        return isRawScalarName(name)
+    if syntax.isPointerTypeCode(n.kind) && len(n.kids) == 1:
+        return rawPointerTargetNode(unit = unit, bytes = bytes, node = n.kids[0])
+    return false
+
+; AST 类型节点的结构失败文案；通过答空串。depth 防递归类型无限下钻。
+rawAstNodeFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, node: I32, path: String, depth: I32,) -> (String,):
+    if node < 0 || node >= len(unit.ast.types) || depth > 12:
+        return ""
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let n: TypeNode = unit.ast.typeAt(node)
+    if syntax.isNamedTypeCode(n.kind):
+        let name: String = decodeRange(bytes = bytes, start = n.nameStart, end = n.nameEnd)
+        if isRawScalarName(name):
+            return ""
+        let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = name)
+        if loc.unit < 0:
+            return rawFailureText(path = path, typeName = name)
+        let ownerUnit: CompilationUnit = units[loc.unit]
+        let ownerDecl: DeclNode = ownerUnit.ast.decls[loc.decl]
+        if syntax.isObjectDeclCode(ownerDecl.kind):
+            return rawFailureText(path = path, typeName = "object " + name)
+        if syntax.isEnumDeclCode(ownerDecl.kind):
+            return rawFailureText(path = path, typeName = "枚举 " + name)
+        if !rawDeclaresRaw(units = units, typeName = name, loc = loc):
+            return rawFailureText(path = path, typeName = name + "（未声明实现 Raw）")
+        return rawFieldsFailure(units = units, unit = ownerUnit, decl = ownerDecl, path = path, depth = depth + 1)
+    if syntax.isPointerTypeCode(n.kind):
+        if len(n.kids) != 1 || !rawPointerTargetNode(unit = unit, bytes = bytes, node = n.kids[0]):
+            let target: TypeNode = unit.ast.typeAt(n.kids[0])
+            let targetName: String = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
+            return rawFailureText(path = path, typeName = "指针目标 " + targetName)
+        if syntax.isPointerTypeCode(unit.ast.typeAt(n.kids[0]).kind):
+            return rawAstNodeFailure(units = units, unit = unit, node = n.kids[0], path = rawMemberJoin(prefix = path, name = "指针目标"), depth = depth + 1)
+        return ""
+    if syntax.isTupleTypeCode(n.kind):
+        var i: I32 = 0
+        while i < len(n.kids):
+            let f: String = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = "第 " + countText(i + 1) + " 个元素"), depth = depth + 1)
+            if len(f) > 0:
+                return f
+            i = i + 1
+        return ""
+    if syntax.isOptionalTypeCode(n.kind) || syntax.isResultTypeCode(n.kind):
+        var i: I32 = 0
+        while i < len(n.kids):
+            let f: String = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = "实参 " + countText(i + 1)), depth = depth + 1)
+            if len(f) > 0:
+                return f
+            i = i + 1
+        return ""
+    if syntax.isGenericTypeCode(n.kind):
+        let gname: String = decodeRange(bytes = bytes, start = n.nameStart, end = n.nameEnd)
+        if gname == "Optional" || gname == "Result":
+            var i: I32 = 0
+            while i < len(n.kids):
+                let f: String = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = gname + " 第 " + countText(i + 1) + " 个实参"), depth = depth + 1)
+                if len(f) > 0:
+                    return f
+                i = i + 1
+            return ""
+        return rawFailureText(path = path, typeName = gname)
+    return rawFailureText(path = path, typeName = "函数 / 其他类型")
+
+; 字段逐个校验：按声明序，命中首个不满足项。
+rawFieldsFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, decl: DeclNode, path: String, depth: I32,) -> (String,):
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isFieldDeclCode(kid.kind):
+            let fname: String = decodeRange(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
+            let child: String = rawMemberJoin(prefix = path, name = fname)
+            if kid.typeId >= 0:
+                let f: String = rawAstNodeFailure(units = units, unit = unit, node = kid.typeId, path = child, depth = depth + 1)
+                if len(f) > 0:
+                    return f
+        i = i + 1
+    return ""
+
+; 声明面入口：对象 / 枚举直接否；结构 / 给定逐字段校验。
+rawTypeDeclFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, decl: DeclNode, typeName: String,) -> (String,):
+    if syntax.isObjectDeclCode(decl.kind):
+        return rawFailureText(path = "", typeName = "object " + typeName)
+    if syntax.isEnumDeclCode(decl.kind):
+        return rawFailureText(path = "", typeName = "枚举 " + typeName)
+    if !syntax.isStructDeclCode(decl.kind) && !syntax.isGivenDeclCode(decl.kind):
+        return rawFailureText(path = "", typeName = typeName)
+    return rawFieldsFailure(units = units, unit = unit, decl = decl, path = "", depth = 0)
+
+; 类型池条目判 Raw：供泛型约束求解；返回失败文案，通过答空串。
+rawPoolFailure|func(units: Array<CompilationUnit>, pool: TypePool, id: I32, path: String, depth: I32,) -> (String,):
+    if id < 0 || id >= len(pool.entries) || depth > 12:
+        return ""
+    let entry: TypeEntry = pool.entries[id]
+    if isTypeClass(kind = entry.kind, expected = .typeClassScalar):
+        if isRawScalarName(entry.name):
+            return ""
+        return rawFailureText(path = path, typeName = entry.name)
+    if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
+        if len(entry.kids) != 1:
+            return rawFailureText(path = path, typeName = "指针")
+        let target: TypeEntry = pool.entries[entry.kids[0]]
+        var targetOk: Bool = false
+        if isTypeClass(kind = target.kind, expected = .typeClassScalar) && isRawScalarName(target.name):
+            targetOk = true
+        elif isTypeClass(kind = target.kind, expected = .typeClassPointer):
+            targetOk = true
+        if !targetOk:
+            return rawFailureText(path = path, typeName = "指针目标 " + typeText(pool = pool, id = entry.kids[0]))
+        if isTypeClass(kind = target.kind, expected = .typeClassPointer):
+            return rawPoolFailure(units = units, pool = pool, id = entry.kids[0], path = rawMemberJoin(prefix = path, name = "指针目标"), depth = depth + 1)
+        return ""
+    if isTypeClass(kind = entry.kind, expected = .typeClassTuple):
+        var i: I32 = 0
+        while i < len(entry.kids):
+            let f: String = rawPoolFailure(units = units, pool = pool, id = entry.kids[i], path = rawMemberJoin(prefix = path, name = "第 " + countText(i + 1) + " 个元素"), depth = depth + 1)
+            if len(f) > 0:
+                return f
+            i = i + 1
+        return ""
+    if isTypeClass(kind = entry.kind, expected = .typeClassOptional) || isTypeClass(kind = entry.kind, expected = .typeClassResult):
+        var i: I32 = 0
+        while i < len(entry.kids):
+            let f: String = rawPoolFailure(units = units, pool = pool, id = entry.kids[i], path = rawMemberJoin(prefix = path, name = "实参 " + countText(i + 1)), depth = depth + 1)
+            if len(f) > 0:
+                return f
+            i = i + 1
+        return ""
+    if isTypeClass(kind = entry.kind, expected = .typeClassStruct):
+        let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = entry.name)
+        if loc.unit < 0:
+            return rawFailureText(path = path, typeName = entry.name)
+        let ownerUnit: CompilationUnit = units[loc.unit]
+        let ownerDecl: DeclNode = ownerUnit.ast.decls[loc.decl]
+        if syntax.isObjectDeclCode(ownerDecl.kind):
+            return rawFailureText(path = path, typeName = "object " + entry.name)
+        if syntax.isEnumDeclCode(ownerDecl.kind):
+            return rawFailureText(path = path, typeName = "枚举 " + entry.name)
+        if !rawDeclaresRaw(units = units, typeName = entry.name, loc = loc):
+            return rawFailureText(path = path, typeName = entry.name + "（未声明实现 Raw）")
+        return rawFieldsFailure(units = units, unit = ownerUnit, decl = ownerDecl, path = path, depth = depth + 1)
+    return rawFailureText(path = path, typeName = typeText(pool = pool, id = id))

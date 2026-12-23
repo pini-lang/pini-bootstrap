@@ -1,0 +1,58 @@
+[raw_type_test|import]
+module_loader = "../../module-loader"
+
+; 造单元：解析失败即断言，路径决定包归属。
+造单元|func(path: String, text: String,) -> (module_loader.CompilationUnit,):
+    let loaded: UnitLoad = module_loader.loadUnit(path = path, text = text)
+    assert(!loaded.failed, "样例应可解析：" + path)
+    return loaded.unit
+
+; 遵循检查只看 Raw 这一条：按类别与细节断言。
+Raw遵循数|func(units: Array<module_loader.CompilationUnit>,) -> (Array<TraitConformanceIssue>,):
+    return checkTraitConformances(units = units)
+
+; 全字段 Raw 的 struct 声明恢复 Raw：遵循检查通过。
+全Raw结构通过|test() -> ():
+    let 文本: String = "(点)\nx: I32 = 0\ny: U8 = 0\n\n[[点|impl Raw]]\n"
+    let 单元: CompilationUnit = 造单元(path = "packages/p/src/api/a.pini", text = 文本)
+    let issues: Array<TraitConformanceIssue> = Raw遵循数(units = [单元])
+    assert(len(issues) == 0, "全 Raw 字段应过")
+    return
+
+; 含 String 字段的 struct 声明恢复 Raw：报 Raw 结构校验未过并指到字段。
+String字段报Raw|test() -> ():
+    let 文本: String = "(文)\nx: I32 = 0\ns: String = \"x\"\n\n[[文|impl Raw]]\n"
+    let 单元: CompilationUnit = 造单元(path = "packages/p/src/api/a.pini", text = 文本)
+    let issues: Array<TraitConformanceIssue> = Raw遵循数(units = [单元])
+    assert(len(issues) == 1, "应只报一条，实得 ${len(issues)}")
+    assert(isTraitConformanceKind(kind = issues[0].kind, expected = .traitRawNotRaw), "类别应为 Raw 结构校验未过")
+    assert(issues[0].detail.contains("s") && issues[0].detail.contains("String"), "细节应指到字段 s")
+    return
+
+; 对象声明恢复 Raw：报 Raw 结构校验未过。
+对象报Raw|test() -> ():
+    let 文本: String = "{点}\nx: I32 = 0\n\n[[点|impl Raw]]\n"
+    let 单元: CompilationUnit = 造单元(path = "packages/p/src/api/a.pini", text = 文本)
+    let issues: Array<TraitConformanceIssue> = Raw遵循数(units = [单元])
+    assert(len(issues) == 1, "应只报一条")
+    assert(isTraitConformanceKind(kind = issues[0].kind, expected = .traitRawNotRaw), "对象不该是 Raw")
+    return
+
+; 类型池判 Raw：标量直接过，I16（无 IR 宽度）不过，含 String 字段的 struct 不过。
+池判Raw|test() -> ():
+    let 文本: String = "(点)\nx: I32 = 0\n\n[[点|impl Raw]]\n(文)\nx: I32 = 0\ns: String = \"x\"\n\n[[文|impl Raw]]\n"
+    let 单元: CompilationUnit = 造单元(path = "packages/p/src/api/a.pini", text = 文本)
+    var pool: TypePool = TypePool()
+    let sc: TypeResolution = internNamed(pool = pool, kind = .typeClassScalar, name = "I32")
+    pool = sc.pool
+    let bad: TypeResolution = internNamed(pool = pool, kind = .typeClassScalar, name = "I16")
+    pool = bad.pool
+    let okStruct: TypeResolution = internNamed(pool = pool, kind = .typeClassStruct, name = "点")
+    pool = okStruct.pool
+    let badStruct: TypeResolution = internNamed(pool = pool, kind = .typeClassStruct, name = "文")
+    pool = badStruct.pool
+    assert(len(rawPoolFailure(units = [单元], pool = pool, id = sc.root, path = "", depth = 0)) == 0, "I32 是 Raw")
+    assert(len(rawPoolFailure(units = [单元], pool = pool, id = bad.root, path = "", depth = 0)) > 0, "I16 不是 Raw")
+    assert(len(rawPoolFailure(units = [单元], pool = pool, id = okStruct.root, path = "", depth = 0)) == 0, "点全字段 Raw")
+    assert(len(rawPoolFailure(units = [单元], pool = pool, id = badStruct.root, path = "", depth = 0)) > 0, "文字段含 String")
+    return
