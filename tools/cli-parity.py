@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -319,6 +320,11 @@ def check_expectations(rows):
     return problems
 
 
+def reset_fixture_cache():
+    """清夹具构建缓存：检查文案随接口记录有无而变，入口统一从无记录状态量起。"""
+    shutil.rmtree(ROOT / "fixtures" / "test-basic" / ".build", ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="命令行对照夹具")
     parser.add_argument("--bless", action="store_true", help="重取期望与读数表")
@@ -327,6 +333,7 @@ def main():
     host = host_binary()
     mine_binary = self_binary()
     ensure_fresh(host, mine_binary)
+    reset_fixture_cache()
     rows = gather(load_cases(), host, mine_binary)
 
     if args.bless:
