@@ -1005,6 +1005,171 @@ walkTryStmt|func(unit: module_loader.CompilationUnit, stmtId: I32, roots: Array<
         return out
     return roots
 
+; 等待违例：上下文不匹配（E6-009）与 await 无可恢复续跑点（E6-010）的表达式节点号。
+(JoinViolations)
+mismatch: Array<I32> = []
+position: Array<I32> = []
+
+; 记一条违例：同一节点只记一次，闭包体可能被多条路径走到。
+addJoinViolation|func(items: Array<I32>, id: I32,) -> (Array<I32>,):
+    if containsId(items = items, value = id):
+        return items
+    return items.append(id)
+
+; 等待检查：从每个函数体出发走语句树，判 await/wait 的体匹配与可续跑位置。
+; 闭包体不继承外层异步标记，深度从一重数；handler 体与 defer 体不另加深度，与宿主检查器同规。
+collectJoinViolations|func(unit: module_loader.CompilationUnit,) -> (JoinViolations,):
+    var out: JoinViolations = JoinViolations()
+    let declCount: I32 = unit.ast.declCount()
+    var d: I32 = 0
+    while d < declCount:
+        let decl: DeclNode = unit.ast.decls[d]
+        if decl.body >= 0:
+            out = walkJoinBlock(unit = unit, blockId = decl.body, isAsync = decl.isAsync, depth = 1, out = out)
+        d = d + 1
+    return out
+
+; 可让出位置：体那一层语句根的四类之一 —— 裸表达式语句、var 初值、match 判别式与 try 的 operand。
+; try 透明，剥掉包装再看是不是 await；其它语句根答 -1。
+allowedAwaitJoinId|func(unit: module_loader.CompilationUnit, stmtId: I32,) -> (I32,):
+    let ast: Ast = unit.ast
+    var root: I32 = -1
+    if ast.isExpressionStmt(stmtId):
+        root = ast.stmtChild(id = stmtId, index = 0)
+    elif ast.isVariableStmt(stmtId):
+        root = ast.stmtChild(id = stmtId, index = 1)
+    elif ast.isMatchStmt(stmtId):
+        root = ast.stmtChild(id = stmtId, index = 0)
+    while root >= 0 && root < ast.exprCount() && ast.isTryExpr(root):
+        root = ast.childOf(id = root, index = 0)
+    if root >= 0 && root < ast.exprCount() && ast.isJoinExpr(root) && ast.isAwaitJoin(root):
+        return root
+    return -1
+
+; 走一块：块 kids 是语句，逐条交给语句侧。
+walkJoinBlock|func(unit: module_loader.CompilationUnit, blockId: I32, isAsync: Bool, depth: I32, out: JoinViolations,) -> (JoinViolations,):
+    var done: JoinViolations = out
+    if blockId < 0 || blockId >= unit.ast.stmtCount():
+        return done
+    let kids: Array<I32> = unit.ast.stmts[blockId].kids
+    var i: I32 = 0
+    while i < len(kids):
+        done = walkJoinStmt(unit = unit, stmtId = kids[i], isAsync = isAsync, depth = depth, out = done)
+        i = i + 1
+    return done
+
+; 走一条语句：可让出位置只在体那一层给；控制流子块深度加一，条件、返回与赋值一律不给位置。
+walkJoinStmt|func(unit: module_loader.CompilationUnit, stmtId: I32, isAsync: Bool, depth: I32, out: JoinViolations,) -> (JoinViolations,):
+    var done: JoinViolations = out
+    if stmtId < 0 || stmtId >= unit.ast.stmtCount():
+        return done
+    let ast: Ast = unit.ast
+    var allowed: I32 = -1
+    if depth == 1:
+        allowed = allowedAwaitJoinId(unit = unit, stmtId = stmtId)
+    if ast.isBlockStmt(stmtId):
+        return walkJoinBlock(unit = unit, blockId = stmtId, isAsync = isAsync, depth = depth + 1, out = done)
+    if ast.isExpressionStmt(stmtId):
+        return walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 0), isAsync = isAsync, allowedJoin = allowed, depth = depth, out = done)
+    if ast.isVariableStmt(stmtId):
+        return walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 1), isAsync = isAsync, allowedJoin = allowed, depth = depth, out = done)
+    if ast.isAssignStmt(stmtId):
+        done = walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 0), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+        return walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 1), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+    if ast.isReturnStmt(stmtId):
+        return walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 0), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+    if ast.isDetachStmt(stmtId):
+        return walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 0), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+    if ast.isDeferStmt(stmtId):
+        return walkJoinBlock(unit = unit, blockId = ast.stmtChild(id = stmtId, index = 0), isAsync = isAsync, depth = depth, out = done)
+    if ast.isWhileStmt(stmtId):
+        done = walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 0), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+        let kids: Array<I32> = ast.stmts[stmtId].kids
+        var i: I32 = 1
+        while i < len(kids):
+            done = walkJoinBlock(unit = unit, blockId = kids[i], isAsync = isAsync, depth = depth + 1, out = done)
+            i = i + 1
+        return done
+    if ast.isForStmt(stmtId):
+        done = walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 1), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+        let kids: Array<I32> = ast.stmts[stmtId].kids
+        var i: I32 = 2
+        while i < len(kids):
+            done = walkJoinBlock(unit = unit, blockId = kids[i], isAsync = isAsync, depth = depth + 1, out = done)
+            i = i + 1
+        return done
+    if ast.isIfStmt(stmtId):
+        let kids: Array<I32> = ast.stmts[stmtId].kids
+        let count: I32 = len(kids)
+        if count < 2:
+            return done
+        done = walkJoinExpr(unit = unit, exprId = kids[0], isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+        done = walkJoinBlock(unit = unit, blockId = kids[1], isAsync = isAsync, depth = depth + 1, out = done)
+        var i: I32 = 2
+        while i < count:
+            if i + 1 < count:
+                done = walkJoinExpr(unit = unit, exprId = kids[i], isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+                done = walkJoinBlock(unit = unit, blockId = kids[i + 1], isAsync = isAsync, depth = depth + 1, out = done)
+                i = i + 2
+            else:
+                done = walkJoinBlock(unit = unit, blockId = kids[i], isAsync = isAsync, depth = depth + 1, out = done)
+                i = i + 1
+        return done
+    if ast.isMatchStmt(stmtId):
+        let kids: Array<I32> = ast.stmts[stmtId].kids
+        if len(kids) < 1:
+            return done
+        done = walkJoinExpr(unit = unit, exprId = kids[0], isAsync = isAsync, allowedJoin = allowed, depth = depth, out = done)
+        var i: I32 = 1
+        while i + 1 < len(kids):
+            done = walkJoinExpr(unit = unit, exprId = kids[i], isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+            done = walkJoinBlock(unit = unit, blockId = kids[i + 1], isAsync = isAsync, depth = depth + 1, out = done)
+            i = i + 2
+        return done
+    if ast.isUnrollStmt(stmtId):
+        done = walkJoinExpr(unit = unit, exprId = ast.stmtChild(id = stmtId, index = 1), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+        return walkJoinBlock(unit = unit, blockId = ast.stmtChild(id = stmtId, index = 2), isAsync = isAsync, depth = depth + 1, out = done)
+    return done
+
+; 走表达式：等待节点按体匹配与位置判违例；函数字面量另起一体，try 透明并另走 handler 块。
+walkJoinExpr|func(
+    unit: module_loader.CompilationUnit,
+    exprId: I32,
+    isAsync: Bool,
+    allowedJoin: I32,
+    depth: I32,
+    out: JoinViolations,
+) -> (JoinViolations,):
+    var done: JoinViolations = out
+    let ast: Ast = unit.ast
+    if exprId < 0 || exprId >= ast.exprCount():
+        return done
+    let expr: ExprNode = ast.exprs[exprId]
+    if ast.isJoinExpr(exprId):
+        let awaits: Bool = ast.isAwaitJoin(exprId)
+        if awaits && !isAsync:
+            done.mismatch = addJoinViolation(items = done.mismatch, id = exprId)
+        elif awaits && exprId != allowedJoin:
+            done.position = addJoinViolation(items = done.position, id = exprId)
+        elif !awaits && isAsync:
+            done.mismatch = addJoinViolation(items = done.mismatch, id = exprId)
+        return walkJoinExpr(unit = unit, exprId = ast.childOf(id = exprId, index = 0), isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+    if ast.isFunctionExpr(exprId):
+        let closureBody: I32 = closureBodyOf(unit = unit, exprId = exprId)
+        if closureBody >= 0:
+            done = walkJoinBlock(unit = unit, blockId = closureBody, isAsync = expr.isAsync, depth = 1, out = done)
+        return done
+    if ast.isTryExpr(exprId):
+        done = walkJoinExpr(unit = unit, exprId = ast.childOf(id = exprId, index = 0), isAsync = isAsync, allowedJoin = allowedJoin, depth = depth, out = done)
+        if expr.body >= 0:
+            done = walkJoinBlock(unit = unit, blockId = expr.body, isAsync = isAsync, depth = depth, out = done)
+        return done
+    var k: I32 = 0
+    while k < len(expr.kids):
+        done = walkJoinExpr(unit = unit, exprId = expr.kids[k], isAsync = isAsync, allowedJoin = -1, depth = depth, out = done)
+        k = k + 1
+    return done
+
 ; 运算符位置：在左右操作数区间之间按字节找运算符拼写；缺席回落运算节点起点。
 operatorOffsetOf|func(bytes: Array<U8>, from: I32, to: I32, op: String,) -> (I32,):
     let target: Array<U8> = tempUtf8Bytes(op)
@@ -1074,6 +1239,7 @@ checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips
     var callees: Array<I32> = calleeNodeIds(unit = unit)
     let refs: Array<I32> = declReferenceExprs(unit = unit)
     let tryRoots: Array<I32> = collectTryRoots(unit = unit)
+    let joinViolations: JoinViolations = collectJoinViolations(unit = unit)
     var r: I32 = 0
     while r < len(refs):
         callees = callees.append(refs[r])
@@ -1116,7 +1282,15 @@ checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips
         elif unit.ast.isGenericExpr(i):
             out = checkGenericNode(env = env, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
         elif unit.ast.isJoinExpr(i):
-            out = checkJoinNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
+            var joinName: String = "wait"
+            if unit.ast.isAwaitJoin(i):
+                joinName = "await"
+            if containsId(items = joinViolations.mismatch, value = i):
+                out = appendExprError(out = out, unit = unit, offset = unit.ast.exprs[i].start, kind = .exprCallFailed, name = joinName, detail = "`await`/`wait` 与所在函数体不匹配：`await` 只能用于异步体（`=>`），`wait` 只能用于同步体（`->`）", code = "E6-009")
+            elif containsId(items = joinViolations.position, value = i):
+                out = appendExprError(out = out, unit = unit, offset = unit.ast.exprs[i].start, kind = .exprCallFailed, name = joinName, detail = "`await` 落在没有可恢复续跑点的位置：它会让出当前任务，而这里回不到精确的续跑点", code = "E6-010")
+            else:
+                out = checkJoinNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         elif unit.ast.isTryExpr(i):
             out = checkTryNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
             if !containsId(items = tryRoots, value = i):
