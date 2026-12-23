@@ -8,12 +8,6 @@ package = "../../../../packages/package"
 module_loader = "../../../../packages/module-loader"
 semantics = "../../../../packages/semantics"
 
-; 单元附加表：每份单元旁挂记号与注释，位置换算与文档注释共用。
-(UnitExtras)
-path: String = ""
-tokens: Array<syntax.Token> = []
-comments: Array<syntax.Comment> = []
-
 ; 工作区根条目：实际根目录与单元路径前缀；单根前缀为空，多根按序号打前缀。
 (RootEntry)
 root: String = ""
@@ -31,7 +25,6 @@ memberReadyRevision: I32 = 0
 diagnosticReadyRevision: I32 = 0
 occurrenceReadyRevision: I32 = 0
 units: Array<module_loader.CompilationUnit> = []
-extras: Array<UnitExtras> = []
 env: semantics.MemberEnv = semantics.MemberEnv()
 types: semantics.ExprTypes = semantics.ExprTypes()
 diagnostics: Array<diagnosticsModule.Diagnostic> = []
@@ -301,8 +294,8 @@ sortRootPaths|func(_roots: Array<String>,) -> (Array<String>,):
         i = i + 1
     return out
 
-; 有效根：客户端根只认自身含 pini.toml 的目录，保持次序并去重。
-; 一个都不认时按打开文档派生最近清单根；仍为空则交单文件通道。
+; 有效根：客户端根只认自身含 pini.toml 的目录，保持次序并去重；
+; 打开文档落在其它清单根时派生该根并追加，全无清单者交单文件通道。
 effectiveWorkspaceRoots|func(_server: LspServer,) -> (Array<String>,):
     var roots: Array<String> = []
     var i: I32 = 0
@@ -313,14 +306,18 @@ effectiveWorkspaceRoots|func(_server: LspServer,) -> (Array<String>,):
             if len(root) > 0 && exists(root + "/pini.toml") && !hasTextItem(roots, root):
                 roots = roots.append(root)
         i = i + 1
-    if len(roots) > 0:
-        return roots
     var uris: Array<String> = []
     var d: I32 = 0
     while d < len(_server.documents):
         uris = uris.append(_server.documents[d].uri)
         d = d + 1
-    return derivedRootsOfUris(uris)
+    let derived: Array<String> = derivedRootsOfUris(uris)
+    var k: I32 = 0
+    while k < len(derived):
+        if !hasTextItem(roots, derived[k]):
+            roots = roots.append(derived[k])
+        k = k + 1
+    return roots
 
 ; 有效根：客户端根先升到最近工作区根；包根落在工作区内时按工作区装载，避免漏跨包与包内文件。
 ; 十六进制值：单个字符按数字或大小写字母取值，非法答负一。
@@ -949,7 +946,6 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     bgReport(input = input, stage = 1, percent = 10, status = 0)
     if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(root) == 0:
         state.units = []
-        state.extras = []
         state.diagnostics = []
         state.assembly = semantics.AssemblyState()
         state.fileCache = cache
@@ -1014,18 +1010,6 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     else:
         profileSetPhase(prof, "装载", 0)
     profileSetPhase(prof, "词法语法", syntaxMs)
-    ; 语法与词法视图：记号与旁路注释随单元缓存带出，不再重扫整份文本。
-    let extrasStart: I64 = nowMillis()
-    var extras: Array<UnitExtras> = []
-    var k: I32 = 0
-    while k < len(units):
-        var extra: UnitExtras = UnitExtras()
-        extra.path = units[k].path
-        extra.tokens = units[k].tokens
-        extra.comments = units[k].comments
-        extras = extras.append(extra)
-        k = k + 1
-    profileSetPhase(prof, "旁路记号", profileElapsed(extrasStart))
     bgReport(input = input, stage = 2, percent = 30, status = 0)
     if bgCancelled():
         bgReport(input = input, stage = 2, percent = 30, status = 2)
@@ -1036,7 +1020,6 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         fastReason = unitsSemanticallySameReason(fresh = units, previous = prevUnits)
     if fastReason == "":
         state.units = units
-        state.extras = extras
         state.rootEntries = prevRootEntries
         state.env = prevEnv
         state.types = prevTypes
@@ -1132,7 +1115,6 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
             env = assembly.env
             types = assembly.exprTypes
     state.units = units
-    state.extras = extras
     state.env = env
     state.types = types
     state.assembly = assembly
@@ -1150,7 +1132,6 @@ buildWorkspaceSnapshot|func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         member.diagnosticReadyRevision = input.prevRevision
         member.occurrenceReadyRevision = input.prevRevision
         member.units = state.units
-        member.extras = state.extras
         member.env = state.env
         member.types = state.types
         member.assembly = state.assembly
