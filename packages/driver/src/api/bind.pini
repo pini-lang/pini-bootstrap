@@ -2,6 +2,7 @@
 ; 起 clang 与扫 AST 的部分在同包的 bind_clang.pini；这一份不碰文件系统与进程，可直接单测。
 [bind|import]
 unicode = "../../../unicode"
+syntax = "../../../syntax"
 
 ; 翻译选项：与宿主同名开关一一对应；header 为空即缺位置参数。
 (BindOptions)
@@ -56,6 +57,30 @@ reason: String = ""
 ok: Bool = false
 returnType: String = ""
 params: Array<String> = []
+
+; 枚举常量用例：valueText 为空表示源码未写初值，按续号展开。
+(BindEnumCase)
+name: String = ""
+valueText: String = ""
+
+; 一条待翻译的 C 枚举：name 为标签名或 typedef 名，空串表示匿名且无 typedef 名。
+(BindEnumDecl)
+name: String = ""
+underlying: String = ""
+cases: Array<BindEnumCase> = []
+
+; 枚举翻译结果：成功给块文本与枚举名，失败给跳过名字与理由。
+(BindEnumResult)
+ok: Bool = false
+name: String = ""
+text: String = ""
+skipName: String = ""
+reason: String = ""
+
+; 十进制整数解析结果：ok 为零表示不是合法 I64 写法。
+(BindIntResult)
+ok: Bool = false
+value: I64 = 0
 
 ; 用法行：bind 子命令的开关清单，与 BindOptions 字段一一对应，顺序即解析顺序。
 bindUsageLine|func() -> (String,):
@@ -326,6 +351,12 @@ bindPiniValue|func(_spelling: String, _depth: I32, _names: Array<String>, _spell
         return out
     let words: Array<String> = bindTokens(trimmed)
     let key: String = words.join(" ")
+    if len(words) == 2 && words[0] == "enum":
+        let mapped: String = bindTypedefSpelling(_names, _spellings, "enum " + words[1])
+        if len(mapped) > 0:
+            out.ok = true
+            out.text = mapped
+        return out
     if key == "void":
         return out
     if key == "_Bool" || key == "bool":
@@ -565,6 +596,7 @@ bindRenderText|func(
     _options: BindOptions,
     _headerAbs: String,
     _tool: String,
+    _enums: Array<String>,
 ) -> (String,):
     var lines: Array<String> = []
     lines = lines.append("; 由 C 头文件翻译生成，勿手改。")
@@ -591,12 +623,172 @@ bindRenderText|func(
         lines = lines.append("; 本块含 |macro 条目：用到它们时，[ffi].headers 要声明来源头文件。")
     lines = lines.append("; 跳过 " + bindCountText(len(_skipped)) + " 条（结构体 / 枚举 / 函数式宏 / 认不出的类型），理由见 bind 报告。")
     lines = lines.append("")
+    i = 0
+    while i < len(_enums):
+        lines = lines.append(_enums[i])
+        lines = lines.append("")
+        i = i + 1
     lines = lines.append("[" + _block + "|foreign]")
     i = 0
     while i < len(_entries):
         lines = lines.append(_entries[i])
         i = i + 1
     return lines.join("\n") + "\n"
+
+; 名字转义：关键字与真假字面量作标识符时补反引号，其余原样。
+bindEscapeName|func(_name: String,) -> (String,):
+    if syntax.isKeywordWord(text = _name):
+        return "`" + _name + "`"
+    return _name
+
+; I64 极值由半数构造，避开大字面量在两侧求值不一致。
+bindI64Max|func() -> (I64,):
+    let half: I64 = 4611686018427387904
+    let below: I64 = half - 1
+    return below + half
+
+; 十进制整数转文本：最小负数单独写死，其余按位取模拼十进制。
+bindInt64Text|func(_value: I64,) -> (String,):
+    if _value == 0:
+        return "0"
+    if _value == 0 - bindI64Max() - 1:
+        return "-9223372036854775808"
+    var n: I64 = _value
+    var negative: Bool = false
+    if n < 0:
+        negative = true
+        n = 0 - n
+    var digits: String = ""
+    var ten: I64 = 10
+    while n > 0:
+        let digit: I32 = (n % ten) as I32
+        digits = "${chr(48 + digit)}" + digits
+        n = n / ten
+    if negative:
+        return "-" + digits
+    return digits
+
+; 解析 clang 给出的十进制常量：只收 I64 值域内写法，最小负数单独认。
+bindParseSignedInt|func(_text: String,) -> (BindIntResult,):
+    var out: BindIntResult = BindIntResult()
+    if len(_text) == 0:
+        return out
+    if _text == "-9223372036854775808":
+        out.ok = true
+        out.value = 0 - bindI64Max() - 1
+        return out
+    var negative: Bool = false
+    var start: I32 = 0
+    let first: I32 = ord(_text[0])
+    if first == 45:
+        negative = true
+        start = 1
+    elif first == 43:
+        start = 1
+    if start >= len(_text):
+        return out
+    let max: I64 = bindI64Max()
+    var value: I64 = 0
+    var ten: I64 = 10
+    var i: I32 = start
+    while i < len(_text):
+        let code: I32 = ord(_text[i])
+        if code < 48 || code > 57:
+            return out
+        let digit32: I32 = code - 48
+        let digit: I64 = digit32
+        if value > (max - digit) / ten:
+            return out
+        value = value * ten + digit
+        i = i + 1
+    out.ok = true
+    if negative:
+        out.value = 0 - value
+    else:
+        out.value = value
+    return out
+
+; 常量值能否落到目标标量：布尔只收真假两值，整数按各自值域判。
+bindEnumValueFits|func(_value: I64, _scalar: String,) -> (Bool,):
+    if _scalar == "I8":
+        return _value >= -128 && _value <= 127
+    if _scalar == "U8":
+        return _value >= 0 && _value <= 255
+    if _scalar == "I32":
+        return _value >= -2147483648 && _value <= 2147483647
+    if _scalar == "I64":
+        return true
+    if _scalar == "U64":
+        return _value >= 0
+    if _scalar == "Bool":
+        return _value == 0 || _value == 1
+    return false
+
+; 常量字面量：布尔写真假词，I64 最小负数拆成不溢出的减法，其余十进制。
+bindEnumValueLiteral|func(_value: I64, _scalar: String,) -> (String,):
+    if _scalar == "Bool":
+        if _value == 0:
+            return "false"
+        return "true"
+    if _scalar == "I64" && _value == 0 - bindI64Max() - 1:
+        return "-9223372036854775807 - 1"
+    return bindInt64Text(_value)
+
+; 失败结果：跳过名字与理由由调用方给。
+bindEnumSkipped|func(_name: String, _skipName: String, _reason: String,) -> (BindEnumResult,):
+    var out: BindEnumResult = BindEnumResult()
+    out.name = _name
+    out.skipName = _skipName
+    out.reason = _reason
+    return out
+
+; 枚举翻译：判名、底层标量与每个常量值；成功给 `[名]` 与 `[[名|impl Raw]]` 块文本。
+bindEnumBlock|func(_decl: BindEnumDecl, _longWidth: I32,) -> (BindEnumResult,):
+    if len(_decl.name) == 0:
+        var skipName: String = "(anonymous enum)"
+        if len(_decl.cases) > 0:
+            skipName = _decl.cases[0].name
+        return bindEnumSkipped("", skipName, "枚举不生成：匿名且无 typedef 名")
+    if len(_decl.cases) == 0:
+        return bindEnumSkipped(_decl.name, _decl.name, "枚举不生成：没有常量用例")
+    let none: Array<String> = []
+    let mapped: BindType = bindPiniValue(_decl.underlying, 0, none, none, _longWidth)
+    if !mapped.ok || mapped.text == "F64":
+        return bindEnumSkipped(_decl.name, _decl.name, "枚举不生成：底层宽度不在 IR（`" + _decl.underlying + "`）")
+    let scalar: String = mapped.text
+    let escapedName: String = bindEscapeName(_decl.name)
+    var lines: Array<String> = ["[" + escapedName + "]"]
+    var previous: I64 = 0
+    var havePrevious: Bool = false
+    var i: I32 = 0
+    while i < len(_decl.cases):
+        let item: BindEnumCase = _decl.cases[i]
+        var value: I64 = 0
+        if len(item.valueText) > 0:
+            let parsed: BindIntResult = bindParseSignedInt(item.valueText)
+            if !parsed.ok:
+                return bindEnumSkipped(_decl.name, _decl.name, "枚举不生成：常量 `" + item.name + "` 的值超出 `" + scalar + "` 的可表示范围")
+            value = parsed.value
+        elif havePrevious:
+            if previous == bindI64Max():
+                return bindEnumSkipped(_decl.name, _decl.name, "枚举不生成：常量 `" + item.name + "` 的值超出 `" + scalar + "` 的可表示范围")
+            value = previous + 1
+        else:
+            value = 0
+        if !bindEnumValueFits(value, scalar):
+            return bindEnumSkipped(_decl.name, _decl.name, "枚举不生成：常量 `" + item.name + "` 的值超出 `" + scalar + "` 的可表示范围")
+        let literal: String = bindEnumValueLiteral(value, scalar)
+        lines = lines.append(bindEscapeName(item.name) + ": " + scalar + " = " + literal)
+        previous = value
+        havePrevious = true
+        i = i + 1
+    lines = lines.append("")
+    lines = lines.append("[[" + escapedName + "|impl Raw]]")
+    var out: BindEnumResult = BindEnumResult()
+    out.ok = true
+    out.name = _decl.name
+    out.text = lines.join("\n")
+    return out
 
 ; 宏条目判定：文本里含 `|macro:` 标记即真。
 bindHasMacroEntry|func(_entries: Array<String>,) -> (Bool,):
