@@ -6,14 +6,18 @@ syntax = "../../../syntax"
 module_loader = "../../../module-loader"
 
 ; 尾部实参理由：空串表示放行；指针、String 与七种标量之外各给一句原因。
-tailTypeReason|func(pool: TypePool, id: I32,) -> (String,):
+tailTypeReason|func(units: Array<module_loader.CompilationUnit>, pool: TypePool, id: I32,) -> (String,):
     if id < 0 || id >= len(pool.entries):
         return "类型未定"
     let entry: TypeEntry = pool.entries[id]
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         return ""
+    if isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        if len(foreignConstantEnumUnderlying(units = units, name = entry.name)) > 0:
+            return ""
+        return "C 变参只收标量、指针、常量枚举与 String"
     if !isTypeClass(kind = entry.kind, expected = .typeClassScalar):
-        return "C 变参只收标量、指针与 String"
+        return "C 变参只收标量、指针、常量枚举与 String"
     if entry.name == "String":
         return ""
     if isForeignScalarName(entry.name):
@@ -126,13 +130,13 @@ readonlyWriteReason|func(env: MemberEnv, name: String,) -> (String,):
     return ""
 
 ; 尾部：固定前缀之后的实参逐个判；未定型的跳过，位置取实参起点。
-checkTailArgs|func(out: CallResult, site: CallSite, fixed: I32,) -> (CallResult,):
+checkTailArgs|func(units: Array<module_loader.CompilationUnit>, out: CallResult, site: CallSite, fixed: I32,) -> (CallResult,):
     var working: CallResult = out
     var i: I32 = fixed
     while i < len(site.args):
         let arg: CallArg = site.args[i]
         if arg.typeId >= 0:
-            let reason: String = tailTypeReason(pool = working.pool, id = arg.typeId)
+            let reason: String = tailTypeReason(units = units, pool = working.pool, id = arg.typeId)
             if len(reason) > 0:
                 let got: String = typeText(pool = working.pool, id = arg.typeId) + "（" + reason + "）"
                 return failCall(out = working, site = site, offset = arg.offset, kind = .callVarargsTail, expected = "C 标量、指针或 String", got = got)
@@ -170,4 +174,4 @@ checkForeignCall|func(env: MemberEnv, out: CallResult, site: CallSite, ref: Decl
         return matched
     if !varargs:
         return matched
-    return checkTailArgs(out = matched, site = site, fixed = len(sig.kids))
+    return checkTailArgs(units = env.units, out = matched, site = site, fixed = len(sig.kids))

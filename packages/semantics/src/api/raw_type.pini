@@ -92,16 +92,29 @@ rawDeclaresRaw|func(units: Array<CompilationUnit>, typeName: String, loc: RawTyp
         return true
     return rawBlocksDeclare(units = units, typeName = typeName, traitName = "Raw")
 
-; 指针目标是否可作 `*T`：标量或另一层指针（聚合值指针未落地）。
-rawPointerTargetNode|func(unit: CompilationUnit, bytes: Array<U8>, node: I32,) -> (Bool,):
+; 合法常量枚举作指针目标：声明实现 Raw 且底层为 Raw 标量；其余答假。
+rawConstantEnumTargetOk|func(units: Array<CompilationUnit>, name: String,) -> (Bool,):
+    let table: Array<ConstantEnumInfo> = buildConstantEnumTable(units = units)
+    let info: ConstantEnumInfo = findConstantEnum(entries = table, name = name)
+    if len(info.underlying) == 0:
+        return false
+    if !isRawScalarName(info.underlying):
+        return false
+    let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = name)
+    return rawDeclaresRaw(units = units, typeName = name, loc = loc)
+
+; 指针目标是否可作 `*T`：标量、合法常量枚举或另一层指针（聚合值指针未落地）。
+rawPointerTargetNode|func(units: Array<CompilationUnit>, unit: CompilationUnit, bytes: Array<U8>, node: I32,) -> (Bool,):
     if node < 0 || node >= len(unit.ast.types):
         return false
     let n: TypeNode = unit.ast.typeAt(node)
     if syntax.isNamedTypeCode(n.kind):
         let name: String = decodeRange(bytes = bytes, start = n.nameStart, end = n.nameEnd)
-        return isRawScalarName(name)
+        if isRawScalarName(name):
+            return true
+        return rawConstantEnumTargetOk(units = units, name = name)
     if syntax.isPointerTypeCode(n.kind) && len(n.kids) == 1:
-        return rawPointerTargetNode(unit = unit, bytes = bytes, node = n.kids[0])
+        return rawPointerTargetNode(units = units, unit = unit, bytes = bytes, node = n.kids[0])
     return false
 
 ; AST 类型节点的结构失败文案；通过答空串。depth 防递归类型无限下钻。
@@ -134,7 +147,9 @@ rawAstNodeFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, nod
             return rawFailureText(path = path, typeName = name + "（未声明实现 Raw）")
         return rawFieldsFailure(units = units, unit = ownerUnit, decl = ownerDecl, path = path, depth = depth + 1)
     if syntax.isPointerTypeCode(n.kind):
-        if len(n.kids) != 1 || !rawPointerTargetNode(unit = unit, bytes = bytes, node = n.kids[0]):
+        if len(n.kids) != 1:
+            return rawFailureText(path = path, typeName = "指针目标")
+        if !rawPointerTargetNode(units = units, unit = unit, bytes = bytes, node = n.kids[0]):
             let target: TypeNode = unit.ast.typeAt(n.kids[0])
             let targetName: String = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
             return rawFailureText(path = path, typeName = "指针目标 " + targetName)
@@ -221,6 +236,8 @@ rawPoolFailure|func(units: Array<CompilationUnit>, pool: TypePool, id: I32, path
         if isTypeClass(kind = target.kind, expected = .typeClassScalar) && isRawScalarName(target.name):
             targetOk = true
         elif isTypeClass(kind = target.kind, expected = .typeClassPointer):
+            targetOk = true
+        elif isTypeClass(kind = target.kind, expected = .typeClassEnum) && rawConstantEnumTargetOk(units = units, name = target.name):
             targetOk = true
         if !targetOk:
             return rawFailureText(path = path, typeName = "指针目标 " + typeText(pool = pool, id = entry.kids[0]))

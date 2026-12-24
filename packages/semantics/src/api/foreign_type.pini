@@ -168,6 +168,33 @@ isKnownForeignFlag|func(_name: String,) -> (Bool,):
         return true
     return _name == "varargs"
 
+; 常量枚举的 C 面底层标量：仅合法、底层为 Raw 标量且声明实现 Raw 的常量枚举；
+; 其余（普通枚举、非法常量枚举、未声明 Raw）答空串。
+foreignConstantEnumUnderlying|func(units: Array<module_loader.CompilationUnit>, name: String,) -> (String,):
+    let table: Array<ConstantEnumInfo> = buildConstantEnumTable(units = units)
+    let info: ConstantEnumInfo = findConstantEnum(entries = table, name = name)
+    if len(info.name) == 0:
+        return ""
+    if !isRawScalarName(info.underlying):
+        return ""
+    let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = name)
+    if !rawDeclaresRaw(units = units, typeName = name, loc = loc):
+        return ""
+    return info.underlying
+
+; 是否声明了常量用例的枚举（不看是否合法或 Raw）：诊断区分用。
+isConstantEnumName|func(units: Array<module_loader.CompilationUnit>, name: String,) -> (Bool,):
+    let table: Array<ConstantEnumInfo> = buildConstantEnumTable(units = units)
+    let info: ConstantEnumInfo = findConstantEnum(entries = table, name = name)
+    if len(info.name) > 0:
+        return true
+    let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = name)
+    if loc.unit < 0:
+        return false
+    let unit: CompilationUnit = units[loc.unit]
+    let decl: DeclNode = unit.ast.decls[loc.decl]
+    return syntax.isEnumDeclCode(decl.kind) && declHasConstantCase(unit = unit, decl = decl)
+
 ; 类别理由：不在白名单内的名字，按类别给一句可读的原因。
 foreignClassReason|func(_kind: TypeClass,) -> (String,):
     if isTypeClass(kind = _kind, expected = .typeClassStruct):
@@ -211,6 +238,7 @@ checkForeignScalar|func(
 checkForeignPointerTarget|func(
     out: ForeignTypeCheck,
     unit: module_loader.CompilationUnit,
+    units: Array<module_loader.CompilationUnit>,
     pool: TypePool,
     id: I32,
     name: String,
@@ -227,18 +255,27 @@ checkForeignPointerTarget|func(
         if isWidthOutsideIR(entry.name):
             return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeWidthNotInIR, name = name, detail = entry.name)
         return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = entry.name + " 不能作 `*T` 的目标")
+    if isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        if len(foreignConstantEnumUnderlying(units = units, name = entry.name)) > 0:
+            return out
+        if isConstantEnumName(units = units, name = entry.name):
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "`" + entry.name + "` 不能作 `*T` 的目标：常量枚举须声明实现 Raw 且底层为 Raw 标量")
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "`" + entry.name + "` 不能作 `*T` 的目标：普通枚举不是 Raw")
     if isTypeClass(kind = entry.kind, expected = .typeClassOpaque):
         return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "句柄是不透明指针，不能再套一层 `*`")
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         if len(entry.kids) == 0:
             return out
-        return checkForeignPointerTarget(out = out, unit = unit, pool = pool, id = entry.kids[0], name = name, offset = offset)
+        return checkForeignPointerTarget(out = out, unit = unit, units = units, pool = pool, id = entry.kids[0], name = name, offset = offset)
+    if len(rawPoolFailure(units = units, pool = pool, id = id, path = "", depth = 0)) == 0:
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = typeText(pool = pool, id = id) + " 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）")
     return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "指针目标只能是 C 标量或指针")
 
 ; 回调位：只收标量与指针；`Bool` 表示不同、`String` 与句柄没有回调侧的归属约定。
 checkForeignCallbackElement|func(
     out: ForeignTypeCheck,
     unit: module_loader.CompilationUnit,
+    units: Array<module_loader.CompilationUnit>,
     pool: TypePool,
     id: I32,
     positionText: String,
@@ -248,6 +285,13 @@ checkForeignCallbackElement|func(
     if id < 0 || id >= len(pool.entries):
         return out
     let entry: TypeEntry = pool.entries[id]
+    if isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        let underlying: String = foreignConstantEnumUnderlying(units = units, name = entry.name)
+        if len(underlying) == 0:
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "回调" + positionText + "的常量枚举须声明实现 Raw 且底层为 Raw 标量")
+        if underlying == "Bool":
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackBoolean, name = name, detail = positionText)
+        return out
     if isTypeClass(kind = entry.kind, expected = .typeClassScalar):
         if entry.name == "Bool":
             return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackBoolean, name = name, detail = positionText)
@@ -263,13 +307,14 @@ checkForeignCallbackElement|func(
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         if len(entry.kids) == 0:
             return out
-        return checkForeignPointerTarget(out = out, unit = unit, pool = pool, id = entry.kids[0], name = name, offset = offset)
+        return checkForeignPointerTarget(out = out, unit = unit, units = units, pool = pool, id = entry.kids[0], name = name, offset = offset)
     return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "回调" + positionText + "只能是 C 标量或指针")
 
 ; 回调签名：逐个形参加至多一个返回；空返回按 `()` 处理，不算元组。
 checkForeignCallback|func(
     out: ForeignTypeCheck,
     unit: module_loader.CompilationUnit,
+    units: Array<module_loader.CompilationUnit>,
     pool: TypePool,
     entry: TypeEntry,
     name: String,
@@ -278,19 +323,20 @@ checkForeignCallback|func(
     var working: ForeignTypeCheck = out
     var i: I32 = 0
     while i < len(entry.kids):
-        working = checkForeignCallbackElement(out = working, unit = unit, pool = pool, id = entry.kids[i], positionText = "参数", name = name, offset = offset)
+        working = checkForeignCallbackElement(out = working, unit = unit, units = units, pool = pool, id = entry.kids[i], positionText = "参数", name = name, offset = offset)
         i = i + 1
     if entry.ret < 0 || entry.ret >= len(pool.entries):
         return working
     let ret: TypeEntry = pool.entries[entry.ret]
     if isTypeClass(kind = ret.kind, expected = .typeClassTuple) && len(ret.kids) == 0:
         return working
-    return checkForeignCallbackElement(out = working, unit = unit, pool = pool, id = entry.ret, positionText = "返回", name = name, offset = offset)
+    return checkForeignCallbackElement(out = working, unit = unit, units = units, pool = pool, id = entry.ret, positionText = "返回", name = name, offset = offset)
 
 ; 一个位置上的类型：白名单只此一张，位置只改 `String` 与句柄的成立条件。
 checkForeignValue|func(
     out: ForeignTypeCheck,
     unit: module_loader.CompilationUnit,
+    units: Array<module_loader.CompilationUnit>,
     pool: TypePool,
     id: I32,
     position: ForeignPosition,
@@ -302,6 +348,12 @@ checkForeignValue|func(
     let entry: TypeEntry = pool.entries[id]
     if isTypeClass(kind = entry.kind, expected = .typeClassScalar):
         return checkForeignScalar(out = out, unit = unit, typeName = entry.name, position = position, name = name, offset = offset)
+    if isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        if len(foreignConstantEnumUnderlying(units = units, name = entry.name)) > 0:
+            return out
+        if isConstantEnumName(units = units, name = entry.name):
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "常量枚举须声明实现 Raw 且底层为 Raw 标量")
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = foreignClassReason(entry.kind))
     if isTypeClass(kind = entry.kind, expected = .typeClassOpaque):
         if isForeignPosition(position = position, expected = .foreignPositionData):
             return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "外部数据符号只能是标量或指针")
@@ -309,11 +361,11 @@ checkForeignValue|func(
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         if len(entry.kids) == 0:
             return out
-        return checkForeignPointerTarget(out = out, unit = unit, pool = pool, id = entry.kids[0], name = name, offset = offset)
+        return checkForeignPointerTarget(out = out, unit = unit, units = units, pool = pool, id = entry.kids[0], name = name, offset = offset)
     if isTypeClass(kind = entry.kind, expected = .typeClassFunction):
         if !isForeignPosition(position = position, expected = .foreignPositionParam):
             return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackOutsideParameter, name = name, detail = "返回位没有可持有的一等函数指针值")
-        return checkForeignCallback(out = out, unit = unit, pool = pool, entry = entry, name = name, offset = offset)
+        return checkForeignCallback(out = out, unit = unit, units = units, pool = pool, entry = entry, name = name, offset = offset)
     if isTypeClass(kind = entry.kind, expected = .typeClassTuple):
         if len(entry.kids) == 0 && isForeignPosition(position = position, expected = .foreignPositionResult):
             return out
@@ -346,6 +398,7 @@ checkForeignFlags|func(out: ForeignTypeCheck, unit: module_loader.CompilationUni
 checkForeignSymbol|func(
     out: ForeignTypeCheck,
     unit: module_loader.CompilationUnit,
+    units: Array<module_loader.CompilationUnit>,
     unitIndex: I32,
     types: TypeTable,
     declId: I32,
@@ -366,33 +419,40 @@ checkForeignSymbol|func(
     if !isFunction && containsFlagText(items = foreignFlagTexts(ast = unit.ast, bytes = bytes, decl = symbol), name = "macro") && !isForeignScalarType(pool = types.pool, id = typeId):
         return appendForeignTypeError(out = working, unit = unit, offset = symbol.start, kind = .foreignMacroNotScalar, name = name, detail = "只收 I8 / U8 / I32 / I64 / U64 / F64 / Bool；字符串、指针与结构宏不进常量面")
     if !isFunction:
-        return checkForeignValue(out = working, unit = unit, pool = types.pool, id = typeId, position = .foreignPositionData, name = name, offset = symbol.start)
+        return checkForeignValue(out = working, unit = unit, units = units, pool = types.pool, id = typeId, position = .foreignPositionData, name = name, offset = symbol.start)
     let entry: TypeEntry = types.pool.entries[typeId]
     var i: I32 = 0
     while i < len(entry.kids):
-        working = checkForeignValue(out = working, unit = unit, pool = types.pool, id = entry.kids[i], position = .foreignPositionParam, name = name, offset = symbol.start)
+        working = checkForeignValue(out = working, unit = unit, units = units, pool = types.pool, id = entry.kids[i], position = .foreignPositionParam, name = name, offset = symbol.start)
         i = i + 1
-    return checkForeignValue(out = working, unit = unit, pool = types.pool, id = entry.ret, position = .foreignPositionResult, name = name, offset = symbol.start)
+    return checkForeignValue(out = working, unit = unit, units = units, pool = types.pool, id = entry.ret, position = .foreignPositionResult, name = name, offset = symbol.start)
 
 ; 外部块：逐条判符号，块名不参与；条目顺序即错误顺序，最后统一排序。
-checkForeignBlock|func(out: ForeignTypeCheck, unit: module_loader.CompilationUnit, unitIndex: I32, types: TypeTable, decl: syntax.DeclNode,) -> (ForeignTypeCheck,):
+checkForeignBlock|func(
+    out: ForeignTypeCheck,
+    unit: module_loader.CompilationUnit,
+    units: Array<module_loader.CompilationUnit>,
+    unitIndex: I32,
+    types: TypeTable,
+    decl: syntax.DeclNode,
+) -> (ForeignTypeCheck,):
     var working: ForeignTypeCheck = out
     var i: I32 = 0
     while i < len(decl.kids):
         let symbol: DeclNode = unit.ast.decls[decl.kids[i]]
         if syntax.isForeignSymbolCode(symbol.kind):
-            working = checkForeignSymbol(out = working, unit = unit, unitIndex = unitIndex, types = types, declId = decl.kids[i], symbol = symbol)
+            working = checkForeignSymbol(out = working, unit = unit, units = units, unitIndex = unitIndex, types = types, declId = decl.kids[i], symbol = symbol)
         i = i + 1
     return working
 
 ; 一个单元：只走顶层外部块，其余声明不归本层。
-checkForeignUnit|func(out: ForeignTypeCheck, unit: module_loader.CompilationUnit, unitIndex: I32, types: TypeTable,) -> (ForeignTypeCheck,):
+checkForeignUnit|func(out: ForeignTypeCheck, unit: module_loader.CompilationUnit, units: Array<module_loader.CompilationUnit>, unitIndex: I32, types: TypeTable,) -> (ForeignTypeCheck,):
     var working: ForeignTypeCheck = out
     var i: I32 = 0
     while i < len(unit.ast.items):
         let decl: DeclNode = unit.ast.decls[unit.ast.items[i]]
         if syntax.isForeignDeclCode(decl.kind):
-            working = checkForeignBlock(out = working, unit = unit, unitIndex = unitIndex, types = types, decl = decl)
+            working = checkForeignBlock(out = working, unit = unit, units = units, unitIndex = unitIndex, types = types, decl = decl)
         i = i + 1
     return working
 
@@ -431,7 +491,7 @@ checkForeignPackage|func(units: Array<module_loader.CompilationUnit>, types: Typ
         if !unitChecked(set = checked, at = u):
             u = u + 1
             continue
-        out = checkForeignUnit(out = out, unit = sorted[u], unitIndex = u, types = types)
+        out = checkForeignUnit(out = out, unit = sorted[u], units = sorted, unitIndex = u, types = types)
         u = u + 1
     out.errors = sortForeignTypeErrors(out.errors)
     out.failed = len(out.errors) > 0

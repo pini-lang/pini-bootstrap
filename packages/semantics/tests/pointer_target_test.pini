@@ -1,0 +1,57 @@
+; 声明级指针目标：`*T` 的目标只收七个 Raw 标量、合法常量枚举与另一层指针。
+; 判据逐声明与逐个标注走 AST，不依赖类型池；错误文案与宿主同口径。
+[pointer_target_test|import]
+module_loader = "../../module-loader"
+
+; 造指针单元：解析失败即断言，路径固定落在包内源目录。
+指针单元|func(text: String,) -> (module_loader.CompilationUnit,):
+    let loaded: UnitLoad = module_loader.loadUnit(path = "packages/p/src/api/p.pini", text = text)
+    assert(!loaded.failed, "样例应可解析")
+    return loaded.unit
+
+; 检查问题：单单元走声明级指针目标检查。
+指针问题|func(text: String,) -> (Array<PointerTargetIssue>,):
+    let units: Array<CompilationUnit> = [指针单元(text = text)]
+    return checkPointerTargets(units = units, checked = CheckSet())
+
+; 合法目标放行：标量、嵌套指针、合法 Raw 常量枚举在各声明位都通过。
+指针目标合法|test() -> ():
+    let 文本: String = "[颜色]\n红: I32 = 1\n绿: I32 = 2\n\n[[颜色|impl Raw]]\n\n(点)\nx: I32 = 0\n\n[[点|impl Raw]]\n\n(盒)\n色: *颜色 = nil\n数: *I32 = nil\n深: **U8 = nil\n\n((盒))\n取色|self() -> (*颜色,):\n    return self.色\n\n[配|given]\n当前: 颜色 = 颜色.红\n指针: *颜色 = nil\n\nf|func(p: *颜色, q: **I32,) -> (*颜色,):\n    return p\n"
+    let issues: Array<PointerTargetIssue> = 指针问题(text = 文本)
+    assert(len(issues) == 0, "合法指针目标不该报错")
+    return
+
+; 非法目标逐形：聚合未落地、缺 Raw 常量枚举、普通枚举、对象、非标量、宽度与复合形状。
+指针目标各形拒|test() -> ():
+    let 文本: String = "(点)\nx: I32 = 0\n\n[[点|impl Raw]]\n\n[颜色]\n红: I32 = 1\n\n[状态]\n甲\n乙\n\n{物}\ny: I32 = 0\n\nf|func(p: *点, q: *颜色, r: *状态, s: *物, t: *String, u: *I16, v: *Optional<I32>, w: *(I32, I64),) -> (*点,):\n    return p\n"
+    let issues: Array<PointerTargetIssue> = 指针问题(text = 文本)
+    assert(len(issues) == 9, "八个形参与返回各一条，实得 ${len(issues)}")
+    assert(issues[0].name == "点" && issues[0].detail.contains("Raw 成立但表示未落地"), "Raw 结构目标应指未落地")
+    assert(issues[1].name == "颜色" && issues[1].detail.contains("常量枚举"), "缺 Raw 常量枚举应单说")
+    assert(issues[2].name == "状态" && issues[2].detail.contains("不在 C 兼容白名单里"), "普通枚举应落白名单兜底")
+    assert(issues[3].name == "物" && issues[3].detail.contains("它是 object"), "对象目标应按 ARC 隔离说")
+    assert(issues[4].name == "String" && issues[4].detail.contains("有运行时表示"), "String 目标应说无 C 布局")
+    assert(issues[5].name == "I16" && issues[5].detail.contains("语言层有这个宽度"), "宽度例外应单说")
+    assert(issues[6].name == "Optional<I32>" && issues[6].detail.contains("Raw 成立但表示未落地"), "可选目标应指未落地")
+    assert(issues[7].name == "(I32, I64)" && issues[7].detail.contains("Raw 成立但表示未落地"), "元组目标应指未落地")
+    assert(issues[8].name == "点" && issues[8].detail.contains("Raw 成立但表示未落地"), "返回位目标同判")
+    return
+
+; 嵌套指针只报内层：外层目标是另一层指针，内层失败落在内层 `*` 起点。
+嵌套指针报内层|test() -> ():
+    let 文本: String = "(点)\nx: I32 = 0\n\n[[点|impl Raw]]\n\nf|func(p: **点,) -> (I32,):\n    return 0\n"
+    let issues: Array<PointerTargetIssue> = 指针问题(text = 文本)
+    assert(len(issues) == 1, "嵌套只应报一条，实得 ${len(issues)}")
+    assert(issues[0].name == "点", "应点名内层目标")
+    return
+
+; 声明位覆盖：字段、方法形参返回、给定字段、特征签名与枚举载荷都逐处过判。
+指针目标各声明位|test() -> ():
+    let 文本: String = "(点)\nx: I32 = 0\n\n[[点|impl Raw]]\n\n(壳)\np: *点 = nil\n\n((壳))\n取|self(q: *点,) -> (*点,):\n    return q\n\n[配|given]\n指针: *点 = nil\n\n<特征>\n抽(q: *点,) -> (*点,)\n\n[状态]\n甲(*点)\n"
+    let issues: Array<PointerTargetIssue> = 指针问题(text = 文本)
+    assert(len(issues) == 7, "六处标注加枚举载荷应报七条，实得 ${len(issues)}")
+    var i: I32 = 0
+    while i < len(issues):
+        assert(issues[i].detail.contains("Raw 成立但表示未落地"), "第 ${i} 条应是聚合未落地：" + issues[i].detail)
+        i = i + 1
+    return
