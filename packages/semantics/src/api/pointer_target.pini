@@ -1,0 +1,156 @@
+; 声明级指针目标：`*T` 的目标须是七个 Raw 标量、合法常量枚举或另一层指针。
+; 与宿主 Raw 判定同口径；聚合值 Raw 成立但表示未落地仍拒。错误统一复用 E4-001。
+[pointer_target|import]
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 指针目标问题：文件、位置指向指针节点、目标拼写与失败说明。
+(PointerTargetIssue)
+file: String = ""
+offset: I32 = 0
+name: String = ""
+detail: String = ""
+
+; 名称为 C 标量之外的名字时给出理由：宽度例外单列，其余落白名单兜底。
+pointerScalarSentence|func(name: String,) -> (String,):
+    if name == "I16" || name == "U16" || name == "U32" || name == "F32":
+        return "`" + name + "` 不能作 `*T` 的目标：语言层有这个宽度，IR 没有对应类型"
+    if name == "CChar":
+        return "`" + name + "` 不能作 `*T` 的目标：单字节字符没有独立的 IR 表示，用 `U8` 代替"
+    if name == "String" || name == "Char":
+        return "`" + name + "` 不能作 `*T` 的目标：有运行时表示，C 侧没有对应布局；传字节缓冲用 `*U8`"
+    if name == "StringHandle":
+        return "`" + name + "` 不能作 `*T` 的目标：本身已是不透明句柄，不许再套一层"
+    return "`" + name + "` 不能作 `*T` 的目标：不在 C 兼容白名单里"
+
+; 类型节点的源拼写：失败文案与诊断里点名目标用；越界答空串。
+pointerTypeText|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (String,):
+    if typeId < 0 || typeId >= unit.ast.typeCount():
+        return ""
+    let node: TypeNode = unit.ast.typeAt(typeId)
+    return decodeRange(bytes = bytes, start = node.start, end = node.end)
+
+; 目标失败句：可作目标答空串；否则给一句含目标名的成句说明。
+pointerTargetFailure|func(units: Array<module_loader.CompilationUnit>, unit: module_loader.CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (String,):
+    if typeId < 0 || typeId >= unit.ast.typeCount():
+        return "缺元素类型"
+    let node: TypeNode = unit.ast.typeAt(typeId)
+    if syntax.isPointerTypeCode(node.kind):
+        return ""
+    if syntax.isNamedTypeCode(node.kind):
+        let name: String = bareTypeName(name = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd))
+        if isRawScalarName(name):
+            return ""
+        let table: Array<ConstantEnumInfo> = buildConstantEnumTable(units = units)
+        let info: ConstantEnumInfo = findConstantEnum(entries = table, name = name)
+        if len(info.underlying) > 0:
+            let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = name)
+            if isRawScalarName(info.underlying) && rawDeclaresRaw(units = units, typeName = name, loc = loc):
+                return ""
+            return "`" + name + "` 里的 `" + name + "` 不能作 `*T` 的目标：常量枚举 " + name + " 的底层须为 Raw 标量且声明实现 Raw"
+        let owner: RawTypeLoc = rawFindTypeDecl(units = units, name = name)
+        if owner.unit >= 0:
+            let ownerDecl: DeclNode = units[owner.unit].ast.decls[owner.decl]
+            if syntax.isObjectDeclCode(ownerDecl.kind):
+                return "`" + name + "` 不能作 `*T` 的目标：它是 object，受 ARC 隔离"
+        if len(rawAstNodeFailure(units = units, unit = unit, node = typeId, path = "", depth = 0)) == 0:
+            return "`" + name + "` 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）"
+        return pointerScalarSentence(name = name)
+    let text: String = pointerTypeText(unit = unit, bytes = bytes, typeId = typeId)
+    if len(rawAstNodeFailure(units = units, unit = unit, node = typeId, path = "", depth = 0)) == 0:
+        return "`" + text + "` 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）"
+    return "`" + text + "` 不能作 `*T` 的目标：不在 C 兼容白名单里"
+
+; 追加问题：文件取单元路径，位置指向指针起点，目标名取元素拼写。
+appendPointerTargetIssue|func(
+    out: Array<PointerTargetIssue>,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    offset: I32,
+    targetId: I32,
+    detail: String,
+) -> (Array<PointerTargetIssue>,):
+    var issue: PointerTargetIssue = PointerTargetIssue()
+    issue.file = unit.path
+    issue.offset = offset
+    issue.name = pointerTypeText(unit = unit, bytes = bytes, typeId = targetId)
+    issue.detail = detail
+    return out.append(issue)
+
+; 递归校验一个类型标注里的全部 `*T`：先下钻元素再判本层目标，嵌套只报内层。
+checkPointerAnnotation|func(out: Array<PointerTargetIssue>, units: Array<module_loader.CompilationUnit>, unit: module_loader.CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (Array<PointerTargetIssue>,):
+    if typeId < 0 || typeId >= unit.ast.typeCount():
+        return out
+    let node: TypeNode = unit.ast.typeAt(typeId)
+    var done: Array<PointerTargetIssue> = out
+    if syntax.isPointerTypeCode(node.kind):
+        if len(node.kids) != 1:
+            return appendPointerTargetIssue(out = done, unit = unit, bytes = bytes, offset = node.start, targetId = typeId, detail = "缺元素类型")
+        let element: I32 = node.kids[0]
+        done = checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = element)
+        let failure: String = pointerTargetFailure(units = units, unit = unit, bytes = bytes, typeId = element)
+        if len(failure) > 0:
+            done = appendPointerTargetIssue(out = done, unit = unit, bytes = bytes, offset = node.start, targetId = element, detail = failure)
+        return done
+    var i: I32 = 0
+    while i < len(node.kids):
+        done = checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = node.kids[i])
+        i = i + 1
+    if syntax.isFunctionTypeCode(node.kind) && node.ret >= 0:
+        done = checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = node.ret)
+    return done
+
+; 函数签名：逐形参标注与返回标注；省略返回时 typeId 为负，跳过。
+checkFunctionPointerTargets|func(out: Array<PointerTargetIssue>, units: Array<module_loader.CompilationUnit>, unit: module_loader.CompilationUnit, bytes: Array<U8>, fn: DeclNode,) -> (Array<PointerTargetIssue>,):
+    var done: Array<PointerTargetIssue> = out
+    var i: I32 = 0
+    while i < len(fn.kids):
+        let param: DeclNode = unit.ast.decls[fn.kids[i]]
+        if syntax.isParamDeclCode(param.kind):
+            done = checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = param.typeId)
+        i = i + 1
+    return checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = fn.typeId)
+
+; 顶层声明：只走宿主同列的声明面 —— 结构 / 对象 / 枚举 / 给定 / 特征 / 实现块与函数。
+; 外部块由 FFI 判型另判，导出块与变量不进本面。
+checkDeclPointerTargets|func(out: Array<PointerTargetIssue>, units: Array<module_loader.CompilationUnit>, unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: DeclNode,) -> (Array<PointerTargetIssue>,):
+    var done: Array<PointerTargetIssue> = out
+    if syntax.isFunctionDeclCode(decl.kind):
+        return checkFunctionPointerTargets(out = done, units = units, unit = unit, bytes = bytes, fn = decl)
+    let isNominal: Bool = syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isEnumDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind)
+    let isImpl: Bool = syntax.isImplDeclCode(decl.kind) || syntax.isTraitImplCode(decl.kind) || syntax.isTraitDeclCode(decl.kind)
+    if !isNominal && !isImpl:
+        return done
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isFieldDeclCode(kid.kind):
+            done = checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = kid.typeId)
+        elif syntax.isVariantDeclCode(kid.kind):
+            var p: I32 = 0
+            while p < len(kid.kids):
+                let payload: DeclNode = unit.ast.decls[kid.kids[p]]
+                if syntax.isParamDeclCode(payload.kind):
+                    done = checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = payload.typeId)
+                p = p + 1
+        elif syntax.isFunctionDeclCode(kid.kind):
+            done = checkFunctionPointerTargets(out = done, units = units, unit = unit, bytes = bytes, fn = kid)
+        i = i + 1
+    return done
+
+; 检查入口：逐单元逐顶层声明过一遍；CheckSet 裁剪让按包缓存只算脏包。
+checkPointerTargets|func(units: Array<module_loader.CompilationUnit>, checked: CheckSet,) -> (Array<PointerTargetIssue>,):
+    var out: Array<PointerTargetIssue> = []
+    var u: I32 = 0
+    while u < len(units):
+        if !unitChecked(set = checked, at = u):
+            u = u + 1
+            continue
+        let unit: module_loader.CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var i: I32 = 0
+        while i < len(unit.ast.items):
+            out = checkDeclPointerTargets(out = out, units = units, unit = unit, bytes = bytes, decl = unit.ast.decls[unit.ast.items[i]])
+            i = i + 1
+        u = u + 1
+    return out

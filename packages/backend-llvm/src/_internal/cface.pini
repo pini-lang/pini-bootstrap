@@ -41,22 +41,6 @@ cParamList|func(module: ir.IrModule, item: ir.IrExportFunction,) -> (Array<Strin
         p = p + 1
     return out
 
-; 调用实参：串形参先复制一份，其余原样转交。
-callArgList|func(module: ir.IrModule, item: ir.IrExportFunction,) -> (Array<String>,):
-    var out: Array<String> = []
-    var slot: I32 = 0
-    var p: I32 = 0
-    while p < len(item.params):
-        let param: IrExportParam = item.params[p]
-        if !param.isUsing:
-            if isBorrowedString(pool = module.types, typeId = param.typeId):
-                out = out.append("ptr %s" + semantics.countText(slot))
-            else:
-                out = out.append(cEntrySpelling(pool = module.types, typeId = param.typeId) + " %a" + semantics.countText(slot))
-            slot = slot + 1
-        p = p + 1
-    return out
-
 ; 借出串的槽位：入口复制与出口归还各走一遍，两份清单同源。
 borrowSlots|func(module: ir.IrModule, item: ir.IrExportFunction,) -> (Array<I32>,):
     var out: Array<I32> = []
@@ -82,7 +66,7 @@ joinText|func(_parts: Array<String>,) -> (String,):
         i = i + 1
     return out
 
-; 一个导出函数的转发体：三条出口 —— 状态码、有值、空返回。
+; 一个导出函数的转发体：三条出口 —— 状态码、有值、空返回；取用位在入口取默认实例。
 exportFunctionText|func(module: ir.IrModule, item: ir.IrExportFunction, use: ExternUse,) -> (String,):
     var cParams: Array<String> = cParamList(module = module, item = item)
     let borrows: Array<I32> = borrowSlots(module = module, item = item)
@@ -91,18 +75,44 @@ exportFunctionText|func(module: ir.IrModule, item: ir.IrExportFunction, use: Ext
     if status && payload >= 0:
         cParams = cParams.append("ptr %out")
     let retSpelling: String = llvmTypeName(pool = module.types, typeId = item.returnType)
+    var setup: String = ""
+    var argParts: Array<String> = []
+    var slot: I32 = 0
+    var givenSlot: I32 = 0
+    var p: I32 = 0
+    while p < len(item.params):
+        let param: IrExportParam = item.params[p]
+        if param.isUsing:
+            let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = param.typeId)
+            let agg: String = llvmAggregateName(pool = module.types, typeId = param.typeId)
+            let g: String = semantics.countText(givenSlot)
+            setup = setup + " %gEnd" + g + " = getelementptr " + agg + ", ptr null, i32 1\n"
+            setup = setup + " %gSize" + g + " = ptrtoint ptr %gEnd" + g + " to i64\n"
+            setup = setup + " %gBox" + g + " = call ptr @pini_given_get(ptr @" + givenSlotName(typeName = entry.name) + ", ptr @" + givenInitName(typeName = entry.name) + ", i64 %gSize" + g + ")\n"
+            useExtern(use = use, name = "pini_given_get")
+            argParts = argParts.append("ptr %gBox" + g)
+            givenSlot = givenSlot + 1
+        else:
+            let n: String = semantics.countText(slot)
+            if isBorrowedString(pool = module.types, typeId = param.typeId):
+                argParts = argParts.append("ptr %s" + n)
+            else:
+                argParts = argParts.append(cEntrySpelling(pool = module.types, typeId = param.typeId) + " %a" + n)
+            slot = slot + 1
+        p = p + 1
     var head: String = "define "
     if status:
         head = head + "i32 @"
     else:
         head = head + retSpelling + " @"
     var body: String = head + item.cName + "(" + joinText(cParams) + ") {\n"
+    body = body + setup
     var b: I32 = 0
     while b < len(borrows):
         useExtern(use = use, name = "pini_str_dup")
         body = body + " %s" + semantics.countText(borrows[b]) + " = call ptr @pini_str_dup(ptr %a" + semantics.countText(borrows[b]) + ")\n"
         b = b + 1
-    let args: String = joinText(callArgList(module = module, item = item))
+    let args: String = joinText(argParts)
     let callee: String = "@" + ir.mangleName(name = item.pinName) + "(" + args + ")"
     var prefix: String = ""
     if len(item.errorCodes) > 0:
@@ -226,6 +236,15 @@ prepareExportGivens|func(module: ir.IrModule, bundle: EmitPass,) -> ():
         let typeId: I32 = findTypeByName(pool = module.types, name = module.cSurface.storages[i].typeName)
         if typeId >= 0:
             bundle.givenDefs = ensureGivenDefs(defs = bundle.givenDefs, module = module, typeId = typeId, use = bundle.externs)
+        i = i + 1
+    i = 0
+    while i < len(module.cSurface.functions):
+        let item: IrExportFunction = module.cSurface.functions[i]
+        var p: I32 = 0
+        while p < len(item.params):
+            if item.params[p].isUsing:
+                bundle.givenDefs = ensureGivenDefs(defs = bundle.givenDefs, module = module, typeId = item.params[p].typeId, use = bundle.externs)
+            p = p + 1
         i = i + 1
     return
 

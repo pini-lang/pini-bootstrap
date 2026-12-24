@@ -1118,8 +1118,88 @@ if ! grep -q "calc_cfg_t\* calc_cfg_get(void);" "$work/calc-once.h"; then
 fi
 
 
+# 常量枚举 C 面：外部调用在两条通道按底层标量往返；导出头文件写标量、C 调用方读写一致。
+const_enum_fixture="$root/fixtures/const-enum-c"
+const_enum_ll="$work/const-enum-c.ll"
+const_enum_bin="$work/const-enum-c-tests"
+if ! "$pini" test "$const_enum_fixture" > "$const_enum_ll" 2>"$const_enum_ll.err"; then
+    echo " 行不通  [测试自检] 常量枚举 C 面夹具发射失败" >&2
+    cat "$const_enum_ll.err" >&2 || true
+    fail=1
+fi
+if [ ! -s "$const_enum_ll" ] || ! "$clang_bin" -o "$const_enum_bin" "$const_enum_ll" \
+    -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir" >/dev/null 2>&1; then
+    echo " 行不通  [测试自检] 常量枚举 C 面夹具链接失败" >&2
+    fail=1
+else
+    const_out="$(cd "$const_enum_fixture" && "$const_enum_bin" 2>&1)"
+    case "$const_out" in
+    *"热极"*"热极"*"1 通过, 0 失败"*) : ;;
+    *)
+        echo " 行不通  [测试自检] 常量枚举 C 面发射通道读数不符：$const_out" >&2
+        fail=1
+        ;;
+    esac
+fi
+const_eval_out="$("$pini" test "$const_enum_fixture" --backend eval 2>&1)"
+case "$const_eval_out" in
+*"热极"*"热极"*"1 通过, 0 失败"*) : ;;
+*)
+    echo " 行不通  [测试自检] 常量枚举 C 面解释通道读数不符：$const_eval_out" >&2
+    fail=1
+    ;;
+esac
+cenum_fixture="$root/fixtures/cenum-export"
+cenum_ll="$work/cenum-export.ll"
+cenum_lib="$work/libcenumcalc.dylib"
+cenum_header="$work/calc.h"
+if ! "$pini" check "$cenum_fixture" > /dev/null 2>&1; then
+    echo " 行不通  [测试自检] 常量枚举导出夹具检查未过" >&2
+    fail=1
+fi
+if ! "$pini" emit "$cenum_fixture" 2>/dev/null | tail -n +3 > "$cenum_ll" || [ ! -s "$cenum_ll" ]; then
+    echo " 行不通  [测试自检] 常量枚举导出夹具发射失败" >&2
+    fail=1
+fi
+if ! "$clang_bin" -shared -o "$cenum_lib" "$cenum_ll" -L"$runtime_dir" -lPiniRuntime \
+    -Wl,-rpath,"$runtime_dir" >/dev/null 2>&1; then
+    echo " 行不通  [测试自检] 常量枚举导出夹具链接失败" >&2
+    fail=1
+fi
+if ! "$pini" emit "$cenum_fixture" --backend c 2>/dev/null | tail -n +3 > "$cenum_header"; then
+    echo " 行不通  [测试自检] 常量枚举导出头文件发射失败" >&2
+    fail=1
+fi
+if ! grep -q "int32_t calc_pick(int32_t);" "$cenum_header" || \
+    ! grep -q "int32_t calc_current(void);" "$cenum_header" || \
+    ! grep -q "int32_t current;" "$cenum_header"; then
+    echo " 行不通  [测试自检] 常量枚举导出头文件未按底层标量写出" >&2
+    fail=1
+fi
+if ! "$clang_bin" -o "$work/cenum-caller" "$cenum_fixture/caller.c" -I"$work" "$cenum_lib" \
+    -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir" -Wl,-rpath,"$work" >/dev/null 2>&1; then
+    echo " 行不通  [测试自检] 常量枚举 C 调用方编译失败" >&2
+    fail=1
+elif [ "$("$work/cenum-caller" 2>&1)" != "caller-ok" ]; then
+    echo " 行不通  [测试自检] 常量枚举 C 调用方往返读数不符" >&2
+    fail=1
+fi
+if [ -x "$host_bin" ]; then
+    host_cenum_header="$work/calc-host.h"
+    if "$host_bin" emit "$cenum_fixture/pkg/src/api/calc.pini" --backend c > "$host_cenum_header" 2>/dev/null; then
+        if ! grep -q "int32_t calc_pick(int32_t);" "$host_cenum_header" || \
+            ! grep -q "int32_t current;" "$host_cenum_header"; then
+            echo " 行不通  [测试自检] 宿主常量枚举导出头文件未按底层标量写出" >&2
+            fail=1
+        fi
+    else
+        echo " 行不通  [测试自检] 宿主常量枚举导出头文件发射失败" >&2
+        fail=1
+    fi
+fi
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，JSON 通道两跑一致且可解析，C 头通道两跑一致且可编译，种子清单按摘要核对，安装前缀冒烟可搬走"
+echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，JSON 通道两跑一致且可解析，C 头通道两跑一致且可编译，常量枚举外部往返与导出往返一致，种子清单按摘要核对，安装前缀冒烟可搬走"
 exit 0
