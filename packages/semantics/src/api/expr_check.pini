@@ -97,7 +97,7 @@ hasName|func(items: Array<String>, value: String,) -> (Bool,):
 isValueQualifierName|func(name: String,) -> (Bool,):
     return name == "Optional"
 
-; 已知名字：自身与占位符、文件绑定名、顶层符号、导入别名、类型限定名、内建函数六处。
+; 已知名字：自身与占位符、文件绑定名、顶层符号、导入别名、类型限定名、内建函数与常量枚举用例名。
 knownName|func(env: MemberEnv, unit: module_loader.CompilationUnit, locals: Array<String>, name: String,) -> (Bool,):
     if len(name) == 0 || name == "_" || name == "self":
         return true
@@ -109,7 +109,15 @@ knownName|func(env: MemberEnv, unit: module_loader.CompilationUnit, locals: Arra
         return true
     if isValueQualifierName(name = name):
         return true
-    return findBuiltinFunction(functions = env.functions, name = name) >= 0
+    if findBuiltinFunction(functions = env.functions, name = name) >= 0:
+        return true
+    ; 常量枚举用例名按声明进模块级表面；重名由唯一候选取舍。
+    let caseOwner: String = uniqueCaseOwner(index = env.symbols, name = name)
+    if len(caseOwner) > 0:
+        let info: ConstantEnumInfo = findConstantEnum(entries = env.constantEnums, name = caseOwner)
+        if len(info.underlying) > 0 && constantCaseOf(info = info, caseName = name).found:
+            return true
+    return false
 
 ; 局部绑定名：参数、变量、遍历与匹配绑定；不含顶层声明名，供排除遮蔽用。
 localOnlyNames|func(unit: module_loader.CompilationUnit,) -> (Array<String>,):
@@ -426,6 +434,18 @@ checkCallNode|func(
             return out
         return appendExprError(out = out, unit = unit, offset = calleeExpr.start, kind = .exprUndefined, name = name, detail = "文件内没有这个函数", code = "E3-002")
     if site.symbol >= 0:
+        let constantInfo: ConstantEnumInfo = findConstantEnum(entries = env.constantEnums, name = name)
+        if len(constantInfo.underlying) > 0:
+            ; 常量枚举显式构造：恰好一个实参，实参类型须与该枚举底层标量一致。
+            let callKids: Array<I32> = unit.ast.exprs[node].kids
+            if len(callKids) != 2:
+                return appendExprError(out = out, unit = unit, offset = unit.ast.exprs[node].start, kind = .exprCallFailed, name = name, detail = "常量枚举显式构造 `名(整数)` 取恰好 1 个实参", code = "E4-002")
+            let argType: I32 = exprTypeAt(table = types, unit = unitIndex, node = callKids[1])
+            if argType >= 0 && argType < len(env.types.pool.entries):
+                let argEntry: TypeEntry = env.types.pool.entries[argType]
+                if !(isTypeClass(kind = argEntry.kind, expected = .typeClassScalar) && argEntry.name == constantInfo.underlying):
+                    return appendExprError(out = out, unit = unit, offset = unit.ast.exprs[node].start, kind = .exprCallFailed, name = name, detail = "常量枚举 `" + name + "` 显式构造的实参须是 `" + constantInfo.underlying + "`，实得 " + typeText(pool = env.types.pool, id = argType), code = "E4-001")
+            return out
         let ref: DeclRef = symbolDecl(env = env, symbol = site.symbol)
         if ref.unit >= 0 && syntax.isForeignSymbolCode(env.units[ref.unit].ast.decls[ref.decl].kind):
             if !inUnsafeRange(ranges = ranges, offset = calleeExpr.start):
@@ -1229,6 +1249,45 @@ checkBinaryNode|func(
     let detail: String = "运算符 " + op + " 期望 " + result.error.expected + "，实得 " + result.error.got
     return appendExprError(out = out, unit = unit, offset = at, kind = .exprOperandMismatch, name = "", detail = detail, code = "E4-001")
 
+; 显式转换：常量枚举只许 `as 底层标量` 取整数；转到常量枚举要走 `名(整数)` 显式构造。
+checkCastNode|func(
+    env: MemberEnv,
+    unit: module_loader.CompilationUnit,
+    unitIndex: I32,
+    types: ExprTypes,
+    node: I32,
+    out: ExprCheck,
+) -> (ExprCheck,):
+    let expr: ExprNode = unit.ast.exprAt(node)
+    if expr.typeId < 0 || expr.typeId >= unit.ast.typeCount():
+        return out
+    let targetNode: TypeNode = unit.ast.typeAt(expr.typeId)
+    if !syntax.isNamedTypeCode(targetNode.kind):
+        return out
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let targetName: String = decodeRange(bytes = bytes, start = targetNode.nameStart, end = targetNode.nameEnd)
+    let targetInfo: ConstantEnumInfo = findConstantEnum(entries = env.constantEnums, name = targetName)
+    let operand: I32 = unit.ast.childOf(id = node, index = 0)
+    var at: I32 = expr.start
+    if operand >= 0:
+        at = operatorOffsetOf(bytes = bytes, from = unit.ast.exprs[operand].end, to = expr.end, op = "as")
+    if len(targetInfo.underlying) > 0:
+        return appendExprError(out = out, unit = unit, offset = at, kind = .exprOperandMismatch, name = targetName, detail = "不能转换到常量枚举 `" + targetName + "`：整数改用 `" + targetName + "(整数)` 显式构造", code = "E4-001")
+    if operand < 0:
+        return out
+    let operandType: I32 = exprTypeAt(table = types, unit = unitIndex, node = operand)
+    if operandType < 0 || operandType >= len(env.types.pool.entries):
+        return out
+    let entry: TypeEntry = env.types.pool.entries[operandType]
+    if !isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        return out
+    let info: ConstantEnumInfo = findConstantEnum(entries = env.constantEnums, name = entry.name)
+    if len(info.underlying) == 0:
+        return out
+    if targetName != info.underlying:
+        return appendExprError(out = out, unit = unit, offset = at, kind = .exprOperandMismatch, name = entry.name, detail = "常量枚举 `" + entry.name + "` 只许 `as " + info.underlying + "`，实得 `" + targetName + "`", code = "E4-001")
+    return out
+
 ; 单元检查：逐个表达式节点分派；同一节点只走一条分支。
 ; 被调名字由调用节点报（未定义函数是 E3-002），标识符扫描跳过它，免得同一名字报两条。
 checkUnitExprs|func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (ExprCheck,):
@@ -1293,6 +1352,8 @@ checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips
                 out = noteIndexGaps(unit = unit, unitIndex = unitIndex, node = i, types = types, out = out)
         elif unit.ast.isBinaryExpr(i):
             out = checkBinaryNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
+        elif unit.ast.isCastExpr(i):
+            out = checkCastNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         elif unit.ast.isGenericExpr(i):
             out = checkGenericNode(env = env, unit = unit, bytes = bytes, shadow = shadow, node = i, out = out)
         elif unit.ast.isJoinExpr(i):

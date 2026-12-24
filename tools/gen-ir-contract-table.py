@@ -49,6 +49,8 @@ SECTION_FAMILY = {
     "2.18": "lazyRef",
     # 2.19 陷阱：与调用同族 —— 断言与 panic 都是「不返回的调用」。
     "2.19": "calls",
+    # 2.20 常量枚举文本：读的是枚举值的常量表，与标签值读取同族。
+    "2.20": "resultAndOptional",
 }
 
 NODE_FAMILY = {"foreignDataAddress": "pointers"}

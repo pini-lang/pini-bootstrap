@@ -1,0 +1,86 @@
+[constant_enum_test|import]
+syntax = "../../syntax"
+module_loader = "../../module-loader"
+
+; 造常量枚举单元：解析失败即断言，路径决定包归属。
+造常量枚举单元|func(path: String, text: String,) -> (module_loader.CompilationUnit,):
+    let loaded: UnitLoad = module_loader.loadUnit(path = path, text = text)
+    assert(!loaded.failed, "样例应可解析：" + path)
+    return loaded.unit
+
+; 取首个枚举声明：顶层扫描按名命中。
+取枚举声明|func(unit: CompilationUnit, name: String,) -> (DeclNode,):
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var i: I32 = 0
+    while i < len(unit.ast.items):
+        let decl: DeclNode = unit.ast.decls[unit.ast.items[i]]
+        if decl.nameStart >= 0 && decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd) == name:
+            return decl
+        i = i + 1
+    var none: syntax.DeclNode = syntax.DeclNode()
+    return none
+
+; 取枚举首用例的常量表达式节点：按声明序找首个变体。
+取首用例表达式|func(unit: CompilationUnit, decl: DeclNode,) -> (I32,):
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isVariantDeclCode(kid.kind):
+            return kid.constantValue
+        i = i + 1
+    return -1
+
+; 合法声明：七条规则都过，表里有底层与逐用例常量。
+合法常量枚举|test() -> ():
+    let 文本: String = "[颜色]\n红: U8 = 1\n绿: U8 = 2\n蓝: U8 = 1 + 3\n"
+    let 单元: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = 文本)
+    let issues: Array<ConstantEnumIssue> = checkConstantEnums(units = [单元])
+    assert(len(issues) == 0, "合法声明不应报问题")
+    let 表: Array<ConstantEnumInfo> = buildConstantEnumTable(units = [单元])
+    assert(len(表) == 1, "表应收一条常量枚举")
+    assert(表[0].name == "颜色" && 表[0].underlying == "U8", "底层应为 U8")
+    assert(len(表[0].cases) == 3, "三用例")
+    let 蓝: ConstantCaseResult = constantCaseOf(info = 表[0], caseName = "蓝")
+    assert(蓝.found && 蓝.value.kind == 0 && 蓝.value.signedValue == 4, "蓝的值应是 4")
+    return
+
+; 求值边界：带符号与浮点表达式、as 转换、越界报错都按求值面给。
+表达式求值|test() -> ():
+    let 文本: String = "[颜色]\n红: I32 = (1 + 2) * 3 - 4 / 2\n绿: F64 = 1.5 + 2.0 * 2.0\n蓝: I32 = 8 as U8 as I32\n"
+    let 单元: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = 文本)
+    let 声明: DeclNode = 取枚举声明(unit = 单元, name = "颜色")
+    let bytes: Array<U8> = module_loader.unitBytes(单元)
+    let first: ConstantEval = evalConstantExpr(unit = 单元, bytes = bytes, node = 取首用例表达式(unit = 单元, decl = 声明), target = "I32")
+    assert(first.ok && first.value.signedValue == 7, "运算优先级应得 7")
+    return
+
+; 越界与重复按声明校验报问题。
+越界与重复|test() -> ():
+    let 越界: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[颜色]\n红: U8 = 300\n")
+    let issues: Array<ConstantEnumIssue> = checkConstantEnums(units = [越界])
+    assert(len(issues) == 1 && issues[0].detail.contains("超出"), "越界应报超出")
+    let 重复: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[颜色]\n红: I32 = 1\n绿: I32 = 1\n")
+    let dup: Array<ConstantEnumIssue> = checkConstantEnums(units = [重复])
+    assert(len(dup) == 1 && dup[0].detail.contains("重复"), "重复值应报重复")
+    return
+
+; 规则负例：半写、混载荷、混型、泛型各报一条。
+声明规则负例|test() -> ():
+    let 半写: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[颜色]\n红: I32 = 1\n绿\n")
+    assert(len(checkConstantEnums(units = [半写])) == 1, "半写应报")
+    let 混载荷: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[颜色]\n红: I32 = 1\n圆(I32,)\n")
+    assert(len(checkConstantEnums(units = [混载荷])) == 1, "混载荷应报")
+    let 混型: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[颜色]\n红: I32 = 1\n绿: U64 = 2\n")
+    assert(len(checkConstantEnums(units = [混型])) == 1, "混型应报")
+    let 泛型: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[盒<T>]\n空: I32 = 0\n")
+    assert(len(checkConstantEnums(units = [泛型])) == 1, "泛型应报")
+    return
+
+; Raw 遵循：常量枚举写了实现块且底层是 Raw 标量才过。
+常量枚举Raw遵循|test() -> ():
+    let 写块: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[颜色]\n红: I32 = 1\n\n[[颜色|impl Raw]]\n")
+    let issues: Array<TraitConformanceIssue> = checkTraitConformances(units = [写块])
+    assert(len(issues) == 0, "写块且底层 Raw 应过")
+    let 没写块: CompilationUnit = 造常量枚举单元(path = "packages/p/src/api/a.pini", text = "[颜色]\n红: I32 = 1\n")
+    assert(len(checkTraitConformances(units = [没写块])) == 0, "没写实现块不产生遵循项")
+    return

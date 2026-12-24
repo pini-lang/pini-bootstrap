@@ -1078,6 +1078,8 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
         out.ctx = emitPanicValue(ctx = out.ctx, module = module, node = node, nodeId = nodeId)
         out.text = ""
         return out
+    if node.kind == 64:
+        return emitConstantEnumText(out = out, module = module, node = node)
     if node.kind == 15:
         return emitResultConstruct(out = out, module = module, node = node)
     if node.kind == 16:
@@ -4508,6 +4510,54 @@ emitConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Expr
                 done.ctx = adoptValue(ctx = done.ctx, module = module, name = shaped.text, typeId = fieldType, adopt = 1)
                 appendLine(sink = done.ctx.lines, text = "  store " + typeName + " " + shaped.text + ", ptr " + at.text)
         k = k + 2
+    return done
+
+; 常量枚举文本：按底层标量逐用例比较，命中取用例名串，未知值回落 `<unknown>`。
+emitConstantEnumText|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) != 1:
+        done.ctx = addGap(ctx = done.ctx, gap = "常量枚举文本缺值操作数")
+        return done
+    let value: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = value.ctx
+    let enumName: String = ir.textAt(module = module, id = node.text)
+    let decl: IrDecl = ir.declByName(table = module.decls, name = enumName)
+    if decl.constantUnderlying < 0:
+        done.ctx = addGap(ctx = done.ctx, gap = "常量枚举文本引用非常量枚举 " + enumName)
+        return done
+    let underlying: String = llvmTypeName(pool = module.types, typeId = decl.constantUnderlying)
+    let unknownAt: I32 = internString(pool = done.ctx.strings, value = "<unknown>")
+    let unknownId: I32 = done.ctx.temp
+    done.ctx.temp = unknownId + 1
+    var result: String = stringValue(lines = done.ctx.lines, pool = done.ctx.strings, index = unknownAt, temp = unknownId)
+    var k: I32 = 0
+    while k < len(decl.cases) && k < len(decl.constantValues):
+        let cv: ir.IrConstantValue = decl.constantValues[k]
+        let cmpId: I32 = done.ctx.temp
+        done.ctx.temp = cmpId + 1
+        let compared: String = tempName(index = cmpId)
+        if cv.kind == 2:
+            let literal: String = ir.floatConstantText(cv.floatValue)
+            appendLine(sink = done.ctx.lines, text = "  " + compared + " = fcmp oeq " + underlying + " " + value.text + ", " + literal)
+        elif cv.kind == 3:
+            var literal: String = "false"
+            if cv.boolValue:
+                literal = "true"
+            appendLine(sink = done.ctx.lines, text = "  " + compared + " = icmp eq " + underlying + " " + value.text + ", " + literal)
+        else:
+            appendLine(sink = done.ctx.lines, text = "  " + compared + " = icmp eq " + underlying + " " + value.text + ", " + int64Text(cv.intValue))
+        let hitAt: I32 = internString(pool = done.ctx.strings, value = decl.cases[k].name)
+        let hitId: I32 = done.ctx.temp
+        done.ctx.temp = hitId + 1
+        let hitName: String = stringValue(lines = done.ctx.lines, pool = done.ctx.strings, index = hitAt, temp = hitId)
+        let selId: I32 = done.ctx.temp
+        done.ctx.temp = selId + 1
+        let selected: String = tempName(index = selId)
+        appendLine(sink = done.ctx.lines, text = "  " + selected + " = select i1 " + compared + ", ptr " + hitName + ", ptr " + result)
+        result = selected
+        k = k + 1
+    done.text = result
+    done.owned = false
     return done
 
 ; 用例载荷格类型：取「本次构造那条用例」自己的声明类型。

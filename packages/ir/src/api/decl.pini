@@ -28,13 +28,23 @@ name: String = ""
 tag: I32 = 0
 payload: Array<I32> = []
 
+; 常量枚举用例的常量值：kind 0 有符号整数、1 无符号整数、2 浮点、3 布尔；与语义层同码。
+(IrConstantValue)
+kind: I32 = 0
+intValue: I64 = 0
+floatValue: F64 = 0.0
+boolValue: Bool = false
+
 ; 类型声明：IR 类型下标、拼写、类别与两张子表；拼写供转储与诊断，判等只用下标。
+; 常量枚举另记底层标量类型下标与逐用例常量；constantUnderlying 为 -1 表示普通枚举。
 (IrDecl)
 typeId: I32 = -1
 name: String = ""
 kind: IrDeclKind = .irDeclStruct
 fields: Array<IrField> = []
 cases: Array<IrCase> = []
+constantUnderlying: I32 = -1
+constantValues: Array<IrConstantValue> = []
 
 ; 类别码：跨包不能比枚举项，判据与转储一律走编码。
 irDeclKindCode|func(_kind: IrDeclKind,) -> (I32,):
@@ -101,10 +111,25 @@ mapCases|func(map: TypeMap, cases: Array<semantics.ShapeCase>,) -> (Array<IrCase
     return out
 
 ; 单条声明：类型下标取像后照抄名字与两张子表；只有三种名义形态进表。
-makeDecl|func(shapes: semantics.ShapeTable, map: TypeMap, at: I32,) -> (IrDecl,):
+; 常量枚举的 IR 类型就是底层标量：typeId 取底层标量的 IR 下标，并带常量表与枚举名。
+makeDecl|func(shapes: semantics.ShapeTable, map: TypeMap, env: semantics.MemberEnv, at: I32,) -> (IrDecl,):
     var out: IrDecl = IrDecl()
     let shape: ShapeEntry = shapes.entries[at]
     let typeId: I32 = irIdOf(map = map, semanticId = shape.typeId)
+    let constantShapes: Bool = len(shape.constantUnderlying) > 0
+    if constantShapes:
+        if shape.typeId < 0 || shape.typeId >= len(env.types.pool.entries):
+            return out
+        let scalar: IrTypeInsert = irRawScalarTypeByName(pool = map.pool, name = shape.constantUnderlying)
+        if scalar.id < 0:
+            return out
+        out.typeId = scalar.id
+        out.name = env.types.pool.entries[shape.typeId].name
+        out.kind = .irDeclEnum
+        out.cases = mapCases(map = map, cases = shape.cases)
+        out.constantUnderlying = scalar.id
+        out.constantValues = mapConstantValues(cases = shape.cases)
+        return out
     if typeId < 0:
         return out
     out.typeId = typeId
@@ -114,14 +139,33 @@ makeDecl|func(shapes: semantics.ShapeTable, map: TypeMap, at: I32,) -> (IrDecl,)
     out.cases = mapCases(map = map, cases = shape.cases)
     return out
 
+; 常量值表：逐用例搬常量；非正常用例值留默认占位以保与 cases 对齐。
+mapConstantValues|func(cases: Array<semantics.ShapeCase>,) -> (Array<IrConstantValue>,):
+    var out: Array<IrConstantValue> = []
+    var i: I32 = 0
+    while i < len(cases):
+        let item: ShapeCase = cases[i]
+        var row: IrConstantValue = IrConstantValue()
+        if item.constantKind >= 0:
+            row.kind = item.constantKind
+            row.intValue = item.constantInt
+            row.floatValue = item.constantFloat
+            row.boolValue = item.constantBool
+        out = out.append(row)
+        i = i + 1
+    return out
+
 ; 建表：形态表逐条转声明；取不到像的类型不入表，缺一条即有一个名义类型不可发。
 ; 组合在第二遍展开：父字段前置、子字段在后，同名由子覆盖。
 makeDeclTable|func(shapes: semantics.ShapeTable, map: TypeMap, env: semantics.MemberEnv,) -> (IrDeclTable,):
     var out: IrDeclTable = IrDeclTable()
     var i: I32 = 0
     while i < len(shapes.entries):
-        let row: IrDecl = makeDecl(shapes = shapes, map = map, at = i)
-        if row.typeId >= 0:
+        let row: IrDecl = makeDecl(shapes = shapes, map = map, env = env, at = i)
+        if row.constantUnderlying >= 0:
+            ; 常量枚举的 IR 类型是底层标量，不进按类型下标的索引，只按名供文本查表。
+            out.entries = out.entries.append(row)
+        elif row.typeId >= 0:
             while len(out.byType) <= row.typeId:
                 out.byType = out.byType.append(-1)
             out.byType[row.typeId] = len(out.entries)
