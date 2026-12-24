@@ -61,6 +61,8 @@ opPayloadGet: I32 = 133
 opConstruct: I32 = 134
 ; 陷阱：按需字段是消息在函数文本表里的下标；执行到此即失败。
 opPanic: I32 = 135
+; 常量枚举文本：b 是底层标量槽，c 是枚举名在函数文本表里的下标；结果写目标槽（字符串）。
+opConstantEnumText: I32 = 184
 ; 布尔常量：b 为一即真；真值判定只认布尔，故不能拿整数顶上。
 opBoolConst: I32 = 136
 ; 造容器：b 起连续槽是条目，c 是条目数，d 是种类码；字典每条目占两槽。
@@ -609,6 +611,8 @@ evalEmitExpr|func(module: ir.IrModule, nodeId: I32, target: I32, emit: EvalEmit,
         return evalEmitShortCircuit(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irPrintCall):
         return evalEmitPrint(module = module, node = node, emit = out)
+    if tag == ir.irExprTag(.irConstantEnumText):
+        return evalEmitConstantEnumText(module = module, node = node, target = target, emit = out)
     if tag == ir.irExprTag(.irFileWrite):
         return evalEmitFileWrite(module = module, node = node, op = codes.opFileWrite, emit = out)
     if tag == ir.irExprTag(.irFileAppend):
@@ -788,6 +792,22 @@ evalEmitPrint|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     out = evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = out)
     out.nextTemp = slot
     return evalAppend(emit = out, word = evalInstruction(op = 9, a = slot, b = 0, c = 0, d = 0))
+
+; 常量枚举文本：枚举名进函数文本表，值先算进临时槽，再按指令查表转用例名。
+evalEmitConstantEnumText|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit, using codes: EvalCodes,) -> (EvalEmit,):
+    var out: EvalEmit = emit
+    if len(node.kids) != 1:
+        return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
+    let index: I32 = len(out.code.texts)
+    out = evalFieldOverflow(emit = out, what = "文本表", value = index)
+    if out.failed:
+        return out
+    out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
+    let slot: I32 = out.nextTemp
+    out.nextTemp = slot + 1
+    out = evalEmitExpr(module = module, nodeId = node.kids[0], target = slot, emit = out)
+    out.nextTemp = slot
+    return evalAppend(emit = out, word = evalInstruction(op = codes.opConstantEnumText, a = target, b = slot, c = index, d = 0))
 
 ; 文件写与追加：两个实参算进连续临时槽；无返回值，目标槽不写。
 ; 失败由运行时段陷阱，与发射通道同一个出口。

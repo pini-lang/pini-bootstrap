@@ -765,6 +765,8 @@ evalStep|func(machine: EvalMachine, word: I64, using codes: EvalCodes,) -> (Eval
         return evalDoConstruct(machine = out, word = word)
     if op == codes.opPanic:
         return evalDoPanic(machine = out, word = word)
+    if op == codes.opConstantEnumText:
+        return evalDoConstantEnumText(machine = out, word = word)
     if op == codes.opAssert:
         return evalDoAssert(machine = out, word = word)
     if op == codes.opPanicValue:
@@ -1582,6 +1584,40 @@ evalDoBoolConst|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
     var out: EvalMachine = machine
     let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
     return evalSetSlot(machine = out, address = target, value = boolean(evalBOf(word = word) != 0))
+
+; 常量枚举值比对：按常量种类取值的对应面比较；类型不符一律不命中。
+evalConstantMatches|func(value: EvalValue, constant: ir.IrConstantValue,) -> (Bool,):
+    if constant.kind == 2:
+        return evalFloatOf(value = value) == constant.floatValue
+    if constant.kind == 3:
+        return evalTruthOf(value = value) == constant.boolValue
+    return evalIntOf(value = value) == constant.intValue
+
+; 常量枚举文本：读枚举名与常量表，按声明序找首个命中用例；未知值统一写 `<unknown>`。
+evalDoConstantEnumText|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let held: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    var enumName: String = ""
+    let top: I32 = out.frameCount - 1
+    if top >= 0:
+        let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = out.frames[top].function)
+        let index: I32 = evalCOf(word = word)
+        if index >= 0 && index < len(code.texts):
+            enumName = code.texts[index]
+    let decl: ir.IrDecl = ir.declByName(table = out.shared.module.decls, name = enumName)
+    var found: Bool = false
+    var matched: String = ""
+    if decl.constantUnderlying >= 0:
+        var k: I32 = 0
+        while k < len(decl.constantValues) && k < len(decl.cases):
+            if !found && evalConstantMatches(value = held, constant = decl.constantValues[k]):
+                found = true
+                matched = decl.cases[k].name
+            k = k + 1
+    if !found:
+        matched = "<unknown>"
+    return evalSetSlot(machine = out, address = target, value = text(matched))
 
 ; 陷阱：测试模式登记一条失败后停掉本用例，生产模式交给运行时段终止进程。
 ; 消息取函数文本表，节点号在 a 位；报告据此换算位置。

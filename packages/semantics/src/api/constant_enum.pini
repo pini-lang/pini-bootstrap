@@ -1,0 +1,613 @@
+; 常量枚举：用例带 Raw 标量常量、值以底层标量表示；声明校验、求值与运行时查表共用这一份。
+; 表达式只收标量字面量、括号、标量运算与 `as` 转换；七个 Raw 标量名与 Raw 判定同集。
+[constant_enum|import]
+support = "../../../support"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 浮点字面量求值：与 IR 降载共用同一份 C strtod 口径。
+[constant_float|foreign]
+pini_parse_double: (String,) -> (F64,)
+
+; 常量值：类别码 0 有符号整数、1 无符号整数、2 浮点、3 布尔。
+(ConstantValue)
+kind: I32 = 0
+signedValue: I64 = 0
+floatValue: F64 = 0.0
+boolValue: Bool = false
+
+; 常量枚举用例：用例名与已求值的常量。
+(ConstantEnumCase)
+name: String = ""
+value: ConstantValue = ConstantValue()
+
+; 常量枚举信息：枚举名、底层标量名与按声明序的用例。
+(ConstantEnumInfo)
+name: String = ""
+underlying: String = ""
+cases: Array<ConstantEnumCase> = []
+
+; 声明问题：文件、位置、枚举名与细节；诊断面按文件与位置出 E4-056。
+(ConstantEnumIssue)
+file: String = ""
+offset: I32 = 0
+typeName: String = ""
+detail: String = ""
+
+; 求值结果：成功标志、值与失败细节；offset 指向失败表达式起点。
+(ConstantEval)
+ok: Bool = false
+value: ConstantValue = ConstantValue()
+detail: String = ""
+offset: I32 = 0
+
+; 用例查值结果：found 为假即无该用例。
+(ConstantCaseResult)
+found: Bool = false
+value: ConstantValue = ConstantValue()
+
+; 底层标量判定：七个 Raw 标量名。
+isConstantScalarName|func(_name: String,) -> (Bool,):
+    if _name == "I8" || _name == "U8" || _name == "I32" || _name == "I64" || _name == "U64" || _name == "F64" || _name == "Bool":
+        return true
+    return false
+
+; 整型底层判定：七个里除 F64 与 Bool 的五个。
+isConstantIntegerScalar|func(_name: String,) -> (Bool,):
+    if _name == "I8" || _name == "U8" || _name == "I32" || _name == "I64" || _name == "U64":
+        return true
+    return false
+
+; 整数转文本：诊断与占位输出用；受 I64 位宽约束，只走十进制。
+constantIntText|func(value: I64,) -> (String,):
+    if value == 0:
+        return "0"
+    var negative: Bool = value < 0
+    var n: I64 = value
+    if negative:
+        n = 0 - n
+    var digits: String = ""
+    while n > 0:
+        let digit: I64 = n % 10
+        digits = support.digitCharOf(value = digit as I32) + digits
+        n = n / 10
+    if negative:
+        return "-" + digits
+    return digits
+
+; 常量值文本：整数按十进制、布尔按字面量，浮点写占位说明。
+constantValueText|func(value: ConstantValue,) -> (String,):
+    if value.kind == 0 || value.kind == 1:
+        return constantIntText(value = value.signedValue)
+    if value.kind == 3:
+        if value.boolValue:
+            return "true"
+        return "false"
+    return "浮点常量"
+
+; 常量值判等：同类同值才算；整数与浮点不互通。
+sameConstantValue|func(first: ConstantValue, second: ConstantValue,) -> (Bool,):
+    if first.kind != second.kind:
+        return false
+    if first.kind == 0 || first.kind == 1:
+        return first.signedValue == second.signedValue
+    if first.kind == 2:
+        return first.floatValue == second.floatValue
+    return first.boolValue == second.boolValue
+
+; 造失败结果：位置与细节由调用方给。
+failConstantEval|func(offset: I32, detail: String,) -> (ConstantEval,):
+    var out: ConstantEval = ConstantEval()
+    out.ok = false
+    out.detail = detail
+    out.offset = offset
+    return out
+
+; 造成功结果：值由调用方给。
+okConstantEval|func(value: ConstantValue, offset: I32,) -> (ConstantEval,):
+    var out: ConstantEval = ConstantEval()
+    out.ok = true
+    out.value = value
+    out.offset = offset
+    return out
+
+; 有符号整数常量：只给内部求值用，kind 0。
+signedConstant|func(value: I64,) -> (ConstantValue,):
+    var out: ConstantValue = ConstantValue()
+    out.kind = 0
+    out.signedValue = value
+    return out
+
+; 浮点常量：kind 2。
+floatConstant|func(value: F64,) -> (ConstantValue,):
+    var out: ConstantValue = ConstantValue()
+    out.kind = 2
+    out.floatValue = value
+    return out
+
+; 布尔常量：kind 3。
+boolConstant|func(value: Bool,) -> (ConstantValue,):
+    var out: ConstantValue = ConstantValue()
+    out.kind = 3
+    out.boolValue = value
+    return out
+
+; 归一到底层类型：越界与类别不符都失败；整数目标产出 signed 或 unsigned 值。
+normalizeConstant|func(raw: ConstantValue, target: String, offset: I32,) -> (ConstantEval,):
+    if target == "Bool":
+        if raw.kind != 3:
+            return failConstantEval(offset = offset, detail = "`Bool` 常量的值须是布尔字面量或比较结果")
+        return okConstantEval(value = boolConstant(value = raw.boolValue), offset = offset)
+    if target == "F64":
+        if raw.kind == 2:
+            return okConstantEval(value = floatConstant(value = raw.floatValue), offset = offset)
+        if raw.kind == 0:
+            return okConstantEval(value = floatConstant(value = raw.signedValue as F64), offset = offset)
+        return failConstantEval(offset = offset, detail = "`F64` 常量不能是布尔值")
+    if !isConstantIntegerScalar(target):
+        return failConstantEval(offset = offset, detail = "底层类型 `" + target + "` 不是七个 Raw 标量之一")
+    if raw.kind != 0:
+        return failConstantEval(offset = offset, detail = "`" + target + "` 常量的值须是整数")
+    let v: I64 = raw.signedValue
+    var out: ConstantValue = signedConstant(value = v)
+    if target == "I8":
+        if v < -128 || v > 127:
+            return failConstantEval(offset = offset, detail = "常量值 " + constantIntText(value = v) + " 超出 `I8` 可表示范围")
+    elif target == "U8":
+        if v < 0 || v > 255:
+            return failConstantEval(offset = offset, detail = "常量值 " + constantIntText(value = v) + " 超出 `U8` 可表示范围")
+        out.kind = 0
+    elif target == "I32":
+        if v < -2147483648 || v > 2147483647:
+            return failConstantEval(offset = offset, detail = "常量值 " + constantIntText(value = v) + " 超出 `I32` 可表示范围")
+    elif target == "U64":
+        if v < 0:
+            return failConstantEval(offset = offset, detail = "常量值 " + constantIntText(value = v) + " 超出 `U64` 可表示范围")
+        out.kind = 1
+    return okConstantEval(value = out, offset = offset)
+
+; 溢出检查：加法结果越出 I64 值域即失败；不直接算会回绕的那一步。
+addOverflowed|func(left: I64, right: I64,) -> (Bool,):
+    if right > 0:
+        if left > 9223372036854775807 - right:
+            return true
+    if right < 0:
+        if left < 0 - 9223372036854775807 - 1 - right:
+            return true
+    return false
+
+; 减法溢出检查。
+subOverflowed|func(left: I64, right: I64,) -> (Bool,):
+    if right < 0:
+        if left > 9223372036854775807 + right:
+            return true
+    if right > 0:
+        if left < 0 - 9223372036854775807 - 1 + right:
+            return true
+    return false
+
+; 乘法溢出检查：零与正负分流后按除法上界判。
+mulOverflowed|func(left: I64, right: I64,) -> (Bool,):
+    if left == 0 || right == 0:
+        return false
+    if left > 0:
+        if right > 0:
+            return left > 9223372036854775807 / right
+        return right < (0 - 9223372036854775807 - 1) / left
+    if right > 0:
+        return left < (0 - 9223372036854775807 - 1) / right
+    return left < 9223372036854775807 / right
+
+; 一元运算：`+` `-` `~` `!` 四类，按值类别判。
+applyConstantUnary|func(op: String, value: ConstantValue, target: String, offset: I32,) -> (ConstantEval,):
+    if op == "+":
+        return okConstantEval(value = value, offset = offset)
+    if op == "-":
+        if value.kind == 0:
+            if value.signedValue == 0 - 9223372036854775807 - 1:
+                return failConstantEval(offset = offset, detail = "常量表达式溢出")
+            return okConstantEval(value = signedConstant(value = 0 - value.signedValue), offset = offset)
+        if value.kind == 2:
+            return okConstantEval(value = floatConstant(value = 0.0 - value.floatValue), offset = offset)
+        return failConstantEval(offset = offset, detail = "`Bool` 常量不支持一元 `-`")
+    if op == "~":
+        if value.kind == 0 && isConstantIntegerScalar(target):
+            let bits: I64 = value.signedValue
+            if bits >= 0:
+                return okConstantEval(value = signedConstant(value = 0 - bits - 1), offset = offset)
+            return okConstantEval(value = signedConstant(value = 0 - (bits + 1)), offset = offset)
+        return failConstantEval(offset = offset, detail = "按位取反只作用于整数标量")
+    if op == "!":
+        if value.kind == 3:
+            return okConstantEval(value = boolConstant(value = !value.boolValue), offset = offset)
+        return failConstantEval(offset = offset, detail = "逻辑取反只作用于 `Bool`")
+    return failConstantEval(offset = offset, detail = "常量表达式不支持该一元运算")
+
+; 比较：数值同类才可比较，结果布尔。
+compareConstant|func(op: String, first: ConstantValue, second: ConstantValue, offset: I32,) -> (ConstantEval,):
+    var less: Bool = false
+    var equal: Bool = false
+    if first.kind == 2 && second.kind == 2:
+        less = first.floatValue < second.floatValue
+        equal = first.floatValue == second.floatValue
+    elif first.kind == 0 && second.kind == 0:
+        less = first.signedValue < second.signedValue
+        equal = first.signedValue == second.signedValue
+    else:
+        return failConstantEval(offset = offset, detail = "比较两侧须是数值标量")
+    if op == "==":
+        return okConstantEval(value = boolConstant(value = equal), offset = offset)
+    if op == "!=":
+        return okConstantEval(value = boolConstant(value = !equal), offset = offset)
+    if op == "<":
+        return okConstantEval(value = boolConstant(value = less), offset = offset)
+    if op == "<=":
+        return okConstantEval(value = boolConstant(value = less || equal), offset = offset)
+    if op == ">":
+        return okConstantEval(value = boolConstant(value = !less && !equal), offset = offset)
+    if op == ">=":
+        return okConstantEval(value = boolConstant(value = !less), offset = offset)
+    return failConstantEval(offset = offset, detail = "常量表达式不支持该比较")
+
+; 二元运算：逻辑、比较、浮点与整数四路，结果须落在 I64 或目标浮点值域内。
+applyConstantBinary|func(op: String, first: ConstantValue, second: ConstantValue, target: String, offset: I32,) -> (ConstantEval,):
+    if op == "&&" || op == "||":
+        if first.kind != 3 || second.kind != 3:
+            return failConstantEval(offset = offset, detail = "逻辑运算两侧须是 `Bool`")
+        if op == "&&":
+            return okConstantEval(value = boolConstant(value = first.boolValue && second.boolValue), offset = offset)
+        return okConstantEval(value = boolConstant(value = first.boolValue || second.boolValue), offset = offset)
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=":
+        if target != "Bool":
+            return failConstantEval(offset = offset, detail = "比较运算的结果是 `Bool`，不能作 `" + target + "` 常量")
+        return compareConstant(op = op, first = first, second = second, offset = offset)
+    if first.kind == 2 && second.kind == 2:
+        if op == "+":
+            return okConstantEval(value = floatConstant(value = first.floatValue + second.floatValue), offset = offset)
+        if op == "-":
+            return okConstantEval(value = floatConstant(value = first.floatValue - second.floatValue), offset = offset)
+        if op == "*":
+            return okConstantEval(value = floatConstant(value = first.floatValue * second.floatValue), offset = offset)
+        if op == "/":
+            if second.floatValue == 0.0:
+                return failConstantEval(offset = offset, detail = "常量表达式除以零")
+            return okConstantEval(value = floatConstant(value = first.floatValue / second.floatValue), offset = offset)
+        return failConstantEval(offset = offset, detail = "`F64` 常量不支持该二元运算")
+    if first.kind != 0 || second.kind != 0:
+        return failConstantEval(offset = offset, detail = "二元运算两侧类型须一致")
+    let l: I64 = first.signedValue
+    let r: I64 = second.signedValue
+    if op == "+":
+        if addOverflowed(left = l, right = r):
+            return failConstantEval(offset = offset, detail = "常量表达式加法溢出")
+        return okConstantEval(value = signedConstant(value = l + r), offset = offset)
+    if op == "-":
+        if subOverflowed(left = l, right = r):
+            return failConstantEval(offset = offset, detail = "常量表达式减法溢出")
+        return okConstantEval(value = signedConstant(value = l - r), offset = offset)
+    if op == "*":
+        if mulOverflowed(left = l, right = r):
+            return failConstantEval(offset = offset, detail = "常量表达式乘法溢出")
+        return okConstantEval(value = signedConstant(value = l * r), offset = offset)
+    if op == "/":
+        if r == 0:
+            return failConstantEval(offset = offset, detail = "常量表达式除以零")
+        if l == 0 - 9223372036854775807 - 1 && r == -1:
+            return failConstantEval(offset = offset, detail = "常量表达式除法溢出")
+        return okConstantEval(value = signedConstant(value = l / r), offset = offset)
+    if op == "%":
+        if r == 0:
+            return failConstantEval(offset = offset, detail = "常量表达式取模除零")
+        if l == 0 - 9223372036854775807 - 1 && r == -1:
+            return failConstantEval(offset = offset, detail = "常量表达式取模溢出")
+        return okConstantEval(value = signedConstant(value = l % r), offset = offset)
+    if op == "&":
+        return okConstantEval(value = signedConstant(value = l & r), offset = offset)
+    if op == "|":
+        return okConstantEval(value = signedConstant(value = l | r), offset = offset)
+    if op == "^":
+        return okConstantEval(value = signedConstant(value = l ^ r), offset = offset)
+    if op == "<<":
+        if r < 0 || r >= 64:
+            return failConstantEval(offset = offset, detail = "常量表达式移位位数越界")
+        let shifted: I64 = l << r
+        if shifted >> r != l:
+            return failConstantEval(offset = offset, detail = "常量表达式移位溢出")
+        return okConstantEval(value = signedConstant(value = shifted), offset = offset)
+    if op == ">>":
+        if r < 0 || r >= 64:
+            return failConstantEval(offset = offset, detail = "常量表达式移位位数越界")
+        return okConstantEval(value = signedConstant(value = l >> r), offset = offset)
+    return failConstantEval(offset = offset, detail = "常量表达式不支持该二元运算")
+
+; 单节点求值：字面量、一元、二元与 `as` 四类；递归求值失败即原样带回。
+evalConstantNode|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, node: I32, target: String,) -> (ConstantEval,):
+    if node < 0 || node >= unit.ast.exprCount():
+        return failConstantEval(offset = 0, detail = "常量表达式越界")
+    let expr: ExprNode = unit.ast.exprAt(node)
+    let offset: I32 = expr.start
+    if unit.ast.isIntegerExpr(node):
+        if target == "Bool":
+            return failConstantEval(offset = offset, detail = "整数字面量不能作 `Bool` 常量")
+        let spelling: String = decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
+        let value: I64 = support.intSpellingValue(text = spelling)
+        if target == "F64":
+            return okConstantEval(value = floatConstant(value = value as F64), offset = offset)
+        return okConstantEval(value = signedConstant(value = value), offset = offset)
+    if unit.ast.isFloatExpr(node):
+        if target != "F64":
+            return failConstantEval(offset = offset, detail = "浮点字面量只属于 `F64` 常量")
+        let spelling: String = decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
+        let value: F64 = unsafe pini_parse_double(spelling)
+        return okConstantEval(value = floatConstant(value = value), offset = offset)
+    if unit.ast.isBoolExpr(node):
+        if target != "Bool":
+            return failConstantEval(offset = offset, detail = "布尔字面量只属于 `Bool` 常量")
+        return okConstantEval(value = boolConstant(value = unit.ast.isTrueExpr(node)), offset = offset)
+    if unit.ast.isUnaryExpr(node):
+        if len(expr.kids) < 1:
+            return failConstantEval(offset = offset, detail = "一元运算缺操作数")
+        let inner: ConstantEval = evalConstantNode(unit = unit, bytes = bytes, node = expr.kids[0], target = target)
+        if !inner.ok:
+            return inner
+        return applyConstantUnary(op = syntax.opSymbol(expr.op), value = inner.value, target = target, offset = offset)
+    if unit.ast.isBinaryExpr(node):
+        if len(expr.kids) < 2:
+            return failConstantEval(offset = offset, detail = "二元运算缺操作数")
+        let left: ConstantEval = evalConstantNode(unit = unit, bytes = bytes, node = expr.kids[0], target = target)
+        if !left.ok:
+            return left
+        let right: ConstantEval = evalConstantNode(unit = unit, bytes = bytes, node = expr.kids[1], target = target)
+        if !right.ok:
+            return right
+        return applyConstantBinary(op = syntax.opSymbol(expr.op), first = left.value, second = right.value, target = target, offset = offset)
+    if unit.ast.isCastExpr(node):
+        if expr.typeId < 0 || expr.typeId >= unit.ast.typeCount():
+            return failConstantEval(offset = offset, detail = "`as` 的目标须是七个 Raw 标量之一")
+        let castNode: TypeNode = unit.ast.typeAt(expr.typeId)
+        if !syntax.isNamedTypeCode(castNode.kind):
+            return failConstantEval(offset = offset, detail = "`as` 的目标须是七个 Raw 标量之一")
+        let castName: String = decodeRange(bytes = bytes, start = castNode.nameStart, end = castNode.nameEnd)
+        if !isConstantScalarName(castName):
+            return failConstantEval(offset = offset, detail = "`as` 的目标须是七个 Raw 标量之一")
+        if len(expr.kids) < 1:
+            return failConstantEval(offset = offset, detail = "转换缺操作数")
+        let operand: ConstantEval = evalConstantNode(unit = unit, bytes = bytes, node = expr.kids[0], target = castName)
+        if !operand.ok:
+            return operand
+        let casted: ConstantEval = normalizeConstant(raw = operand.value, target = castName, offset = offset)
+        if !casted.ok:
+            return casted
+        if casted.value.kind == 2:
+            return okConstantEval(value = floatConstant(value = casted.value.floatValue), offset = offset)
+        if casted.value.kind == 3:
+            return okConstantEval(value = boolConstant(value = casted.value.boolValue), offset = offset)
+        return okConstantEval(value = signedConstant(value = casted.value.signedValue), offset = offset)
+    return failConstantEval(offset = offset, detail = "常量表达式只收标量字面量、括号、标量运算与 `as` 转换，不含变量、调用或用例引用")
+
+; 按标注类型求值：内部结果再归一到底层类型并做值域检查。
+evalConstantExpr|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, node: I32, target: String,) -> (ConstantEval,):
+    let raw: ConstantEval = evalConstantNode(unit = unit, bytes = bytes, node = node, target = target)
+    if !raw.ok:
+        return raw
+    let done: ConstantEval = normalizeConstant(raw = raw.value, target = target, offset = raw.offset)
+    return done
+
+; 枚举声明是否带常量用例：任一用例写了 `名: 类型` 或常量值即算。
+declHasConstantCase|func(unit: module_loader.CompilationUnit, decl: DeclNode,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isVariantDeclCode(kid.kind):
+            if kid.typeId >= 0 || kid.constantValue >= 0:
+                return true
+        i = i + 1
+    return false
+
+; 用例标注的底层标量名：取首个带类型标注的常量用例；不是具名标量答空串。
+firstConstantScalarName|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: DeclNode,) -> (String,):
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isVariantDeclCode(kid.kind) && (kid.typeId >= 0 || kid.constantValue >= 0):
+            if kid.typeId < 0 || kid.typeId >= unit.ast.typeCount():
+                return ""
+            let typeNode: TypeNode = unit.ast.typeAt(kid.typeId)
+            if !syntax.isNamedTypeCode(typeNode.kind):
+                return ""
+            return decodeRange(bytes = bytes, start = typeNode.nameStart, end = typeNode.nameEnd)
+        i = i + 1
+    return ""
+
+; 常量枚举用例求值表：枚举名与逐用例常量；调用方先用声明校验判合法性。
+constantInfoOfDecl|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: DeclNode, enumName: String,) -> (ConstantEnumInfo,):
+    var out: ConstantEnumInfo = ConstantEnumInfo()
+    let underlying: String = firstConstantScalarName(unit = unit, bytes = bytes, decl = decl)
+    if !isConstantScalarName(underlying):
+        return out
+    out.name = enumName
+    out.underlying = underlying
+    var ok: Bool = true
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isVariantDeclCode(kid.kind):
+            if kid.constantValue < 0:
+                ok = false
+            else:
+                let evaluated: ConstantEval = evalConstantExpr(unit = unit, bytes = bytes, node = kid.constantValue, target = underlying)
+                if !evaluated.ok:
+                    ok = false
+                else:
+                    var row: ConstantEnumCase = ConstantEnumCase()
+                    row.name = decodeRange(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
+                    row.value = evaluated.value
+                    out.cases = out.cases.append(row)
+        i = i + 1
+    if !ok || len(out.cases) == 0:
+        return ConstantEnumInfo()
+    return out
+
+; 建常量枚举表：扫全部顶层枚举声明，只收合法且全部用例求值成功的项。
+buildConstantEnumTable|func(units: Array<module_loader.CompilationUnit>,) -> (Array<ConstantEnumInfo>,):
+    var out: Array<ConstantEnumInfo> = []
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var i: I32 = 0
+        while i < len(unit.ast.items):
+            let decl: DeclNode = unit.ast.decls[unit.ast.items[i]]
+            if syntax.isEnumDeclCode(decl.kind) && declHasConstantCase(unit = unit, decl = decl):
+                let name: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                let info: ConstantEnumInfo = constantInfoOfDecl(unit = unit, bytes = bytes, decl = decl, enumName = name)
+                if len(info.underlying) > 0:
+                    out = out.append(info)
+            i = i + 1
+        u = u + 1
+    return out
+
+; 按名查常量枚举：未命中答空信息（underlying 为空）。
+findConstantEnum|func(entries: Array<ConstantEnumInfo>, name: String,) -> (ConstantEnumInfo,):
+    var i: I32 = 0
+    while i < len(entries):
+        if entries[i].name == name:
+            return entries[i]
+        i = i + 1
+    return ConstantEnumInfo()
+
+; 按用例名查常量值：未命中 found 为假。
+constantCaseOf|func(info: ConstantEnumInfo, caseName: String,) -> (ConstantCaseResult,):
+    var out: ConstantCaseResult = ConstantCaseResult()
+    var i: I32 = 0
+    while i < len(info.cases):
+        if info.cases[i].name == caseName:
+            out.found = true
+            out.value = info.cases[i].value
+            return out
+        i = i + 1
+    return out
+
+; 声明校验：每个非法枚举报一条，细节取首个不满足项。
+checkConstantEnums|func(units: Array<module_loader.CompilationUnit>,) -> (Array<ConstantEnumIssue>,):
+    var out: Array<ConstantEnumIssue> = []
+    var u: I32 = 0
+    while u < len(units):
+        let unit: CompilationUnit = units[u]
+        let bytes: Array<U8> = module_loader.unitBytes(unit)
+        var i: I32 = 0
+        while i < len(unit.ast.items):
+            let decl: DeclNode = unit.ast.decls[unit.ast.items[i]]
+            if syntax.isEnumDeclCode(decl.kind) && declHasConstantCase(unit = unit, decl = decl):
+                let name: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
+                let issue: ConstantEnumIssue = validateConstantEnumDecl(unit = unit, bytes = bytes, decl = decl, enumName = name)
+                if len(issue.detail) > 0:
+                    out = out.append(issue)
+            i = i + 1
+        u = u + 1
+    return out
+
+; 单个枚举声明校验：失败答带 detail 的问题，通过答空 detail。
+validateConstantEnumDecl|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: DeclNode, enumName: String,) -> (ConstantEnumIssue,):
+    var issue: ConstantEnumIssue = ConstantEnumIssue()
+    issue.file = unit.path
+    issue.offset = decl.start
+    issue.typeName = enumName
+    if len(decl.generic) > 0:
+        issue.detail = "泛型枚举不得写常量用例"
+        return issue
+    var totalVariants: I32 = 0
+    var constantVariants: I32 = 0
+    var missingName: String = ""
+    var missingOffset: I32 = -1
+    var payloadName: String = ""
+    var payloadOffset: I32 = -1
+    var j: I32 = 0
+    while j < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[j]]
+        if syntax.isVariantDeclCode(kid.kind):
+            totalVariants = totalVariants + 1
+            let marked: Bool = kid.typeId >= 0 || kid.constantValue >= 0
+            if marked:
+                constantVariants = constantVariants + 1
+            else:
+                if missingOffset < 0:
+                    missingName = decodeRange(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
+                    missingOffset = kid.start
+            if len(kid.kids) > 0 && payloadOffset < 0:
+                payloadName = decodeRange(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
+                payloadOffset = kid.start
+        j = j + 1
+    if totalVariants == 0:
+        return issue
+    if payloadOffset >= 0:
+        issue.detail = "带载荷的用例不得与常量同枚举（用例 '" + payloadName + "' 带载荷）"
+        issue.offset = payloadOffset
+        return issue
+    if constantVariants != totalVariants:
+        issue.detail = "有任一用例写常量时全部用例都要写 `名: 类型 = 常量`（缺：'" + missingName + "'）"
+        issue.offset = missingOffset
+        return issue
+    let underlying: String = firstConstantScalarName(unit = unit, bytes = bytes, decl = decl)
+    if !isConstantScalarName(underlying):
+        issue.detail = "用例的底层类型须是七个 Raw 标量之一"
+        issue.offset = firstConstantCaseOffset(unit = unit, bytes = bytes, decl = decl)
+        return issue
+    var seenNames: Array<String> = []
+    var seenValues: Array<ConstantValue> = []
+    j = 0
+    while j < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[j]]
+        if syntax.isVariantDeclCode(kid.kind):
+            let caseName: String = decodeRange(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
+            if kid.typeId < 0 || kid.constantValue < 0:
+                issue.detail = "用例 '" + caseName + "' 缺少底层类型或常量表达式"
+                issue.offset = kid.start
+                return issue
+            let scalar: String = declaredScalarName(unit = unit, bytes = bytes, typeId = kid.typeId)
+            if !isConstantScalarName(scalar):
+                issue.detail = "用例 '" + caseName + "' 的底层类型须是七个 Raw 标量之一，实得 `" + scalar + "`"
+                issue.offset = kid.start
+                return issue
+            if scalar != underlying:
+                issue.detail = "同一枚举全部用例的底层类型须相同（已有 `" + underlying + "`，用例 '" + caseName + "' 写 `" + scalar + "`）"
+                issue.offset = kid.start
+                return issue
+            let evaluated: ConstantEval = evalConstantExpr(unit = unit, bytes = bytes, node = kid.constantValue, target = underlying)
+            if !evaluated.ok:
+                issue.detail = "用例 '" + caseName + "' 的常量不合法：" + evaluated.detail
+                issue.offset = evaluated.offset
+                return issue
+            var dupAt: I32 = -1
+            var s: I32 = 0
+            while s < len(seenValues):
+                if sameConstantValue(first = seenValues[s], second = evaluated.value):
+                    dupAt = s
+                s = s + 1
+            if dupAt >= 0:
+                issue.detail = "用例 '" + caseName + "' 的常量值 " + constantValueText(value = evaluated.value) + " 与用例 '" + seenNames[dupAt] + "' 重复"
+                issue.offset = evaluated.offset
+                return issue
+            seenNames = seenNames.append(caseName)
+            seenValues = seenValues.append(evaluated.value)
+        j = j + 1
+    return issue
+
+; 首个带常量标注用例的起点：缺类型时用于稳住主标签位置。
+firstConstantCaseOffset|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, decl: DeclNode,) -> (I32,):
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let kid: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isVariantDeclCode(kid.kind) && (kid.typeId >= 0 || kid.constantValue >= 0):
+            return kid.start
+        i = i + 1
+    return decl.start
+
+; 类型节点上的标量名：非具名类型答空串。
+declaredScalarName|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, typeId: I32,) -> (String,):
+    if typeId < 0 || typeId >= unit.ast.typeCount():
+        return ""
+    let node: TypeNode = unit.ast.typeAt(typeId)
+    if !syntax.isNamedTypeCode(node.kind):
+        return ""
+    return decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)

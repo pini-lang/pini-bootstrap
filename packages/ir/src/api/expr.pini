@@ -522,6 +522,49 @@ functionAdapterFor|func(frame: LowerFrame, map: TypeMap, name: String,) -> (Adap
     out.frame.closures = out.frame.closures.append(fn)
     return out
 
+; 常量枚举底型判定：语义类型是常量枚举时答枚举名，否则答空串。
+constantEnumNameOfSemantic|func(env: semantics.MemberEnv, semType: I32,) -> (String,):
+    if semType < 0 || semType >= len(env.types.pool.entries):
+        return ""
+    let entry: TypeEntry = env.types.pool.entries[semType]
+    if !semantics.isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        return ""
+    let info: semantics.ConstantEnumInfo = semantics.findConstantEnum(entries = env.constantEnums, name = entry.name)
+    if len(info.underlying) == 0:
+        return ""
+    return entry.name
+
+; 常量字面量节点：按值类别选整型 / 浮点 / 布尔常量节点，类型用底层标量的 IR 下标。
+makeConstantLiteral|func(out: LowerExpr, typeId: I32, value: semantics.ConstantValue,) -> (LowerExpr,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irIntConst), typeId = typeId)
+    if value.kind == 2:
+        node = irMakeNode(kind = irExprTag(.irFloatConst), typeId = typeId)
+        node.floatValue = value.floatValue
+    elif value.kind == 3:
+        node = irMakeNode(kind = irExprTag(.irBoolConst), typeId = typeId)
+        if value.boolValue:
+            node.intValue = 1
+    else:
+        node.intValue = value.signedValue
+    let inserted: IrNodeInsert = irAppendNode(pool = out.pool, node = node)
+    var done: LowerExpr = out
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
+
+; 常量枚举文本节点：枚举名进文本池，值作唯一子节点，结果类型是字符串。
+wrapConstantEnumText|func(out: LowerExpr, map: TypeMap, enumName: String, valueId: I32,) -> (LowerExpr,):
+    let placed: TextInsert = internText(texts = out.texts, value = enumName)
+    var node: IrNode = irMakeNode(kind = irExprTag(.irConstantEnumText), typeId = map.stringId)
+    node.text = placed.id
+    node.kids = [valueId]
+    let inserted: IrNodeInsert = irAppendNode(pool = out.pool, node = node)
+    var done: LowerExpr = out
+    done.texts = placed.texts
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
+
 ; 标识符：名字表命中即按变量读，槽位由帧给出；值位读的裸函数名走函数值。
 ; 未命中但命中用例表，说明写成了裸名用例：用例必须写成前导点或限定形式。
 lowerIdentifier|func(
@@ -546,6 +589,14 @@ lowerIdentifier|func(
             return missType(out = out, unit = unit, id = id, bytes = bytes)
     let expr: ExprNode = unit.ast.exprAt(id)
     let name: String = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    ; 常量枚举用例名当值：裸名进模块级表面，直接换 scalars 常量节点。
+    let semCaseType: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = id)
+    let caseEnum: String = constantEnumNameOfSemantic(env = out.frame.env, semType = semCaseType)
+    if len(caseEnum) > 0:
+        let info: semantics.ConstantEnumInfo = semantics.findConstantEnum(entries = out.frame.env.constantEnums, name = caseEnum)
+        let looked: semantics.ConstantCaseResult = semantics.constantCaseOf(info = info, caseName = name)
+        if looked.found:
+            return makeConstantLiteral(out = out, typeId = typeId, value = looked.value)
     ; 宏常量：有值直接出字面量，没有存储也没有取址；未求值与缺计划都在读点报缺口。
     let pkg: String = module_loader.packageNameAt(items = out.frame.unitPackages, index = unitIndex)
     let macroAt: I32 = findIrMacro(items = out.frame.macros, package = pkg, name = name)
@@ -807,6 +858,8 @@ noteExternData|func(table: Array<IrExternData>, name: String, typeId: I32,) -> (
 (IrActual)
 label: String = ""
 id: I32 = -1
+; 实参的语义类型下标：常量枚举打印要在降载期认出枚举名，-1 表示未记。
+semType: I32 = -1
 
 ; 归位结果：按形参声明序排好的节点下标；缺位时带原因。
 (IrOrder)
@@ -1443,6 +1496,13 @@ lowerPlainCall|func(
             done.texts = placed.texts
             done.pool = called.pool
             valueId = called.id
+        ; 常量枚举实参按常量反查用例名，换成文本节点再交给打印。
+        let printedEnum: String = constantEnumNameOfSemantic(env = done.frame.env, semType = actuals[0].semType)
+        if len(printedEnum) > 0:
+            let wrapped: LowerExpr = wrapConstantEnumText(out = done, map = map, enumName = printedEnum, valueId = valueId)
+            done.pool = wrapped.pool
+            done.texts = wrapped.texts
+            valueId = wrapped.id
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPrintCall), typeId = -1, op = 0, kids = [valueId])
         done.pool = inserted.pool
         done.id = inserted.id
@@ -1451,7 +1511,14 @@ lowerPlainCall|func(
         var printed: Array<I32> = []
         var p: I32 = 0
         while p < len(actuals):
-            printed = printed.append(actuals[p].id)
+            var printedId: I32 = actuals[p].id
+            let printedEnum: String = constantEnumNameOfSemantic(env = done.frame.env, semType = actuals[p].semType)
+            if len(printedEnum) > 0:
+                let wrapped: LowerExpr = wrapConstantEnumText(out = done, map = map, enumName = printedEnum, valueId = printedId)
+                done.pool = wrapped.pool
+                done.texts = wrapped.texts
+                printedId = wrapped.id
+            printed = printed.append(printedId)
             p = p + 1
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPrintMulti), typeId = -1, op = 0, kids = printed)
         done.pool = inserted.pool
@@ -2054,6 +2121,15 @@ lowerCall|func(
     elif unit.ast.isIdentifierExpr(callee):
         let calleeExpr: ExprNode = unit.ast.exprAt(callee)
         let name: String = semantics.decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
+        ; 常量枚举显式构造 `颜色(整数)`：值与底层标量同形，直接把实参降载结果交出。
+        let ctorInfo: semantics.ConstantEnumInfo = semantics.findConstantEnum(entries = done.frame.env.constantEnums, name = name)
+        if len(ctorInfo.underlying) > 0:
+            if len(expr.kids) != 2:
+                return missNeed(out = done, unit = unit, id = id, what = "常量枚举显式构造 `名(整数)` 取恰好 1 个实参")
+            var argNode: I32 = expr.kids[1]
+            if unit.ast.isLabeledArgument(argNode):
+                argNode = unit.ast.childOf(id = argNode, index = 0)
+            return lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = argNode)
         if name == "ok" || name == "err":
             return lowerResultConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, isOk = name == "ok")
         ; 裸名 `Chan()` / `Chan(capacity = n)`：实参从被调名之后起。
@@ -2116,6 +2192,7 @@ lowerCall|func(
         var actual: IrActual = IrActual()
         actual.label = label
         actual.id = one.id
+        actual.semType = semantics.exprTypeAt(table = types, unit = unitIndex, node = valueId)
         actuals = actuals.append(actual)
         i = i + 1
     if len(traitDefaultName) > 0:
@@ -2680,6 +2757,14 @@ lowerQualifiedCaseValue|func(
     let expr: ExprNode = unit.ast.exprAt(id)
     let caseName: String = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
+    let constantInfo: semantics.ConstantEnumInfo = semantics.findConstantEnum(entries = out.frame.env.constantEnums, name = owner)
+    if len(constantInfo.underlying) > 0:
+        let looked: semantics.ConstantCaseResult = semantics.constantCaseOf(info = constantInfo, caseName = caseName)
+        if !looked.found:
+            return missNeed(out = out, unit = unit, id = id, what = "用例 ." + caseName + " 不在枚举 " + owner + " 的声明序里")
+        if typeId < 0:
+            return missType(out = out, unit = unit, id = id, bytes = bytes)
+        return makeConstantLiteral(out = out, typeId = typeId, value = looked.value)
     if typeId < 0 || typeId >= irTypeCount(map.pool):
         return missType(out = out, unit = unit, id = id, bytes = bytes)
     let entry: IrTypeEntry = irTypeAt(pool = map.pool, id = typeId)
@@ -2737,6 +2822,16 @@ lowerCaseValue|func(
     let expr: ExprNode = unit.ast.exprAt(id)
     let name: String = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
     let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = out.frame, bytes = bytes, id = id)
+    let semCaseType: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = id)
+    let caseEnum: String = constantEnumNameOfSemantic(env = out.frame.env, semType = semCaseType)
+    if len(caseEnum) > 0:
+        let info: semantics.ConstantEnumInfo = semantics.findConstantEnum(entries = out.frame.env.constantEnums, name = caseEnum)
+        let looked: semantics.ConstantCaseResult = semantics.constantCaseOf(info = info, caseName = name)
+        if !looked.found:
+            return missNeed(out = out, unit = unit, id = id, what = "用例 ." + name + " 不在常量枚举 " + caseEnum + " 的声明序里")
+        if typeId < 0:
+            return missType(out = out, unit = unit, id = id, bytes = bytes)
+        return makeConstantLiteral(out = out, typeId = typeId, value = looked.value)
     var owner: String = ""
     if typeId >= 0 && typeId < irTypeCount(map.pool):
         let entry: IrTypeEntry = irTypeAt(pool = map.pool, id = typeId)

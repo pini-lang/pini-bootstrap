@@ -17,6 +17,7 @@ irRulePayloadIndex
 irRuleVarType
 irRuleEmptyBody
 irRuleVarSlot
+irRuleConstantEnumText
 
 ; 校验结果：违约表与走查节点数；节点数用于「校验确实走过整棵树」的判据。
 (IrValidation)
@@ -48,6 +49,8 @@ irRuleName|func(_rule: IrRule,) -> (String,):
             return "空体对照"
         case .irRuleVarSlot:
             return "变量槽位"
+        case .irRuleConstantEnumText:
+            return "常量枚举文本"
     return "规则"
 
 ; 报一条：结果只累加，不中断走查；同一节点可同时触发多条。
@@ -122,6 +125,19 @@ checkPayloadIndex|func(module: IrModule, node: IrNode, result: IrValidation, fil
         return reportRule(result = result, rule = .irRulePayloadIndex, file = file, offset = offset, detail = "载荷序号 " + semantics.countText(node.op) + " 越出用例 " + caseName + " 的 " + semantics.countText(count) + " 个载荷")
     return result
 
+; 常量枚举文本检查：被引枚举须是常量枚举，值类型须是该枚举底层标量。
+checkConstantEnumText|func(module: IrModule, node: IrNode, result: IrValidation, file: String, offset: I32,) -> (IrValidation,):
+    if len(node.kids) != 1:
+        return reportRule(result = result, rule = .irRuleConstantEnumText, file = file, offset = offset, detail = "常量枚举文本缺一个值子节点")
+    let enumName: String = textAt(module = module, id = node.text)
+    let decl: IrDecl = declByName(table = module.decls, name = enumName)
+    if decl.constantUnderlying < 0:
+        return reportRule(result = result, rule = .irRuleConstantEnumText, file = file, offset = offset, detail = "节点引用了非常量枚举 " + enumName)
+    let valueNode: IrNode = irNodeAt(pool = module.nodes, id = node.kids[0])
+    if valueNode.typeId != decl.constantUnderlying:
+        return reportRule(result = result, rule = .irRuleConstantEnumText, file = file, offset = offset, detail = "常量枚举 " + enumName + " 的文本值类型应为 " + irTypeText(pool = module.types, id = decl.constantUnderlying))
+    return result
+
 ; 单节点：先核通用形状，再按类别核专属规则，最后递归子节点。
 ; `outer` 是外层语句的偏移，本节点自己没有位置时沿用它。
 validateNode|func(
@@ -171,6 +187,8 @@ validateNode|func(
         out = checkCaseTag(module = module, node = node, result = out, file = file, offset = offset)
     if node.kind == irExprTag(.irEnumPayloadGet):
         out = checkPayloadIndex(module = module, node = node, result = out, file = file, offset = offset)
+    if node.kind == irExprTag(.irConstantEnumText):
+        out = checkConstantEnumText(module = module, node = node, result = out, file = file, offset = offset)
     if node.kind == irStmtTag(.irAllocVar) && node.typeId < 0:
         out = reportRule(result = out, rule = .irRuleVarType, file = file, offset = offset, detail = "变量声明没有类型")
     if node.kind == irStmtTag(.irAllocVar) || node.kind == irStmtTag(.irStoreVar) || node.kind == irStmtTag(.irReleaseVar) || node.kind == irExprTag(.irLoad):
