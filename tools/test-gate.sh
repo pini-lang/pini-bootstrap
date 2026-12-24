@@ -1075,6 +1075,74 @@ else
     fi
 fi
 
+# 枚举头翻译：可翻的写常量枚举块与 Raw 实现，宽底层与匿名无 typedef 记跳过；产物过两侧 check。
+enums_header="$root/fixtures/bind/include/enums.h"
+enums_include="$root/fixtures/bind/include"
+if [ -x "$host_bin" ]; then
+    if ! "$host_bin" bind "$enums_header" -I "$enums_include" -o "$work/bind-enums-host.pini" > /dev/null 2> "$work/bind-enums-host.err"; then
+        echo " 行不通  [测试自检] 宿主枚举头翻译失败" >&2
+        fail=1
+    fi
+    if ! "$pini" bind "$enums_header" -I "$enums_include" -o "$work/bind-enums-self.pini" > "$work/bind-enums-self.out" 2>&1; then
+        echo " 行不通  [测试自检] 自举枚举头翻译失败" >&2
+        fail=1
+    fi
+    "$pini" bind "$enums_header" -I "$enums_include" -o "$work/bind-enums-self2.pini" > /dev/null 2>&1
+    if ! cmp -s "$work/bind-enums-host.pini" "$work/bind-enums-self.pini"; then
+        echo " 行不通  [测试自检] 枚举头翻译产物与宿主不同" >&2
+        fail=1
+    fi
+    if ! cmp -s "$work/bind-enums-self.pini" "$work/bind-enums-self2.pini"; then
+        echo " 行不通  [测试自检] 枚举头翻译两次生成不同" >&2
+        fail=1
+    fi
+    for line in "[shade]" "SHADE_MID: I32 = 5" "[[shade|impl Raw]]" "[bind_mode]" \
+        "MODE_ON: I32 = 9" "NEG_STEP: I32 = -3" "FLAG_ON: Bool = true" \
+        "shade_apply: (shade, bind_mode,) -> (I32,)"; do
+        if ! grep -Fq "$line" "$work/bind-enums-host.pini"; then
+            echo " 行不通  [测试自检] 枚举头翻译缺 $line" >&2
+            fail=1
+        fi
+    done
+    if ! grep -Fq "跳过 wide_under：枚举不生成：底层宽度不在 IR（\`__int128\`）" "$work/bind-enums-self.out" || \
+        ! grep -Fq "跳过 unsigned_under：枚举不生成：底层宽度不在 IR（\`unsigned int\`）" "$work/bind-enums-self.out" || \
+        ! grep -Fq "跳过 ANON_ONLY：枚举不生成：匿名且无 typedef 名" "$work/bind-enums-self.out"; then
+        echo " 行不通  [测试自检] 枚举头翻译跳过项缺理由" >&2
+        fail=1
+    fi
+    if ! "$host_bin" check "$work/bind-enums-host.pini" > /dev/null 2>&1 || \
+        ! "$pini" check "$work/bind-enums-self.pini" > /dev/null 2>&1; then
+        echo " 行不通  [测试自检] 枚举头翻译产物过不了 check" >&2
+        fail=1
+    fi
+    if ! "$clang_bin" -shared -fPIC -I "$enums_include" -o "$work/libbindenums.dylib" \
+        "$root/fixtures/bind/enums_lib.c" >/dev/null 2>&1; then
+        echo " 行不通  [测试自检] 枚举绑定 C 夹具编译失败" >&2
+        fail=1
+    elif ! mkdir -p "$work/bindpkg/src/api" "$work/bindpkg/tests" || \
+        ! printf '[package]\nname = "bindpkg"\n\n[[test]]\nname = "bindpkg-tests"\nentry = "tests"\n' > "$work/bindpkg/pini.toml" || \
+        ! cat "$work/bind-enums-self.pini" "$root/fixtures/bind/enums_test.pini" > "$work/bindpkg/tests/bind_test.pini"; then
+        echo " 行不通  [测试自检] 枚举绑定测试包构造失败" >&2
+        fail=1
+    elif ! (cd "$work/bindpkg" && "$pini" test . > "$work/bind-enums.ll" 2> "$work/bind-enums-test.err"); then
+        echo " 行不通  [测试自检] 枚举绑定端到端夹具发射失败" >&2
+        fail=1
+    elif ! "$clang_bin" -o "$work/bind-enums-tests" "$work/bind-enums.ll" "$work/libbindenums.dylib" \
+        -L"$runtime_dir" -lPiniRuntime -Wl,-rpath,"$runtime_dir" -Wl,-rpath,"$work" >/dev/null 2>&1; then
+        echo " 行不通  [测试自检] 枚举绑定端到端夹具链接失败" >&2
+        fail=1
+    else
+        bind_enums_out="$(cd "$work/bindpkg" && "$work/bind-enums-tests" 2>&1)"
+        case "$bind_enums_out" in
+        *"1 通过, 0 失败"*) : ;;
+        *)
+            echo " 行不通  [测试自检] 枚举绑定端到端夹具读数不符：$bind_enums_out" >&2
+            fail=1
+            ;;
+        esac
+    fi
+fi
+
 # JSON 通道：同一示例两跑逐字节相同，正文可被 JSON 解析器读入，首三键与产出档次照契约。
 # 正文从第三行起：前两行是 emit-ok 与 emit-backend 两行回执。
 "$pini" emit "$PINI_SEED_ROOT/examples/composition.pini" --backend json > "$work/json-once.out" 2>&1
@@ -1201,5 +1269,5 @@ fi
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，JSON 通道两跑一致且可解析，C 头通道两跑一致且可编译，常量枚举外部往返与导出往返一致，种子清单按摘要核对，安装前缀冒烟可搬走"
+echo "测试自检通过：失败夹具红，筛选与跳过绿，零命中非零退出，分段读数止于所指阶段，构建脚本出计划，生成模块按计划并入，浮点常量走位模式，接口缓存按记录判失效，逐包产物按包发射且合并可链接，缓存按拓扑与内容判复用，分波按依赖深度，共享缓存按指纹复用，命令对照按签名锁定，导出面按符号表核对，构建执行组五条命令各有判据，模块工具组按副本验改写与抓取，内存模型两条示例与 golden 一致，格式抽样两侧逐字节相同且幂等，展开产物过检查，头翻译两侧逐字节相同且跳过项带理由，枚举头翻译映射与跳过理由一致且产物可往返，JSON 通道两跑一致且可解析，C 头通道两跑一致且可编译，常量枚举外部往返与导出往返一致，种子清单按摘要核对，安装前缀冒烟可搬走"
 exit 0

@@ -71,7 +71,7 @@
 头翻译渲染|test() -> ():
     var options: BindOptions = BindOptions()
     options.header = "/tmp/x.h"
-    let text: String = bindRenderText("x", ["a: I32"], [], options, "/tmp/x.h", "clang 1")
+    let text: String = bindRenderText("x", ["a: I32"], [], options, "/tmp/x.h", "clang 1", [])
     var expected: String = "; 由 C 头文件翻译生成，勿手改。\n"
     expected = expected + "; 来源: /tmp/x.h\n"
     expected = expected + "; 工具: clang 1\n"
@@ -82,8 +82,113 @@
     assert(text == expected, "渲染逐字对上")
     options.includePaths = ["inc"]
     options.defines = ["_X"]
-    let withArgs: String = bindRenderText("x", [], [], options, "/tmp/x.h", "clang 1")
+    let withArgs: String = bindRenderText("x", [], [], options, "/tmp/x.h", "clang 1", [])
     assert(withArgs.contains("; 参数: -Iinc -D_X"), "参数行按声明序拼")
+    return
+
+; 枚举块：用例逐个标底层标量，隐式续号展开，空实现块跟在块尾。
+头翻译枚举块|test() -> ():
+    var color: BindEnumDecl = BindEnumDecl()
+    color.name = "color"
+    color.underlying = "int"
+    var red: BindEnumCase = BindEnumCase()
+    red.name = "RED"
+    var green: BindEnumCase = BindEnumCase()
+    green.name = "GREEN"
+    green.valueText = "5"
+    var blue: BindEnumCase = BindEnumCase()
+    blue.name = "BLUE"
+    color.cases = [red, green, blue]
+    let result: BindEnumResult = bindEnumBlock(color, 8)
+    var expected: String = "[color]\nRED: I32 = 0\nGREEN: I32 = 5\nBLUE: I32 = 6\n"
+    expected = expected + "\n[[color|impl Raw]]"
+    assert(result.ok && result.name == "color", "枚举应可翻译")
+    assert(result.text == expected, "枚举块逐字对上")
+    let mapped: BindType = bindPiniValue("enum color", 0, ["enum color"], ["color"], 8)
+    assert(mapped.ok && mapped.text == "color", "enum 拼写映射到常量枚举名")
+    return
+
+; 枚举关键字转义、布尔底层与负值续号三条一起验。
+头翻译枚举类型|test() -> ():
+    var flag: BindEnumDecl = BindEnumDecl()
+    flag.name = "func"
+    flag.underlying = "_Bool"
+    var off: BindEnumCase = BindEnumCase()
+    off.name = "case"
+    var on: BindEnumCase = BindEnumCase()
+    on.name = "FLAG_ON"
+    on.valueText = "1"
+    flag.cases = [off, on]
+    let flagResult: BindEnumResult = bindEnumBlock(flag, 8)
+    var flagText: String = "[`func`]\n`case`: Bool = false\nFLAG_ON: Bool = true\n"
+    flagText = flagText + "\n[[`func`|impl Raw]]"
+    assert(flagResult.ok && flagResult.text == flagText, "关键字转义与布尔字面量")
+    var neg: BindEnumDecl = BindEnumDecl()
+    neg.name = "neg"
+    neg.underlying = "signed char"
+    var low: BindEnumCase = BindEnumCase()
+    low.name = "LOW"
+    low.valueText = "-4"
+    var next: BindEnumCase = BindEnumCase()
+    next.name = "NEXT"
+    neg.cases = [low, next]
+    let negResult: BindEnumResult = bindEnumBlock(neg, 8)
+    assert(negResult.ok && negResult.text.indexOf("LOW: I8 = -4") >= 0, "I8 负常量")
+    assert(negResult.text.indexOf("NEXT: I8 = -3") >= 0, "负值后续号")
+    return
+
+; 不满足条件的枚举带理由跳过；最小 I64 写成不溢出的减法。
+头翻译枚举跳过|test() -> ():
+    var anon: BindEnumDecl = BindEnumDecl()
+    anon.underlying = "int"
+    var only: BindEnumCase = BindEnumCase()
+    only.name = "ONLY"
+    anon.cases = [only]
+    let anonResult: BindEnumResult = bindEnumBlock(anon, 8)
+    assert(!anonResult.ok && anonResult.skipName == "ONLY", "匿名枚举跳过名取首用例")
+    assert(anonResult.reason == "枚举不生成：匿名且无 typedef 名", "匿名理由")
+    var wide: BindEnumDecl = BindEnumDecl()
+    wide.name = "wide"
+    wide.underlying = "__int128"
+    var w0: BindEnumCase = BindEnumCase()
+    w0.name = "W0"
+    w0.valueText = "1"
+    wide.cases = [w0]
+    let wideResult: BindEnumResult = bindEnumBlock(wide, 8)
+    assert(!wideResult.ok && wideResult.reason == "枚举不生成：底层宽度不在 IR（`__int128`）", "宽底层理由")
+    var small: BindEnumDecl = BindEnumDecl()
+    small.name = "small"
+    small.underlying = "unsigned char"
+    var tooBig: BindEnumCase = BindEnumCase()
+    tooBig.name = "TOO_BIG"
+    tooBig.valueText = "300"
+    small.cases = [tooBig]
+    let smallResult: BindEnumResult = bindEnumBlock(small, 8)
+    assert(!smallResult.ok && smallResult.reason.indexOf("超出 `U8` 的可表示范围") >= 0, "越界理由")
+    var low: BindEnumDecl = BindEnumDecl()
+    low.name = "low"
+    low.underlying = "long long"
+    var minCase: BindEnumCase = BindEnumCase()
+    minCase.name = "MIN"
+    minCase.valueText = "-9223372036854775808"
+    low.cases = [minCase]
+    let lowResult: BindEnumResult = bindEnumBlock(low, 8)
+    assert(lowResult.ok && lowResult.text.indexOf("MIN: I64 = -9223372036854775807 - 1") >= 0, "I64 最小负数")
+    return
+
+; 渲染：枚举块排在 foreign 块之前，块间留一空行；无枚举时输出形态不变。
+头翻译枚举渲染|test() -> ():
+    var options: BindOptions = BindOptions()
+    options.header = "/tmp/x.h"
+    let text: String = bindRenderText("x", ["a: I32"], [], options, "/tmp/x.h", "clang 1", ["[color]\nRED: I32 = 0\n\n[[color|impl Raw]]"])
+    var expected: String = "; 由 C 头文件翻译生成，勿手改。\n"
+    expected = expected + "; 来源: /tmp/x.h\n"
+    expected = expected + "; 工具: clang 1\n"
+    expected = expected + "; 参数: （无）\n"
+    expected = expected + "; 指针一律 `*U8`；类型区分交给手写的给定块，原拼写见来源头文件。\n"
+    expected = expected + "; 跳过 0 条（结构体 / 枚举 / 函数式宏 / 认不出的类型），理由见 bind 报告。\n"
+    expected = expected + "\n[color]\nRED: I32 = 0\n\n[[color|impl Raw]]\n\n[x|foreign]\na: I32\n"
+    assert(text == expected, "枚举块在 foreign 块之前")
     return
 
 头翻译宏求值|test() -> ():

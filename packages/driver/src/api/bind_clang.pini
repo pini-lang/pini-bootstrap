@@ -14,6 +14,9 @@ pini_parse_double: (String,) -> (F64,)
 currentFile: String = ""
 typedefNames: Array<String> = []
 typedefSpellings: Array<String> = []
+enumIds: Array<String> = []
+enumTypedefNames: Array<String> = []
+enums: Array<String> = []
 decls: Array<BindDecl> = []
 skipped: Array<BindSkip> = []
 fromIncluded: I32 = 0
@@ -253,8 +256,117 @@ bindScanVariable|func(_doc: support.JsonDocument, _node: I32, _name: String,) ->
     out.isStatic = bindNodeText(_doc, _node, "storageClass") == "static"
     return out
 
-; 顶级声明：typedef 表先收，再按 isImplicit 过滤；结构体、枚举与 typedef 记跳过。
-bindScanTop|func(_scan: BindScan, _doc: support.JsonDocument, _node: I32, _headerAbs: String, _cwd: String,) -> ():
+; 匿名枚举的 typedef 名：先按 EnumType 的 decl id 收集，扫描枚举时再挂回。
+bindCollectEnumTypedefNames|func(_scan: BindScan, _doc: support.JsonDocument, _inner: I32,) -> ():
+    let count: I32 = support.jsonChildCount(_doc, _inner)
+    var i: I32 = 0
+    while i < count:
+        let node: I32 = support.jsonChildAt(_doc, _inner, i)
+        if bindNodeText(_doc, node, "kind") == "TypedefDecl":
+            let name: String = bindNodeText(_doc, node, "name")
+            let nodeInner: I32 = support.jsonMemberValueOf(_doc, node, "inner")
+            if len(name) > 0 && nodeInner >= 0:
+                let childCount: I32 = support.jsonChildCount(_doc, nodeInner)
+                var j: I32 = 0
+                while j < childCount:
+                    let child: I32 = support.jsonChildAt(_doc, nodeInner, j)
+                    if bindNodeText(_doc, child, "kind") == "EnumType":
+                        let decl: I32 = support.jsonMemberValueOf(_doc, child, "decl")
+                        if decl >= 0 && bindNodeText(_doc, decl, "kind") == "EnumDecl":
+                            if len(bindNodeText(_doc, decl, "name")) == 0:
+                                let id: String = bindNodeText(_doc, decl, "id")
+                                if len(id) > 0 && len(bindTypedefSpelling(_scan.enumIds, _scan.enumTypedefNames, id)) == 0:
+                                    _scan.enumIds = _scan.enumIds.append(id)
+                                    _scan.enumTypedefNames = _scan.enumTypedefNames.append(name)
+                    j = j + 1
+        i = i + 1
+
+; typedef 是否指向枚举：指向枚举的 typedef 已并入类型映射，不记普通 typedef 跳过项。
+bindTypedefRefersEnum|func(_doc: support.JsonDocument, _node: I32,) -> (Bool,):
+    let inner: I32 = support.jsonMemberValueOf(_doc, _node, "inner")
+    if inner < 0:
+        return false
+    let count: I32 = support.jsonChildCount(_doc, inner)
+    var i: I32 = 0
+    while i < count:
+        let child: I32 = support.jsonChildAt(_doc, inner, i)
+        if bindNodeText(_doc, child, "kind") == "EnumType":
+            return true
+        i = i + 1
+    return false
+
+; 常量值：取 ConstantExpr 的 value；未写初值的用例没有该节点，按续号算。
+bindFindConstantValue|func(_doc: support.JsonDocument, _node: I32,) -> (String,):
+    if bindNodeText(_doc, _node, "kind") == "ConstantExpr":
+        let value: I32 = support.jsonMemberValueOf(_doc, _node, "value")
+        if value >= 0:
+            return support.jsonTextOf(_doc, value)
+    let inner: I32 = support.jsonMemberValueOf(_doc, _node, "inner")
+    if inner >= 0:
+        let count: I32 = support.jsonChildCount(_doc, inner)
+        var i: I32 = 0
+        while i < count:
+            let child: I32 = support.jsonChildAt(_doc, inner, i)
+            let found: String = bindFindConstantValue(_doc, child)
+            if len(found) > 0:
+                return found
+            i = i + 1
+    return ""
+
+; 枚举声明：底层类型取 fixedUnderlyingType，普通 C 枚举取首用例的内定类型。
+bindScanEnum|func(_doc: support.JsonDocument, _node: I32, _name: String,) -> (BindEnumDecl,):
+    var out: BindEnumDecl = BindEnumDecl()
+    out.name = _name
+    let inner: I32 = support.jsonMemberValueOf(_doc, _node, "inner")
+    if inner < 0:
+        return out
+    let count: I32 = support.jsonChildCount(_doc, inner)
+    var cases: Array<BindEnumCase> = []
+    var firstType: I32 = -1
+    var i: I32 = 0
+    while i < count:
+        let child: I32 = support.jsonChildAt(_doc, inner, i)
+        if bindNodeText(_doc, child, "kind") == "EnumConstantDecl":
+            var item: BindEnumCase = BindEnumCase()
+            item.name = bindNodeText(_doc, child, "name")
+            item.valueText = bindFindConstantValue(_doc, child)
+            cases = cases.append(item)
+            if firstType < 0:
+                firstType = support.jsonMemberValueOf(_doc, child, "type")
+        i = i + 1
+    out.cases = cases
+    let fixed: I32 = support.jsonMemberValueOf(_doc, _node, "fixedUnderlyingType")
+    if fixed >= 0:
+        out.underlying = bindTypeSpelling(_doc, fixed)
+    elif firstType >= 0:
+        out.underlying = bindTypeSpelling(_doc, firstType)
+    return out
+
+; 枚举登记：可翻的记生成块与类型映射，不可翻的记跳过项；跳过项按 AST 顺序进报告。
+bindScanEnumDecl|func(_scan: BindScan, _doc: support.JsonDocument, _node: I32, _longWidth: I32,) -> ():
+    var resolved: String = bindNodeText(_doc, _node, "name")
+    if len(resolved) == 0:
+        let id: String = bindNodeText(_doc, _node, "id")
+        if len(id) > 0:
+            resolved = bindTypedefSpelling(_scan.enumIds, _scan.enumTypedefNames, id)
+    let decl: BindEnumDecl = bindScanEnum(_doc, _node, resolved)
+    let result: BindEnumResult = bindEnumBlock(decl, _longWidth)
+    if result.ok:
+        _scan.enums = _scan.enums.append(result.text)
+        _scan.typedefNames = _scan.typedefNames.append("enum " + decl.name)
+        _scan.typedefSpellings = _scan.typedefSpellings.append(bindEscapeName(decl.name))
+    else:
+        _scan.skipped = _scan.skipped.append(bindMakeSkip(result.skipName, result.reason, false))
+
+; 顶级声明：typedef 表先收，再按 isImplicit 过滤；结构体、不可翻枚举与 typedef 记跳过。
+bindScanTop|func(
+    _scan: BindScan,
+    _doc: support.JsonDocument,
+    _node: I32,
+    _headerAbs: String,
+    _cwd: String,
+    _longWidth: I32,
+) -> ():
     bindScanUpdateFile(_scan, _doc, _node, _cwd)
     var inHeader: Bool = false
     if len(_scan.currentFile) > 0:
@@ -281,24 +393,25 @@ bindScanTop|func(_scan: BindScan, _doc: support.JsonDocument, _node: I32, _heade
         if bindNodeText(_doc, _node, "tagUsed") == "union":
             what = "联合"
         _scan.skipped = _scan.skipped.append(bindMakeSkip(name, "按值" + what + "不生成：Pini 的 ABI 面接不住", false))
-    elif kind == "EnumDecl" && inHeader && len(name) > 0:
-        _scan.skipped = _scan.skipped.append(bindMakeSkip(name, "枚举不生成：常量不是宏，`cc -E` 展不开", false))
-    elif kind == "TypedefDecl" && inHeader && len(name) > 0:
+    elif kind == "EnumDecl" && inHeader:
+        bindScanEnumDecl(_scan, _doc, _node, _longWidth)
+    elif kind == "TypedefDecl" && inHeader && len(name) > 0 && !bindTypedefRefersEnum(_doc, _node):
         _scan.skipped = _scan.skipped.append(bindMakeSkip(name, "typedef 不生成：它是 C 侧的名字，不是符号", false))
     bindScanDescend(_scan, _doc, _node, _cwd)
 
 ; 顶级声明挂在根的 `inner` 数组上；根对象的其余成员是 id、loc 一类元数据。
-bindScanAst|func(_doc: support.JsonDocument, _headerAbs: String, _cwd: String,) -> (BindScan,):
+bindScanAst|func(_doc: support.JsonDocument, _headerAbs: String, _cwd: String, _longWidth: I32,) -> (BindScan,):
     let scan: BindScan = BindScan()
     if !_doc.ok:
         return scan
     let inner: I32 = support.jsonMemberValueOf(_doc, 0, "inner")
     if inner < 0:
         return scan
+    bindCollectEnumTypedefNames(scan, _doc, inner)
     let count: I32 = support.jsonChildCount(_doc, inner)
     var i: I32 = 0
     while i < count:
-        bindScanTop(scan, _doc, support.jsonChildAt(_doc, inner, i), _headerAbs, _cwd)
+        bindScanTop(scan, _doc, support.jsonChildAt(_doc, inner, i), _headerAbs, _cwd, _longWidth)
         i = i + 1
     return scan
 
@@ -939,7 +1052,7 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
         out.ok = false
         out.detail = "C 工具执行失败：`" + bindCommandText(clang, astArgs) + "`\nAST 输出不是 JSON"
         return out
-    let scan: BindScan = bindScanAst(doc, headerAbs, cwd)
+    let scan: BindScan = bindScanAst(doc, headerAbs, cwd, target.longWidth)
     var entries: Array<String> = []
     var skipped: Array<BindSkip> = scan.skipped
     var seen: Array<String> = []
@@ -1001,7 +1114,7 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
     out.blockName = block
     out.skipped = skipped
     out.fromIncluded = scan.fromIncluded
-    out.text = bindRenderText(block, entries, skipped, _options, headerAbs, bindClangVersion(clang))
+    out.text = bindRenderText(block, entries, skipped, _options, headerAbs, bindClangVersion(clang), scan.enums)
     return out
 
 ; 命令入口：参数由 main 解析好再交进来；写入与报告都走标准输出。
