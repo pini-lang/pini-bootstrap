@@ -134,3 +134,94 @@
     let 空体: IrModule = 造模块(nodes = [], types = types, body = [])
     assert(有违约(errors = validateModule(module = 空体).errors, name = "空体对照"), "空体无缺口应报")
     return
+
+; 手搭可恢复模块：在造模块基础上补异步标记、帧槽表与续跑表。
+造可恢复模块|func(
+    nodes: Array<IrNode>,
+    types: IrTypePool,
+    body: Array<I32>,
+    frameSlots: Array<IrFrameSlot>,
+    resumeEntries: Array<IrResumeEntry>,
+    isAsync: Bool,
+) -> (IrModule,):
+    var out: IrModule = 造模块(nodes = nodes, types = types, body = body)
+    var fn: IrFunction = out.functions[0]
+    fn.isAsync = isAsync
+    fn.frameSlots = frameSlots
+    fn.resumeEntries = resumeEntries
+    out.functions[0] = fn
+    return out
+
+造帧槽|func(slot: I32, name: String, typeId: I32,) -> (IrFrameSlot,):
+    var out: IrFrameSlot = IrFrameSlot()
+    out.slot = slot
+    out.name = name
+    out.typeId = typeId
+    return out
+
+造续跑条|func(site: I32, block: I32,) -> (IrResumeEntry,):
+    var out: IrResumeEntry = IrResumeEntry()
+    out.site = site
+    out.block = block
+    return out
+
+; 可恢复体成形规则：正例零违约，五条规则各用一个违约夹具证明会响。
+可恢复体校验|test() -> ():
+    var types: IrTypePool = IrTypePool()
+    let scalar: IrTypeInsert = irScalarType(pool = types, kind = .irTypeI32, name = "i32")
+    types = scalar.pool
+    let wrapped: IrTypeInsert = irWrapType(pool = types, kind = .irTypeFuture, name = "", inner = scalar.id)
+    types = wrapped.pool
+    let settled: IrTypeInsert = irInternType(pool = types, kind = .irTypeResult, name = "", kids = [scalar.id, scalar.id], ret = -1, uses = [], flags = 0)
+    types = settled.pool
+    var 节: Array<IrNode> = []
+    var n0: IrNode = irMakeNode(kind = irStmtTag(.irMarkBlock), typeId = -1)
+    n0.intValue = 0
+    节 = 节.append(n0)
+    var n1: IrNode = irMakeNode(kind = irStmtTag(.irSuspend), typeId = settled.id)
+    n1.op = 1
+    n1.intValue = 1
+    n1.aux = 2
+    n1.kids = [2]
+    节 = 节.append(n1)
+    var n2: IrNode = irMakeNode(kind = irExprTag(.irLoad), typeId = wrapped.id)
+    n2.intValue = 1
+    节 = 节.append(n2)
+    var n3: IrNode = irMakeNode(kind = irStmtTag(.irPanicStmt), typeId = -1)
+    节 = 节.append(n3)
+    var n4: IrNode = irMakeNode(kind = irStmtTag(.irMarkBlock), typeId = -1)
+    n4.intValue = 1
+    节 = 节.append(n4)
+    var n5: IrNode = irMakeNode(kind = irStmtTag(.irResumeBind), typeId = settled.id)
+    n5.op = 1
+    n5.intValue = 1
+    n5.aux = 2
+    节 = 节.append(n5)
+    var n6: IrNode = irMakeNode(kind = irStmtTag(.irPanicStmt), typeId = -1)
+    节 = 节.append(n6)
+    var 槽表: Array<IrFrameSlot> = []
+    槽表 = 槽表.append(造帧槽(slot = 1, name = "h", typeId = wrapped.id))
+    槽表 = 槽表.append(造帧槽(slot = 2, name = "r", typeId = settled.id))
+    var 续跑表: Array<IrResumeEntry> = []
+    续跑表 = 续跑表.append(造续跑条(site = 1, block = 1))
+    let 正例: IrModule = 造可恢复模块(nodes = 节, types = types, body = [0, 1, 3, 4, 5, 6], frameSlots = 槽表, resumeEntries = 续跑表, isAsync = true)
+    assert(len(validateModule(module = 正例).errors) == 0, "成形正例应零违约")
+    var 缺槽: Array<IrFrameSlot> = []
+    缺槽 = 缺槽.append(造帧槽(slot = 1, name = "h", typeId = wrapped.id))
+    缺槽 = 缺槽.append(造帧槽(slot = 3, name = "r", typeId = settled.id))
+    let 坏槽表: IrModule = 造可恢复模块(nodes = 节, types = types, body = [0, 1, 3, 4, 5, 6], frameSlots = 缺槽, resumeEntries = 续跑表, isAsync = true)
+    assert(有违约(errors = validateModule(module = 坏槽表).errors, name = "帧槽表"), "槽号不连续应报帧槽表")
+    var 错续跑: Array<IrResumeEntry> = []
+    错续跑 = 错续跑.append(造续跑条(site = 1, block = 0))
+    let 坏续跑表: IrModule = 造可恢复模块(nodes = 节, types = types, body = [0, 1, 3, 4, 5, 6], frameSlots = 槽表, resumeEntries = 错续跑, isAsync = true)
+    assert(有违约(errors = validateModule(module = 坏续跑表).errors, name = "续跑表"), "续跑块号对不上应报续跑表")
+    let 坏块: IrModule = 造可恢复模块(nodes = 节, types = types, body = [0, 3, 3, 4, 5, 6], frameSlots = 槽表, resumeEntries = 续跑表, isAsync = true)
+    assert(有违约(errors = validateModule(module = 坏块).errors, name = "块形状"), "终结后仍有语句应报块形状")
+    let 同步壳: IrModule = 造可恢复模块(nodes = 节, types = types, body = [0, 1, 3, 4, 5, 6], frameSlots = 槽表, resumeEntries = 续跑表, isAsync = false)
+    assert(有违约(errors = validateModule(module = 同步壳).errors, name = "可恢复体形态"), "同步体含块节点应报可恢复体形态")
+    var 错类型: Array<IrFrameSlot> = []
+    错类型 = 错类型.append(造帧槽(slot = 1, name = "h", typeId = settled.id))
+    错类型 = 错类型.append(造帧槽(slot = 2, name = "r", typeId = settled.id))
+    let 坏挂起: IrModule = 造可恢复模块(nodes = 节, types = types, body = [0, 1, 3, 4, 5, 6], frameSlots = 错类型, resumeEntries = 续跑表, isAsync = true)
+    assert(有违约(errors = validateModule(module = 坏挂起).errors, name = "挂起点"), "句柄槽不是任务句柄应报挂起点")
+    return
