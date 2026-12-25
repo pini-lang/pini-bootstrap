@@ -3,32 +3,10 @@ semantics = "../../../semantics"
 ir = "../../../ir"
 
 ; 任务发射：派发、体包装、等待与分离四处；体包装按被调函数去重，跨函数共用一份登记。
-; 帧头一个 i64 留给续跑点：运行时段分配时已清零，本后端不让出，故从不写它。
+; 异步函数一律经 IR 成形道次：派发建帧、实参写帧槽，体包装按帧首字读续跑站点。
 {TaskDefs}
 names: Array<String> = []
 lines: Array<String> = []
-
-; 字宽加宽：整型按符号扩展，浮点按位搬运，其余（指针一族）按整数搬运。
-widenSpelling|func(name: String,) -> (String,):
-    if name == "i64":
-        return ""
-    if name == "i32" || name == "i8":
-        return "sext"
-    if name == "i1":
-        return "zext"
-    if name == "double":
-        return "bitcast"
-    return "ptrtoint"
-
-; 字还原：整型截断，浮点按位搬运，其余（指针一族）还原成目标指针拼写。
-narrowSpelling|func(name: String,) -> (String,):
-    if name == "i64":
-        return ""
-    if name == "i32" || name == "i8" || name == "i1":
-        return "trunc"
-    if name == "double":
-        return "bitcast"
-    return "inttoptr"
 
 ; 已登记判定：同名体包装只发一份。
 hasTaskBody|func(defs: TaskDefs, name: String,) -> (Bool,):
@@ -55,137 +33,9 @@ ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32, testMode: 
     if target < 0 || target >= len(module.functions):
         return out
     let callee: IrFunction = module.functions[target]
-    if llvmIsFormed(module = module, fn = callee):
-        return ensureFormedTaskBody(defs = out, module = module, target = target, testMode = testMode)
-    let name: String = taskBodyName(fnName = callee.name)
-    let trap: String = taskTrapName(fnName = callee.name)
-    if hasTaskBody(defs = out, name = name):
+    if !llvmIsFormed(module = module, fn = callee):
         return out
-    if callee.returnType < 0:
-        return out
-    let retEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = callee.returnType)
-    if ir.irTypeTag(retEntry.kind) != ir.irResultTypeTag() || len(retEntry.kids) < 2:
-        return out
-    let retSpelling: String = llvmTypeName(pool = module.types, typeId = callee.returnType)
-    let okSpelling: String = llvmTypeName(pool = module.types, typeId = retEntry.kids[0])
-    let errSpelling: String = llvmTypeName(pool = module.types, typeId = retEntry.kids[1])
-    var body: String = ""
-    var args: String = ""
-    var i: I32 = 0
-    while i < len(callee.params):
-        let spelling: String = llvmTypeName(pool = module.types, typeId = callee.params[i].typeId)
-        let at: String = "%f" + semantics.countText(i)
-        body = body + "  " + at + " = getelementptr i8, ptr %env, i64 " + semantics.countText(8 + i * 8) + "\n"
-        let word: String = "%w" + semantics.countText(i)
-        body = body + "  " + word + " = load i64, ptr " + at + "\n"
-        var value: String = word
-        let op: String = narrowSpelling(name = spelling)
-        if len(op) > 0:
-            value = "%a" + semantics.countText(i)
-            body = body + "  " + value + " = " + op + " i64 " + word + " to " + spelling + "\n"
-        if i > 0:
-            args = args + ", "
-        args = args + spelling + " " + value
-        i = i + 1
-    if callee.isAsync:
-        ; 异步体的形参前多一个帧指针：续跑点与让出与否都从它读。
-        if len(args) > 0:
-            args = "ptr %env, " + args
-        else:
-            args = "ptr %env"
-    let result: String = "%r"
-    body = body + "  " + result + " = call " + retSpelling + " @" + ir.mangleName(name = callee.name) + "(" + args + ")\n"
-    ; 让出与否由帧首字回答：非零即体让出过，状态原样透给运行时；零即跑完。
-    body = body + "  %st = load i64, ptr %env\n"
-    body = body + "  %yielded = icmp ne i64 %st, 0\n"
-    body = body + "  br i1 %yielded, label %yield, label %done\n"
-    body = body + "yield:\n"
-    body = body + "  ret i32 1\n"
-    body = body + "done:\n"
-    let tag: String = "%tag"
-    body = body + "  " + tag + " = extractvalue " + retSpelling + " " + result + ", 0\n"
-    let ok: String = "%ok"
-    body = body + "  " + ok + " = extractvalue " + retSpelling + " " + result + ", 1\n"
-    let err: String = "%err"
-    body = body + "  " + err + " = extractvalue " + retSpelling + " " + result + ", 2\n"
-    var word: String = ok
-    if okSpelling == "{}":
-        ; 空载荷没有位可搬：三槽的 ok 格写零，读侧也不取它。
-        word = "0"
-    else:
-        let op: String = widenSpelling(name = okSpelling)
-        if len(op) > 0:
-            word = "%okw"
-            body = body + "  " + word + " = " + op + " " + okSpelling + " " + ok + " to i64\n"
-    body = body + "  store i64 " + tag + ", ptr %out\n"
-    body = body + "  %os = getelementptr i8, ptr %out, i64 8\n"
-    body = body + "  store i64 " + word + ", ptr %os\n"
-    body = body + "  %es = getelementptr i8, ptr %out, i64 16\n"
-    body = body + "  store " + errSpelling + " " + err + ", ptr %es\n"
-    body = body + "  ret i32 0\n"
-    if len(out.names) == 0:
-        out.lines = out.lines.append("declare i32 @pini_trap_run(ptr, ptr, ptr, ptr)\n")
-        out.lines = out.lines.append("declare i32 @_pini_trap_caught()\n\n")
-    out.lines = out.lines.append("define i32 @" + trap + "(ptr %code, ptr %env, ptr %out) {\n" + body + "}\n\n")
-    ; 测试降载套工具帧：任务体陷阱记为**本用例**失败；生产构建不建帧，陷阱终止进程。
-    ; 消息入口与两个插槽由测试驱动器声明，本壳只写，不另发声明。
-    var shell: String = "define i32 @" + name + "(ptr %code, ptr %env, ptr %out) {\n"
-    if testMode:
-        shell = shell + "  %st = call i32 @pini_trap_run(ptr @" + trap + ", ptr %code, ptr %env, ptr %out)\n"
-        shell = shell + "  %tc = call i32 @_pini_trap_caught()\n"
-        shell = shell + "  %tr = icmp eq i32 %tc, 1\n"
-        shell = shell + "  br i1 %tr, label %d.note, label %d.done\n"
-        shell = shell + "d.note:\n"
-        shell = shell + "  %ep = getelementptr i8, ptr %out, i64 16\n"
-        shell = shell + "  %ev = load ptr, ptr %ep\n"
-        shell = shell + "  %ms = call ptr @pini_error_message(ptr %ev)\n"
-        shell = shell + "  store ptr %ms, ptr @__pini_test_msg\n"
-        shell = shell + "  store ptr null, ptr @__pini_test_loc\n"
-        shell = shell + "  store i32 1, ptr @__pini_test_failed\n"
-        shell = shell + "  br label %d.done\n"
-        shell = shell + "d.done:\n"
-    else:
-        shell = shell + "  %st = call i32 @" + trap + "(ptr %code, ptr %env, ptr %out)\n"
-    shell = shell + "  ret i32 %st\n}\n\n"
-    out.lines = out.lines.append(shell)
-    out.names = out.names.append(name)
-    return out
-
-; 三槽 → Result 聚合：标签、ok 载荷、错误载荷各取一格，两格按自己的类型读写。
-collectTaskResult|func(out: ExprOut, module: ir.IrModule, typeId: I32, slot: String,) -> (ExprOut,):
-    var done: ExprOut = out
-    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
-    let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
-    var okSpelling: String = "i64"
-    if len(entry.kids) > 0:
-        okSpelling = llvmTypeName(pool = module.types, typeId = entry.kids[0])
-    var errSpelling: String = "i64"
-    if len(entry.kids) > 1:
-        errSpelling = llvmTypeName(pool = module.types, typeId = entry.kids[1])
-    let base: I32 = done.ctx.temp
-    done.ctx.temp = base + 4
-    let tag: String = tempName(index = base)
-    appendLine(sink = done.ctx.lines, text = "  " + tag + " = load i64, ptr " + slot)
-    let okAt: String = tempName(index = base + 1)
-    appendLine(sink = done.ctx.lines, text = "  " + okAt + " = getelementptr i8, ptr " + slot + ", i64 8")
-    let ok: String = tempName(index = base + 2)
-    appendLine(sink = done.ctx.lines, text = "  " + ok + " = load " + okSpelling + ", ptr " + okAt)
-    let errAt: String = tempName(index = base + 3)
-    appendLine(sink = done.ctx.lines, text = "  " + errAt + " = getelementptr i8, ptr " + slot + ", i64 16")
-    let err: String = tempName(index = base + 4)
-    done.ctx.temp = base + 5
-    appendLine(sink = done.ctx.lines, text = "  " + err + " = load " + errSpelling + ", ptr " + errAt)
-    let withTag: String = tempName(index = done.ctx.temp)
-    done.ctx.temp = done.ctx.temp + 1
-    appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + spelling + " undef, i64 " + tag + ", 0")
-    let withOk: String = tempName(index = done.ctx.temp)
-    done.ctx.temp = done.ctx.temp + 1
-    appendLine(sink = done.ctx.lines, text = "  " + withOk + " = insertvalue " + spelling + " " + withTag + ", " + okSpelling + " " + ok + ", 1")
-    let filled: String = tempName(index = done.ctx.temp)
-    done.ctx.temp = done.ctx.temp + 1
-    appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + spelling + " " + withOk + ", " + errSpelling + " " + err + ", 2")
-    done.text = filled
-    return done
+    return ensureFormedTaskBody(defs = out, module = module, target = target, testMode = testMode)
 
 ; 派发：建帧、实参按字宽写进帧、起任务；句柄即表达式的值。
 ; 形参归任务体所有，派发前按普通调用同一口径留份额，避免与调用方各自归还同一份。
@@ -194,43 +44,8 @@ emitTaskSpawn|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, target: I
     let callee: IrFunction = module.functions[target]
     if llvmIsFormed(module = module, fn = callee):
         return emitFormedTaskSpawn(out = done, module = module, node = node, target = target)
-    useExtern(use = done.ctx.externs, name = "pini_task_frame")
-    useExtern(use = done.ctx.externs, name = "pini_task_spawn")
-    done.ctx.taskDefs = ensureTaskBody(defs = done.ctx.taskDefs, module = module, target = target, testMode = done.ctx.testExit)
-    let frameId: I32 = done.ctx.temp
-    done.ctx.temp = frameId + 1
-    let frame: String = tempName(index = frameId)
-    appendLine(sink = done.ctx.lines, text = "  " + frame + " = call ptr @pini_task_frame(i64 " + semantics.countText(8 + len(node.kids) * 8) + ")")
-    var i: I32 = 0
-    while i < len(node.kids):
-        let one: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[i])
-        done.ctx = one.ctx
-        var argType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId
-        if i < len(callee.params):
-            argType = callee.params[i].typeId
-        let shaped: ExprOut = storeValue(ctx = done.ctx, module = module, text = one.text, fromType = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId, toType = argType)
-        done.ctx = shaped.ctx
-        done.ctx = adoptValue(ctx = done.ctx, module = module, name = shaped.text, typeId = argType, adopt = 1)
-        let spelling: String = llvmTypeName(pool = module.types, typeId = argType)
-        var word: String = shaped.text
-        let op: String = widenSpelling(name = spelling)
-        if len(op) > 0:
-            let wide: I32 = done.ctx.temp
-            done.ctx.temp = wide + 1
-            word = tempName(index = wide)
-            appendLine(sink = done.ctx.lines, text = "  " + word + " = " + op + " " + spelling + " " + shaped.text + " to i64")
-        let slotId: I32 = done.ctx.temp
-        done.ctx.temp = slotId + 1
-        let slot: String = tempName(index = slotId)
-        appendLine(sink = done.ctx.lines, text = "  " + slot + " = getelementptr i8, ptr " + frame + ", i64 " + semantics.countText(8 + i * 8))
-        appendLine(sink = done.ctx.lines, text = "  store i64 " + word + ", ptr " + slot)
-        i = i + 1
-    let handleId: I32 = done.ctx.temp
-    done.ctx.temp = handleId + 1
-    let handle: String = tempName(index = handleId)
-    let body: String = taskBodyName(fnName = callee.name)
-    appendLine(sink = done.ctx.lines, text = "  " + handle + " = call ptr @pini_task_spawn(ptr @" + body + ", ptr null, ptr " + frame + ", i32 0, i32 0)")
-    done.text = handle
+    done.ctx = addGap(ctx = done.ctx, gap = "异步函数未经成形道次：" + callee.name)
+    done.text = ""
     return done
 
 ; 等待：类型化协议把整块 Result 写进本地槽再整块读出，不再拼三槽。
@@ -254,35 +69,6 @@ emitTaskJoin|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprO
     appendLine(sink = done.ctx.lines, text = "  " + res + " = load " + spelling + ", ptr " + slot)
     done.text = res
     return done
-
-; 可让出的等待：句柄先落可重放块，让出后靠它重发同一条等待。
-; 目标已决时运行时段走直线取值，故续跑只是再发一次，不做别的。
-emitTaskAwait|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, handle: String,) -> (ExprOut,):
-    var done: ExprOut = out
-    useExtern(use = done.ctx.externs, name = "pini_task_await")
-    let index: I32 = done.ctx.awaitIndex
-    done.ctx.awaitIndex = index + 1
-    let num: String = semantics.countText(index)
-    let chunk: String = done.ctx.awaitChunks[index]
-    let slot: String = done.ctx.awaitResults[index]
-    appendLine(sink = done.ctx.lines, text = "  store ptr " + handle + ", ptr " + chunk)
-    appendLine(sink = done.ctx.lines, text = "  br label %await." + num)
-    appendLine(sink = done.ctx.lines, text = "await." + num + ":")
-    let back: String = "%awaitback" + num
-    appendLine(sink = done.ctx.lines, text = "  " + back + " = load ptr, ptr " + chunk)
-    let rc: String = "%awaitrc" + num
-    appendLine(sink = done.ctx.lines, text = "  " + rc + " = call i32 @pini_task_await(ptr " + back + ", ptr " + slot + ")")
-    let willyield: String = "%awaityield" + num
-    appendLine(sink = done.ctx.lines, text = "  " + willyield + " = icmp eq i32 " + rc + ", 2")
-    appendLine(sink = done.ctx.lines, text = "  br i1 " + willyield + ", label %yield." + num + ", label %settled." + num)
-    appendLine(sink = done.ctx.lines, text = "yield." + num + ":")
-    appendLine(sink = done.ctx.lines, text = "  store i64 " + semantics.countText(index + 1) + ", ptr %env")
-    let retType: String = llvmReturnType(pool = module.types, fn = module.functions[done.ctx.fnIndex])
-    appendLine(sink = done.ctx.lines, text = "  ret " + retType + " zeroinitializer")
-    appendLine(sink = done.ctx.lines, text = "settled." + num + ":")
-    ; 结算即清续跑号：不清的话包装层会把「跑完」再读成「又让出」，任务原地打转。
-    appendLine(sink = done.ctx.lines, text = "  store i64 0, ptr %env")
-    return collectTaskResult(out = done, module = module, typeId = node.typeId, slot = slot)
 
 ; 分离：把任务从父剪枝，父返回时不再取消它；返回值丢弃。
 emitTaskDetach|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):

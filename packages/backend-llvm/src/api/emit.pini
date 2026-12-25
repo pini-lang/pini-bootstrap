@@ -285,12 +285,9 @@ emitFunctions|func(
                 ctx.divDone = bundle.divDone
                 ; 捕获槽先算：声明点在捕获点之前，落堆的决定必须早于任何槽声明。
                 ctx.capturedSlots = collectCapturedSlots(module = module, ids = fn.body, seen = [])
-                ; 异步体的体层局部量改走运行时块：让出后帧栈不复存在，靠这几块重放。
+                ; 异步函数经 IR 成形道次：帧槽指针与捕获堆格由序言定，体按块标号与跳转发射。
                 if fn.isAsync && llvmIsFormed(module = module, fn = fn):
                     ctx = prepareFormedFunction(ctx = ctx, module = module, fn = fn)
-                elif fn.isAsync:
-                    ctx = pinBodySlots(ctx = ctx, module = module, ids = fn.body, skip = ctx.capturedSlots)
-                    ctx = pinAwaitChunks(ctx = ctx, module = module, ids = fn.body)
                 ctx = seedParams(ctx = ctx, module = module, fn = fn)
                 if ctx.formed:
                     ctx = emitFormedStmts(ctx = ctx, module = module, ids = fn.body)
@@ -304,35 +301,11 @@ emitFunctions|func(
                 bundle.givenDefs = ctx.givenDefs
                 bundle.divDefs = ctx.divDefs
                 bundle.divDone = ctx.divDone
-                copyLines(sink = sink, from = ctx.entryChunks)
                 copyLines(sink = sink, from = ctx.head)
                 if ctx.formed:
                     ; 成形体：帧槽指针、捕获堆格与入口续跑分派都在体前。
                     copyLines(sink = sink, from = ctx.formedPrologue)
-                if fn.isAsync && !ctx.formed:
-                    ; 取块与声明都已在入口块；只有清零与体身分到首次进入那一支。
-                    appendLine(sink = sink, text = "  %resume = load i64, ptr %env")
-                    appendLine(sink = sink, text = "  %fresh = icmp eq i64 %resume, 0")
-                    appendLine(sink = sink, text = "  br i1 %fresh, label %clear, label %resumed")
-                    appendLine(sink = sink, text = "clear:")
-                    copyLines(sink = sink, from = ctx.freshOnly)
-                    appendLine(sink = sink, text = "  br label %start")
-                    appendLine(sink = sink, text = "start:")
                 copyLines(sink = sink, from = body.lines)
-                if fn.isAsync && !ctx.formed:
-                    ; 续跑块：按帧首字的序号分派到各让出点的重发入口。
-                    appendLine(sink = sink, text = "resumed:")
-                    appendLine(sink = sink, text = "  %resumenum = load i64, ptr %env")
-                    var cases: String = ""
-                    var a: I32 = 0
-                    while a < ctx.awaitIndex:
-                        if len(cases) > 0:
-                            cases = cases + " "
-                        cases = cases + "i64 " + semantics.countText(a + 1) + ", label %await." + semantics.countText(a)
-                        a = a + 1
-                    appendLine(sink = sink, text = "  switch i64 %resumenum, label %badresume [ " + cases + " ]")
-                    appendLine(sink = sink, text = "badresume:")
-                    appendLine(sink = sink, text = "  unreachable")
                 var k: I32 = 0
                 while k < len(ctx.gaps):
                     bundle.gaps = mergeGap(gaps = bundle.gaps, gap = ctx.gaps[k])
@@ -723,7 +696,7 @@ frameSlotTypeId|func(fn: ir.IrFunction, slot: I32,) -> (I32,):
         i = i + 1
     return -1
 
-; 成形函数预备：槽名指到帧字段；序言取槽指针、为被捕获槽建堆格、按续跑表分派入口。
+; 成形函数预备：槽名指到帧字段；序言取槽指针，首次进入建捕获堆格并搬形参，再按续跑表分派入口。
 prepareFormedFunction|func(ctx: BodyCtx, module: ir.IrModule, fn: ir.IrFunction,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     out.formed = true
@@ -738,6 +711,11 @@ prepareFormedFunction|func(ctx: BodyCtx, module: ir.IrModule, fn: ir.IrFunction,
     while i <= out.frameSlotCount:
         pro = pro.append("  %fs_" + semantics.countText(i) + " = getelementptr " + out.frameType + ", ptr %env, i64 0, i32 " + semantics.countText(i))
         i = i + 1
+    pro = pro.append("  %__resume = load i64, ptr %env")
+    pro = pro.append("  store i64 0, ptr %env")
+    pro = pro.append("  %__first = icmp eq i64 %__resume, 0")
+    pro = pro.append("  br i1 %__first, label %formed.first, label %formed.dispatch")
+    pro = pro.append("formed.first:")
     i = 1
     while i <= out.frameSlotCount:
         if hasSlot(slots = out.capturedSlots, slot = i):
@@ -761,8 +739,8 @@ prepareFormedFunction|func(ctx: BodyCtx, module: ir.IrModule, fn: ir.IrFunction,
             pro = pro.append("  store ptr %pc" + n + ", ptr %fs_" + semantics.countText(fn.params[p].slot))
             capOrd = capOrd + 1
         p = p + 1
-    pro = pro.append("  %__resume = load i64, ptr %env")
-    pro = pro.append("  store i64 0, ptr %env")
+    pro = pro.append("  br label %formed.dispatch")
+    pro = pro.append("formed.dispatch:")
     var cases: String = ""
     var r: I32 = 0
     while r < len(fn.resumeEntries):

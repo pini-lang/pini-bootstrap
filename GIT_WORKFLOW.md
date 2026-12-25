@@ -79,7 +79,7 @@ ID 命名规则：`human:<handle>` 或 `agent:<handle>`，需**全局唯一**且
 |---|---|
 | 语义检查 | `tools/test.sh . --target semantics`、`tools/conformance.py` |
 | 降载 / IR | `tools/test.sh . --target ir`、`tools/conformance.py` |
-| 驱动 / 发射 | `tools/test.sh . --target driver`、`tools/selfhost.sh` |
+| 驱动 / 发射 | `tools/test.sh . --target driver`、`tools/selfhost.sh`、`tools/async-gate.py` |
 | 仅语料 | `tools/conformance.py --filter <主题>` |
 
 严格标注不在上表里，也不进合并流水线：缺口随语料增减波动，逐次红绿会挤掉别的门禁的注意力。
