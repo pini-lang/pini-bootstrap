@@ -18,6 +18,11 @@ irRuleVarType
 irRuleEmptyBody
 irRuleVarSlot
 irRuleConstantEnumText
+irRuleFrameSlot
+irRuleResumeEntry
+irRuleBlockShape
+irRuleAsyncForm
+irRuleSuspendSite
 
 ; 校验结果：违约表与走查节点数；节点数用于「校验确实走过整棵树」的判据。
 (IrValidation)
@@ -51,6 +56,16 @@ irRuleName|func(_rule: IrRule,) -> (String,):
             return "变量槽位"
         case .irRuleConstantEnumText:
             return "常量枚举文本"
+        case .irRuleFrameSlot:
+            return "帧槽表"
+        case .irRuleResumeEntry:
+            return "续跑表"
+        case .irRuleBlockShape:
+            return "块形状"
+        case .irRuleAsyncForm:
+            return "可恢复体形态"
+        case .irRuleSuspendSite:
+            return "挂起点"
     return "规则"
 
 ; 报一条：结果只累加，不中断走查；同一节点可同时触发多条。
@@ -146,6 +161,8 @@ validateNode|func(
     file: String,
     positions: Array<IrPosition>,
     outer: I32,
+    formed: Bool,
+    nested: Bool,
     result: IrValidation,
 ) -> (IrValidation,):
     var out: IrValidation = result
@@ -159,6 +176,12 @@ validateNode|func(
     let isStmt: Bool = irIsStmtTag(node.kind)
     if !isExpr && !isStmt:
         return reportRule(result = out, rule = .irRuleNodeKind, file = file, offset = offset, detail = "节点 " + semantics.countText(nodeId) + " 的类别码 " + semantics.countText(node.kind))
+    let isFormNode: Bool = node.kind == irStmtTag(.irMarkBlock) || node.kind == irStmtTag(.irJumpBlock) || node.kind == irStmtTag(.irBranchBlock) || node.kind == irStmtTag(.irSuspend) || node.kind == irStmtTag(.irResumeBind) || node.kind == irExprTag(.irTaskCancelled)
+    if isFormNode:
+        if !formed || nested:
+            out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "可恢复节点只出现在成形后的可恢复体顶层平铺序列里")
+    if node.kind == irExprTag(.irJoin) && formed:
+        out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "成形后的可恢复体不得出现 join")
     if node.typeId < -1 || node.typeId >= irTypeCount(module.types):
         out = reportRule(result = out, rule = .irRuleTypeIndex, file = file, offset = offset, detail = "节点 " + semantics.countText(nodeId) + " 的类型下标 " + semantics.countText(node.typeId))
     if node.tail < -1 || node.tail > len(node.kids):
@@ -197,20 +220,267 @@ validateNode|func(
             out = reportRule(result = out, rule = .irRuleVarSlot, file = file, offset = offset, detail = "节点 " + semantics.countText(nodeId) + " 没有槽位")
     if node.kind == irStmtTag(.irReleaseVar) && node.typeId < 0:
         out = reportRule(result = out, rule = .irRuleVarType, file = file, offset = offset, detail = "归还语句没有类型")
+    var childNested: Bool = nested
+    if node.kind == irStmtTag(.irIfStmt) || node.kind == irStmtTag(.irWhileStmt) || node.kind == irStmtTag(.irForInStmt):
+        childNested = true
+    if node.kind == irStmtTag(.irMatchStmt) || node.kind == irStmtTag(.irTryStmt) || node.kind == irStmtTag(.irDeferStmt):
+        childNested = true
+    if node.kind == irExprTag(.irClosureLiteral):
+        childNested = true
     k = 0
     while k < len(node.kids):
         let kid: I32 = node.kids[k]
         if kid >= 0 && kid < irNodeCount(module.nodes):
-            out = validateNode(module = module, nodeId = kid, file = file, positions = positions, outer = offset, result = out)
+            out = validateNode(module = module, nodeId = kid, file = file, positions = positions, outer = offset, formed = formed, nested = childNested, result = out)
         k = k + 1
     return out
 
-; 函数：从体入口逐条走，位置表随函数走。
-validateFunction|func(module: IrModule, fn: IrFunction, result: IrValidation,) -> (IrValidation,):
-    var out: IrValidation = result
+; 节点子树里是否出现可恢复体专用节点（块、挂起、续跑取回）。
+containsFormNode|func(module: IrModule, nodeId: I32,) -> (Bool,):
+    if nodeId < 0 || nodeId >= irNodeCount(module.nodes):
+        return false
+    let node: IrNode = irNodeAt(pool = module.nodes, id = nodeId)
+    let tag: I32 = node.kind
+    if tag == irStmtTag(.irMarkBlock) || tag == irStmtTag(.irJumpBlock) || tag == irStmtTag(.irBranchBlock):
+        return true
+    if tag == irStmtTag(.irSuspend) || tag == irStmtTag(.irResumeBind):
+        return true
+    var i: I32 = 0
+    while i < len(node.kids):
+        if containsFormNode(module = module, nodeId = node.kids[i]):
+            return true
+        i = i + 1
+    return false
+
+; 是否成形后的可恢复体：异步函数且带帧槽表、续跑表或可恢复体节点。
+isFormedFunction|func(module: IrModule, fn: IrFunction,) -> (Bool,):
+    if !fn.isAsync:
+        return false
+    if len(fn.frameSlots) > 0 || len(fn.resumeEntries) > 0:
+        return true
     var i: I32 = 0
     while i < len(fn.body):
-        out = validateNode(module = module, nodeId = fn.body[i], file = fn.sourceFile, positions = fn.positions, outer = -1, result = out)
+        if containsFormNode(module = module, nodeId = fn.body[i]):
+            return true
+        i = i + 1
+    return false
+
+; 表里有没有这个值。
+hasItem|func(items: Array<I32>, value: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 续跑表里某站点指向的块号：未登记答 -1。
+findResumeBlock|func(entries: Array<IrResumeEntry>, site: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(entries):
+        if entries[i].site == site:
+            return entries[i].block
+        i = i + 1
+    return -1
+
+; 帧槽表里某槽的类型下标：未登记答 -1。
+frameSlotType|func(fn: IrFunction, slot: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(fn.frameSlots):
+        if fn.frameSlots[i].slot == slot:
+            return fn.frameSlots[i].typeId
+        i = i + 1
+    return -1
+
+; 类型类别码：下标越界答 -1。
+typeClassOf|func(module: IrModule, typeId: I32,) -> (I32,):
+    if typeId < 0 || typeId >= irTypeCount(module.types):
+        return -1
+    return irTypeTag(irTypeAt(pool = module.types, id = typeId).kind)
+
+; 载荷首个分量的类型下标：没有分量答 -1。
+typePayload|func(module: IrModule, typeId: I32,) -> (I32,):
+    if typeId < 0 || typeId >= irTypeCount(module.types):
+        return -1
+    let kids: Array<I32> = irTypeAt(pool = module.types, id = typeId).kids
+    if len(kids) == 0:
+        return -1
+    return kids[0]
+
+; 挂起与续跑取回的类型相容：句柄槽是任务句柄、结果槽是站点 Result，且都在帧槽表内。
+checkSuspendNode|func(module: IrModule, fn: IrFunction, node: IrNode, file: String, result: IrValidation,) -> (IrValidation,):
+    var out: IrValidation = result
+    let site: I32 = node.op
+    let isResume: Bool = node.kind == irStmtTag(.irResumeBind)
+    if typeClassOf(module = module, typeId = node.typeId) != irTypeTag(.irTypeResult):
+        out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "站点 #" + semantics.countText(site) + " 的 resultType 不是 Result")
+    let handleSlot: I32 = node.intValue as I32
+    let handleType: I32 = frameSlotType(fn = fn, slot = handleSlot)
+    if handleType < 0:
+        out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "站点 #" + semantics.countText(site) + " 的句柄槽不在帧槽表里")
+    if typeClassOf(module = module, typeId = handleType) != irTypeTag(.irTypeFuture):
+        out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "站点 #" + semantics.countText(site) + " 的句柄槽不是任务句柄")
+    let resultSlotType: I32 = frameSlotType(fn = fn, slot = node.aux)
+    if resultSlotType < 0:
+        out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "站点 #" + semantics.countText(site) + " 的结果槽不在帧槽表里")
+    if resultSlotType >= 0 && resultSlotType != node.typeId:
+        out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "站点 #" + semantics.countText(site) + " 的结果槽类型与站点类型不一致")
+    if !isResume:
+        if len(node.kids) != 1:
+            out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "挂起站点 #" + semantics.countText(site) + " 缺 future 子节点")
+        if len(node.kids) >= 1:
+            let futureNode: IrNode = irNodeAt(pool = module.nodes, id = node.kids[0])
+            if typeClassOf(module = module, typeId = futureNode.typeId) != irTypeTag(.irTypeFuture):
+                out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "挂起站点 #" + semantics.countText(site) + " 的 future 不是任务句柄")
+            if typePayload(module = module, typeId = futureNode.typeId) != typePayload(module = module, typeId = node.typeId):
+                out = reportRule(result = out, rule = .irRuleSuspendSite, file = file, offset = -1, detail = "挂起站点 #" + semantics.countText(site) + " 的 future 载荷与站点 ok 类型不一致")
+    return out
+
+; 成形后可恢复体的结构规则：帧槽表、续跑表、块形状、终结语句与挂起点配对。
+validateFormedStructure|func(module: IrModule, fn: IrFunction, result: IrValidation,) -> (IrValidation,):
+    var out: IrValidation = result
+    let file: String = fn.sourceFile
+    var i: I32 = 0
+    while i < len(fn.frameSlots):
+        let slot: IrFrameSlot = fn.frameSlots[i]
+        if slot.slot != i + 1:
+            out = reportRule(result = out, rule = .irRuleFrameSlot, file = file, offset = -1, detail = "帧槽号应从 1 起连续，第 " + semantics.countText(i + 1) + " 条是槽 " + semantics.countText(slot.slot))
+        if typeClassOf(module = module, typeId = slot.typeId) < 0:
+            out = reportRule(result = out, rule = .irRuleFrameSlot, file = file, offset = -1, detail = "帧槽 " + semantics.countText(slot.slot) + " 的类型下标越界")
+        if len(slot.name) > 0:
+            var j: I32 = 0
+            while j < i:
+                if fn.frameSlots[j].name == slot.name:
+                    out = reportRule(result = out, rule = .irRuleFrameSlot, file = file, offset = -1, detail = "帧槽表重复登记变量 " + slot.name)
+                j = j + 1
+        i = i + 1
+    var p: I32 = 0
+    while p < len(fn.params):
+        var found: Bool = false
+        var k: I32 = 0
+        while k < len(fn.frameSlots):
+            if fn.frameSlots[k].name == fn.params[p].name:
+                found = true
+            k = k + 1
+        if !found:
+            out = reportRule(result = out, rule = .irRuleFrameSlot, file = file, offset = -1, detail = "帧槽表缺形参 " + fn.params[p].name)
+        p = p + 1
+    var prevSite: I32 = 0
+    i = 0
+    while i < len(fn.resumeEntries):
+        let site: I32 = fn.resumeEntries[i].site
+        if site < 1 || site <= prevSite:
+            out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "续跑表站点 " + semantics.countText(site) + " 未按升序排列")
+        prevSite = site
+        i = i + 1
+    let total: I32 = len(fn.body)
+    if total == 0:
+        out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "成形后的可恢复体不能为空体")
+        return out
+    let firstNode: IrNode = irNodeAt(pool = module.nodes, id = fn.body[0])
+    if firstNode.kind != irStmtTag(.irMarkBlock):
+        out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "成形后的体须以 markBlock(0) 开头")
+        return out
+    if (firstNode.intValue as I32) != 0:
+        out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "入口块的块号必须是 0")
+    var blockIds: Array<I32> = []
+    var blockStarts: Array<I32> = []
+    i = 0
+    while i < total:
+        let node: IrNode = irNodeAt(pool = module.nodes, id = fn.body[i])
+        if node.kind == irStmtTag(.irMarkBlock):
+            let blockId: I32 = node.intValue as I32
+            if hasItem(items = blockIds, value = blockId):
+                out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "块号 " + semantics.countText(blockId) + " 重复出现")
+            blockIds = blockIds.append(blockId)
+            blockStarts = blockStarts.append(i)
+        i = i + 1
+    var suspendSites: Array<I32> = []
+    var bindSites: Array<I32> = []
+    var bindBlocks: Array<I32> = []
+    var b: I32 = 0
+    while b < len(blockStarts):
+        let blockId: I32 = blockIds[b]
+        let start: I32 = blockStarts[b]
+        var end: I32 = total
+        if b + 1 < len(blockStarts):
+            end = blockStarts[b + 1]
+        var terminated: Bool = false
+        var at: I32 = start + 1
+        while at < end:
+            let node: IrNode = irNodeAt(pool = module.nodes, id = fn.body[at])
+            if node.kind == irStmtTag(.irJumpBlock):
+                let target: I32 = node.intValue as I32
+                if !hasItem(items = blockIds, value = target):
+                    out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "块 " + semantics.countText(blockId) + " 的跳转目标 " + semantics.countText(target) + " 不存在")
+                terminated = true
+            if node.kind == irStmtTag(.irBranchBlock):
+                if !hasItem(items = blockIds, value = node.op):
+                    out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "块 " + semantics.countText(blockId) + " 的真支目标不存在")
+                if !hasItem(items = blockIds, value = node.intValue as I32):
+                    out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "块 " + semantics.countText(blockId) + " 的假支目标不存在")
+                terminated = true
+            if node.kind == irStmtTag(.irReturnStmt) || node.kind == irStmtTag(.irPanicStmt):
+                terminated = true
+            if node.kind == irStmtTag(.irSuspend):
+                let suspendSite: I32 = node.op
+                if suspendSite < 1 || hasItem(items = suspendSites, value = suspendSite):
+                    out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "挂起站点 " + semantics.countText(suspendSite) + " 不是唯一正整数")
+                suspendSites = suspendSites.append(suspendSite)
+                out = checkSuspendNode(module = module, fn = fn, node = node, file = file, result = out)
+            if node.kind == irStmtTag(.irResumeBind):
+                let bindSite: I32 = node.op
+                if hasItem(items = bindSites, value = bindSite):
+                    out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "续跑取回站点 " + semantics.countText(bindSite) + " 重复出现")
+                bindSites = bindSites.append(bindSite)
+                bindBlocks = bindBlocks.append(blockId)
+                if at != start + 1:
+                    out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "resumeBind #" + semantics.countText(bindSite) + " 不是所在块的首条语句")
+                out = checkSuspendNode(module = module, fn = fn, node = node, file = file, result = out)
+            if terminated && at + 1 < end:
+                out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "块 " + semantics.countText(blockId) + " 的终结语句之后仍有同块语句")
+                at = end
+            at = at + 1
+        if !terminated:
+            out = reportRule(result = out, rule = .irRuleBlockShape, file = file, offset = -1, detail = "块 " + semantics.countText(blockId) + " 没有终结语句")
+        b = b + 1
+    i = 0
+    while i < len(fn.resumeEntries):
+        let entry: IrResumeEntry = fn.resumeEntries[i]
+        if !hasItem(items = blockIds, value = entry.block):
+            out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "续跑表站点 #" + semantics.countText(entry.site) + " 指向不存在的块 " + semantics.countText(entry.block))
+        if !hasItem(items = suspendSites, value = entry.site):
+            out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "续跑表站点 #" + semantics.countText(entry.site) + " 没有对应的 suspend")
+        var boundBlock: I32 = -1
+        var m: I32 = 0
+        while m < len(bindSites):
+            if bindSites[m] == entry.site:
+                boundBlock = bindBlocks[m]
+            m = m + 1
+        if boundBlock != entry.block:
+            out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "续跑表站点 #" + semantics.countText(entry.site) + " 的续跑块是 " + semantics.countText(entry.block) + "，实际 resumeBind 块是 " + semantics.countText(boundBlock))
+        i = i + 1
+    i = 0
+    while i < len(suspendSites):
+        if findResumeBlock(entries = fn.resumeEntries, site = suspendSites[i]) < 0:
+            out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "挂起点 #" + semantics.countText(suspendSites[i]) + " 不在续跑表里")
+        i = i + 1
+    i = 0
+    while i < len(bindSites):
+        if findResumeBlock(entries = fn.resumeEntries, site = bindSites[i]) < 0:
+            out = reportRule(result = out, rule = .irRuleResumeEntry, file = file, offset = -1, detail = "resumeBind #" + semantics.countText(bindSites[i]) + " 不在续跑表里")
+        i = i + 1
+    return out
+
+; 函数：从体入口逐条走，位置表随函数走；成形后的可恢复体先过结构规则。
+validateFunction|func(module: IrModule, fn: IrFunction, result: IrValidation,) -> (IrValidation,):
+    var out: IrValidation = result
+    let formed: Bool = isFormedFunction(module = module, fn = fn)
+    if formed:
+        out = validateFormedStructure(module = module, fn = fn, result = out)
+    var i: I32 = 0
+    while i < len(fn.body):
+        out = validateNode(module = module, nodeId = fn.body[i], file = fn.sourceFile, positions = fn.positions, outer = -1, formed = formed, nested = false, result = out)
         i = i + 1
     return out
 

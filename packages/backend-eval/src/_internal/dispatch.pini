@@ -180,6 +180,11 @@ waitTarget: I32 = -1
 waitTimed: Bool = false
 cancelRequested: Bool = false
 retryPc: I32 = -1
+; 真挂起位：挂起指令未决、线程已归还；parkedSite 记挂起站点，续跑按它定入口。
+parked: Bool = false
+parkedSite: I32 = -1
+; 成形任务位：任务体来自成形后的可恢复体，取消走离场块而不是退帧。
+formedTask: Bool = false
 ; 本机在任务表里的下标：派发子任务时填进子任务的父位；未登记的机器为 -1。
 taskIndex: I32 = -1
 ; 取消令牌句柄：任务入口造并绑到线程，取消方触发它唤醒阻塞中的通道等待；未绑定为零。
@@ -548,6 +553,7 @@ evalCallDirect|func(machine: EvalMachine, functionIndex: I32, args: Array<EvalVa
     out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
     if out.failed:
         return out
+    out.formedTask = evalIsFormedFn(module = out.shared.module, functionIndex = functionIndex)
     let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
     let base: I32 = out.slotTop
     if out.frameCount >= (FrameLimits.frameLimit as I32) || base + size > FrameLimits.slotCapacity as I32:
@@ -869,6 +875,14 @@ evalStep|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
         return evalDoLock(machine = out, word = word)
     if op == EvalCodes.opUnlock as I32:
         return evalDoUnlock(machine = out, word = word)
+    if op == EvalCodes.opBlock as I32:
+        return out
+    if op == EvalCodes.opSuspend as I32:
+        return evalDoSuspend(machine = out, word = word)
+    if op == EvalCodes.opResumeBind as I32:
+        return evalDoResumeBind(machine = out, word = word)
+    if op == EvalCodes.opTaskCancelled as I32:
+        return evalDoTaskCancelled(machine = out, word = word)
     out.failed = true
     out.error = evalGapInstruction(opCode = op, offset = -1)
     return out
@@ -1048,9 +1062,7 @@ evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
                 out.waitTarget = target
                 out.wakeDelay = 0
                 out.waitTimed = false
-                ; 异步体里的等待才计让出：同步体的 `wait` 在发射通道是阻塞线程，不计。
-                if evalCOf(word = word) == 0:
-                    out.shared.yieldCount = out.shared.yieldCount + 1
+                ; `join` 只承载同步体的 `wait`：阻塞等条件变量，不算让出；让出只经 `suspend`。
                 return out
             out = evalRetainValue(machine = out, value = row.value)
             return evalSetSlot(machine = out, address = target, value = row.value)
@@ -1059,6 +1071,66 @@ evalDoJoin|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
             out.error = evalError(code = "E5-006", message = "无效操作：只能等待任务句柄")
             return out
     return out
+
+; 真挂起：目标未决时停在原指令并置挂起位，线程交回；续跑时重执行本条取已决结果。
+; 取结果写结果槽前补一份份额，与 join 同口径；目标已决直落。
+evalDoSuspend|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let operand: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    match operand:
+        case .future(id,):
+            if id < 0 || id >= evalFuturesLen(machine = out):
+                out.failed = true
+                out.error = evalError(code = "E5-011", message = "任务句柄下标 " + evalTextOfInt(value = id as I64) + " 不在句柄表内")
+                return out
+            let row: EvalFuture = evalFuturesAt(machine = out, id = id)
+            if !row.settled:
+                let top: I32 = out.frameCount - 1
+                let at: I32 = out.frames[top].pc - 1
+                out = evalRewindTo(machine = out, pc = at)
+                out.parked = true
+                out.parkedSite = evalAOf(word = word)
+                out.waitsOn = id
+                out.waitTarget = -1
+                out.blocked = true
+                out.shared.yieldCount = out.shared.yieldCount + 1
+                return out
+            let resultAddress: I32 = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+            out = evalRetainValue(machine = out, value = row.value)
+            return evalSetSlot(machine = out, address = resultAddress, value = row.value)
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = "无效操作：只能等待任务句柄")
+            return out
+    return out
+
+; 续跑取回：只由取消续跑走到的续跑块首条；取消位已在，直接放行给后面的取消查询分支。
+; 非取消路径若走到这里，句柄已决时按挂起已决同口径写结果槽。
+evalDoResumeBind|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.cancelRequested:
+        return out
+    let operand: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    match operand:
+        case .future(id,):
+            if id >= 0 && id < evalFuturesLen(machine = out):
+                let row: EvalFuture = evalFuturesAt(machine = out, id = id)
+                if row.settled:
+                    let resultAddress: I32 = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+                    out = evalRetainValue(machine = out, value = row.value)
+                    out = evalSetSlot(machine = out, address = resultAddress, value = row.value)
+            return out
+        case _:
+            return out
+    return out
+
+; 取消查询：把当前任务的取消位写进目标槽，布尔值。
+evalDoTaskCancelled|func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    if out.cancelRequested:
+        return evalSetSlot(machine = out, address = target, value = boolean(true))
+    return evalSetSlot(machine = out, address = target, value = boolean(false))
 
 ; 取锁：句柄由运行时段发；取不到即记缺口 —— 静默继续会让后面的释锁落空。
 ; 锁不重入：同一把锁再取一次就阻塞在这里，与规范「不检测、不诊断」同一条。
@@ -1221,13 +1293,26 @@ evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
     var out: EvalMachine = machine
     while true:
         if out.cancelRequested:
-            ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
-            out = evalUnwindCancel(machine = out)
-            out = evalTaskFinish(machine = out, index = index)
-            return out
+            if out.formedTask && out.parkedSite >= 0:
+                ; 成形任务挂起中被取消：从续跑块入口重入，后面的取消查询把控制送到离场块。
+                let site: I32 = out.parkedSite
+                out.parkedSite = -1
+                out.parked = false
+                out.blocked = false
+                out.waitsOn = -1
+                out = evalResumeAt(machine = out, site = site)
+            else:
+                ; 取消位在恢复边界生效：退帧收场，任务体余下部分不再执行。
+                out = evalUnwindCancel(machine = out)
+                out = evalTaskFinish(machine = out, index = index)
+                return out
         out = evalRunUntil(machine = out, depth = 0)
         if out.failed:
             out = evalTaskFail(machine = out, index = index)
+            return out
+        if out.parked:
+            ; 真挂起：任务状态留在任务表，线程归还；账单由结算方重新派发。
+            out.blocked = false
             return out
         if !out.blocked:
             out = evalTaskFinish(machine = out, index = index)
@@ -1235,6 +1320,38 @@ evalTaskDrive|func(machine: EvalMachine, index: I32,) -> (EvalMachine,):
         out.blocked = false
         out = evalTaskAwait(machine = out)
     return out
+
+; 续跑入口：按站点号把当前帧计数器指到续跑块出口；未登记原样返回。
+evalResumeAt|func(machine: EvalMachine, site: I32,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.frameCount == 0:
+        return out
+    let top: I32 = out.frameCount - 1
+    let code: EvalFunctionCode = evalProgramCodeAt(machine = out, functionIndex = out.frames[top].function)
+    var i: I32 = 0
+    while i < len(code.resumeSites):
+        if code.resumeSites[i] == site:
+            var frame: EvalFrame = out.frames[top]
+            frame.pc = code.resumeTargets[i]
+            out.frames[top] = frame
+            return out
+        i = i + 1
+    return out
+
+; 唤醒挂在该行上的真挂起任务：清挂起位并把任务重新派发上线程池。
+evalWakeParked|func(machine: EvalMachine, handle: I32,) -> ():
+    var out: EvalMachine = machine
+    let total: I32 = evalTasksLen(machine = out)
+    var i: I32 = 0
+    while i < total:
+        var one: EvalTask = evalTasksAt(machine = out, id = i)
+        if one.state == .evalTaskRunning && one.machine.parked && one.machine.waitsOn == handle:
+            one.machine.parked = false
+            one.machine.parkedSite = -1
+            let spawned: I64 = unsafe pini_thread_spawn(evalTaskEntry, i as I64)
+            unsafe pini_thread_release(spawned)
+        i = i + 1
+    return
 
 ; 正常收场：状态记完成，结果落进句柄行；根任务没有行，故只减计数。
 ; 边界上浮在这一步：已落定而无人取走的子任务失败，把本任务的 ok 结果翻成 err。
@@ -1275,6 +1392,7 @@ evalRowSettle|func(machine: EvalMachine, handle: I32, value: EvalValue,) -> (Eva
     var out: EvalMachine = machine
     if evalFuturesClaim(machine = out, id = handle, value = value):
         evalSignal(panel = out.shared)
+        evalWakeParked(machine = out, handle = handle)
     return out
 
 ; 标记取走：等待或聚合读走这一行之后置位；边界上浮只数没人取走的失败行。
@@ -1447,8 +1565,14 @@ evalCancelHandle|func(machine: EvalMachine, handle: I32, message: String,) -> ()
             if one.machine.cancelToken != 0:
                 unsafe pini_cancel_token_trigger(one.machine.cancelToken)
             evalTasksSet(machine = out, id = i, value = one)
+            if one.machine.parked:
+                ; 挂起中取消：清挂起位并重新派发，由驱动从续跑块走离场。
+                one.machine.parked = false
+                let spawned: I64 = unsafe pini_thread_spawn(evalTaskEntry, i as I64)
+                unsafe pini_thread_release(spawned)
         i = i + 1
     evalSignal(panel = out.shared)
+    evalWakeParked(machine = out, handle = handle)
     return
 
 ; 取消退出：帧逐层弹掉，槽区归还、析构随队列跑；结果按 err(CancelError) 收场。
@@ -1463,6 +1587,8 @@ evalUnwindCancel|func(machine: EvalMachine,) -> (EvalMachine,):
         guard = guard + 1
     out.cancelRequested = false
     out.blocked = false
+    out.parked = false
+    out.parkedSite = -1
     out.halted = false
     out.result = tagged(ResultTags.resultErrTag as I32, [tagged(1, [text("任务已取消")])])
     return out

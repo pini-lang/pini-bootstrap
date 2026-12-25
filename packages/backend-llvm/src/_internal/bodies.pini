@@ -36,16 +36,12 @@ ownedSlots: Array<String> = []
 ownedTypes: Array<I32> = []
 ; 被闭包捕获的槽号：这些槽的值落堆，闭包环境存堆地址而不是帧里的栈格。
 capturedSlots: Array<I32> = []
-; 已钉到运行时块的体层局部量：异步体让出后靠这几块重放，声明点不再开栈格。
-pinnedSlots: Array<I32> = []
-; 每次进入都要走的取块行：续跑时游标归零，同一序列因此落在同一地址；与只走首次的清零分开。
-entryChunks: Array<String> = []
-; 只走首次进入的清零行：续跑时重跑会把上一轮的值冲掉，故单独成块。
-freshOnly: Array<String> = []
-; 让出点的句柄块与序号：让出后栈没了，句柄靠块重放，序号选中续跑入口。
-awaitChunks: Array<String> = []
-awaitResults: Array<String> = []
-awaitIndex: I32 = 0
+; 成形体标记：帧在任务运行时给出的块里，槽地址由序言定；帧名与槽数供序言与寻址共用。
+formed: Bool = false
+frameType: String = ""
+frameSlotCount: I32 = 0
+; 成形序言行：帧槽指针、捕获槽堆格、入口续跑分派；在体前发出。
+formedPrologue: Array<String> = []
 pendingSlot: I32 = -1
 testExit: Bool = false
 ; 断言位置表：只在测试态非空，条目是「节点下标 → 文件:行:列」的两串平行数组。
@@ -80,6 +76,14 @@ slotNameOf|func(ctx: BodyCtx, slot: I32,) -> (String,):
         if len(ctx.slotNames[slot]) > 0:
             return ctx.slotNames[slot]
     return slotName(slot = slot)
+
+; 成形帧字段名：槽号换成帧内第几格。
+frameFieldName|func(slot: I32,) -> (String,):
+    return "%fs_" + semantics.countText(slot)
+
+; 成形体里的被捕获槽：读写前要先把帧字段里的堆格指针取出来。
+capturedFormedSlot|func(ctx: BodyCtx, slot: I32,) -> (Bool,):
+    return ctx.formed && hasSlot(slots = ctx.capturedSlots, slot = slot)
 
 ; 槽名登记：两张并排数组一起补到目标位，后到的 defineSlot 才不会越界读用量表。
 setSlotName|func(ctx: BodyCtx, slot: I32, name: String,) -> (BodyCtx,):
@@ -169,91 +173,7 @@ heapSlot|func(ctx: BodyCtx, typeName: String,) -> (ExprOut,):
     out.text = cell
     return out
 
-; 体层局部量搬槽：只看函数顶层语句序列里的声明，循环与分支体内的不进来。
-;  不变量  取块次序 = 声明序，且只在函数入口走一遍；续跑时游标归零、次序不变，块地址因此可重放。
-pinBodySlots|func(ctx: BodyCtx, module: ir.IrModule, ids: Array<I32>, skip: Array<I32>,) -> (BodyCtx,):
-    var out: BodyCtx = ctx
-    var i: I32 = 0
-    while i < len(ids):
-        let id: I32 = ids[i]
-        if id >= 0 && id < ir.irNodeCount(module.nodes):
-            let node: IrNode = ir.irNodeAt(pool = module.nodes, id = id)
-            if node.kind == 101 && !hasSlot(slots = skip, slot = node.intValue as I32):
-                out = pinOneSlot(ctx = out, module = module, slot = node.intValue as I32, typeId = node.typeId)
-        i = i + 1
-    return out
-
-; 单块：尺寸用空指针步进折成字节数，取块走运行时。
-; 块按 8 字节对齐且不清零，故握份额的格在序言补一次清零 —— 提前返回要归还空值。
-pinOneSlot|func(ctx: BodyCtx, module: ir.IrModule, slot: I32, typeId: I32,) -> (BodyCtx,):
-    var out: BodyCtx = ctx
-    useExtern(use = out.externs, name = "pini_task_slot")
-    let typeName: String = llvmTypeName(pool = module.types, typeId = typeId)
-    let strideAt: I32 = out.temp
-    out.temp = strideAt + 1
-    let stride: String = tempName(index = strideAt)
-    out.entryChunks = out.entryChunks.append("  " + stride + " = getelementptr " + typeName + ", ptr null, i32 1")
-    let bytesAt: I32 = out.temp
-    out.temp = bytesAt + 1
-    let bytes: String = tempName(index = bytesAt)
-    out.entryChunks = out.entryChunks.append("  " + bytes + " = ptrtoint ptr " + stride + " to i64")
-    let cellAt: I32 = out.temp
-    out.temp = cellAt + 1
-    let cell: String = tempName(index = cellAt)
-    out.entryChunks = out.entryChunks.append("  " + cell + " = call ptr @pini_task_slot(i64 " + bytes + ")")
-    out = setSlotName(ctx = out, slot = slot, name = cell)
-    if ir.irHoldsShare(pool = module.types, typeId = typeId):
-        out.freshOnly = out.freshOnly.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + cell)
-    out.pinnedSlots = out.pinnedSlots.append(slot)
-    return out
-
-; 让出点的句柄块与结果槽：块按序取、续跑时读回句柄；结果槽在入口块分配，续跑路径才支配得到。
-;  不变量  计数与实际发射同序 —— 嵌套让出在语义层已被拒，故前序计数即发射序。
-pinAwaitChunks|func(ctx: BodyCtx, module: ir.IrModule, ids: Array<I32>,) -> (BodyCtx,):
-    var out: BodyCtx = ctx
-    let count: I32 = countAwaitSites(module = module, ids = ids)
-    if count > 0:
-        useExtern(use = out.externs, name = "pini_task_slot")
-    var i: I32 = 0
-    while i < count:
-        let cellAt: I32 = out.temp
-        out.temp = cellAt + 1
-        let cell: String = tempName(index = cellAt)
-        out.entryChunks = out.entryChunks.append("  " + cell + " = call ptr @pini_task_slot(i64 8)")
-        out.awaitChunks = out.awaitChunks.append(cell)
-        let resAt: I32 = out.temp
-        out.temp = resAt + 1
-        let res: String = tempName(index = resAt)
-        out.entryChunks = out.entryChunks.append("  " + res + " = alloca { i64, i64, i64 }, align 8")
-        out.awaitResults = out.awaitResults.append(res)
-        i = i + 1
-    return out
-
-countAwaitSites|func(module: ir.IrModule, ids: Array<I32>,) -> (I32,):
-    var total: I32 = 0
-    var i: I32 = 0
-    while i < len(ids):
-        total = total + countAwaitNode(module = module, nodeId = ids[i], el = EmitLiterals())
-        i = i + 1
-    return total
-
-; 单个节点：本节点是让出形态即计一，再逐子节点下钻。
-countAwaitNode|func(module: ir.IrModule, nodeId: I32, el: EmitLiterals,) -> (I32,):
-    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
-        return 0
-    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
-    var total: I32 = 0
-    if node.kind == el.joinKind && node.op == 0:
-        total = 1
-    var i: I32 = 0
-    while i < len(node.kids):
-        total = total + countAwaitNode(module = module, nodeId = node.kids[i], el = el)
-        i = i + 1
-    return total
-
 [EmitLiterals|given]
-; 等待节点的类别码：与表达式内核的派分同源，避免两处各写一个数。
-joinKind: I32 = 52
 ; 栈基址：common 连接属性让分片发射的各份在链接时合成一格；零表示尚未落定。
 stackBaseLine: String = "@__pini_stack_base = common global i64 0"
 ; 装箱台：函数入口的一块固定缓冲，追加元素时把值存进去再交地址。
@@ -927,7 +847,14 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
         let id: I32 = out.ctx.temp
         out.ctx.temp = id + 1
         let name: String = tempName(index = id)
-        appendLine(sink = out.ctx.lines, text = "  " + name + " = load " + typeName + ", ptr " + slotNameOf(ctx = out.ctx, slot = slot))
+        var addr: String = slotNameOf(ctx = out.ctx, slot = slot)
+        if capturedFormedSlot(ctx = out.ctx, slot = slot):
+            let cellAt: I32 = out.ctx.temp
+            out.ctx.temp = cellAt + 1
+            let cell: String = tempName(index = cellAt)
+            appendLine(sink = out.ctx.lines, text = "  " + cell + " = load ptr, ptr " + addr)
+            addr = cell
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = load " + typeName + ", ptr " + addr)
         out.text = name
         return out
     if node.kind == 6:
@@ -1185,6 +1112,18 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
         return emitTryUnitWrite(out = out, module = module, node = node, symbol = "pini_try_append_file")
     if node.kind == 54:
         return emitForeignDataAddress(out = out, module = module, node = node)
+    if node.kind == 65:
+        useExtern(use = out.ctx.externs, name = "pini_task_is_cancelled")
+        let rawAt: I32 = out.ctx.temp
+        out.ctx.temp = rawAt + 1
+        let raw: String = tempName(index = rawAt)
+        appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i32 @pini_task_is_cancelled()")
+        let flagAt: I32 = out.ctx.temp
+        out.ctx.temp = flagAt + 1
+        let flag: String = tempName(index = flagAt)
+        appendLine(sink = out.ctx.lines, text = "  " + flag + " = icmp ne i32 " + raw + ", 0")
+        out.text = flag
+        return out
     out.ctx = addGap(ctx = out.ctx, gap = nodeGap(ctx = out.ctx, kind = node.kind))
     return out
 
@@ -1916,6 +1855,31 @@ emitConvert|func(ctx: BodyCtx, module: ir.IrModule, text: String, srcType: I32, 
         out.text = name
         return out
     if len(op) == 0:
+        if srcTag == ir.irTypeTag(.irTypeResult) && dstTag == ir.irTypeTag(.irTypeResult):
+            let srcEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = srcType)
+            let dstEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = dstType)
+            if len(srcEntry.kids) >= 2 && len(dstEntry.kids) >= 2:
+                let srcErrSp: String = llvmTypeName(pool = module.types, typeId = srcEntry.kids[1])
+                let dstErrSp: String = llvmTypeName(pool = module.types, typeId = dstEntry.kids[1])
+                if srcErrSp == dstErrSp:
+                    let id1: I32 = out.ctx.temp
+                    out.ctx.temp = id1 + 1
+                    let tagName: String = tempName(index = id1)
+                    appendLine(sink = out.ctx.lines, text = "  " + tagName + " = extractvalue " + srcName + " " + text + ", 0")
+                    let id2: I32 = out.ctx.temp
+                    out.ctx.temp = id2 + 1
+                    let errName: String = tempName(index = id2)
+                    appendLine(sink = out.ctx.lines, text = "  " + errName + " = extractvalue " + srcName + " " + text + ", 2")
+                    let id3: I32 = out.ctx.temp
+                    out.ctx.temp = id3 + 1
+                    let baseName: String = tempName(index = id3)
+                    appendLine(sink = out.ctx.lines, text = "  " + baseName + " = insertvalue " + dstName + " zeroinitializer, i64 " + tagName + ", 0")
+                    let id4: I32 = out.ctx.temp
+                    out.ctx.temp = id4 + 1
+                    let resName: String = tempName(index = id4)
+                    appendLine(sink = out.ctx.lines, text = "  " + resName + " = insertvalue " + dstName + " " + baseName + ", " + dstErrSp + " " + errName + ", 2")
+                    out.text = resName
+                    return out
         out.ctx = addGap(ctx = out.ctx, gap = "转换 " + srcName + " 到 " + dstName)
         return out
     let id: I32 = out.ctx.temp
@@ -2009,11 +1973,24 @@ emitJoinAllCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (Ex
     let slot: ExprOut = allocSlot(ctx = out.ctx, typeName = resultName)
     out.ctx = slot.ctx
     appendLine(sink = out.ctx.lines, text = "  store " + resultName + " zeroinitializer, ptr " + slot.text)
-    useExtern(use = out.ctx.externs, name = "pini_task_join_all_box")
+    useExtern(use = out.ctx.externs, name = "pini_task_join_all_box_typed")
+    let retEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    var elemType: I32 = -1
+    if len(retEntry.kids) > 0:
+        let okEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = retEntry.kids[0])
+        if len(okEntry.kids) > 0:
+            elemType = okEntry.kids[0]
+    let elemTag: I32 = typedTagOf(module = module, typeId = elemType)
+    var elemRetain: String = "ptr null"
+    var elemRelease: String = "ptr null"
+    if elemTag == 8 && ir.irHoldsShare(pool = module.types, typeId = elemType) && aggElement(module = module, typeId = elemType):
+        elemRetain = "ptr @" + aggRetainName(typeId = elemType)
+        elemRelease = "ptr @" + aggReleaseName(typeId = elemType)
     let statusId: I32 = out.ctx.temp
     out.ctx.temp = statusId + 1
     let status: String = tempName(index = statusId)
-    appendLine(sink = out.ctx.lines, text = "  " + status + " = call i32 @pini_task_join_all_box(ptr " + arg.text + ", ptr " + slot.text + ")")
+    let callArgs: String = "ptr " + arg.text + ", ptr " + slot.text + ", i32 " + typeSizeText(pool = module.types, typeId = node.typeId) + ", i32 " + typeFieldOffsetText(pool = module.types, typeId = node.typeId, field = 1) + ", i32 " + typeFieldOffsetText(pool = module.types, typeId = node.typeId, field = 2) + ", i32 " + semantics.countText(elemTag) + ", " + elemRetain + ", " + elemRelease
+    appendLine(sink = out.ctx.lines, text = "  " + status + " = call i32 @pini_task_join_all_box_typed(" + callArgs + ")")
     let id: I32 = out.ctx.temp
     out.ctx.temp = id + 1
     let name: String = tempName(index = id)
@@ -2033,12 +2010,12 @@ emitJoinWithinCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> 
     let slot: ExprOut = allocSlot(ctx = out.ctx, typeName = resultName)
     out.ctx = slot.ctx
     appendLine(sink = out.ctx.lines, text = "  store " + resultName + " zeroinitializer, ptr " + slot.text)
-    useExtern(use = out.ctx.externs, name = "pini_task_join_within")
+    useExtern(use = out.ctx.externs, name = "pini_task_join_within_typed")
     let statusId: I32 = out.ctx.temp
     out.ctx.temp = statusId + 1
     let status: String = tempName(index = statusId)
     let args: String = "ptr " + handle.text + ", i32 " + limit.text + ", ptr " + slot.text
-    appendLine(sink = out.ctx.lines, text = "  " + status + " = call i32 @pini_task_join_within(" + args + ")")
+    appendLine(sink = out.ctx.lines, text = "  " + status + " = call i32 @pini_task_join_within_typed(" + args + ")")
     let id: I32 = out.ctx.temp
     out.ctx.temp = id + 1
     let name: String = tempName(index = id)
@@ -3150,7 +3127,14 @@ emitClosureLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> 
             done.ctx.temp = at + 1
             let field: String = tempName(index = at)
             appendLine(sink = done.ctx.lines, text = "  " + field + " = getelementptr " + envType + ", ptr " + buf + ", i32 0, i32 " + semantics.countText(i))
-            appendLine(sink = done.ctx.lines, text = "  store ptr " + slotNameOf(ctx = done.ctx, slot = node.captureSlots[i]) + ", ptr " + field)
+            var cellAddr: String = slotNameOf(ctx = done.ctx, slot = node.captureSlots[i])
+            if capturedFormedSlot(ctx = done.ctx, slot = node.captureSlots[i]):
+                let cAt: I32 = done.ctx.temp
+                done.ctx.temp = cAt + 1
+                let cv: String = tempName(index = cAt)
+                appendLine(sink = done.ctx.lines, text = "  " + cv + " = load ptr, ptr " + cellAddr)
+                cellAddr = cv
+            appendLine(sink = done.ctx.lines, text = "  store ptr " + cellAddr + ", ptr " + field)
             i = i + 1
         env = buf
     let codeAt: I32 = done.ctx.temp
@@ -3329,7 +3313,15 @@ ensureLazyRefWrapper|func(defs: LazyRefDefs, pool: ir.IrTypePool, element: I32,)
 ; 取址：槽名与 alloca 同源，故取槽地址即地址；名字只作诊断。
 emitAddressOfVar|func(out: ExprOut, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
-    done.text = slotNameOf(ctx = done.ctx, slot = node.intValue as I32)
+    let slot: I32 = node.intValue as I32
+    var addr: String = slotNameOf(ctx = done.ctx, slot = slot)
+    if capturedFormedSlot(ctx = done.ctx, slot = slot):
+        let cAt: I32 = done.ctx.temp
+        done.ctx.temp = cAt + 1
+        let cv: String = tempName(index = cAt)
+        appendLine(sink = done.ctx.lines, text = "  " + cv + " = load ptr, ptr " + addr)
+        addr = cv
+    done.text = addr
     return done
 
 ; 外部数据取址：符号名就是地址；声明由模块的外部数据表统一出。
@@ -5685,25 +5677,23 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
     if node.kind == 101:
         let slot: I32 = node.intValue as I32
         let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+        if out.formed:
+            return emitFormedAlloc(ctx = out, module = module, node = node)
         var at: String = ""
-        if hasSlot(slots = out.pinnedSlots, slot = slot):
-            ; 已钉：块在序言取好，这里只认名字，不再开栈格、也不再清零。
-            at = slotNameOf(ctx = out, slot = slot)
+        let defined: ExprOut = defineSlot(ctx = out, slot = slot)
+        out = defined.ctx
+        at = defined.text
+        if hasSlot(slots = out.capturedSlots, slot = slot):
+            ; 被捕获的槽落堆：堆格由分配入口清零，首轮读到的是空值。
+            let cell: ExprOut = heapSlot(ctx = out, typeName = typeName)
+            out = cell.ctx
+            at = cell.text
+            out = setSlotName(ctx = out, slot = slot, name = at)
         else:
-            let defined: ExprOut = defineSlot(ctx = out, slot = slot)
-            out = defined.ctx
-            at = defined.text
-            if hasSlot(slots = out.capturedSlots, slot = slot):
-                ; 被捕获的槽落堆：堆格由分配入口清零，首轮读到的是空值。
-                let cell: ExprOut = heapSlot(ctx = out, typeName = typeName)
-                out = cell.ctx
-                at = cell.text
-                out = setSlotName(ctx = out, slot = slot, name = at)
-            else:
-                out.head = out.head.append("  " + defined.text + " = alloca " + typeName)
-                if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
-                    ; 握份额的格子先在首块清零：提前返回时它可能还没赋值，归还空值才是安全的。
-                    out.head = out.head.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + defined.text)
+            out.head = out.head.append("  " + defined.text + " = alloca " + typeName)
+            if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
+                ; 握份额的格子先在首块清零：提前返回时它可能还没赋值，归还空值才是安全的。
+                out.head = out.head.append("  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + defined.text)
         if ir.irHoldsShare(pool = module.types, typeId = node.typeId):
             out.ownedSlots = out.ownedSlots.append(at)
             out.ownedTypes = out.ownedTypes.append(node.typeId)
@@ -5722,7 +5712,13 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
         return out
     if node.kind == 118:
         let slot: I32 = node.intValue as I32
-        let at: String = slotNameOf(ctx = out, slot = slot)
+        var at: String = slotNameOf(ctx = out, slot = slot)
+        if capturedFormedSlot(ctx = out, slot = slot):
+            let cellAt: I32 = out.temp
+            out.temp = cellAt + 1
+            let cell: String = tempName(index = cellAt)
+            appendLine(sink = out.lines, text = "  " + cell + " = load ptr, ptr " + at)
+            at = cell
         out = releaseOldValue(ctx = out, module = module, at = at, typeId = node.typeId)
         let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
         appendLine(sink = out.lines, text = "  store " + typeName + " " + zeroTextOf(typeName = typeName) + ", ptr " + at)
@@ -5730,7 +5726,13 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
     if node.kind == 102:
         let slot: I32 = node.intValue as I32
         let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
-        let at: String = slotNameOf(ctx = out, slot = slot)
+        var at: String = slotNameOf(ctx = out, slot = slot)
+        if capturedFormedSlot(ctx = out, slot = slot):
+            let cellAt: I32 = out.temp
+            out.temp = cellAt + 1
+            let cell: String = tempName(index = cellAt)
+            appendLine(sink = out.lines, text = "  " + cell + " = load ptr, ptr " + at)
+            at = cell
         ; 自赋值：右侧最左叶子就是本槽。串的旧份已随拼接交出去，不能再还；
         ; 容器追加恒出新箱，旧箱必须还 —— 不还则存储 refs 只增不减，此后每次追加都深拷整段。
         let selfAppend: Bool = leftLeafSlot(module = module, nodeId = node.kids[0], depth = 0) == slot
@@ -5779,6 +5781,22 @@ emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,)
         boxed.ctx = out
         let detached: ExprOut = emitTaskDetach(out = boxed, module = module, node = node)
         return detached.ctx
+    if node.kind == 119:
+        return out
+    if node.kind == 120:
+        appendLine(sink = out.lines, text = "  br label %formed.block." + semantics.countText(node.intValue as I32))
+        out.closed = true
+        return out
+    if node.kind == 121:
+        let cond: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
+        out = cond.ctx
+        appendLine(sink = out.lines, text = "  br i1 " + cond.text + ", label %formed.block." + semantics.countText(node.op) + ", label %formed.block." + semantics.countText(node.intValue as I32))
+        out.closed = true
+        return out
+    if node.kind == 122:
+        return emitFormedSuspend(ctx = out, module = module, node = node)
+    if node.kind == 123:
+        return emitFormedResumeBind(ctx = out, module = module, node = node)
     return addGap(ctx = out, gap = nodeGap(ctx = out, kind = node.kind))
 
 ; 展开而不注销：同一份登记还要留给块尾那条路径，跳出与继续只借它一遍。
@@ -6191,8 +6209,8 @@ emitReturn|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx
     ; 返回值交给调用方：值语义结构体拷出一份，其余账上有就交出、没有就另留一份。
     let adopted: ExprOut = adoptAtStore(ctx = out, module = module, name = shaped.text, typeId = fn.returnType, adopt = node.adopt)
     out = adopted.ctx
-    ; 返回值已定，再跑延迟体：体里改变量不影响已算好的返回份。
-    out = runDefers(ctx = out, module = module, floor = -1, mark = 0)
+    ; 返回值已定，再跑延迟体：体里改变量不影响已算好的返回份；保留登记，同函数其余出口各自再跑一遍。
+    out = runDefersKeeping(ctx = out, module = module, floor = -1, mark = 0)
     out = releaseOwned(ctx = out, module = module)
     appendLine(sink = out.lines, text = "  ret " + typeName + " " + adopted.text)
     out.closed = true
@@ -6540,6 +6558,17 @@ llvmAggHooks|func(module: ir.IrModule,) -> (Array<String>,):
                 seen = seen.append(elem)
                 lines = appendAggHook(lines = lines, module = module, elementType = elem)
         i = i + 1
+    var f: I32 = 0
+    while f < len(module.functions):
+        let fn: ir.IrFunction = module.functions[f]
+        if llvmIsFormed(module = module, fn = fn) && fn.returnType >= 0 && fn.returnType < ir.irTypeCount(module.types):
+            let retEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = fn.returnType)
+            if ir.irTypeTag(retEntry.kind) == ir.irTypeTag(.irTypeResult) && len(retEntry.kids) > 0:
+                let okType: I32 = retEntry.kids[0]
+                if aggElement(module = module, typeId = okType) && !seenType(seen = seen, typeId = okType):
+                    seen = seen.append(okType)
+                    lines = appendAggHook(lines = lines, module = module, elementType = okType)
+        f = f + 1
     return lines
 
 ; 已出过钩子：表很短，线性比较即可。
@@ -6550,3 +6579,88 @@ seenType|func(seen: Array<I32>, typeId: I32,) -> (Bool,):
             return true
         i = i + 1
     return false
+
+; 成形体变量声明：槽在帧里（被捕获槽先取帧字段里的堆格），有初值按存储点口径落值。
+emitFormedAlloc|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let slot: I32 = node.intValue as I32
+    let typeId: I32 = node.typeId
+    let typeName: String = llvmTypeName(pool = module.types, typeId = typeId)
+    var at: String = slotNameOf(ctx = out, slot = slot)
+    if capturedFormedSlot(ctx = out, slot = slot):
+        let cellAt: I32 = out.temp
+        out.temp = cellAt + 1
+        let cell: String = tempName(index = cellAt)
+        appendLine(sink = out.lines, text = "  " + cell + " = load ptr, ptr " + at)
+        at = cell
+    if len(node.kids) > 0:
+        let one: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
+        out = one.ctx
+        let shaped: ExprOut = storeValue(ctx = out, module = module, text = one.text, fromType = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId, toType = typeId)
+        out = shaped.ctx
+        let adopted: ExprOut = adoptAtStore(ctx = out, module = module, name = shaped.text, typeId = typeId, adopt = node.adopt)
+        out = adopted.ctx
+        if ir.irHoldsShare(pool = module.types, typeId = typeId):
+            out = releaseOldValue(ctx = out, module = module, at = at, typeId = typeId)
+        appendLine(sink = out.lines, text = "  store " + typeName + " " + adopted.text + ", ptr " + at)
+    return out
+
+; 挂起：句柄先落句柄槽，再向运行时段请求等待；返回二表示让出，把站点号写进帧首字后返回。
+emitFormedSuspend|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    useExtern(use = out.externs, name = "pini_task_await_typed")
+    let one: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
+    out = one.ctx
+    let handlePtr: String = slotNameOf(ctx = out, slot = node.intValue as I32)
+    appendLine(sink = out.lines, text = "  store ptr " + one.text + ", ptr " + handlePtr)
+    let resultPtr: String = slotNameOf(ctx = out, slot = node.aux)
+    let rcAt: I32 = out.temp
+    out.temp = rcAt + 1
+    let rc: String = tempName(index = rcAt)
+    appendLine(sink = out.lines, text = "  " + rc + " = call i32 @pini_task_await_typed(ptr " + one.text + ", ptr " + resultPtr + ")")
+    let yAt: I32 = out.temp
+    out.temp = yAt + 1
+    let y: String = tempName(index = yAt)
+    appendLine(sink = out.lines, text = "  " + y + " = icmp eq i32 " + rc + ", 2")
+    let site: String = semantics.countText(node.op)
+    appendLine(sink = out.lines, text = "  br i1 " + y + ", label %formed.yield." + site + ", label %formed.go." + site)
+    appendLine(sink = out.lines, text = "formed.yield." + site + ":")
+    appendLine(sink = out.lines, text = "  store i64 " + site + ", ptr %env")
+    let retType: String = llvmReturnType(pool = module.types, fn = module.functions[out.fnIndex])
+    appendLine(sink = out.lines, text = "  ret " + retType + " zeroinitializer")
+    appendLine(sink = out.lines, text = "formed.go." + site + ":")
+    return out
+
+; 续跑取回：从续跑块入口重入后按句柄槽再取结果，写回结果槽。
+emitFormedResumeBind|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    useExtern(use = out.externs, name = "pini_task_await_typed")
+    let handlePtr: String = slotNameOf(ctx = out, slot = node.intValue as I32)
+    let hAt: I32 = out.temp
+    out.temp = hAt + 1
+    let handle: String = tempName(index = hAt)
+    appendLine(sink = out.lines, text = "  " + handle + " = load ptr, ptr " + handlePtr)
+    let resultPtr: String = slotNameOf(ctx = out, slot = node.aux)
+    let rcAt: I32 = out.temp
+    out.temp = rcAt + 1
+    let rc: String = tempName(index = rcAt)
+    appendLine(sink = out.lines, text = "  " + rc + " = call i32 @pini_task_await_typed(ptr " + handle + ", ptr " + resultPtr + ")")
+    return out
+
+; 成形体语句序列：块标号落标签并重开收口位；其余语句照旧逐条发。
+emitFormedStmts|func(ctx: BodyCtx, module: ir.IrModule, ids: Array<I32>,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    var i: I32 = 0
+    while i < len(ids):
+        let nodeId: I32 = ids[i]
+        var isLabel: Bool = false
+        if nodeId >= 0 && nodeId < ir.irNodeCount(module.nodes):
+            let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+            if node.kind == 119:
+                appendLine(sink = out.lines, text = "formed.block." + semantics.countText(node.intValue as I32) + ":")
+                out.closed = false
+                isLabel = true
+        if !isLabel:
+            out = emitStmt(ctx = out, module = module, nodeId = nodeId)
+        i = i + 1
+    return out

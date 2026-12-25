@@ -111,6 +111,9 @@ alreadyEmitted|func(names: Array<String>, name: String,) -> (Bool,):
 ; 闭包的捕获槽只登记名字、不开 alloca：槽名指向外层变量地址，读与写都经它转发。
 seedParams|func(ctx: BodyCtx, module: ir.IrModule, fn: ir.IrFunction,) -> (BodyCtx,):
     var out: BodyCtx = ctx
+    if out.formed:
+        ; 成形体形参由派发方写进帧槽（被捕获的经堆格），序言只取槽指针。
+        return out
     var i: I32 = 0
     while i < len(fn.params):
         let slot: I32 = fn.params[i].slot
@@ -282,12 +285,14 @@ emitFunctions|func(
                 ctx.divDone = bundle.divDone
                 ; 捕获槽先算：声明点在捕获点之前，落堆的决定必须早于任何槽声明。
                 ctx.capturedSlots = collectCapturedSlots(module = module, ids = fn.body, seen = [])
-                ; 异步体的体层局部量改走运行时块：让出后帧栈不复存在，靠这几块重放。
-                if fn.isAsync:
-                    ctx = pinBodySlots(ctx = ctx, module = module, ids = fn.body, skip = ctx.capturedSlots)
-                    ctx = pinAwaitChunks(ctx = ctx, module = module, ids = fn.body)
+                ; 异步函数经 IR 成形道次：帧槽指针与捕获堆格由序言定，体按块标号与跳转发射。
+                if fn.isAsync && llvmIsFormed(module = module, fn = fn):
+                    ctx = prepareFormedFunction(ctx = ctx, module = module, fn = fn)
                 ctx = seedParams(ctx = ctx, module = module, fn = fn)
-                ctx = emitStmts(ctx = ctx, module = module, ids = fn.body)
+                if ctx.formed:
+                    ctx = emitFormedStmts(ctx = ctx, module = module, ids = fn.body)
+                else:
+                    ctx = emitStmts(ctx = ctx, module = module, ids = fn.body)
                 ctx = closeFunction(ctx = ctx, module = module)
                 if !testMode && !hasAsyncBody(module = module):
                     ; 测试态不走陷阱：守卫生成的报错出口与本模式的报告面冲突，故只在普通态发。
@@ -296,32 +301,11 @@ emitFunctions|func(
                 bundle.givenDefs = ctx.givenDefs
                 bundle.divDefs = ctx.divDefs
                 bundle.divDone = ctx.divDone
-                copyLines(sink = sink, from = ctx.entryChunks)
                 copyLines(sink = sink, from = ctx.head)
-                if fn.isAsync:
-                    ; 取块与声明都已在入口块；只有清零与体身分到首次进入那一支。
-                    appendLine(sink = sink, text = "  %resume = load i64, ptr %env")
-                    appendLine(sink = sink, text = "  %fresh = icmp eq i64 %resume, 0")
-                    appendLine(sink = sink, text = "  br i1 %fresh, label %clear, label %resumed")
-                    appendLine(sink = sink, text = "clear:")
-                    copyLines(sink = sink, from = ctx.freshOnly)
-                    appendLine(sink = sink, text = "  br label %start")
-                    appendLine(sink = sink, text = "start:")
+                if ctx.formed:
+                    ; 成形体：帧槽指针、捕获堆格与入口续跑分派都在体前。
+                    copyLines(sink = sink, from = ctx.formedPrologue)
                 copyLines(sink = sink, from = body.lines)
-                if fn.isAsync:
-                    ; 续跑块：按帧首字的序号分派到各让出点的重发入口。
-                    appendLine(sink = sink, text = "resumed:")
-                    appendLine(sink = sink, text = "  %resumenum = load i64, ptr %env")
-                    var cases: String = ""
-                    var a: I32 = 0
-                    while a < ctx.awaitIndex:
-                        if len(cases) > 0:
-                            cases = cases + " "
-                        cases = cases + "i64 " + semantics.countText(a + 1) + ", label %await." + semantics.countText(a)
-                        a = a + 1
-                    appendLine(sink = sink, text = "  switch i64 %resumenum, label %badresume [ " + cases + " ]")
-                    appendLine(sink = sink, text = "badresume:")
-                    appendLine(sink = sink, text = "  unreachable")
                 var k: I32 = 0
                 while k < len(ctx.gaps):
                     bundle.gaps = mergeGap(gaps = bundle.gaps, gap = ctx.gaps[k])
@@ -702,3 +686,69 @@ emitPartition|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetPr
     result.text = sinkText(sink = sink)
     result.lines = sinkCount(sink = sink)
     return result
+
+; 帧槽类型下标：按槽号在帧槽表里找；未命中答 -1。
+frameSlotTypeId|func(fn: ir.IrFunction, slot: I32,) -> (I32,):
+    var i: I32 = 0
+    while i < len(fn.frameSlots):
+        if fn.frameSlots[i].slot == slot:
+            return fn.frameSlots[i].typeId
+        i = i + 1
+    return -1
+
+; 成形函数预备：槽名指到帧字段；序言取槽指针，首次进入建捕获堆格并搬形参，再按续跑表分派入口。
+prepareFormedFunction|func(ctx: BodyCtx, module: ir.IrModule, fn: ir.IrFunction,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    out.formed = true
+    out.frameType = llvmFrameName(fn = fn)
+    out.frameSlotCount = len(fn.frameSlots)
+    var i: I32 = 1
+    while i <= out.frameSlotCount:
+        out = setSlotName(ctx = out, slot = i, name = frameFieldName(slot = i))
+        i = i + 1
+    var pro: Array<String> = []
+    i = 1
+    while i <= out.frameSlotCount:
+        pro = pro.append("  %fs_" + semantics.countText(i) + " = getelementptr " + out.frameType + ", ptr %env, i64 0, i32 " + semantics.countText(i))
+        i = i + 1
+    pro = pro.append("  %__resume = load i64, ptr %env")
+    pro = pro.append("  store i64 0, ptr %env")
+    pro = pro.append("  %__first = icmp eq i64 %__resume, 0")
+    pro = pro.append("  br i1 %__first, label %formed.first, label %formed.dispatch")
+    pro = pro.append("formed.first:")
+    i = 1
+    while i <= out.frameSlotCount:
+        if hasSlot(slots = out.capturedSlots, slot = i):
+            useExtern(use = out.externs, name = "pini_slot_alloc")
+            let ty: String = llvmTypeName(pool = module.types, typeId = frameSlotTypeId(fn = fn, slot = i))
+            pro = pro.append("  %fcell" + semantics.countText(i) + " = call ptr @pini_slot_alloc(i64 ptrtoint (ptr getelementptr (" + ty + ", ptr null, i32 1) to i64))")
+            pro = pro.append("  store ptr %fcell" + semantics.countText(i) + ", ptr %fs_" + semantics.countText(i))
+        i = i + 1
+    var capOrd: I32 = 0
+    var p: I32 = 0
+    while p < len(fn.params):
+        if hasSlot(slots = out.capturedSlots, slot = fn.params[p].slot):
+            useExtern(use = out.externs, name = "pini_slot_alloc")
+            let pty: String = llvmTypeName(pool = module.types, typeId = fn.params[p].typeId)
+            let field: I32 = llvmCapturedParamField(fn = fn, paramIndex = capOrd)
+            let n: String = semantics.countText(p)
+            pro = pro.append("  %hp" + n + " = getelementptr " + out.frameType + ", ptr %env, i64 0, i32 " + semantics.countText(field))
+            pro = pro.append("  %hv" + n + " = load " + pty + ", ptr %hp" + n)
+            pro = pro.append("  %pc" + n + " = call ptr @pini_slot_alloc(i64 ptrtoint (ptr getelementptr (" + pty + ", ptr null, i32 1) to i64))")
+            pro = pro.append("  store " + pty + " %hv" + n + ", ptr %pc" + n)
+            pro = pro.append("  store ptr %pc" + n + ", ptr %fs_" + semantics.countText(fn.params[p].slot))
+            capOrd = capOrd + 1
+        p = p + 1
+    pro = pro.append("  br label %formed.dispatch")
+    pro = pro.append("formed.dispatch:")
+    var cases: String = ""
+    var r: I32 = 0
+    while r < len(fn.resumeEntries):
+        let e: ir.IrResumeEntry = fn.resumeEntries[r]
+        if len(cases) > 0:
+            cases = cases + " "
+        cases = cases + "i64 " + semantics.countText(e.site) + ", label %formed.block." + semantics.countText(e.block)
+        r = r + 1
+    pro = pro.append("  switch i64 %__resume, label %formed.block.0 [ " + cases + " ]")
+    out.formedPrologue = pro
+    return out

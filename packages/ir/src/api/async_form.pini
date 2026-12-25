@@ -1,0 +1,1306 @@
+; 异步成形：把 isAsync 函数体改写成可恢复体（帧槽表、续跑表、块与跳转、挂起点）。
+; 按需展开：只把跨挂起点或含 return/break/continue 的语句链展开为块；其余结构化语句原样保留。
+; 自举 IR 以槽号寻址：第一步把函数内全部槽号重编号为 1..N，其后新建的临时槽自 N+1 起。
+[async_form|import]
+semantics = "../../../semantics"
+
+; 清理动作：归还一个槽（kind 一）或延迟体（kind 二，体语句存重编号之后的节点）。
+(AfCleanup)
+kind: I32 = 0
+slot: I32 = 0
+typeId: I32 = -1
+body: Array<I32> = []
+offset: I32 = 0
+
+; 控制帧：三个目标块与清理深度；跳出与继续按它算目标。
+(AfCtrl)
+breakTarget: I32 = 0
+headerTarget: I32 = 0
+continueTarget: I32 = 0
+entryDepth: I32 = 0
+continueDepth: I32 = 0
+isLoop: Bool = false
+
+; 槽扫描面：旧槽号用到的标记与各槽的类型下标（未定答 -1）。
+{AfScan}
+used: Array<I32> = []
+types: Array<I32> = []
+
+; 成形状态：引用类型，各辅助函数就地改字段；module 带节点池、类型池与文本池。
+{AfForm}
+module: IrModule = IrModule()
+oldPositions: Array<IrPosition> = []
+body: Array<I32> = []
+positions: Array<IrPosition> = []
+frameSlots: Array<IrFrameSlot> = []
+resumeEntries: Array<IrResumeEntry> = []
+nextSlot: I32 = 1
+nextSite: I32 = 0
+nextBlock: I32 = 0
+cleanups: Array<Array<AfCleanup>> = []
+control: Array<AfCtrl> = []
+terminated: Bool = false
+slotMap: Array<I32> = []
+memo: Array<I32> = []
+boolType: I32 = -1
+i32Type: I32 = -1
+stringType: I32 = -1
+errorType: I32 = -1
+returnType: I32 = -1
+
+; 已成形判据：体首条是块标号。
+afIsFormed|func(module: IrModule, fn: IrFunction,) -> (Bool,):
+    if len(fn.body) == 0:
+        return false
+    if irNodeAt(pool = module.nodes, id = fn.body[0]).kind == irStmtTag(.irMarkBlock):
+        return true
+    return false
+
+; 入口：只改异步且尚未成形的函数；同步函数与已成形函数原样保留。
+afFormModule|func(module: IrModule,) -> (IrModule,):
+    var out: IrModule = module
+    var i: I32 = 0
+    while i < len(out.functions):
+        let fn: IrFunction = out.functions[i]
+        if fn.isAsync && len(fn.body) > 0 && !afIsFormed(module = out, fn = fn):
+            out = afFormFunction(module = out, index = i)
+        i = i + 1
+    return out
+
+; 按名查类型池：未命中答 -1。
+afFindType|func(pool: IrTypePool, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(pool.entries):
+        if pool.entries[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+; 类型池缺标量时补驻留；已存在直接答下标。
+afEnsureScalar|func(st: AfForm, name: String, kind: IrTypeClass,) -> (I32,):
+    let found: I32 = afFindType(pool = st.module.types, name = name)
+    if found >= 0:
+        return found
+    let inserted: IrTypeInsert = irScalarType(pool = st.module.types, kind = kind, name = name)
+    st.module.types = inserted.pool
+    return inserted.id
+
+; 类型参数表：越界答空表。
+afTypeKids|func(pool: IrTypePool, id: I32,) -> (Array<I32>,):
+    let empty: Array<I32> = []
+    if id < 0 || id >= len(pool.entries):
+        return empty
+    return pool.entries[id].kids
+
+; 取第 index 个类型参数：没有答 -1。
+afTypeKid|func(pool: IrTypePool, id: I32, index: I32,) -> (I32,):
+    let kids: Array<I32> = afTypeKids(pool = pool, id = id)
+    if index < 0 || index >= len(kids):
+        return -1
+    return kids[index]
+
+; 槽扫描的标记：首次出现定类型；已有槽但缺类型时补上后到的已知类型。
+afMarkSlot|func(scan: AfScan, slot: I32, typeId: I32,):
+    if slot < 0 || slot >= len(scan.used):
+        return
+    if scan.used[slot] == 0:
+        scan.used[slot] = 1
+        scan.types[slot] = typeId
+    elif scan.types[slot] < 0 && typeId >= 0:
+        scan.types[slot] = typeId
+
+; 最大旧槽号：只看把槽号放 intValue/adopt 的类别与闭包捕获表。
+afSlotMax|func(module: IrModule, nodeId: I32, top: I32, depth: I32,) -> (I32,):
+    if depth > 512:
+        return top
+    if nodeId < 0 || nodeId >= irNodeCount(module.nodes):
+        return top
+    let node: IrNode = irNodeAt(pool = module.nodes, id = nodeId)
+    var out: I32 = top
+    if irHasVarSlot(kind = node.kind):
+        let s: I32 = node.intValue as I32
+        if s + 1 > out:
+            out = s + 1
+    if node.kind == irStmtTag(.irReleaseVar) || node.kind == irExprTag(.irAddressOfVar):
+        let s: I32 = node.intValue as I32
+        if s + 1 > out:
+            out = s + 1
+    if node.kind == irStmtTag(.irTryStmt):
+        if node.intValue >= 0:
+            let s: I32 = node.intValue as I32
+            if s + 1 > out:
+                out = s + 1
+        if node.adopt + 1 > out:
+            out = node.adopt + 1
+    if node.kind == irStmtTag(.irForInStmt):
+        let s: I32 = node.intValue as I32
+        if s + 1 > out:
+            out = s + 1
+        if node.op == 2 && node.adopt + 1 > out:
+            out = node.adopt + 1
+    if node.kind == irExprTag(.irClosureLiteral):
+        var c: I32 = 0
+        while c < len(node.captureSlots):
+            if node.captureSlots[c] + 1 > out:
+                out = node.captureSlots[c] + 1
+            c = c + 1
+    var k: I32 = 0
+    while k < len(node.kids):
+        out = afSlotMax(module = module, nodeId = node.kids[k], top = out, depth = depth + 1)
+        k = k + 1
+    return out
+
+; 槽信息扫描：标记用到的槽并记录类型；try 与 for-in 的隐含槽按操作数类型推。
+afFillScan|func(module: IrModule, nodeId: I32, depth: I32, scan: AfScan,):
+    if depth > 512:
+        return
+    if nodeId < 0 || nodeId >= irNodeCount(module.nodes):
+        return
+    let node: IrNode = irNodeAt(pool = module.nodes, id = nodeId)
+    let kind: I32 = node.kind
+    if irHasVarSlot(kind = kind):
+        afMarkSlot(scan = scan, slot = node.intValue as I32, typeId = node.typeId)
+    if kind == irStmtTag(.irReleaseVar) || kind == irExprTag(.irAddressOfVar):
+        afMarkSlot(scan = scan, slot = node.intValue as I32, typeId = node.typeId)
+    if kind == irStmtTag(.irTryStmt):
+        var ot: I32 = -1
+        if len(node.kids) > 0:
+            ot = irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+        if node.intValue >= 0:
+            afMarkSlot(scan = scan, slot = node.intValue as I32, typeId = afTypeKid(pool = module.types, id = ot, index = 0))
+        afMarkSlot(scan = scan, slot = node.adopt, typeId = afTypeKid(pool = module.types, id = ot, index = 1))
+    if kind == irStmtTag(.irForInStmt):
+        var it: I32 = -1
+        if len(node.kids) > 0:
+            it = irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+        afMarkSlot(scan = scan, slot = node.intValue as I32, typeId = afTypeKid(pool = module.types, id = it, index = 0))
+        if node.op == 2:
+            afMarkSlot(scan = scan, slot = node.adopt, typeId = afTypeKid(pool = module.types, id = it, index = 1))
+    if kind == irExprTag(.irClosureLiteral):
+        var c: I32 = 0
+        while c < len(node.captureSlots):
+            afMarkSlot(scan = scan, slot = node.captureSlots[c], typeId = -1)
+            c = c + 1
+    var k: I32 = 0
+    while k < len(node.kids):
+        afFillScan(module = module, nodeId = node.kids[k], depth = depth + 1, scan = scan)
+        k = k + 1
+
+; 旧槽号到新槽号的映射：未登记答原号（成形后新造的节点不走恒等映射）。
+afMapSlot|func(st: AfForm, old: I32,) -> (I32,):
+    if old < 0 || old >= len(st.slotMap):
+        return old
+    let mapped: I32 = st.slotMap[old]
+    if mapped > 0:
+        return mapped
+    return old
+
+; 节点重映射：递归复制整棵子树并改槽号；不需要改则原样答原节点号。
+afRemap|func(st: AfForm, id: I32,) -> (I32,):
+    if id < 0 || id >= len(st.memo):
+        return id
+    let hit: I32 = st.memo[id]
+    if hit >= 0:
+        return hit
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    var changed: Bool = false
+    var newKids: Array<I32> = []
+    var k: I32 = 0
+    while k < len(node.kids):
+        let mapped: I32 = afRemap(st = st, id = node.kids[k])
+        if mapped != node.kids[k]:
+            changed = true
+        newKids = newKids.append(mapped)
+        k = k + 1
+    var out: IrNode = node
+    if changed:
+        out.kids = newKids
+    if irHasVarSlot(kind = node.kind):
+        let s: I32 = node.intValue as I32
+        let ns: I32 = afMapSlot(st = st, old = s)
+        if ns != s:
+            out.intValue = ns as I64
+            changed = true
+    if node.kind == irStmtTag(.irReleaseVar) || node.kind == irExprTag(.irAddressOfVar):
+        let s: I32 = node.intValue as I32
+        let ns: I32 = afMapSlot(st = st, old = s)
+        if ns != s:
+            out.intValue = ns as I64
+            changed = true
+    if node.kind == irStmtTag(.irTryStmt) || node.kind == irStmtTag(.irForInStmt):
+        if node.intValue >= 0:
+            let s2: I32 = node.intValue as I32
+            let ns2: I32 = afMapSlot(st = st, old = s2)
+            if ns2 != s2:
+                out.intValue = ns2 as I64
+                changed = true
+        if node.kind == irStmtTag(.irTryStmt) || node.op == 2:
+            let a: I32 = node.adopt
+            let na: I32 = afMapSlot(st = st, old = a)
+            if na != a:
+                out.adopt = na
+                changed = true
+    if node.kind == irExprTag(.irClosureLiteral):
+        var caps: Array<I32> = []
+        var capChanged: Bool = false
+        var c: I32 = 0
+        while c < len(node.captureSlots):
+            let nc: I32 = afMapSlot(st = st, old = node.captureSlots[c])
+            if nc != node.captureSlots[c]:
+                capChanged = true
+            caps = caps.append(nc)
+            c = c + 1
+        if capChanged:
+            out.captureSlots = caps
+            changed = true
+    if !changed:
+        st.memo[id] = id
+        return id
+    let inserted: IrNodeInsert = irAppendNode(pool = st.module.nodes, node = out)
+    st.module.nodes = inserted.pool
+    st.memo[id] = inserted.id
+    return inserted.id
+
+; 加节点进池：只入池不发射，答节点号。
+afAddNode|func(st: AfForm, node: IrNode,) -> (I32,):
+    let inserted: IrNodeInsert = irAppendNode(pool = st.module.nodes, node = node)
+    st.module.nodes = inserted.pool
+    return inserted.id
+
+; 发一条语句：进体与位置表，并按类别刷新终结位。
+afEmitNode|func(st: AfForm, id: I32, offset: I32,):
+    st.body = st.body.append(id)
+    st.positions = st.positions.append(makePosition(node = id, offset = offset))
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    if node.kind == irStmtTag(.irReturnStmt) || node.kind == irStmtTag(.irPanicStmt):
+        st.terminated = true
+    if node.kind == irStmtTag(.irJumpBlock) || node.kind == irStmtTag(.irBranchBlock):
+        st.terminated = true
+
+; 预约块号：编号由成形状态单调递增。
+afReserveBlock|func(st: AfForm,) -> (I32,):
+    let id: I32 = st.nextBlock
+    st.nextBlock = id + 1
+    return id
+
+; 开块：块标号语句落体并清终结位。
+afBeginBlock|func(st: AfForm, id: I32,):
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irMarkBlock), typeId = -1)
+    node.intValue = id as I64
+    let nid: I32 = afAddNode(st = st, node = node)
+    afEmitNode(st = st, id = nid, offset = 0)
+    st.terminated = false
+
+; 无条件跳转：已终结则不再发。
+afJumpTo|func(st: AfForm, target: I32, offset: I32,):
+    if st.terminated:
+        return
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irJumpBlock), typeId = -1)
+    node.intValue = target as I64
+    let nid: I32 = afAddNode(st = st, node = node)
+    afEmitNode(st = st, id = nid, offset = offset)
+
+; 条件跳转：op 记真支块号，intValue 记假支块号。
+afBranchTo|func(st: AfForm, cond: I32, thenBlock: I32, elseBlock: I32, offset: I32,):
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irBranchBlock), typeId = -1)
+    node.op = thenBlock
+    node.intValue = elseBlock as I64
+    node.kids = [cond]
+    let nid: I32 = afAddNode(st = st, node = node)
+    afEmitNode(st = st, id = nid, offset = offset)
+
+; 新临时槽：槽号后延、登记帧槽条；名字记成 t 加槽号。
+afFreshSlot|func(st: AfForm, typeId: I32,) -> (I32,):
+    let slot: I32 = st.nextSlot
+    st.nextSlot = slot + 1
+    var entry: IrFrameSlot = IrFrameSlot()
+    entry.slot = slot
+    entry.name = "t" + semantics.countText(slot)
+    entry.typeId = typeId
+    st.frameSlots = st.frameSlots.append(entry)
+    return slot
+
+; 取槽：只造读节点，入池但不发射。
+afNewLoad|func(st: AfForm, slot: I32, typeId: I32,) -> (I32,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irLoad), typeId = typeId)
+    node.intValue = slot as I64
+    return afAddNode(st = st, node = node)
+
+; 整数常量节点。
+afNewIntConst|func(st: AfForm, value: I64, typeId: I32,) -> (I32,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irIntConst), typeId = typeId)
+    node.intValue = value
+    return afAddNode(st = st, node = node)
+
+; 布尔常量节点。
+afNewBoolConst|func(st: AfForm, value: Bool,) -> (I32,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irBoolConst), typeId = st.boolType)
+    if value:
+        node.intValue = 1
+    return afAddNode(st = st, node = node)
+
+; 字符串常量：文本进模块文本池，同内容不另建。
+afNewStringConst|func(st: AfForm, value: String,) -> (I32,):
+    let at: I32 = afTextIndex(st = st, value = value)
+    var node: IrNode = irMakeNode(kind = irExprTag(.irStringConst), typeId = st.stringType)
+    node.text = at
+    return afAddNode(st = st, node = node)
+
+; 二元运算节点：比较给布尔，其余给调用方指定类型。
+afNewBinary|func(st: AfForm, op: I32, lhs: I32, rhs: I32, typeId: I32,) -> (I32,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irBinary), typeId = typeId)
+    node.op = op
+    node.kids = [lhs, rhs]
+    return afAddNode(st = st, node = node)
+
+; 取标签节点：答 i32。
+afNewTagGet|func(st: AfForm, value: I32,) -> (I32,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irEnumTagGet), typeId = st.i32Type)
+    node.kids = [value]
+    return afAddNode(st = st, node = node)
+
+; 取载荷节点：序号写 op，用例名写 text。
+afNewPayloadGet|func(st: AfForm, value: I32, index: I32, typeId: I32, caseName: String,) -> (I32,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irEnumPayloadGet), typeId = typeId)
+    node.op = index
+    node.text = afTextIndex(st = st, value = caseName)
+    node.kids = [value]
+    return afAddNode(st = st, node = node)
+
+; 作用域入栈：清理域与作用域同长。
+afPushScope|func(st: AfForm,):
+    let empty: Array<AfCleanup> = []
+    st.cleanups = st.cleanups.append(empty)
+
+; 作用域出栈：短一截。
+afPopScope|func(st: AfForm,):
+    let n: I32 = len(st.cleanups) - 1
+    if n < 0:
+        return
+    var kept: Array<Array<AfCleanup>> = []
+    var i: I32 = 0
+    while i < n:
+        kept = kept.append(st.cleanups[i])
+        i = i + 1
+    st.cleanups = kept
+
+; 登记清理动作到当前作用域。
+afRegisterCleanup|func(st: AfForm, action: AfCleanup,):
+    if len(st.cleanups) == 0:
+        return
+    let top: I32 = len(st.cleanups) - 1
+    st.cleanups[top] = st.cleanups[top].append(action)
+
+; 构造归还清理动作。
+afCleanRelease|func(slot: I32, typeId: I32,) -> (AfCleanup,):
+    var out: AfCleanup = AfCleanup()
+    out.kind = 1
+    out.slot = slot
+    out.typeId = typeId
+    return out
+
+; 撤销某槽已登记的归还：提前归还过的槽不再在出口重复还。
+afRemoveCleanupRelease|func(st: AfForm, slot: I32,):
+    var si: I32 = len(st.cleanups) - 1
+    var done: Bool = false
+    while si >= 0 && !done:
+        let list: Array<AfCleanup> = st.cleanups[si]
+        var at: I32 = -1
+        var i: I32 = 0
+        while i < len(list):
+            if list[i].kind == 1 && list[i].slot == slot:
+                at = i
+            i = i + 1
+        if at >= 0:
+            var kept: Array<AfCleanup> = []
+            var k: I32 = 0
+            while k < len(list):
+                if k != at:
+                    kept = kept.append(list[k])
+                k = k + 1
+            st.cleanups[si] = kept
+            done = true
+        si = si - 1
+
+; 清理一条：归还造 releaseVar 语句；延迟体就地展开并按同一作用域链收口。
+afEmitCleanupOne|func(st: AfForm, action: AfCleanup, offset: I32,):
+    if action.kind == 1:
+        var node: IrNode = irMakeNode(kind = irStmtTag(.irReleaseVar), typeId = action.typeId)
+        node.intValue = action.slot as I64
+        let nid: I32 = afAddNode(st = st, node = node)
+        afEmitNode(st = st, id = nid, offset = offset)
+        return
+    if action.kind == 2:
+        afPushScope(st = st)
+        var i: I32 = 0
+        while i < len(action.body):
+            if !st.terminated:
+                afTranslateOne(st = st, oldId = action.body[i], offset = offset)
+            i = i + 1
+        afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+        afPopScope(st = st)
+
+; 物化清理：从最内层向下发到 downTo 层（含）；倒序执行动作。
+afEmitCleanup|func(st: AfForm, downTo: I32, offset: I32,):
+    if downTo >= len(st.cleanups):
+        return
+    var index: I32 = len(st.cleanups) - 1
+    while index >= downTo:
+        let actions: Array<AfCleanup> = st.cleanups[index]
+        var k: I32 = len(actions) - 1
+        while k >= 0:
+            afEmitCleanupOne(st = st, action = actions[k], offset = offset)
+            k = k - 1
+        index = index - 1
+
+; 含挂起判据：表达式子树里出现等待形态为异步的 join 即真；闭包体是别的函数，不进来。
+afContainsAwait|func(st: AfForm, id: I32, depth: I32,) -> (Bool,):
+    if depth > 512:
+        return false
+    if id < 0 || id >= irNodeCount(st.module.nodes):
+        return false
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    if node.kind == irExprTag(.irClosureLiteral):
+        return false
+    if node.kind == irExprTag(.irJoin) && node.op == 0:
+        return true
+    var i: I32 = 0
+    while i < len(node.kids):
+        if afContainsAwait(st = st, id = node.kids[i], depth = depth + 1):
+            return true
+        i = i + 1
+    return false
+
+; 需展开判据：含挂起、含 return/break/continue，或子语句需展开。
+afNeedsFlatten|func(st: AfForm, id: I32, depth: I32,) -> (Bool,):
+    if depth > 512:
+        return false
+    if id < 0 || id >= irNodeCount(st.module.nodes):
+        return false
+    if afContainsAwait(st = st, id = id, depth = 0):
+        return true
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    if node.kind == irExprTag(.irClosureLiteral):
+        return false
+    if node.kind == irStmtTag(.irReturnStmt) || node.kind == irStmtTag(.irBreakStmt) || node.kind == irStmtTag(.irContinueStmt):
+        return true
+    var i: I32 = 0
+    while i < len(node.kids):
+        if afNeedsFlatten(st = st, id = node.kids[i], depth = depth + 1):
+            return true
+        i = i + 1
+    return false
+
+; 平凡表达式：常量与单纯的读，落临时量不改变求值序也不重复求值。
+afIsTrivial|func(st: AfForm, id: I32,) -> (Bool,):
+    let kind: I32 = irNodeAt(pool = st.module.nodes, id = id).kind
+    if kind == irExprTag(.irIntConst) || kind == irExprTag(.irFloatConst) || kind == irExprTag(.irBoolConst) || kind == irExprTag(.irStringConst):
+        return true
+    if kind == irExprTag(.irLoad) || kind == irExprTag(.irFunctionValue) || kind == irExprTag(.irCFunctionAddress):
+        return true
+    if kind == irExprTag(.irAddressOfVar) || kind == irExprTag(.irGivenInstance):
+        return true
+    return false
+
+; 接收动作调整：被提升成临时量的初值不享有原表达式的份额，按借用补一份。
+afAdjustAdopt|func(original: I32, lifted: Bool, typeId: I32, pool: IrTypePool,) -> (I32,):
+    if !lifted:
+        return original
+    if original == 0:
+        return 0
+    if irHoldsShare(pool = pool, typeId = typeId):
+        return 3
+    return original
+
+; 值提升：算出的值落进新临时槽并登记归还，读处换成读该槽。
+afLiftValue|func(st: AfForm, expr: I32, typeId: I32, offset: I32,) -> (I32,):
+    let slot: I32 = afFreshSlot(st = st, typeId = typeId)
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = typeId)
+    node.intValue = slot as I64
+    node.kids = [expr]
+    let effect: I32 = irShareEffectOf(pool = st.module.types, nodes = st.module.nodes, nodeId = expr)
+    node.adopt = irAdoptOf(pool = st.module.types, targetTypeId = typeId, effect = effect, sharingStructs = false)
+    let nid: I32 = afAddNode(st = st, node = node)
+    afEmitNode(st = st, id = nid, offset = offset)
+    if irHoldsShare(pool = st.module.types, typeId = typeId):
+        afRegisterCleanup(st = st, action = afCleanRelease(slot = slot, typeId = typeId))
+    return afNewLoad(st = st, slot = slot, typeId = typeId)
+
+; 归一列表：逐项归一；后面还有挂起时，把前面非平凡的值落临时量保住求值序。
+afNormalizeList|func(st: AfForm, kids: Array<I32>, offset: I32,) -> (Array<I32>, Bool,):
+    var out: Array<I32> = []
+    var liftedAny: Bool = false
+    var i: I32 = 0
+    while i < len(kids):
+        var later: Bool = false
+        var j: I32 = i + 1
+        while j < len(kids):
+            if afContainsAwait(st = st, id = kids[j], depth = 0):
+                later = true
+            j = j + 1
+        let before: I32 = st.nextSlot
+        let normalized: I32 = afNormalizeExpr(st = st, id = kids[i], offset = offset)
+        let wasLifted: Bool = st.nextSlot != before
+        if afContainsAwait(st = st, id = kids[i], depth = 0):
+            liftedAny = true
+        var item: I32 = normalized
+        if later && !wasLifted && !afIsTrivial(st = st, id = item):
+            let t: I32 = irNodeAt(pool = st.module.nodes, id = item).typeId
+            if t >= 0:
+                item = afLiftValue(st = st, expr = item, typeId = t, offset = offset)
+                liftedAny = true
+        out = out.append(item)
+        i = i + 1
+    return (out, liftedAny,)
+
+; 归一单个表达式：无挂起原样答原号；有挂起则把挂起点提升为语句并把结果换成读临时槽。
+afNormalizeExpr|func(st: AfForm, id: I32, offset: I32,) -> (I32,):
+    if id < 0 || id >= irNodeCount(st.module.nodes):
+        return id
+    if !afContainsAwait(st = st, id = id, depth = 0):
+        return id
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    if node.kind == irExprTag(.irJoin):
+        if node.op == 0:
+            return afFormAwait(st = st, future = node.kids[0], resultType = node.typeId, offset = offset)
+        let f: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+        var rebuilt: IrNode = node
+        rebuilt.kids = [f]
+        return afAddNode(st = st, node = rebuilt)
+    if node.kind == irExprTag(.irShortCircuit):
+        return afNormalizeShortCircuit(st = st, id = id, offset = offset)
+    let items = afNormalizeList(st = st, kids = node.kids, offset = offset)
+    var out: IrNode = node
+    out.kids = items.0
+    return afAddNode(st = st, node = out)
+
+; 短路归一：左元落临时量后按块分派，两侧各记结果再合流。
+afNormalizeShortCircuit|func(st: AfForm, id: I32, offset: I32,) -> (I32,):
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    let op: I32 = node.op
+    let lhs: I32 = node.kids[0]
+    let rhs: I32 = node.kids[1]
+    let leftNorm: I32 = afNormalizeExpr(st = st, id = lhs, offset = offset)
+    let leftNode: IrNode = irNodeAt(pool = st.module.nodes, id = leftNorm)
+    var leftValue: I32 = leftNorm
+    if !(leftNode.typeId == st.boolType && (afIsTrivial(st = st, id = leftNorm) || !afContainsAwait(st = st, id = lhs, depth = 0))):
+        leftValue = afLiftValue(st = st, expr = leftNorm, typeId = st.boolType, offset = offset)
+    let shortB: I32 = afReserveBlock(st = st)
+    let rhsB: I32 = afReserveBlock(st = st)
+    let joinB: I32 = afReserveBlock(st = st)
+    let result: I32 = afFreshSlot(st = st, typeId = st.boolType)
+    let andOp: Bool = op == irLogicalTag(.irLogicalAnd)
+    var thenB: I32 = shortB
+    var elseB: I32 = rhsB
+    if andOp:
+        thenB = rhsB
+        elseB = shortB
+    afBranchTo(st = st, cond = leftValue, thenBlock = thenB, elseBlock = elseB, offset = offset)
+    afBeginBlock(st = st, id = shortB)
+    var shortAlloc: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = st.boolType)
+    shortAlloc.intValue = result as I64
+    shortAlloc.kids = [afNewBoolConst(st = st, value = !andOp)]
+    afEmitNode(st = st, id = afAddNode(st = st, node = shortAlloc), offset = offset)
+    afJumpTo(st = st, target = joinB, offset = offset)
+    afBeginBlock(st = st, id = rhsB)
+    let rightValue: I32 = afNormalizeExpr(st = st, id = rhs, offset = offset)
+    var rightStore: IrNode = irMakeNode(kind = irStmtTag(.irStoreVar), typeId = st.boolType)
+    rightStore.intValue = result as I64
+    rightStore.kids = [rightValue]
+    afEmitNode(st = st, id = afAddNode(st = st, node = rightStore), offset = offset)
+    afJumpTo(st = st, target = joinB, offset = offset)
+    afBeginBlock(st = st, id = joinB)
+    return afNewLoad(st = st, slot = result, typeId = st.boolType)
+
+; 挂起点成形：句柄与结果各占帧临时槽，挂起后分派续跑块与取消离场块。
+afFormAwait|func(st: AfForm, future: I32, resultType: I32, offset: I32,) -> (I32,):
+    let futureType: I32 = irNodeAt(pool = st.module.nodes, id = future).typeId
+    let handle: I32 = afFreshSlot(st = st, typeId = futureType)
+    var allocHandle: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = futureType)
+    allocHandle.intValue = handle as I64
+    allocHandle.kids = [future]
+    afEmitNode(st = st, id = afAddNode(st = st, node = allocHandle), offset = offset)
+    let result: I32 = afFreshSlot(st = st, typeId = resultType)
+    var allocResult: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = resultType)
+    allocResult.intValue = result as I64
+    afEmitNode(st = st, id = afAddNode(st = st, node = allocResult), offset = offset)
+    if irHoldsShare(pool = st.module.types, typeId = resultType):
+        afRegisterCleanup(st = st, action = afCleanRelease(slot = result, typeId = resultType))
+    st.nextSite = st.nextSite + 1
+    let site: I32 = st.nextSite
+    let contB: I32 = afReserveBlock(st = st)
+    let resumeB: I32 = afReserveBlock(st = st)
+    let leaveB: I32 = afReserveBlock(st = st)
+    var entry: IrResumeEntry = IrResumeEntry()
+    entry.site = site
+    entry.block = resumeB
+    st.resumeEntries = st.resumeEntries.append(entry)
+    var suspend: IrNode = irMakeNode(kind = irStmtTag(.irSuspend), typeId = resultType)
+    suspend.op = site
+    suspend.intValue = handle as I64
+    suspend.aux = result
+    suspend.kids = [afNewLoad(st = st, slot = handle, typeId = futureType)]
+    afEmitNode(st = st, id = afAddNode(st = st, node = suspend), offset = offset)
+    afJumpTo(st = st, target = contB, offset = offset)
+    afBeginBlock(st = st, id = resumeB)
+    var bind: IrNode = irMakeNode(kind = irStmtTag(.irResumeBind), typeId = resultType)
+    bind.op = site
+    bind.intValue = handle as I64
+    bind.aux = result
+    afEmitNode(st = st, id = afAddNode(st = st, node = bind), offset = offset)
+    var cancelQuery: IrNode = irMakeNode(kind = irExprTag(.irTaskCancelled), typeId = st.boolType)
+    let queryId: I32 = afAddNode(st = st, node = cancelQuery)
+    afBranchTo(st = st, cond = queryId, thenBlock = leaveB, elseBlock = contB, offset = offset)
+    afBeginBlock(st = st, id = leaveB)
+    afEmitCleanup(st = st, downTo = 0, offset = offset)
+    afEmitLeaveReturn(st = st, offset = offset)
+    afBeginBlock(st = st, id = contB)
+    return afNewLoad(st = st, slot = result, typeId = resultType)
+
+; 取消离场收束：返回 err(CancelError)；错误值取 ErrorValue 的 cancelled 用例。
+afEmitLeaveReturn|func(st: AfForm, offset: I32,):
+    let message: I32 = afNewStringConst(st = st, value = "任务已取消")
+    var errorNode: IrNode = irMakeNode(kind = irExprTag(.irEnumConstruct), typeId = st.errorType)
+    errorNode.op = 1
+    errorNode.kids = [message]
+    errorNode.text = afTextIndex(st = st, value = "cancelled")
+    let errorId: I32 = afAddNode(st = st, node = errorNode)
+    var resultNode: IrNode = irMakeNode(kind = irExprTag(.irResultConstruct), typeId = st.returnType)
+    resultNode.op = 1
+    resultNode.kids = [errorId]
+    let resultId: I32 = afAddNode(st = st, node = resultNode)
+    var ret: IrNode = irMakeNode(kind = irStmtTag(.irReturnStmt), typeId = -1)
+    ret.kids = [resultId]
+    let effect: I32 = irShareEffectOf(pool = st.module.types, nodes = st.module.nodes, nodeId = resultId)
+    ret.adopt = irAdoptOf(pool = st.module.types, targetTypeId = st.returnType, effect = effect, sharingStructs = false)
+    afEmitNode(st = st, id = afAddNode(st = st, node = ret), offset = offset)
+
+; 语句段翻译：从 items 的 first 到 last（不含）；已终结即停，跳过不可达语句。
+afTranslateRange|func(st: AfForm, items: Array<I32>, first: I32, last: I32, fallback: I32,):
+    var i: I32 = first
+    while i < last:
+        if st.terminated:
+            return
+        let oldId: I32 = items[i]
+        var off: I32 = positionOf(positions = st.oldPositions, node = oldId)
+        if off < 0:
+            off = fallback
+        afTranslateOne(st = st, oldId = oldId, offset = off)
+        i = i + 1
+
+; 单条语句：先重映射；不需展开的原样发射，其余按类别改写。
+afTranslateOne|func(st: AfForm, oldId: I32, offset: I32,):
+    if oldId < 0:
+        return
+    let id: I32 = afRemap(st = st, id = oldId)
+    if !afNeedsFlatten(st = st, id = id, depth = 0):
+        afEmitNode(st = st, id = id, offset = offset)
+        return
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    let kind: I32 = node.kind
+    if kind == irStmtTag(.irAllocVar):
+        afTranslateAlloc(st = st, id = id, node = node, offset = offset)
+        return
+    if kind == irStmtTag(.irStoreVar):
+        let before: I32 = st.nextSlot
+        let norm: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+        let lifted: Bool = st.nextSlot != before
+        var out: IrNode = node
+        out.kids = [norm]
+        out.adopt = afAdjustAdopt(original = node.adopt, lifted = lifted, typeId = node.typeId, pool = st.module.types)
+        afEmitNode(st = st, id = afAddNode(st = st, node = out), offset = offset)
+        return
+    if kind == irStmtTag(.irReleaseVar):
+        afEmitNode(st = st, id = id, offset = offset)
+        afRemoveCleanupRelease(st = st, slot = node.intValue as I32)
+        return
+    if kind == irStmtTag(.irExprStmt):
+        let norm: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+        var out: IrNode = node
+        out.kids = [norm]
+        afEmitNode(st = st, id = afAddNode(st = st, node = out), offset = offset)
+        return
+    if kind == irStmtTag(.irFieldStore) || kind == irStmtTag(.irSubscriptStore):
+        let items = afNormalizeList(st = st, kids = node.kids, offset = offset)
+        let lifted: Bool = items.1
+        var out: IrNode = node
+        out.kids = items.0
+        out.adopt = afAdjustAdopt(original = node.adopt, lifted = lifted, typeId = node.typeId, pool = st.module.types)
+        afEmitNode(st = st, id = afAddNode(st = st, node = out), offset = offset)
+        return
+    if kind == irStmtTag(.irDetachStmt):
+        let norm: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+        var out: IrNode = node
+        out.kids = [norm]
+        afEmitNode(st = st, id = afAddNode(st = st, node = out), offset = offset)
+        return
+    if kind == irStmtTag(.irReturnStmt):
+        afTranslateReturn(st = st, node = node, offset = offset)
+        return
+    if kind == irStmtTag(.irIfStmt):
+        afTranslateIf(st = st, node = node, offset = offset)
+        return
+    if kind == irStmtTag(.irWhileStmt):
+        afTranslateWhile(st = st, node = node, offset = offset)
+        return
+    if kind == irStmtTag(.irForInStmt):
+        afTranslateForIn(st = st, node = node, offset = offset)
+        return
+    if kind == irStmtTag(.irTryStmt):
+        afTranslateTry(st = st, node = node, offset = offset)
+        return
+    if kind == irStmtTag(.irDeferStmt):
+        afTranslateDefer(st = st, id = id, node = node, offset = offset)
+        return
+    if kind == irStmtTag(.irBreakStmt):
+        afTranslateJumpOut(st = st, node = node, isBreak = true, offset = offset)
+        return
+    if kind == irStmtTag(.irContinueStmt):
+        afTranslateJumpOut(st = st, node = node, isBreak = false, offset = offset)
+        return
+    afEmitNode(st = st, id = id, offset = offset)
+
+; 变量声明：初值先归一；被提升过的初值按接收动作补份额；握份额的槽登记归还。
+afTranslateAlloc|func(st: AfForm, id: I32, node: IrNode, offset: I32,):
+    var out: IrNode = node
+    var lifted: Bool = false
+    if len(node.kids) > 0:
+        let before: I32 = st.nextSlot
+        let norm: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+        lifted = st.nextSlot != before
+        out.kids = [norm]
+    let typeId: I32 = node.typeId
+    if lifted:
+        out.adopt = afAdjustAdopt(original = node.adopt, lifted = true, typeId = typeId, pool = st.module.types)
+    if len(node.kids) > 0:
+        afEmitNode(st = st, id = afAddNode(st = st, node = out), offset = offset)
+    else:
+        afEmitNode(st = st, id = id, offset = offset)
+    if irHoldsShare(pool = st.module.types, typeId = typeId):
+        afRegisterCleanup(st = st, action = afCleanRelease(slot = node.intValue as I32, typeId = typeId))
+
+; 返回：握份额的返回值先落临时槽再清理；否则先清理后返回。
+afTranslateReturn|func(st: AfForm, node: IrNode, offset: I32,):
+    if len(node.kids) == 0:
+        afEmitCleanup(st = st, downTo = 0, offset = offset)
+        var bare: IrNode = irMakeNode(kind = irStmtTag(.irReturnStmt), typeId = -1)
+        afEmitNode(st = st, id = afAddNode(st = st, node = bare), offset = offset)
+        return
+    let raw: I32 = node.kids[0]
+    let before: I32 = st.nextSlot
+    let norm: I32 = afNormalizeExpr(st = st, id = raw, offset = offset)
+    let lifted: Bool = st.nextSlot != before
+    let valueType: I32 = irNodeAt(pool = st.module.nodes, id = norm).typeId
+    var type2: I32 = valueType
+    if type2 < 0:
+        type2 = st.returnType
+    let secured: Bool = node.adopt != 0 && irHoldsShare(pool = st.module.types, typeId = type2)
+    if secured || lifted && node.adopt == 0 && irHoldsShare(pool = st.module.types, typeId = type2):
+        let slot: I32 = afFreshSlot(st = st, typeId = type2)
+        var alloc: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = type2)
+        alloc.intValue = slot as I64
+        alloc.kids = [norm]
+        var adoptValue: I32 = node.adopt
+        if lifted:
+            adoptValue = 3
+        alloc.adopt = adoptValue
+        afEmitNode(st = st, id = afAddNode(st = st, node = alloc), offset = offset)
+        afEmitCleanup(st = st, downTo = 0, offset = offset)
+        var ret: IrNode = irMakeNode(kind = irStmtTag(.irReturnStmt), typeId = -1)
+        ret.kids = [afNewLoad(st = st, slot = slot, typeId = type2)]
+        ret.adopt = 1
+        afEmitNode(st = st, id = afAddNode(st = st, node = ret), offset = offset)
+        return
+    afEmitCleanup(st = st, downTo = 0, offset = offset)
+    var ret: IrNode = irMakeNode(kind = irStmtTag(.irReturnStmt), typeId = -1)
+    ret.kids = [norm]
+    if !lifted:
+        ret.adopt = node.adopt
+    afEmitNode(st = st, id = afAddNode(st = st, node = ret), offset = offset)
+
+; 条件语句：条件归一后按块分派，两支各自清理再汇合。
+afTranslateIf|func(st: AfForm, node: IrNode, offset: I32,):
+    let cond: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+    var split: I32 = node.tail
+    if split < 0 || split > len(node.kids):
+        split = len(node.kids)
+    let thenB: I32 = afReserveBlock(st = st)
+    let hasElse: Bool = split < len(node.kids)
+    var elseB: I32 = -1
+    if hasElse:
+        elseB = afReserveBlock(st = st)
+    let joinB: I32 = afReserveBlock(st = st)
+    var falseTarget: I32 = joinB
+    if hasElse:
+        falseTarget = elseB
+    afBranchTo(st = st, cond = cond, thenBlock = thenB, elseBlock = falseTarget, offset = offset)
+    afBeginBlock(st = st, id = thenB)
+    afPushScope(st = st)
+    afTranslateRange(st = st, items = node.kids, first = 1, last = split, fallback = offset)
+    if !st.terminated:
+        afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+        afJumpTo(st = st, target = joinB, offset = offset)
+    afPopScope(st = st)
+    if hasElse:
+        afBeginBlock(st = st, id = elseB)
+        afPushScope(st = st)
+        afTranslateRange(st = st, items = node.kids, first = split, last = len(node.kids), fallback = offset)
+        if !st.terminated:
+            afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+            afJumpTo(st = st, target = joinB, offset = offset)
+        afPopScope(st = st)
+    afBeginBlock(st = st, id = joinB)
+
+; 循环语句：条件块、体块、step 块与出块四段；跳出与继续按控制帧换算。
+afTranslateWhile|func(st: AfForm, node: IrNode, offset: I32,):
+    var split: I32 = node.tail
+    if split < 0 || split > len(node.kids):
+        split = len(node.kids)
+    let condB: I32 = afReserveBlock(st = st)
+    let bodyB: I32 = afReserveBlock(st = st)
+    let hasStep: Bool = split < len(node.kids)
+    var stepB: I32 = -1
+    if hasStep:
+        stepB = afReserveBlock(st = st)
+    let endB: I32 = afReserveBlock(st = st)
+    afJumpTo(st = st, target = condB, offset = offset)
+    afBeginBlock(st = st, id = condB)
+    afPushScope(st = st)
+    let cond: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+    afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+    afPopScope(st = st)
+    afBranchTo(st = st, cond = cond, thenBlock = bodyB, elseBlock = endB, offset = offset)
+    var continueTarget: I32 = condB
+    if hasStep:
+        continueTarget = stepB
+    var frame: AfCtrl = AfCtrl()
+    frame.breakTarget = endB
+    frame.headerTarget = condB
+    frame.continueTarget = continueTarget
+    frame.entryDepth = len(st.cleanups)
+    frame.continueDepth = len(st.cleanups)
+    frame.isLoop = true
+    st.control = st.control.append(frame)
+    afBeginBlock(st = st, id = bodyB)
+    afPushScope(st = st)
+    afTranslateRange(st = st, items = node.kids, first = 1, last = split, fallback = offset)
+    if !st.terminated:
+        afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+        afJumpTo(st = st, target = continueTarget, offset = offset)
+    afPopScope(st = st)
+    if hasStep:
+        afBeginBlock(st = st, id = stepB)
+        afPushScope(st = st)
+        afTranslateRange(st = st, items = node.kids, first = split, last = len(node.kids), fallback = offset)
+        if !st.terminated:
+            afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+            afJumpTo(st = st, target = condB, offset = offset)
+        afPopScope(st = st)
+    afPopControl(st = st)
+    afBeginBlock(st = st, id = endB)
+
+; 控制栈出栈：去掉最后一帧。
+afPopControl|func(st: AfForm,):
+    let n: I32 = len(st.control) - 1
+    if n < 0:
+        return
+    var kept: Array<AfCtrl> = []
+    var i: I32 = 0
+    while i < n:
+        kept = kept.append(st.control[i])
+        i = i + 1
+    st.control = kept
+
+; 跳出与继续：层号从一数；清理深度按控制帧算，深度不合法补陷阱。
+afTranslateJumpOut|func(st: AfForm, node: IrNode, isBreak: Bool, offset: I32,):
+    let depth: I32 = node.op
+    if depth < 1 || depth > len(st.control):
+        var trap: IrNode = irMakeNode(kind = irStmtTag(.irPanicStmt), typeId = -1)
+        afEmitNode(st = st, id = afAddNode(st = st, node = trap), offset = offset)
+        return
+    let frame: AfCtrl = st.control[len(st.control) - depth]
+    if isBreak:
+        afEmitCleanup(st = st, downTo = frame.entryDepth, offset = offset)
+        afJumpTo(st = st, target = frame.breakTarget, offset = offset)
+        return
+    if !frame.isLoop:
+        var trap: IrNode = irMakeNode(kind = irStmtTag(.irPanicStmt), typeId = -1)
+        afEmitNode(st = st, id = afAddNode(st = st, node = trap), offset = offset)
+        return
+    if depth == 1:
+        afEmitCleanup(st = st, downTo = frame.continueDepth, offset = offset)
+        afJumpTo(st = st, target = frame.continueTarget, offset = offset)
+        return
+    afEmitCleanup(st = st, downTo = frame.entryDepth, offset = offset)
+    afJumpTo(st = st, target = frame.headerTarget, offset = offset)
+
+; 延迟语句：体内需展开则原样留下交后端；否则登记成清理动作，按出口边物化。
+afTranslateDefer|func(st: AfForm, id: I32, node: IrNode, offset: I32,):
+    var flat: Bool = false
+    var i: I32 = 0
+    while i < len(node.kids):
+        if afNeedsFlatten(st = st, id = node.kids[i], depth = 0):
+            flat = true
+        i = i + 1
+    if flat:
+        afEmitNode(st = st, id = id, offset = offset)
+        return
+    var action: AfCleanup = AfCleanup()
+    action.kind = 2
+    action.body = node.kids
+    action.offset = offset
+    afRegisterCleanup(st = st, action = action)
+
+; 错误处理：操作数落主语槽，按标签分派；成功支写目标槽，错误支绑定变量后跑处理器。
+afTranslateTry|func(st: AfForm, node: IrNode, offset: I32,):
+    let before: I32 = st.nextSlot
+    let norm: I32 = afNormalizeExpr(st = st, id = node.kids[0], offset = offset)
+    let lifted: Bool = st.nextSlot != before
+    let subjectType: I32 = irNodeAt(pool = st.module.nodes, id = norm).typeId
+    let okType: I32 = afTypeKid(pool = st.module.types, id = subjectType, index = 0)
+    var errType: I32 = afTypeKid(pool = st.module.types, id = subjectType, index = 1)
+    if errType < 0:
+        errType = st.i32Type
+    let subject: I32 = afFreshSlot(st = st, typeId = subjectType)
+    var allocSubject: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = subjectType)
+    allocSubject.intValue = subject as I64
+    allocSubject.kids = [norm]
+    let effect: I32 = irShareEffectOf(pool = st.module.types, nodes = st.module.nodes, nodeId = norm)
+    var adoptSubject: I32 = irAdoptOf(pool = st.module.types, targetTypeId = subjectType, effect = effect, sharingStructs = false)
+    adoptSubject = afAdjustAdopt(original = adoptSubject, lifted = lifted, typeId = subjectType, pool = st.module.types)
+    allocSubject.adopt = adoptSubject
+    afEmitNode(st = st, id = afAddNode(st = st, node = allocSubject), offset = offset)
+    if irHoldsShare(pool = st.module.types, typeId = subjectType):
+        afRegisterCleanup(st = st, action = afCleanRelease(slot = subject, typeId = subjectType))
+    let okB: I32 = afReserveBlock(st = st)
+    let errB: I32 = afReserveBlock(st = st)
+    let joinB: I32 = afReserveBlock(st = st)
+    let tag: I32 = afNewTagGet(st = st, value = afNewLoad(st = st, slot = subject, typeId = subjectType))
+    let zero: I32 = afNewIntConst(st = st, value = 0, typeId = st.i32Type)
+    let isOk: I32 = afNewBinary(st = st, op = irBinaryTag(.irEqual), lhs = tag, rhs = zero, typeId = st.boolType)
+    afBranchTo(st = st, cond = isOk, thenBlock = okB, elseBlock = errB, offset = offset)
+    afBeginBlock(st = st, id = okB)
+    if node.intValue >= 0:
+        let targetSlot: I32 = node.intValue as I32
+        let payload: I32 = afNewPayloadGet(st = st, value = afNewLoad(st = st, slot = subject, typeId = subjectType), index = 0, typeId = okType, caseName = "ok")
+        var store: IrNode = irMakeNode(kind = irStmtTag(.irStoreVar), typeId = okType)
+        store.intValue = targetSlot as I64
+        store.kids = [payload]
+        store.releaseOld = true
+        let pe: I32 = irShareEffectOf(pool = st.module.types, nodes = st.module.nodes, nodeId = payload)
+        store.adopt = irAdoptOf(pool = st.module.types, targetTypeId = okType, effect = pe, sharingStructs = false)
+        afEmitNode(st = st, id = afAddNode(st = st, node = store), offset = offset)
+    afJumpTo(st = st, target = joinB, offset = offset)
+    afBeginBlock(st = st, id = errB)
+    afPushScope(st = st)
+    let errSlot: I32 = node.adopt
+    let errPayload: I32 = afNewPayloadGet(st = st, value = afNewLoad(st = st, slot = subject, typeId = subjectType), index = 0, typeId = errType, caseName = "err")
+    var allocErr: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = errType)
+    allocErr.intValue = errSlot as I64
+    allocErr.kids = [errPayload]
+    let ee: I32 = irShareEffectOf(pool = st.module.types, nodes = st.module.nodes, nodeId = errPayload)
+    allocErr.adopt = irAdoptOf(pool = st.module.types, targetTypeId = errType, effect = ee, sharingStructs = false)
+    afEmitNode(st = st, id = afAddNode(st = st, node = allocErr), offset = offset)
+    if irHoldsShare(pool = st.module.types, typeId = errType):
+        afRegisterCleanup(st = st, action = afCleanRelease(slot = errSlot, typeId = errType))
+    afTranslateRange(st = st, items = node.kids, first = 1, last = len(node.kids), fallback = offset)
+    if !st.terminated:
+        afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+        afJumpTo(st = st, target = joinB, offset = offset)
+    afPopScope(st = st)
+    afBeginBlock(st = st, id = joinB)
+
+; 遍历语句：先把容器物化成数组，再用下标循环逐元素绑定；字典按二元组拆键值。
+afTranslateForIn|func(st: AfForm, node: IrNode, offset: I32,):
+    let kind: I32 = node.op
+    var split: I32 = node.tail
+    if split < 0 || split > len(node.kids):
+        split = len(node.kids)
+    let iterRaw: I32 = node.kids[0]
+    let iterBefore: I32 = st.nextSlot
+    let iterNorm: I32 = afNormalizeExpr(st = st, id = iterRaw, offset = offset)
+    let iterLifted: Bool = st.nextSlot != iterBefore
+    var seqExpr: I32 = iterNorm
+    var seqType: I32 = irNodeAt(pool = st.module.nodes, id = seqExpr).typeId
+    if kind == 2 || kind == 3:
+        let elem0: I32 = afTypeKid(pool = st.module.types, id = seqType, index = 0)
+        let elem1: I32 = afTypeKid(pool = st.module.types, id = seqType, index = 1)
+        var elemType: I32 = elem0
+        var callName: String = "Set.toArray"
+        if kind == 2:
+            callName = "Dictionary.toArray"
+            let pair: IrTypeInsert = irTupleType(pool = st.module.types, fields = [elem0, elem1], labels = "")
+            st.module.types = pair.pool
+            elemType = pair.id
+        let arr: IrTypeInsert = irWrapType(pool = st.module.types, kind = .irTypeArray, name = "", inner = elemType)
+        st.module.types = arr.pool
+        seqType = arr.id
+        var callNode: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = seqType)
+        callNode.kids = [seqExpr]
+        callNode.text = afTextIndex(st = st, value = callName)
+        seqExpr = afAddNode(st = st, node = callNode)
+    let seqSlot: I32 = afFreshSlot(st = st, typeId = seqType)
+    var allocSeq: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = seqType)
+    allocSeq.intValue = seqSlot as I64
+    allocSeq.kids = [seqExpr]
+    let se: I32 = irShareEffectOf(pool = st.module.types, nodes = st.module.nodes, nodeId = seqExpr)
+    var seqAdopt: I32 = irAdoptOf(pool = st.module.types, targetTypeId = seqType, effect = se, sharingStructs = false)
+    seqAdopt = afAdjustAdopt(original = seqAdopt, lifted = iterLifted, typeId = seqType, pool = st.module.types)
+    allocSeq.adopt = seqAdopt
+    afEmitNode(st = st, id = afAddNode(st = st, node = allocSeq), offset = offset)
+    if irHoldsShare(pool = st.module.types, typeId = seqType):
+        afRegisterCleanup(st = st, action = afCleanRelease(slot = seqSlot, typeId = seqType))
+    let idxSlot: I32 = afFreshSlot(st = st, typeId = st.i32Type)
+    var allocIdx: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = st.i32Type)
+    allocIdx.intValue = idxSlot as I64
+    allocIdx.kids = [afNewIntConst(st = st, value = 0, typeId = st.i32Type)]
+    afEmitNode(st = st, id = afAddNode(st = st, node = allocIdx), offset = offset)
+    let condB: I32 = afReserveBlock(st = st)
+    let bodyB: I32 = afReserveBlock(st = st)
+    let hasStep: Bool = split < len(node.kids)
+    var stepB: I32 = -1
+    if hasStep:
+        stepB = afReserveBlock(st = st)
+    let incB: I32 = afReserveBlock(st = st)
+    let endB: I32 = afReserveBlock(st = st)
+    afJumpTo(st = st, target = condB, offset = offset)
+    afBeginBlock(st = st, id = condB)
+    var lenNode: IrNode = irMakeNode(kind = irExprTag(.irLenCall), typeId = st.i32Type)
+    lenNode.kids = [afNewLoad(st = st, slot = seqSlot, typeId = seqType)]
+    let lenId: I32 = afAddNode(st = st, node = lenNode)
+    let inBounds: I32 = afNewBinary(st = st, op = irBinaryTag(.irLessThan), lhs = afNewLoad(st = st, slot = idxSlot, typeId = st.i32Type), rhs = lenId, typeId = st.boolType)
+    afBranchTo(st = st, cond = inBounds, thenBlock = bodyB, elseBlock = endB, offset = offset)
+    let entryDepth: I32 = len(st.cleanups)
+    var continueTarget: I32 = incB
+    if hasStep:
+        continueTarget = stepB
+    var frame: AfCtrl = AfCtrl()
+    frame.breakTarget = endB
+    frame.headerTarget = condB
+    frame.continueTarget = continueTarget
+    frame.entryDepth = entryDepth
+    frame.continueDepth = entryDepth + 1
+    frame.isLoop = true
+    st.control = st.control.append(frame)
+    afBeginBlock(st = st, id = bodyB)
+    afPushScope(st = st)
+    let patternDepth: I32 = len(st.cleanups) - 1
+    if kind == 2:
+        let pairType: I32 = afTypeKid(pool = st.module.types, id = seqType, index = 0)
+        var sub: IrNode = irMakeNode(kind = irExprTag(.irSubscriptGet), typeId = pairType)
+        sub.kids = [afNewLoad(st = st, slot = seqSlot, typeId = seqType), afNewLoad(st = st, slot = idxSlot, typeId = st.i32Type)]
+        let elem: I32 = afAddNode(st = st, node = sub)
+        afBindForInSlot(st = st, slot = node.intValue as I32, value = afNewTupleMember(st = st, base = elem, index = 0, typeId = afTypeKid(pool = st.module.types, id = pairType, index = 0)), offset = offset)
+        afBindForInSlot(st = st, slot = node.adopt, value = afNewTupleMember(st = st, base = elem, index = 1, typeId = afTypeKid(pool = st.module.types, id = pairType, index = 1)), offset = offset)
+    else:
+        let elemType: I32 = afTypeKid(pool = st.module.types, id = seqType, index = 0)
+        var sub: IrNode = irMakeNode(kind = irExprTag(.irSubscriptGet), typeId = elemType)
+        sub.kids = [afNewLoad(st = st, slot = seqSlot, typeId = seqType), afNewLoad(st = st, slot = idxSlot, typeId = st.i32Type)]
+        let elem: I32 = afAddNode(st = st, node = sub)
+        afBindForInSlot(st = st, slot = node.intValue as I32, value = elem, offset = offset)
+    afTranslateRange(st = st, items = node.kids, first = 1, last = split, fallback = offset)
+    if !st.terminated:
+        afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+        afJumpTo(st = st, target = continueTarget, offset = offset)
+    if hasStep:
+        afBeginBlock(st = st, id = stepB)
+        afPushScope(st = st)
+        afTranslateRange(st = st, items = node.kids, first = split, last = len(node.kids), fallback = offset)
+        if !st.terminated:
+            afEmitCleanup(st = st, downTo = len(st.cleanups) - 1, offset = offset)
+            afJumpTo(st = st, target = incB, offset = offset)
+        afPopScope(st = st)
+    afBeginBlock(st = st, id = incB)
+    afEmitCleanup(st = st, downTo = patternDepth, offset = offset)
+    let one: I32 = afNewIntConst(st = st, value = 1, typeId = st.i32Type)
+    let bumped: I32 = afNewBinary(st = st, op = irBinaryTag(.irAdd), lhs = afNewLoad(st = st, slot = idxSlot, typeId = st.i32Type), rhs = one, typeId = st.i32Type)
+    var storeIdx: IrNode = irMakeNode(kind = irStmtTag(.irStoreVar), typeId = st.i32Type)
+    storeIdx.intValue = idxSlot as I64
+    storeIdx.kids = [bumped]
+    afEmitNode(st = st, id = afAddNode(st = st, node = storeIdx), offset = offset)
+    afJumpTo(st = st, target = condB, offset = offset)
+    afPopScope(st = st)
+    afPopControl(st = st)
+    afBeginBlock(st = st, id = endB)
+
+; 元组成员的读节点。
+afNewTupleMember|func(st: AfForm, base: I32, index: I32, typeId: I32,) -> (I32,):
+    var node: IrNode = irMakeNode(kind = irExprTag(.irTupleIndexGet), typeId = typeId)
+    node.op = index
+    node.kids = [base]
+    return afAddNode(st = st, node = node)
+
+; 遍历循环变量绑定：写入模式槽并按握份额登记归还。
+afBindForInSlot|func(st: AfForm, slot: I32, value: I32, offset: I32,):
+    let typeId: I32 = irNodeAt(pool = st.module.nodes, id = value).typeId
+    var alloc: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = typeId)
+    alloc.intValue = slot as I64
+    alloc.kids = [value]
+    let e: I32 = irShareEffectOf(pool = st.module.types, nodes = st.module.nodes, nodeId = value)
+    alloc.adopt = irAdoptOf(pool = st.module.types, targetTypeId = typeId, effect = e, sharingStructs = false)
+    afEmitNode(st = st, id = afAddNode(st = st, node = alloc), offset = offset)
+    if irHoldsShare(pool = st.module.types, typeId = typeId):
+        afRegisterCleanup(st = st, action = afCleanRelease(slot = slot, typeId = typeId))
+
+; 文本驻留：同内容复用下标，模块文本表只增。
+afTextIndex|func(st: AfForm, value: String,) -> (I32,):
+    var at: I32 = -1
+    var i: I32 = 0
+    while i < len(st.module.texts):
+        if st.module.texts[i] == value:
+            at = i
+        i = i + 1
+    if at < 0:
+        at = len(st.module.texts)
+        st.module.texts = st.module.texts.append(value)
+    return at
+
+; 单函数成形：收集旧槽号并重编号为 1..N，铺帧槽表，再走一遍语句翻译。
+afFormFunction|func(module: IrModule, index: I32,) -> (IrModule,):
+    let fn: IrFunction = module.functions[index]
+    let st: AfForm = AfForm()
+    st.module = module
+    st.oldPositions = fn.positions
+    st.returnType = fn.returnType
+    st.boolType = afEnsureScalar(st = st, name = "boolean", kind = .irTypeBoolean)
+    st.i32Type = afEnsureScalar(st = st, name = "i32", kind = .irTypeI32)
+    st.stringType = afEnsureScalar(st = st, name = "string", kind = .irTypeString)
+    st.errorType = afFindType(pool = st.module.types, name = "ErrorValue")
+    if st.errorType < 0:
+        let inserted: IrTypeInsert = irEnumType(pool = st.module.types, name = "ErrorValue")
+        st.module.types = inserted.pool
+        st.errorType = inserted.id
+    var memo: Array<I32> = []
+    let base: I32 = irNodeCount(st.module.nodes)
+    var n: I32 = 0
+    while n < base:
+        memo = memo.append(-1)
+        n = n + 1
+    st.memo = memo
+    var maxOld: I32 = 0
+    var i: I32 = 0
+    while i < len(fn.params):
+        let s: I32 = fn.params[i].slot
+        if s + 1 > maxOld:
+            maxOld = s + 1
+        i = i + 1
+    i = 0
+    while i < len(fn.body):
+        maxOld = afSlotMax(module = st.module, nodeId = fn.body[i], top = maxOld, depth = 0)
+        i = i + 1
+    let scan: AfScan = AfScan()
+    var used: Array<I32> = []
+    var types: Array<I32> = []
+    var q: I32 = 0
+    while q < maxOld:
+        used = used.append(0)
+        types = types.append(-1)
+        q = q + 1
+    scan.used = used
+    scan.types = types
+    i = 0
+    while i < len(fn.params):
+        afMarkSlot(scan = scan, slot = fn.params[i].slot, typeId = fn.params[i].typeId)
+        i = i + 1
+    i = 0
+    while i < len(fn.body):
+        afFillScan(module = st.module, nodeId = fn.body[i], depth = 0, scan = scan)
+        i = i + 1
+    var slotMap: Array<I32> = []
+    q = 0
+    while q < maxOld:
+        slotMap = slotMap.append(0)
+        q = q + 1
+    let i64Fallback: I32 = afEnsureScalar(st = st, name = "i64", kind = .irTypeI64)
+    var nextNew: I32 = 0
+    q = 0
+    while q < maxOld:
+        if scan.used[q] == 1:
+            nextNew = nextNew + 1
+            slotMap[q] = nextNew
+            var entry: IrFrameSlot = IrFrameSlot()
+            entry.slot = nextNew
+            entry.name = "v" + semantics.countText(nextNew)
+            var t: I32 = scan.types[q]
+            if t < 0:
+                t = i64Fallback
+            entry.typeId = t
+            st.frameSlots = st.frameSlots.append(entry)
+        q = q + 1
+    st.slotMap = slotMap
+    st.nextSlot = nextNew + 1
+    i = 0
+    while i < len(fn.params):
+        let mapped: I32 = afMapSlot(st = st, old = fn.params[i].slot)
+        if mapped >= 1 && mapped <= len(st.frameSlots):
+            var entry: IrFrameSlot = st.frameSlots[mapped - 1]
+            entry.name = fn.params[i].name
+            st.frameSlots[mapped - 1] = entry
+        i = i + 1
+    afPushScope(st = st)
+    let entryBlock: I32 = afReserveBlock(st = st)
+    afBeginBlock(st = st, id = entryBlock)
+    afTranslateRange(st = st, items = fn.body, first = 0, last = len(fn.body), fallback = 0)
+    if !st.terminated:
+        var trap: IrNode = irMakeNode(kind = irStmtTag(.irPanicStmt), typeId = -1)
+        trap.text = afTextIndex(st = st, value = "异步体跌落末尾")
+        afEmitNode(st = st, id = afAddNode(st = st, node = trap), offset = 0)
+    var out: IrModule = st.module
+    var formed: IrFunction = out.functions[index]
+    var pi: I32 = 0
+    while pi < len(formed.params):
+        var param: IrParam = formed.params[pi]
+        param.slot = afMapSlot(st = st, old = param.slot)
+        formed.params[pi] = param
+        pi = pi + 1
+    var closureNames: Array<String> = []
+    var bi: I32 = 0
+    while bi < len(fn.body):
+        closureNames = afCollectClosures(st = st, id = fn.body[bi], depth = 0, names = closureNames)
+        bi = bi + 1
+    var ci: I32 = 0
+    while ci < len(out.functions):
+        var cf: IrFunction = out.functions[ci]
+        if cf.isClosure:
+            var hit: Bool = false
+            var ni: I32 = 0
+            while ni < len(closureNames):
+                if closureNames[ni] == cf.name:
+                    hit = true
+                ni = ni + 1
+            if hit:
+                var caps: Array<IrCaptureSlot> = []
+                var c: I32 = 0
+                while c < len(cf.captures):
+                    var cap: IrCaptureSlot = cf.captures[c]
+                    cap.slot = afMapSlot(st = st, old = cap.slot)
+                    caps = caps.append(cap)
+                    c = c + 1
+                cf.captures = caps
+                out.functions[ci] = cf
+        ci = ci + 1
+    formed.body = st.body
+    formed.positions = st.positions
+    formed.frameSlots = st.frameSlots
+    formed.resumeEntries = st.resumeEntries
+    out.functions[index] = formed
+    return out
+
+; 收集体内闭包字面量的合成函数名：捕获槽改号要追到那些函数的捕获表。
+afCollectClosures|func(st: AfForm, id: I32, depth: I32, names: Array<String>,) -> (Array<String>,):
+    if depth > 512:
+        return names
+    if id < 0 || id >= irNodeCount(st.module.nodes):
+        return names
+    let node: IrNode = irNodeAt(pool = st.module.nodes, id = id)
+    if node.kind == irExprTag(.irClosureLiteral):
+        if node.text >= 0 && node.text < len(st.module.texts):
+            return names.append(st.module.texts[node.text])
+        let empty: Array<String> = []
+        return names
+    var out: Array<String> = names
+    var i: I32 = 0
+    while i < len(node.kids):
+        out = afCollectClosures(st = st, id = node.kids[i], depth = depth + 1, names = out)
+        i = i + 1
+    return out

@@ -51,9 +51,16 @@ SECTION_FAMILY = {
     "2.19": "calls",
     # 2.20 常量枚举文本：读的是枚举值的常量表，与标签值读取同族。
     "2.20": "resultAndOptional",
+    # 2.21 取消查询：与并发族同源，只由异步成形在可恢复体内使用。
+    "2.21": "concurrency",
 }
 
-NODE_FAMILY = {"foreignDataAddress": "pointers"}
+# 语句段默认 controlFlow；挂起与续跑取回归并发族。
+NODE_FAMILY = {
+    "foreignDataAddress": "pointers",
+    "suspend": "concurrency",
+    "resumeBind": "concurrency",
+}
 
 FAMILY_ORDER = [
     "controlFlow",
@@ -112,7 +119,7 @@ def read_contract():
                 "tag": STMT_BASE + int(number) - 1,
                 "number": int(number),
                 "name": name,
-                "family": "controlFlow",
+                "family": NODE_FAMILY.get(name, "controlFlow"),
                 "section": "3",
                 "segment": "stmt",
             }
