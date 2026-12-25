@@ -38,10 +38,11 @@ offset: I32 = 0
 name: String = ""
 publics: Array<String> = []
 
-; 包符号：包名与该包的顶层符号；引用判定按包归属查，不查全局名表。
+; 包符号：包名、顶层符号与公开枚举用例名；引用判定按包归属查，不查全局名表。
 (PackageSymbols)
 name: String = ""
 symbols: Array<Symbol> = []
+cases: Array<String> = []
 
 ; 查符号结果：命中标记与符号本身；未命中时符号是默认值。
 (SymbolLookup)
@@ -97,8 +98,41 @@ buildPackageSymbols|func(_ws: module_loader.WorkspaceUnits, env: MemberEnv,) -> 
                 let group: PackageUnits = packageGroupOf(_ws, name = owner)
                 if !isTestUnit(group = group, path = symbol.file):
                     out = appendPackageSymbol(rows = out, owner = owner, symbol = symbol)
+        elif isSymbolKind(kind = symbol.kind, expected = .symbolVariant) && isExported(symbol.visibility):
+            let owner: String = _ws.packageOf(symbol.file)
+            if len(owner) > 0:
+                let group: PackageUnits = packageGroupOf(_ws, name = owner)
+                if !isTestUnit(group = group, path = symbol.file):
+                    let ownerAt: I32 = lookupTopByName(index = env.symbols, name = symbol.owner)
+                    if ownerAt >= 0 && isExported(env.table.symbolAt(ownerAt).visibility):
+                        out = appendPackageCase(rows = out, owner = owner, name = symbol.spelling)
         s = s + 1
     return out
+
+; 归包追加用例名：包名命中即追加；未命中原样返回。
+appendPackageCase|func(rows: Array<PackageSymbols>, owner: String, name: String,) -> (Array<PackageSymbols>,):
+    var out: Array<PackageSymbols> = rows
+    var i: I32 = 0
+    while i < len(out):
+        if out[i].name == owner:
+            out[i].cases = out[i].cases.append(name)
+            return out
+        i = i + 1
+    return out
+
+; 包导出用例判定：按包名与用例名整串比；只认公开枚举的用例。
+packageExportsCase|func(rows: Array<PackageSymbols>, packageName: String, name: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(rows):
+        if rows[i].name == packageName:
+            var j: I32 = 0
+            while j < len(rows[i].cases):
+                if rows[i].cases[j] == name:
+                    return true
+                j = j + 1
+            return false
+        i = i + 1
+    return false
 
 ; 归包：包名命中即追加；未命中原样返回（工作区外的文件不归任何包）。
 appendPackageSymbol|func(rows: Array<PackageSymbols>, owner: String, symbol: Symbol,) -> (Array<PackageSymbols>,):
@@ -256,7 +290,8 @@ checkUnitRefs|func(symbols: Array<PackageSymbols>, group: module_loader.PackageU
                     let memberName: String = decodeRange(bytes = bytes, start = member.nameStart, end = member.nameEnd)
                     let lookup: SymbolLookup = lookupPackageSymbol(rows = symbols, packageName = target, key = keyOfText(memberName))
                     if !lookup.found:
-                        working = appendCrossRef(out = working, unit = unit, offset = member.start, kind = .crossMissing, name = memberName, detail = target + " 没有导出该名")
+                        if !packageExportsCase(rows = symbols, packageName = target, name = memberName):
+                            working = appendCrossRef(out = working, unit = unit, offset = member.start, kind = .crossMissing, name = memberName, detail = target + " 没有导出该名")
                     elif !isExported(lookup.symbol.visibility):
                         working = appendCrossRef(out = working, unit = unit, offset = member.start, kind = .crossNotPublic, name = memberName, detail = target + " 只导出 public 声明")
         i = i + 1
