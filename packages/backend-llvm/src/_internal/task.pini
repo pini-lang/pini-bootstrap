@@ -55,6 +55,8 @@ ensureTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32, testMode: 
     if target < 0 || target >= len(module.functions):
         return out
     let callee: IrFunction = module.functions[target]
+    if llvmIsFormed(module = module, fn = callee):
+        return ensureFormedTaskBody(defs = out, module = module, target = target, testMode = testMode)
     let name: String = taskBodyName(fnName = callee.name)
     let trap: String = taskTrapName(fnName = callee.name)
     if hasTaskBody(defs = out, name = name):
@@ -190,6 +192,8 @@ collectTaskResult|func(out: ExprOut, module: ir.IrModule, typeId: I32, slot: Str
 emitTaskSpawn|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, target: I32,) -> (ExprOut,):
     var done: ExprOut = out
     let callee: IrFunction = module.functions[target]
+    if llvmIsFormed(module = module, fn = callee):
+        return emitFormedTaskSpawn(out = done, module = module, node = node, target = target)
     useExtern(use = done.ctx.externs, name = "pini_task_frame")
     useExtern(use = done.ctx.externs, name = "pini_task_spawn")
     done.ctx.taskDefs = ensureTaskBody(defs = done.ctx.taskDefs, module = module, target = target, testMode = done.ctx.testExit)
@@ -229,23 +233,27 @@ emitTaskSpawn|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, target: I
     done.text = handle
     return done
 
-; 等待：三槽落栈交给运行时段归一化，再装配成 Result。
-; 异步体里的让出形态走可让出的入口；同步体的 wait 与已无让出点的场合仍是阻塞等待。
+; 等待：类型化协议把整块 Result 写进本地槽再整块读出，不再拼三槽。
 emitTaskJoin|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     let one: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = one.ctx
-    let fnAt: I32 = done.ctx.fnIndex
-    if node.op == 0 && fnAt >= 0 && fnAt < len(module.functions):
-        if module.functions[fnAt].isAsync && done.ctx.awaitIndex < len(done.ctx.awaitChunks):
-            return emitTaskAwait(out = done, module = module, node = node, handle = one.text)
-    useExtern(use = done.ctx.externs, name = "pini_task_join")
-    let slotId: I32 = done.ctx.temp
-    done.ctx.temp = slotId + 1
-    let slot: String = tempName(index = slotId)
-    appendLine(sink = done.ctx.lines, text = "  " + slot + " = alloca { i64, i64, i64 }, align 8")
-    appendLine(sink = done.ctx.lines, text = "  %joinrc" + semantics.countText(slotId) + " = call i32 @pini_task_join(ptr " + one.text + ", ptr " + slot + ")")
-    return collectTaskResult(out = done, module = module, typeId = node.typeId, slot = slot)
+    useExtern(use = done.ctx.externs, name = "pini_task_join_typed")
+    let spelling: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let slotAt: I32 = done.ctx.temp
+    done.ctx.temp = slotAt + 1
+    let slot: String = tempName(index = slotAt)
+    appendLine(sink = done.ctx.lines, text = "  " + slot + " = alloca " + spelling + ", align 8")
+    let rcAt: I32 = done.ctx.temp
+    done.ctx.temp = rcAt + 1
+    let rc: String = tempName(index = rcAt)
+    appendLine(sink = done.ctx.lines, text = "  " + rc + " = call i32 @pini_task_join_typed(ptr " + one.text + ", ptr " + slot + ")")
+    let resAt: I32 = done.ctx.temp
+    done.ctx.temp = resAt + 1
+    let res: String = tempName(index = resAt)
+    appendLine(sink = done.ctx.lines, text = "  " + res + " = load " + spelling + ", ptr " + slot)
+    done.text = res
+    return done
 
 ; 可让出的等待：句柄先落可重放块，让出后靠它重发同一条等待。
 ; 目标已决时运行时段走直线取值，故续跑只是再发一次，不做别的。
@@ -336,4 +344,323 @@ emitResultConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) ->
         done.ctx = adoptValue(ctx = done.ctx, module = module, name = value, typeId = entry.kids[1], adopt = adopt)
         appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + spelling + " " + withTag + ", " + errSpelling + " " + value + ", 2")
     done.text = filled
+    return done
+
+; 成形任务体包装：形参全在帧里，调用只传 %env；返回后读帧首字分两态，跑完把整块结果写进 out。
+ensureFormedTaskBody|func(defs: TaskDefs, module: ir.IrModule, target: I32, testMode: Bool,) -> (TaskDefs,):
+    var out: TaskDefs = defs
+    let callee: IrFunction = module.functions[target]
+    let name: String = taskBodyName(fnName = callee.name)
+    let trap: String = taskTrapName(fnName = callee.name)
+    if hasTaskBody(defs = out, name = name):
+        return out
+    if callee.returnType < 0:
+        return out
+    let retEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = callee.returnType)
+    if ir.irTypeTag(retEntry.kind) != ir.irResultTypeTag() || len(retEntry.kids) < 2:
+        return out
+    let retSpelling: String = llvmTypeName(pool = module.types, typeId = callee.returnType)
+    var args: String = "ptr %env"
+    var i: I32 = 0
+    while i < len(callee.params):
+        args = args + ", " + llvmTypeName(pool = module.types, typeId = callee.params[i].typeId) + " undef"
+        i = i + 1
+    var body: String = ""
+    body = body + "  %r = call " + retSpelling + " @" + ir.mangleName(name = callee.name) + "(" + args + ")\n"
+    body = body + "  %st = load i64, ptr %env\n"
+    body = body + "  %yielded = icmp ne i64 %st, 0\n"
+    body = body + "  br i1 %yielded, label %yield, label %done\n"
+    body = body + "yield:\n"
+    body = body + "  ret i32 2\n"
+    body = body + "done:\n"
+    body = body + "  store " + retSpelling + " %r, ptr %out\n"
+    body = body + "  ret i32 0\n"
+    if len(out.names) == 0:
+        out.lines = out.lines.append("declare i32 @pini_trap_run(ptr, ptr, ptr, ptr)\n")
+        out.lines = out.lines.append("declare i32 @_pini_trap_caught()\n\n")
+    out.lines = out.lines.append("define i32 @" + trap + "(ptr %code, ptr %env, ptr %out) {\n" + body + "}\n\n")
+    var shell: String = "define i32 @" + name + "(ptr %code, ptr %env, ptr %out) {\n"
+    if testMode:
+        shell = shell + "  %st = call i32 @pini_trap_run(ptr @" + trap + ", ptr %code, ptr %env, ptr %out)\n"
+        shell = shell + "  %tc = call i32 @_pini_trap_caught()\n"
+        shell = shell + "  %tr = icmp eq i32 %tc, 1\n"
+        shell = shell + "  br i1 %tr, label %d.note, label %d.done\n"
+        shell = shell + "d.note:\n"
+        shell = shell + "  %ep = getelementptr i8, ptr %out, i64 16\n"
+        shell = shell + "  %ev = load ptr, ptr %ep\n"
+        shell = shell + "  %ms = call ptr @pini_error_message(ptr %ev)\n"
+        shell = shell + "  store ptr %ms, ptr @__pini_test_msg\n"
+        shell = shell + "  store ptr null, ptr @__pini_test_loc\n"
+        shell = shell + "  store i32 1, ptr @__pini_test_failed\n"
+        shell = shell + "  br label %d.done\n"
+        shell = shell + "d.done:\n"
+    else:
+        shell = shell + "  %st = call i32 @" + trap + "(ptr %code, ptr %env, ptr %out)\n"
+    shell = shell + "  ret i32 %st\n}\n\n"
+    out.lines = out.lines.append(shell)
+    out.names = out.names.append(name)
+    return out
+
+; 名字发生器：独立函数内的临时名与标签名。
+{NameGen}
+n: I32 = 0
+
+genName|func(gen: NameGen, prefix: String,) -> (String,):
+    let v: String = "%" + prefix + semantics.countText(gen.n)
+    gen.n = gen.n + 1
+    return v
+
+; 结果整块钩子名：按结果类型下标唯一。
+resRetainName|func(typeId: I32,) -> (String,):
+    return "__pini_res_" + semantics.countText(typeId) + "_retain"
+
+resReleaseName|func(typeId: I32,) -> (String,):
+    return "__pini_res_" + semantics.countText(typeId) + "_release"
+
+; 结果载荷的标签：与运行时 _PiniTag 同序；aggregate 八号，其余按值形态。
+typedTagOf|func(module: ir.IrModule, typeId: I32,) -> (I32,):
+    let tag: I32 = typeTagAt(module = module, typeId = typeId)
+    if tag == 6:
+        return 1
+    if tag == 7:
+        return 2
+    if tag == 8:
+        return 3
+    if tag == 12 || tag == 16 || tag == 17 || tag == 30 || tag == 31:
+        return 4
+    if tag == 11 || tag == 18 || tag == 21 || tag == 24 || tag == 25:
+        return 6
+    if tag == 9:
+        return 7
+    if tag == 10 || tag == 13 || tag == 14 || tag == 15 || tag == 19:
+        return 8
+    return 0
+
+; 类型整数常量：整块字节数。
+typeSizeText|func(pool: ir.IrTypePool, typeId: I32,) -> (String,):
+    let spelling: String = llvmTypeName(pool = pool, typeId = typeId)
+    return "trunc (i64 ptrtoint (ptr getelementptr (" + spelling + ", ptr null, i32 1) to i64) to i32)"
+
+; 字段偏移常量：结构体第 field 格的字节偏移。
+typeFieldOffsetText|func(pool: ir.IrTypePool, typeId: I32, field: I32,) -> (String,):
+    let spelling: String = llvmTypeName(pool = pool, typeId = typeId)
+    return "trunc (i64 ptrtoint (ptr getelementptr (" + spelling + ", ptr null, i32 0, i32 " + semantics.countText(field) + ") to i64) to i32)"
+
+; 载荷留份或归还：按值的存放地址，标量不动作；串、容器、名义与聚合分别走各自那一路。
+appendPtrAction|func(
+    lines: Array<String>,
+    module: ir.IrModule,
+    ptrName: String,
+    typeId: I32,
+    retain: Bool,
+    gen: NameGen,
+) -> (Array<String>,):
+    var out: Array<String> = lines
+    if !ir.irHoldsShare(pool = module.types, typeId = typeId):
+        return out
+    let tag: I32 = typeTagAt(module = module, typeId = typeId)
+    let family: I32 = ir.irRetainFamilyOf(pool = module.types, typeId = typeId)
+    if family >= 1 && family <= 3:
+        let v: String = genName(gen = gen, prefix = "lv")
+        out = out.append("  " + v + " = load ptr, ptr " + ptrName)
+        if family == 1:
+            if retain:
+                out = out.append("  call void @pini_str_retain(ptr " + v + ")")
+            else:
+                out = out.append("  call void @pini_str_release(ptr " + v + ")")
+        elif family == 2:
+            if retain:
+                out = out.append("  call void @pini_handle_retain(ptr " + v + ")")
+            else:
+                out = out.append("  call void @pini_handle_release(ptr " + v + ")")
+        else:
+            if retain:
+                out = out.append("  call void @pini_nominal_retain(ptr " + v + ")")
+            else:
+                if releaseGlueExists(module = module, typeId = typeId):
+                    out = out.append("  call void @" + releaseGlueName(typeId = typeId) + "(ptr " + v + ")")
+                else:
+                    out = out.append("  call i32 @pini_nominal_release(ptr " + v + ")")
+        return out
+    if tag == 19:
+        let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
+        let kids: Array<I32> = ir.irTypeAt(pool = module.types, id = typeId).kids
+        var m: I32 = 0
+        while m < len(kids):
+            if ir.irHoldsShare(pool = module.types, typeId = kids[m]):
+                let g: String = genName(gen = gen, prefix = "fm")
+                out = out.append("  " + g + " = getelementptr " + spelling + ", ptr " + ptrName + ", i32 0, i32 " + semantics.countText(m))
+                out = appendPtrAction(lines = out, module = module, ptrName = g, typeId = kids[m], retain = retain, gen = gen)
+            m = m + 1
+        return out
+    if tag == 10:
+        if retain:
+            out = out.append("  call void @" + resRetainName(typeId = typeId) + "(ptr " + ptrName + ")")
+        else:
+            out = out.append("  call void @" + resReleaseName(typeId = typeId) + "(ptr " + ptrName + ")")
+        return out
+    if tag == 13:
+        let kids: Array<I32> = ir.irTypeAt(pool = module.types, id = typeId).kids
+        if len(kids) == 0 || !ir.irHoldsShare(pool = module.types, typeId = kids[0]):
+            return out
+        let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
+        let tv: String = genName(gen = gen, prefix = "ot")
+        let nz: String = genName(gen = gen, prefix = "nz")
+        let okL: String = "optok" + semantics.countText(gen.n)
+        gen.n = gen.n + 1
+        let nilL: String = "optnil" + semantics.countText(gen.n)
+        gen.n = gen.n + 1
+        let doneL: String = "optdone" + semantics.countText(gen.n)
+        gen.n = gen.n + 1
+        out = out.append("  " + tv + " = load i64, ptr " + ptrName)
+        out = out.append("  " + nz + " = icmp ne i64 " + tv + ", 0")
+        out = out.append("  br i1 " + nz + ", label %" + okL + ", label %" + nilL)
+        out = out.append(okL + ":")
+        let g: String = genName(gen = gen, prefix = "of")
+        out = out.append("  " + g + " = getelementptr " + spelling + ", ptr " + ptrName + ", i32 0, i32 1")
+        out = appendPtrAction(lines = out, module = module, ptrName = g, typeId = kids[0], retain = retain, gen = gen)
+        out = out.append("  br label %" + doneL)
+        out = out.append(nilL + ":")
+        out = out.append("  br label %" + doneL)
+        out = out.append(doneL + ":")
+        return out
+    return out
+
+; 结果整块钩子体：按标签分派到 ok 或 err 载荷，各自留份或归还。
+appendResultHook|func(lines: Array<String>, module: ir.IrModule, typeId: I32, retain: Bool,) -> (Array<String>,):
+    var out: Array<String> = lines
+    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
+    let kids: Array<I32> = entry.kids
+    let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
+    var hookName: String = resReleaseName(typeId = typeId)
+    if retain:
+        hookName = resRetainName(typeId = typeId)
+    let gen: NameGen = NameGen()
+    out = out.append("define void @" + hookName + "(ptr %slot) {")
+    out = out.append("entry:")
+    out = out.append("  %__tag = load i64, ptr %slot")
+    out = out.append("  %__isok = icmp eq i64 %__tag, 0")
+    out = out.append("  br i1 %__isok, label %okb, label %errb")
+    out = out.append("okb:")
+    if len(kids) > 0 && ir.irHoldsShare(pool = module.types, typeId = kids[0]):
+        let okPtr: String = genName(gen = gen, prefix = "okp")
+        out = out.append("  " + okPtr + " = getelementptr " + spelling + ", ptr %slot, i32 0, i32 1")
+        out = appendPtrAction(lines = out, module = module, ptrName = okPtr, typeId = kids[0], retain = retain, gen = gen)
+    out = out.append("  br label %done")
+    out = out.append("errb:")
+    if len(kids) > 1 && ir.irHoldsShare(pool = module.types, typeId = kids[1]):
+        let errPtr: String = genName(gen = gen, prefix = "errp")
+        out = out.append("  " + errPtr + " = getelementptr " + spelling + ", ptr %slot, i32 0, i32 2")
+        out = appendPtrAction(lines = out, module = module, ptrName = errPtr, typeId = kids[1], retain = retain, gen = gen)
+    out = out.append("  br label %done")
+    out = out.append("done:")
+    out = out.append("  ret void")
+    out = out.append("}")
+    return out
+
+; 结果钩子登记：递归覆盖载荷里的嵌套结果类型；不握份额的类型只占名字不出函数体。
+ensureResultHooks|func(defs: TaskDefs, module: ir.IrModule, typeId: I32,) -> (TaskDefs,):
+    var out: TaskDefs = defs
+    if typeId < 0 || typeId >= ir.irTypeCount(module.types):
+        return out
+    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
+    if ir.irTypeTag(entry.kind) != ir.irResultTypeTag():
+        return out
+    let keepName: String = resRetainName(typeId = typeId)
+    if hasTaskBody(defs = out, name = keepName):
+        return out
+    let kids: Array<I32> = entry.kids
+    if len(kids) > 0:
+        out = ensureResultHooks(defs = out, module = module, typeId = kids[0])
+    if len(kids) > 1:
+        out = ensureResultHooks(defs = out, module = module, typeId = kids[1])
+    if !ir.irHoldsShare(pool = module.types, typeId = typeId):
+        out.names = out.names.append(keepName)
+        return out
+    let kept: Array<String> = appendResultHook(lines = [], module = module, typeId = typeId, retain = true)
+    let freed: Array<String> = appendResultHook(lines = kept, module = module, typeId = typeId, retain = false)
+    var li: I32 = 0
+    while li < len(freed):
+        out.lines = out.lines.append(freed[li])
+        li = li + 1
+    out.names = out.names.append(keepName)
+    return out
+
+; 成形任务的派发：建帧、实参落帧槽（被捕获形参落暂存格）、整块结果布局随派发点传入。
+emitFormedTaskSpawn|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, target: I32,) -> (ExprOut,):
+    var done: ExprOut = out
+    let callee: IrFunction = module.functions[target]
+    done.ctx.taskDefs = ensureFormedTaskBody(defs = done.ctx.taskDefs, module = module, target = target, testMode = done.ctx.testExit)
+    done.ctx.taskDefs = ensureResultHooks(defs = done.ctx.taskDefs, module = module, typeId = callee.returnType)
+    useExtern(use = done.ctx.externs, name = "pini_task_frame")
+    useExtern(use = done.ctx.externs, name = "pini_task_spawn_typed")
+    let frameType: String = llvmFrameName(fn = callee)
+    let captured: Array<I32> = collectCapturedSlots(module = module, ids = callee.body, seen = [])
+    let strideAt: I32 = done.ctx.temp
+    done.ctx.temp = strideAt + 1
+    let stride: String = tempName(index = strideAt)
+    appendLine(sink = done.ctx.lines, text = "  " + stride + " = getelementptr " + frameType + ", ptr null, i32 1")
+    let bytesAt: I32 = done.ctx.temp
+    done.ctx.temp = bytesAt + 1
+    let bytes: String = tempName(index = bytesAt)
+    appendLine(sink = done.ctx.lines, text = "  " + bytes + " = ptrtoint ptr " + stride + " to i64")
+    let frameAt: I32 = done.ctx.temp
+    done.ctx.temp = frameAt + 1
+    let frame: String = tempName(index = frameAt)
+    appendLine(sink = done.ctx.lines, text = "  " + frame + " = call ptr @pini_task_frame(i64 " + bytes + ")")
+    var capOrd: I32 = 0
+    var i: I32 = 0
+    while i < len(node.kids):
+        let one: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[i])
+        done.ctx = one.ctx
+        var paramTypeId: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId
+        if i < len(callee.params):
+            paramTypeId = callee.params[i].typeId
+        let shaped: ExprOut = storeValue(ctx = done.ctx, module = module, text = one.text, fromType = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId, toType = paramTypeId)
+        done.ctx = shaped.ctx
+        done.ctx = adoptValue(ctx = done.ctx, module = module, name = shaped.text, typeId = paramTypeId, adopt = 1)
+        let spelling: String = llvmTypeName(pool = module.types, typeId = paramTypeId)
+        var field: I32 = 0
+        if i < len(callee.params) && hasSlot(slots = captured, slot = callee.params[i].slot):
+            field = llvmCapturedParamField(fn = callee, paramIndex = capOrd)
+            capOrd = capOrd + 1
+        else:
+            if i < len(callee.params):
+                field = callee.params[i].slot
+        let fpAt: I32 = done.ctx.temp
+        done.ctx.temp = fpAt + 1
+        let fp: String = tempName(index = fpAt)
+        appendLine(sink = done.ctx.lines, text = "  " + fp + " = getelementptr " + frameType + ", ptr " + frame + ", i64 0, i32 " + semantics.countText(field))
+        appendLine(sink = done.ctx.lines, text = "  store " + spelling + " " + shaped.text + ", ptr " + fp)
+        i = i + 1
+    let resultTypeId: I32 = callee.returnType
+    let retEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = resultTypeId)
+    var okType: I32 = -1
+    var errType: I32 = -1
+    if len(retEntry.kids) > 0:
+        okType = retEntry.kids[0]
+    if len(retEntry.kids) > 1:
+        errType = retEntry.kids[1]
+    let bytesText: String = typeSizeText(pool = module.types, typeId = resultTypeId)
+    let okOffsetText: String = typeFieldOffsetText(pool = module.types, typeId = resultTypeId, field = 1)
+    let okBytesText: String = typeSizeText(pool = module.types, typeId = okType)
+    let okTag: I32 = typedTagOf(module = module, typeId = okType)
+    let errOffsetText: String = typeFieldOffsetText(pool = module.types, typeId = resultTypeId, field = 2)
+    let errBytesText: String = typeSizeText(pool = module.types, typeId = errType)
+    var retainArg: String = "ptr null"
+    var releaseArg: String = "ptr null"
+    if ir.irHoldsShare(pool = module.types, typeId = resultTypeId):
+        retainArg = "ptr @" + resRetainName(typeId = resultTypeId)
+        releaseArg = "ptr @" + resReleaseName(typeId = resultTypeId)
+    var okRetainArg: String = "ptr null"
+    var okReleaseArg: String = "ptr null"
+    if okTag == 8 && ir.irHoldsShare(pool = module.types, typeId = okType) && aggElement(module = module, typeId = okType):
+        okRetainArg = "ptr @" + aggRetainName(typeId = okType)
+        okReleaseArg = "ptr @" + aggReleaseName(typeId = okType)
+    let handleAt: I32 = done.ctx.temp
+    done.ctx.temp = handleAt + 1
+    let handle: String = tempName(index = handleAt)
+    let bodyName: String = taskBodyName(fnName = callee.name)
+    appendLine(sink = done.ctx.lines, text = "  " + handle + " = call ptr @pini_task_spawn_typed(ptr @" + bodyName + ", ptr null, ptr " + frame + ", i32 " + bytesText + ", i32 " + okOffsetText + ", i32 " + okBytesText + ", i32 " + semantics.countText(okTag) + ", i32 " + errOffsetText + ", i32 " + errBytesText + ", " + retainArg + ", " + releaseArg + ", " + okRetainArg + ", " + okReleaseArg + ")")
+    done.text = handle
     return done

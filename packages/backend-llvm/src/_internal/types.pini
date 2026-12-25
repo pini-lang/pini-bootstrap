@@ -195,7 +195,39 @@ arrayElementTag|func(pool: ir.IrTypePool, typeId: I32,) -> (I32,):
             return 8
     return elementTag(pool = pool, typeId = typeId)
 
-; 类型声明：结构、对象、枚举三族各出聚合；无声明条目的类型跳过，取值点会自行报缺口。
+; 成形判据：异步且体首条是块标号、帧槽表非空。
+llvmIsFormed|func(module: ir.IrModule, fn: ir.IrFunction,) -> (Bool,):
+    if !fn.isAsync || len(fn.body) == 0 || len(fn.frameSlots) == 0:
+        return false
+    return ir.irNodeAt(pool = module.nodes, id = fn.body[0]).kind == ir.irStmtTag(.irMarkBlock)
+
+; 成形帧名：按函数名唯一，与聚合前缀分开，不占名义类型空间。
+llvmFrameName|func(fn: ir.IrFunction,) -> (String,):
+    return "%pini.frame." + ir.mangleName(name = fn.name)
+
+; 被捕获形参的暂存格下标：排在帧槽之后，按形参序排；首格是续跑站点字，故加 1。
+llvmCapturedParamField|func(fn: ir.IrFunction, paramIndex: I32,) -> (I32,):
+    return len(fn.frameSlots) + 1 + paramIndex
+
+; 帧体：首格续跑站点字；槽表逐个出，被捕获槽存堆格指针；被捕获形参另加原值暂存格。
+llvmFrameBody|func(module: ir.IrModule, fn: ir.IrFunction, captured: Array<I32>,) -> (String,):
+    var body: String = "{ i64"
+    var i: I32 = 0
+    while i < len(fn.frameSlots):
+        let slot: ir.IrFrameSlot = fn.frameSlots[i]
+        if hasSlot(slots = captured, slot = slot.slot):
+            body = body + ", ptr"
+        else:
+            body = body + ", " + llvmTypeName(pool = module.types, typeId = slot.typeId)
+        i = i + 1
+    var p: I32 = 0
+    while p < len(fn.params):
+        if hasSlot(slots = captured, slot = fn.params[p].slot):
+            body = body + ", " + llvmTypeName(pool = module.types, typeId = fn.params[p].typeId)
+        p = p + 1
+    return body + " }"
+
+; 类型声明：结构、对象、枚举三族各出聚合；成形异步函数另出帧结构。
 llvmTypeDecls|func(module: ir.IrModule,) -> (Array<String>,):
     var lines: Array<String> = []
     var i: I32 = 0
@@ -211,4 +243,12 @@ llvmTypeDecls|func(module: ir.IrModule,) -> (Array<String>,):
                     body = enumBody(pool = module.types, decl = decl)
                 lines = lines.append(name + " = type" + body)
         i = i + 1
+    let frameCount: I32 = len(module.functions)
+    var f: I32 = 0
+    while f < frameCount:
+        let fn: ir.IrFunction = module.functions[f]
+        if llvmIsFormed(module = module, fn = fn):
+            let captured: Array<I32> = collectCapturedSlots(module = module, ids = fn.body, seen = [])
+            lines = lines.append(llvmFrameName(fn = fn) + " = type " + llvmFrameBody(module = module, fn = fn, captured = captured))
+        f = f + 1
     return lines
