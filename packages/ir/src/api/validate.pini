@@ -162,6 +162,7 @@ validateNode|func(
     positions: Array<IrPosition>,
     outer: I32,
     formed: Bool,
+    nested: Bool,
     result: IrValidation,
 ) -> (IrValidation,):
     var out: IrValidation = result
@@ -175,18 +176,12 @@ validateNode|func(
     let isStmt: Bool = irIsStmtTag(node.kind)
     if !isExpr && !isStmt:
         return reportRule(result = out, rule = .irRuleNodeKind, file = file, offset = offset, detail = "节点 " + semantics.countText(nodeId) + " 的类别码 " + semantics.countText(node.kind))
-    if formed:
-        if node.kind == irStmtTag(.irIfStmt) || node.kind == irStmtTag(.irWhileStmt) || node.kind == irStmtTag(.irForInStmt):
-            out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "成形后的可恢复体不得出现结构化语句")
-        if node.kind == irStmtTag(.irMatchStmt) || node.kind == irStmtTag(.irTryStmt) || node.kind == irStmtTag(.irDeferStmt):
-            out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "成形后的可恢复体不得出现结构化语句")
-        if node.kind == irStmtTag(.irBreakStmt) || node.kind == irStmtTag(.irContinueStmt) || node.kind == irExprTag(.irJoin):
-            out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "成形后的可恢复体不得出现跳转语句或 join")
-    else:
-        if node.kind == irStmtTag(.irMarkBlock) || node.kind == irStmtTag(.irJumpBlock) || node.kind == irStmtTag(.irBranchBlock):
-            out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "块节点只出现在成形后的可恢复体里")
-        if node.kind == irStmtTag(.irSuspend) || node.kind == irStmtTag(.irResumeBind) || node.kind == irExprTag(.irTaskCancelled):
-            out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "挂起节点与取消查询只出现在成形后的可恢复体里")
+    let isFormNode: Bool = node.kind == irStmtTag(.irMarkBlock) || node.kind == irStmtTag(.irJumpBlock) || node.kind == irStmtTag(.irBranchBlock) || node.kind == irStmtTag(.irSuspend) || node.kind == irStmtTag(.irResumeBind) || node.kind == irExprTag(.irTaskCancelled)
+    if isFormNode:
+        if !formed || nested:
+            out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "可恢复节点只出现在成形后的可恢复体顶层平铺序列里")
+    if node.kind == irExprTag(.irJoin) && formed:
+        out = reportRule(result = out, rule = .irRuleAsyncForm, file = file, offset = offset, detail = "成形后的可恢复体不得出现 join")
     if node.typeId < -1 || node.typeId >= irTypeCount(module.types):
         out = reportRule(result = out, rule = .irRuleTypeIndex, file = file, offset = offset, detail = "节点 " + semantics.countText(nodeId) + " 的类型下标 " + semantics.countText(node.typeId))
     if node.tail < -1 || node.tail > len(node.kids):
@@ -225,11 +220,18 @@ validateNode|func(
             out = reportRule(result = out, rule = .irRuleVarSlot, file = file, offset = offset, detail = "节点 " + semantics.countText(nodeId) + " 没有槽位")
     if node.kind == irStmtTag(.irReleaseVar) && node.typeId < 0:
         out = reportRule(result = out, rule = .irRuleVarType, file = file, offset = offset, detail = "归还语句没有类型")
+    var childNested: Bool = nested
+    if node.kind == irStmtTag(.irIfStmt) || node.kind == irStmtTag(.irWhileStmt) || node.kind == irStmtTag(.irForInStmt):
+        childNested = true
+    if node.kind == irStmtTag(.irMatchStmt) || node.kind == irStmtTag(.irTryStmt) || node.kind == irStmtTag(.irDeferStmt):
+        childNested = true
+    if node.kind == irExprTag(.irClosureLiteral):
+        childNested = true
     k = 0
     while k < len(node.kids):
         let kid: I32 = node.kids[k]
         if kid >= 0 && kid < irNodeCount(module.nodes):
-            out = validateNode(module = module, nodeId = kid, file = file, positions = positions, outer = offset, formed = formed, result = out)
+            out = validateNode(module = module, nodeId = kid, file = file, positions = positions, outer = offset, formed = formed, nested = childNested, result = out)
         k = k + 1
     return out
 
@@ -478,7 +480,7 @@ validateFunction|func(module: IrModule, fn: IrFunction, result: IrValidation,) -
         out = validateFormedStructure(module = module, fn = fn, result = out)
     var i: I32 = 0
     while i < len(fn.body):
-        out = validateNode(module = module, nodeId = fn.body[i], file = fn.sourceFile, positions = fn.positions, outer = -1, formed = formed, result = out)
+        out = validateNode(module = module, nodeId = fn.body[i], file = fn.sourceFile, positions = fn.positions, outer = -1, formed = formed, nested = false, result = out)
         i = i + 1
     return out
 
