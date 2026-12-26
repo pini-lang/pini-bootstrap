@@ -270,12 +270,16 @@ try位置handler内返回位|test() -> ():
 ; 等待位置：嵌套块里的 await 已放开不报错，闭包不继承外层异步标记报 E6-009。
 等待位置放开|test() -> ():
     let 嵌套源: String = "f|func() => (I32,):\n    return ok(1)\n\ng|func() => (I32,):\n    if true:\n        let r = await f()\n        match r:\n            case .ok(v,):\n                return ok(v)\n            case .err(e,):\n                return err(e)\n    return ok(0)\n"
-    let 嵌套样例: 表达式样例 = 造表达式样例(files = ["packages/p/src/api/p.pini"], texts = [嵌套源])
-    let 嵌套检查: ExprCheck = checkUnitExprs(env = 嵌套样例.env, unitIndex = 0, types = 嵌套样例.types)
+    var 嵌套样例: 表达式样例 = 造表达式样例(files = ["packages/p/src/api/p.pini"], texts = [嵌套源])
+    let 嵌套推: InferUnit = inferUnitExprs(env = 嵌套样例.env, unitIndex = 0, types = 嵌套样例.types)
+    嵌套样例.env.types.pool = 嵌套推.pool
+    let 嵌套检查: ExprCheck = checkUnitExprs(env = 嵌套样例.env, unitIndex = 0, types = 嵌套推.types)
     assert(len(嵌套检查.errors) == 0, "嵌套 await 已放开，实得 " + exprError串(嵌套检查))
     let 闭包源: String = "f|func() => (I32,):\n    return ok(1)\n\ng|func() => (I32,):\n    let h = func () -> (I32,):\n        match await f():\n            case .ok(v,):\n                return v\n            case .err(e,):\n                return 0\n    return ok(h())\n"
-    let 闭包样例: 表达式样例 = 造表达式样例(files = ["packages/p/src/api/p.pini"], texts = [闭包源])
-    let 闭包检查: ExprCheck = checkUnitExprs(env = 闭包样例.env, unitIndex = 0, types = 闭包样例.types)
+    var 闭包样例: 表达式样例 = 造表达式样例(files = ["packages/p/src/api/p.pini"], texts = [闭包源])
+    let 闭包推: InferUnit = inferUnitExprs(env = 闭包样例.env, unitIndex = 0, types = 闭包样例.types)
+    闭包样例.env.types.pool = 闭包推.pool
+    let 闭包检查: ExprCheck = checkUnitExprs(env = 闭包样例.env, unitIndex = 0, types = 闭包推.types)
     assert(len(闭包检查.errors) == 1, "闭包里的 await 应报一条，实得 " + exprError串(闭包检查))
     assert(闭包检查.errors[0].code == "E6-009", "实得 " + 闭包检查.errors[0].code)
     return
@@ -283,9 +287,26 @@ try位置handler内返回位|test() -> ():
 ; 合法四形：异步体那一层的语句位、初值位与 match 判别式都放行，不报位置类错。
 等待位置放行|test() -> ():
     let 源: String = "f|func() => (I32,):\n    return ok(1)\n\ng|func() => (I32,):\n    await f()\n    let a = await f()\n    match await f():\n        case .ok(v,):\n            return ok(v)\n        case .err(e,):\n            return err(e)\n"
-    let 样例: 表达式样例 = 造表达式样例(files = ["packages/p/src/api/p.pini"], texts = [源])
-    let check: ExprCheck = checkUnitExprs(env = 样例.env, unitIndex = 0, types = 样例.types)
+    var 样例: 表达式样例 = 造表达式样例(files = ["packages/p/src/api/p.pini"], texts = [源])
+    let 推: InferUnit = inferUnitExprs(env = 样例.env, unitIndex = 0, types = 样例.types)
+    样例.env.types.pool = 推.pool
+    let check: ExprCheck = checkUnitExprs(env = 样例.env, unitIndex = 0, types = 推.types)
     assert(len(check.errors) == 0, "合法等待形态不该报，实得 " + exprError串(check))
+    return
+
+; 等待操作数严格：Result 变量、joinAll 结果、标量与聚合一律报 E4-001，不跳过。
+等待操作数严格|test() -> ():
+    let 源: String = "f|func() => (I32,):\n    return ok(1)\n\nh|func() -> (Result<I32, I32>,):\n    return ok(1)\n\ng|func() -> ():\n    let r = h()\n    let a = wait r\n    let b = wait joinAll([f()])\n    let c = wait 1\n    let d = wait [1, 2]\n    return\n\ng2|func() => ():\n    let r = h()\n    let a = await r\n    return\n"
+    var 样例: 表达式样例 = 造表达式样例(files = ["packages/p/src/api/p.pini"], texts = [源])
+    let 推: InferUnit = inferUnitExprs(env = 样例.env, unitIndex = 0, types = 样例.types)
+    样例.env.types.pool = 推.pool
+    let check: ExprCheck = checkUnitExprs(env = 样例.env, unitIndex = 0, types = 推.types)
+    assert(len(check.errors) == 5, "应报五条，实得 " + exprError串(check))
+    var i: I32 = 0
+    while i < len(check.errors):
+        assert(check.errors[i].code == "E4-001", "实得 " + check.errors[i].code)
+        assert(check.errors[i].detail == "等待目标不是 Future 任务句柄", "实得 " + check.errors[i].detail)
+        i = i + 1
     return
 
 ; 同型转换：标量两侧同名时记警告，位置与类型名可读，不阻断表达式检查。
