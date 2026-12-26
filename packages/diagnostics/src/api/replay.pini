@@ -67,20 +67,103 @@ replaySeverityAt|func(code: I32,) -> (Severity,):
         return .severityNote
     return .severityError
 
+; 文本解码结果：节点与下一个待读位置；递归下降按长度前缀切段，不靠分隔符猜边界。
+(TextDecoded)
+text: Text = Text()
+next: I32 = 0
+
+; 文本编码：原样文本记 R<长度>:<文本>，键句记 K<键长>:<键>|<参数个数>:<逐参编码>。
+replayTextEncode|func(t: Text,) -> (String,):
+    if len(t.key) == 0:
+        return "R" + support.intText(value = len(t.literal)) + ":" + t.literal
+    var out: String = "K" + support.intText(value = len(t.key)) + ":" + t.key + "|" + support.intText(value = len(t.args)) + ":"
+    var i: I32 = 0
+    while i < len(t.args):
+        out = out + replayTextEncode(t = t.args[i])
+        i = i + 1
+    return out
+
+; 读十进制长度：从起位读到冒号前，返回数值与冒号后位置入 parts。
+replayReadCount|func(_text: String, _at: I32,) -> (TextDecoded,):
+    var out: TextDecoded = TextDecoded()
+    var i: I32 = _at
+    var n: I32 = 0
+    while i < len(_text) && ord(_text[i]) != 58:
+        let d: I32 = ord(_text[i]) - 48
+        if d >= 0 && d <= 9:
+            n = n * 10 + d
+        i = i + 1
+    if i < len(_text):
+        i = i + 1
+    out.next = i
+    out.text.literal = "${n}"
+    return out
+
+; 文本解码：按标签分原样与键句，键句递归读参数；越界按空串夹紧，坏输入不崩。
+replayTextDecode|func(_text: String, _at: I32,) -> (TextDecoded,):
+    var out: TextDecoded = TextDecoded()
+    if _at >= len(_text):
+        out.next = _at
+        return out
+    let tag: I32 = ord(_text[_at])
+    let head: TextDecoded = replayReadCount(_text, _at + 1)
+    let n: I32 = support.intField(text = head.text.literal)
+    let start: I32 = head.next
+    if tag == 82:
+        var raw: Text = Text()
+        var stop: I32 = start + n
+        if stop > len(_text):
+            stop = len(_text)
+        if start <= stop:
+            raw.literal = _text.slice(start, stop)
+        out.text = raw
+        out.next = stop
+        return out
+    var node: Text = Text()
+    var keyStop: I32 = start + n
+    if keyStop > len(_text):
+        keyStop = len(_text)
+    if start <= keyStop:
+        node.key = _text.slice(start, keyStop)
+    var at: I32 = keyStop
+    if at < len(_text) && ord(_text[at]) == 124:
+        at = at + 1
+    let countHead: TextDecoded = replayReadCount(_text, at)
+    let count: I32 = support.intField(text = countHead.text.literal)
+    at = countHead.next
+    var k: I32 = 0
+    while k < count && at < len(_text):
+        let child: TextDecoded = replayTextDecode(_text, at)
+        node.args = node.args.append(child.text)
+        at = child.next
+        k = k + 1
+    out.text = node
+    out.next = at
+    return out
+
 ; 诊断编码：一条诊断一行，标签与备注各占一行，字段用制表符分隔。
+; 有 Text 载荷的消息与标签说明走 diag2 / label2 行，原样字符串行保持不变。
 replayEncode|func(items: Array<Diagnostic>,) -> (String,):
     var text: String = ""
     var i: I32 = 0
     while i < len(items):
         let one: Diagnostic = items[i]
-        text = text + "diag\t" + support.escapeFieldText(text = one.file) + "\t" + support.intText(value = replayCategoryCode(one.category)) + "\t" + support.intText(value = replaySeverityCode(one.severity)) + "\t" + support.escapeFieldText(text = one.code) + "\t" + support.escapeFieldText(text = one.message) + "\n"
+        let head: String = "diag\t" + support.escapeFieldText(text = one.file) + "\t" + support.intText(value = replayCategoryCode(one.category)) + "\t" + support.intText(value = replaySeverityCode(one.severity)) + "\t" + support.escapeFieldText(text = one.code)
+        if hasTextContent(one.text):
+            text = text + "diag2\t" + support.escapeFieldText(text = one.file) + "\t" + support.intText(value = replayCategoryCode(one.category)) + "\t" + support.intText(value = replaySeverityCode(one.severity)) + "\t" + support.escapeFieldText(text = one.code) + "\t" + support.escapeFieldText(text = replayTextEncode(t = one.text)) + "\n"
+        else:
+            text = text + head + "\t" + support.escapeFieldText(text = one.message) + "\n"
         var k: I32 = 0
         while k < len(one.labels):
             let mark: Label = one.labels[k]
             var flag: String = "0"
             if mark.primary:
                 flag = "1"
-            text = text + "label\t" + support.intText(value = mark.start) + "\t" + support.intText(value = mark.end) + "\t" + flag + "\t" + support.escapeFieldText(text = mark.message) + "\n"
+            let span: String = support.intText(value = mark.start) + "\t" + support.intText(value = mark.end) + "\t" + flag
+            if hasTextContent(mark.text):
+                text = text + "label2\t" + span + "\t" + support.escapeFieldText(text = replayTextEncode(t = mark.text)) + "\n"
+            else:
+                text = text + "label\t" + span + "\t" + support.escapeFieldText(text = mark.message) + "\n"
             k = k + 1
         k = 0
         while k < len(one.notes):
@@ -89,7 +172,7 @@ replayEncode|func(items: Array<Diagnostic>,) -> (String,):
         i = i + 1
     return text
 
-; 诊断解码：只认 diag/label/note 三种行，其余跳过；半截标签与备注丢弃。
+; 诊断解码：只认 diag/diag2/label/label2/note 行，其余跳过；半截标签与备注丢弃。
 replayDecode|func(text: String,) -> (Array<Diagnostic>,):
     var out: Array<Diagnostic> = []
     var current: Diagnostic = Diagnostic()
@@ -100,7 +183,7 @@ replayDecode|func(text: String,) -> (Array<Diagnostic>,):
         let fields: Array<String> = lines[i].split("\t")
         let tag: String = fields[0]
         ; 内建切分会丢掉尾部空字段，故下限比字段数少一位，缺的按空处理。
-        if tag == "diag" && len(fields) >= 5:
+        if (tag == "diag" || tag == "diag2") && len(fields) >= 5:
             if open:
                 out = out.append(current)
             var one: Diagnostic = Diagnostic()
@@ -108,17 +191,25 @@ replayDecode|func(text: String,) -> (Array<Diagnostic>,):
             one.category = replayCategoryAt(code = support.intField(text = fields[2]))
             one.severity = replaySeverityAt(code = support.intField(text = fields[3]))
             one.code = support.unescapeFieldText(text = fields[4])
-            if len(fields) >= 6:
-                one.message = support.unescapeFieldText(text = fields[5])
+            if tag == "diag2":
+                if len(fields) >= 6:
+                    one.text = replayTextDecode(support.unescapeFieldText(text = fields[5]), 0).text
+            else:
+                if len(fields) >= 6:
+                    one.message = support.unescapeFieldText(text = fields[5])
             current = one
             open = true
-        elif tag == "label" && len(fields) >= 4 && open:
+        elif (tag == "label" || tag == "label2") && len(fields) >= 4 && open:
             var mark: Label = Label()
             mark.start = support.intField(text = fields[1])
             mark.end = support.intField(text = fields[2])
             mark.primary = fields[3] == "1"
-            if len(fields) >= 5:
-                mark.message = support.unescapeFieldText(text = fields[4])
+            if tag == "label2":
+                if len(fields) >= 5:
+                    mark.text = replayTextDecode(support.unescapeFieldText(text = fields[4]), 0).text
+            else:
+                if len(fields) >= 5:
+                    mark.message = support.unescapeFieldText(text = fields[4])
             current.labels = current.labels.append(mark)
         elif tag == "note" && open:
             var note: String = ""
