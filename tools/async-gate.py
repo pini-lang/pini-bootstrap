@@ -22,7 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SEED = Path(os.environ.get("PINI_SEED_ROOT") or ROOT / ".seed" / "pini-swift")
 FIXTURES = ROOT / "fixtures" / "async-gate"
+NEGATIVE = ROOT / "fixtures" / "async-gate-negative"
 REPORT = re.compile(r"pini-yield-report: bodies-suspended=(\d+)")
+CODE = re.compile(r"\bE\d-\d{3}\b")
 EVAL_TAIL = re.compile(r"(?m)^测试目标")
 TIMEOUT = 120
 # 多任务并发打印的示例：行序随调度，按行集比较；其余语料逐字节比较。
@@ -73,10 +75,11 @@ def run_leg(command, env):
             command, cwd=str(ROOT), env=merged, capture_output=True, text=True, timeout=TIMEOUT
         )
     except subprocess.TimeoutExpired:
-        return {"rc": 124, "out": "", "yield": None, "note": "超时"}
+        return {"rc": 124, "out": "", "err": "", "yield": None, "note": "超时"}
     return {
         "rc": done.returncode,
         "out": clean_output(done.stdout),
+        "err": done.stderr,
         "yield": yield_count(done.stdout + "\n" + done.stderr),
         "note": "",
     }
@@ -120,6 +123,7 @@ def eval_leg(bootstrap, fixture):
         return {
             "rc": done.returncode,
             "out": clean_output(done.stdout, strip_eval_tail=True),
+            "err": done.stderr,
             "yield": yield_count(done.stdout + "\n" + done.stderr),
             "note": "",
         }
@@ -139,6 +143,61 @@ def cases():
         for path in sorted(FIXTURES.glob("*.pini")):
             out.append(("fixture", path.stem, path))
     return out
+
+
+def first_code(text):
+    hit = CODE.search(text)
+    return hit.group(0) if hit else None
+
+
+def negative_legs(host, boot, path):
+    """负例六腿：宿主 check/run/run-llvm、自举 check/run-llvm 与 eval 测试入口。"""
+    legs = []
+    for label, command in [
+        ("host-check", [str(host), "check", str(path)]),
+        ("host-run", [str(host), "run", str(path)]),
+        ("host-llvm", [str(host), "run-llvm", str(path)]),
+        ("boot-check", [str(boot), "check", str(path)]),
+        ("boot-llvm", [str(boot), "run-llvm", str(path)]),
+    ]:
+        legs.append((label, run_leg(command, {})))
+    legs.append(("boot-eval", eval_leg(boot, path)))
+    return legs
+
+
+def check_negatives(host, boot):
+    """负例门禁：每条在各通道都必须失败、首条诊断码是 E4-001，且退出码一致。"""
+    if not NEGATIVE.is_dir():
+        return 0
+    failed = 0
+    total = 0
+    for path in sorted(NEGATIVE.glob("*.pini")):
+        total += 1
+        legs = negative_legs(host, boot, path)
+        rcs = {leg: data["rc"] for leg, data in legs}
+        codes = {leg: first_code(data["out"] + "\n" + data.get("err", "")) for leg, data in legs}
+        problems = []
+        if any(rc == 0 for rc in rcs.values()):
+            problems.append("有通道未失败")
+        if any(code != "E4-001" for code in codes.values()):
+            problems.append("首条诊断码不是 E4-001")
+        if len(set(rcs.values())) != 1:
+            problems.append("退出码不一致")
+        status = "ok" if not problems else "fail"
+        if problems:
+            failed += 1
+        print(f"[{status}] 负例 {path.stem} rc={list(rcs.values())} codes={list(codes.values())}")
+        if problems:
+            for leg, data in legs:
+                merged = (data["out"] + "\n" + data.get("err", "")).strip()
+                preview = merged.replace("\n", "|")
+                print(f"    {leg}: rc={data['rc']} code={codes[leg]} out=<<{preview}>>")
+            print("    问题：" + "；".join(problems))
+    if failed:
+        print(f"异步门禁负例失败：{failed} 例不一致")
+    else:
+        print(f"异步门禁负例通过：{total} 例")
+    return failed
 
 
 def main():
@@ -186,8 +245,11 @@ def main():
                 print(f"    {leg}: rc={data['rc']} yield={data['yield']} out=<<{preview}>>")
             if problems:
                 print("    问题：" + "；".join(problems))
+    neg_failed = check_negatives(host, boot)
     if failed:
         print(f"异步门禁失败：{failed} 例不一致")
+        sys.exit(1)
+    if neg_failed:
         sys.exit(1)
     print(f"异步门禁通过：{len(rows)} 例")
 

@@ -23,6 +23,7 @@ irRuleResumeEntry
 irRuleBlockShape
 irRuleAsyncForm
 irRuleSuspendSite
+irRuleJoinShape
 
 ; 校验结果：违约表与走查节点数；节点数用于「校验确实走过整棵树」的判据。
 (IrValidation)
@@ -66,6 +67,8 @@ irRuleName|func(_rule: IrRule,) -> (String,):
             return "可恢复体形态"
         case .irRuleSuspendSite:
             return "挂起点"
+        case .irRuleJoinShape:
+            return "等待站点"
     return "规则"
 
 ; 报一条：结果只累加，不中断走查；同一节点可同时触发多条。
@@ -212,6 +215,8 @@ validateNode|func(
         out = checkPayloadIndex(module = module, node = node, result = out, file = file, offset = offset)
     if node.kind == irExprTag(.irConstantEnumText):
         out = checkConstantEnumText(module = module, node = node, result = out, file = file, offset = offset)
+    if node.kind == irExprTag(.irJoin):
+        out = checkJoinShape(module = module, node = node, result = out, file = file, offset = offset)
     if node.kind == irStmtTag(.irAllocVar) && node.typeId < 0:
         out = reportRule(result = out, rule = .irRuleVarType, file = file, offset = offset, detail = "变量声明没有类型")
     if node.kind == irStmtTag(.irAllocVar) || node.kind == irStmtTag(.irStoreVar) || node.kind == irStmtTag(.irReleaseVar) || node.kind == irExprTag(.irLoad):
@@ -306,6 +311,22 @@ typePayload|func(module: IrModule, typeId: I32,) -> (I32,):
     if len(kids) == 0:
         return -1
     return kids[0]
+
+; join 站点：操作数是 Future，站点是 Result，且站点 ok 载荷与句柄载荷一致；两形态同规。
+checkJoinShape|func(module: IrModule, node: IrNode, result: IrValidation, file: String, offset: I32,) -> (IrValidation,):
+    var out: IrValidation = result
+    if typeClassOf(module = module, typeId = node.typeId) != irTypeTag(.irTypeResult):
+        out = reportRule(result = out, rule = .irRuleJoinShape, file = file, offset = offset, detail = "等待站点的类型不是 Result")
+    if len(node.kids) == 0:
+        out = reportRule(result = out, rule = .irRuleJoinShape, file = file, offset = offset, detail = "等待缺操作数")
+        return out
+    let operand: IrNode = irNodeAt(pool = module.nodes, id = node.kids[0])
+    if typeClassOf(module = module, typeId = operand.typeId) != irTypeTag(.irTypeFuture):
+        out = reportRule(result = out, rule = .irRuleJoinShape, file = file, offset = offset, detail = "等待的操作数不是任务句柄")
+        return out
+    if typePayload(module = module, typeId = operand.typeId) != typePayload(module = module, typeId = node.typeId):
+        out = reportRule(result = out, rule = .irRuleJoinShape, file = file, offset = offset, detail = "等待站点的 ok 载荷与句柄载荷不一致")
+    return out
 
 ; 挂起与续跑取回的类型相容：句柄槽是任务句柄、结果槽是站点 Result，且都在帧槽表内。
 checkSuspendNode|func(module: IrModule, fn: IrFunction, node: IrNode, file: String, result: IrValidation,) -> (IrValidation,):
