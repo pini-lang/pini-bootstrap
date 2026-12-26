@@ -24,6 +24,7 @@ categoryGeneral
 start: I32 = 0
 end: I32 = 0
 message: String = ""
+text: Text = Text()
 primary: Bool = false
 
 ; 诊断：文件、类别、严重度、稳定码、消息、标签与备注。
@@ -33,6 +34,7 @@ category: Category = .categoryGeneral
 severity: Severity = .severityError
 code: String = ""
 message: String = ""
+text: Text = Text()
 labels: Array<Label> = []
 notes: Array<String> = []
 
@@ -147,6 +149,15 @@ makeLabel|func(start: I32, end: I32, message: String, primary: Bool,) -> (Label,
     out.primary = primary
     return out
 
+; 造标签（键控）：说明存 Text 载荷，渲染时才按语言定文；原样说明留空。
+makeLabelText|func(start: I32, end: I32, text: Text, primary: Bool,) -> (Label,):
+    var out: Label = Label()
+    out.start = start
+    out.end = end
+    out.text = text
+    out.primary = primary
+    return out
+
 ; 造诊断：初始没有标签与备注，由 `addLabel` / `addNote` 追加。
 makeDiagnostic|func(file: String, category: Category, severity: Severity, code: String, message: String,) -> (Diagnostic,):
     var out: Diagnostic = Diagnostic()
@@ -156,6 +167,32 @@ makeDiagnostic|func(file: String, category: Category, severity: Severity, code: 
     out.code = code
     out.message = message
     return out
+
+; 造诊断（键控）：消息存 Text 载荷，渲染时才按语言定文；原样消息留空。
+makeDiagnosticText|func(file: String, category: Category, severity: Severity, code: String, text: Text,) -> (Diagnostic,):
+    var out: Diagnostic = Diagnostic()
+    out.file = file
+    out.category = category
+    out.severity = severity
+    out.code = code
+    out.text = text
+    return out
+
+; Text 载荷是否非空：键或原样文本有其一即算有内容。
+hasTextContent|func(_text: Text,) -> (Bool,):
+    return len(_text.key) > 0 || len(_text.literal) > 0
+
+; 诊断消息按语言渲染：Text 载荷优先，否则原样字符串消息。
+messageIn|func(_d: Diagnostic, _language: Language,) -> (String,):
+    if hasTextContent(_d.text):
+        return renderText(text = _d.text, language = _language)
+    return _d.message
+
+; 标签说明按语言渲染：Text 载荷优先，否则原样字符串说明。
+labelMessageIn|func(_label: Label, _language: Language,) -> (String,):
+    if hasTextContent(_label.text):
+        return renderText(text = _label.text, language = _language)
+    return _label.message
 
 ; 字节偏移转行列：负值按 0、超出按末尾夹紧；落在多字节序列中间时回退到标量起点。
 locationOf|func(text: support.SourceText, offset: I32,) -> (Location,):
@@ -201,7 +238,7 @@ compareDiagnostics|func(left: Diagnostic, right: Diagnostic,) -> (I32,):
     let byCode: I32 = support.compareText(left = left.code, right = right.code)
     if byCode != 0:
         return byCode
-    return support.compareText(left = left.message, right = right.message)
+    return support.compareText(left = messageIn(left, .languageEn), right = messageIn(right, .languageEn))
 
 ; 稳定排序：同一批诊断无论登记顺序如何，都得到同一序列。
 sortDiagnostics|func(_items: Array<Diagnostic>,) -> (Array<Diagnostic>,):
@@ -249,8 +286,9 @@ labelLine|func(label: Label, text: support.SourceText, language: Language,) -> (
         kind = renderText(text = textKey("line.primary"), language = language)
     var out: String = "  " + kind + "${from.line}" + ":" + "${from.column}"
     out = out + "-" + "${to.line}" + ":" + "${to.column}"
-    if len(label.message) > 0:
-        out = out + " " + label.message
+    let labelText: String = labelMessageIn(label, language)
+    if len(labelText) > 0:
+        out = out + " " + labelText
     return out + "\n"
 
 ; 单条诊断渲染成文本：头行、标签行、备注行，每条以换行结尾。
@@ -262,7 +300,7 @@ renderDiagnostic|func(d: Diagnostic, text: support.SourceText, language: Languag
         out = d.file + ":" + "${at.line}" + ":" + "${at.column}" + ": "
     else:
         out = d.file + ": "
-    out = out + labelOf(category = d.category, severity = d.severity, language = language) + " [" + d.code + "] " + d.message + "\n"
+    out = out + labelOf(category = d.category, severity = d.severity, language = language) + " [" + d.code + "] " + messageIn(d, language) + "\n"
     let main: I32 = d.primaryIndex()
     var i: I32 = 0
     while i < len(d.labels):
@@ -283,7 +321,7 @@ renderDiagnostic|func(d: Diagnostic, text: support.SourceText, language: Languag
 
 ; 没有源文本时只渲染头行与备注：标签要靠源文本才能定位。
 renderHeadless|func(_d: Diagnostic, language: Language,) -> (String,):
-    var out: String = _d.file + ": " + labelOf(category = _d.category, severity = _d.severity, language = language) + " [" + _d.code + "] " + _d.message + "\n"
+    var out: String = _d.file + ": " + labelOf(category = _d.category, severity = _d.severity, language = language) + " [" + _d.code + "] " + messageIn(_d, language) + "\n"
     var n: I32 = 0
     while n < len(_d.notes):
         out = out + renderText(text = textKey("line.note"), language = language) + _d.notes[n] + "\n"
@@ -347,7 +385,7 @@ issues|self() -> (Array<String>,):
     var found: Array<String> = []
     if len(self.file) == 0:
         found = found.append("文件名为空")
-    if len(self.message) == 0:
+    if len(self.message) == 0 && !hasTextContent(self.text):
         found = found.append("消息为空")
     if len(diagnosticMessage(self.code, .languageEn)) == 0:
         found = found.append("未知诊断码 " + self.code)
