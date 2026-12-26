@@ -148,14 +148,33 @@ def self_commands():
 
     命令名允许连字符（`run-llvm` / `test-llvm`）；全局选项（`--no-stdlib` / `--stdlib`）在
     分派之前统一摘除，对每个子命令都成立，故一并算进每条正文。
+    命令名可从 `args[0] == "名"` 的条件或 `match args[0]:` 的 `case "名":` 臂取得。
     """
     text = SELF_MAIN.read_text(encoding="utf-8")
-    marks = list(re.finditer(r'args\[0\] == "([A-Za-z][A-Za-z0-9-]*)"', text))
-    preamble = text[: marks[0].start()] if marks else ""
+    marks = []
+    offset = 0
+    match_indent = None
+    for line in text.splitlines(keepends=True):
+        mm = re.match(r'^(\s*)match args\[0\]:\s*$', line)
+        if mm:
+            match_indent = len(mm.group(1))
+        elif match_indent is not None:
+            cur = len(line) - len(line.lstrip())
+            if line.strip() and not line.lstrip().startswith(";") and cur <= match_indent:
+                match_indent = None
+            else:
+                cm = re.match(r'^(\s*)case ("[A-Za-z][A-Za-z0-9-]*"):\s*$', line)
+                if cm and len(cm.group(1)) == match_indent + 4:
+                    marks.append((offset, offset + len(line), cm.group(2)[1:-1]))
+        for hit in re.finditer(r'args\[0\] == "([A-Za-z][A-Za-z0-9-]*)"', line):
+            marks.append((offset + hit.start(), offset + hit.end(), hit.group(1)))
+        offset += len(line)
+    marks.sort()
+    preamble = text[: marks[0][0]] if marks else ""
     table = {}
-    for index, mark in enumerate(marks):
-        end = marks[index + 1].start() if index + 1 < len(marks) else len(text)
-        table[mark.group(1)] = preamble + text[mark.end():end]
+    for index, (_, end_pos, name) in enumerate(marks):
+        end = marks[index + 1][0] if index + 1 < len(marks) else len(text)
+        table[name] = preamble + text[end_pos:end]
     return table
 
 

@@ -284,9 +284,25 @@ def gather(cases, host, mine_binary):
 
 
 def self_commands():
-    """驱动分派里认得的子命令：`args[0] == "…"` 是唯一写法；命令名允许连字符。"""
+    """驱动分派里认得的子命令：`args[0] == "…"` 与 `match args[0]` 的 `case "…"` 两形。"""
     text = SELF_MAIN.read_text(encoding="utf-8")
-    return set(re.findall(r'args\[0\] == "([A-Za-z][A-Za-z0-9-]*)"', text))
+    names = set(re.findall(r'args\[0\] == "([A-Za-z][A-Za-z0-9-]*)"', text))
+    match_indent = None
+    for line in text.splitlines():
+        m = re.match(r'^(\s*)match args\[0\]:\s*$', line)
+        if m:
+            match_indent = len(m.group(1))
+            continue
+        if match_indent is None or not line.strip() or line.lstrip().startswith(";"):
+            continue
+        cur = len(line) - len(line.lstrip())
+        if cur <= match_indent:
+            match_indent = None
+            continue
+        cm = re.match(r'^(\s*)case ("[A-Za-z][A-Za-z0-9-]*"):\s*$', line)
+        if cm and len(cm.group(1)) == match_indent + 4:
+            names.add(cm.group(2)[1:-1])
+    return names
 
 
 def check_declared(rows):

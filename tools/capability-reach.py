@@ -56,7 +56,23 @@ def produced_kinds():
 
 def emitted_tags():
     text = BODIES.read_text(encoding="utf-8")
-    return {int(tag) for tag in re.findall(r"node\.kind == (\d+)", text)}
+    tags = {int(tag) for tag in re.findall(r"node\.kind == (\d+)", text)}
+    match_indent = None
+    for line in text.splitlines():
+        m = re.match(r"^(\s*)match node\.kind:\s*$", line)
+        if m:
+            match_indent = len(m.group(1))
+            continue
+        if match_indent is None or not line.strip() or line.lstrip().startswith(";"):
+            continue
+        cur = len(line) - len(line.lstrip())
+        if cur <= match_indent:
+            match_indent = None
+        elif cur == match_indent + 4:
+            cm = re.match(r'^\s*case (\d+):\s*$', line)
+            if cm:
+                tags.add(int(cm.group(1)))
+    return tags
 
 
 def declared_families():
