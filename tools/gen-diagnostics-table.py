@@ -10,6 +10,7 @@
 """
 
 import os
+import re
 import sys
 import tomllib
 
@@ -26,12 +27,15 @@ OUTPUT = os.path.join(
 
 
 def load_codes():
-    """码 → {message, suggestion}；`labels` 是标签组表，不是码。"""
+    """码 → {message, suggestion}；只收 E{域}-{三位} 码段。
+
+    宿主表另有 `labels` 标签组与按码分组的载荷段（如 `E2-005_r01`），两者都不是码。
+    """
     with open(SOURCE, "rb") as handle:
         table = tomllib.load(handle)
     codes = {}
     for key in sorted(table):
-        if key == "labels":
+        if not re.fullmatch(r"E[0-9]-[0-9]{3}", key):
             continue
         fields = table[key]
         message = fields.get("message", "")

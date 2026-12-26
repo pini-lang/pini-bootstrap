@@ -353,7 +353,8 @@ def channels_table():
 def diagnostic_sets():
     with DIAG_TOML.open("rb") as handle:
         document = tomllib.load(handle)
-    host_codes = {key for key in document if key != "labels"}
+    # 宿主表除码段外还有标签组与按码分组的载荷段（如 E2-005_r01）；码只认 E{域}-{三位}。
+    host_codes = {key for key in document if re.fullmatch(r"E[0-9]-[0-9]{3}", key)}
     registered = set(re.findall(r'"(E[0-9]-[0-9]{3})"', CODES_PINI.read_text(encoding="utf-8")))
     emitted = set()
     for path in sorted((ROOT / "packages").rglob("*.pini")):
