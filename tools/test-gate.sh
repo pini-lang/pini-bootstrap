@@ -276,7 +276,7 @@ esac
 mv "$gen_plan" "$work/generated-plan.bak"
 gen_report="$("$pini" check "$gen_fixture" 2>&1)"
 case "$gen_report" in
-*"构建计划不存在"*) ;;
+*"build plan does not exist"*) ;;
 *)
     echo " 行不通  [测试自检] 缺计划未报定向诊断：$gen_report" >&2
     fail=1
@@ -286,7 +286,7 @@ mv "$work/generated-plan.bak" "$gen_plan"
 mv "$gen_out" "$work/generated-out.bak"
 gen_report="$("$pini" check "$gen_fixture" 2>&1)"
 case "$gen_report" in
-*"生成模块不存在"*) ;;
+*"generated module does not exist"*) ;;
 *)
     echo " 行不通  [测试自检] 缺产物未报定向诊断：$gen_report" >&2
     fail=1
@@ -296,7 +296,7 @@ mv "$work/generated-out.bak" "$gen_out"
 printf '\n; 改一行\n' >> "$gen_fixture/pkg/build.pini"
 gen_report="$("$pini" check "$gen_fixture" 2>&1)"
 case "$gen_report" in
-*"构建计划与脚本不一致"*) ;;
+*"build plan is stale against the script"*) ;;
 *)
     echo " 行不通  [测试自检] 脚本改动未报计划过期：$gen_report" >&2
     fail=1
