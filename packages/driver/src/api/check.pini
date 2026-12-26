@@ -817,7 +817,7 @@ dropMachineGaps|func(items: Array<semantics.TypeGap>, paths: Array<String>,) -> 
     return out
 
 ; 收尾：排序后渲染；文件表与单元同序，清单与装载诊断没有源文本，退化为无位置头行。
-finishReport|func(root: String, packages: I32, diagnostics: Array<diagnosticsModule.Diagnostic>, units: Array<module_loader.CompilationUnit>,) -> (WorkspaceReport,):
+finishReport|func(root: String, packages: I32, diagnostics: Array<diagnosticsModule.Diagnostic>, units: Array<module_loader.CompilationUnit>, language: diagnosticsModule.Language,) -> (WorkspaceReport,):
     var out: WorkspaceReport = WorkspaceReport()
     out.root = root
     out.packages = packages
@@ -829,7 +829,7 @@ finishReport|func(root: String, packages: I32, diagnostics: Array<diagnosticsMod
         files = files.append(units[i].path)
         texts = texts.append(support.makeSourceText(units[i].text))
         i = i + 1
-    out.text = diagnosticsModule.renderAll(items = out.diagnostics, files = files, texts = texts)
+    out.text = diagnosticsModule.renderAll(items = out.diagnostics, files = files, texts = texts, language = language)
     out.tsv = diagnosticsModule.renderTSV(items = out.diagnostics, files = files, texts = texts)
     out.errorCount = errorCountOf(items = out.diagnostics)
     if out.errorCount > 0:
@@ -982,7 +982,7 @@ writeCheckProfile|func(root: String, profile: String, lines: Array<String>,) -> 
 
 ; 检查入口：清单不可用时只报清单错；语法有错就短路，其余阶段按同一张包图接。
 ; 非严格模式的包工作区先试全干净报告缓存：逐包输入键与诊断缓存齐备且键命中即直接返回。
-checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bool,) -> (WorkspaceReport,):
+checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bool, language: diagnosticsModule.Language,) -> (WorkspaceReport,):
     if !strict && isDir(root) && exists(root + "/pini.toml") && package.hasWorkspace(root):
         let probePlan: BuildPlan = package.planEntry(root)
         if probePlan.isOK() && probePlan.packageCount() > 0:
@@ -994,7 +994,7 @@ checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bo
                     keyed = false
                 pk = pk + 1
             if keyed:
-                let reportKey: String = checkReportKey(root = root, plan = probePlan, stdlib = stdlib, states = probeStates)
+                let reportKey: String = checkReportKey(root = root, plan = probePlan, stdlib = stdlib, states = probeStates, language = language)
                 let cached: CheckReportCache = readCheckReport(path = checkReportCachePath(root = root, profile = probePlan.profile))
                 if cached.ok && cached.key == reportKey:
                     var cachedReport: WorkspaceReport = WorkspaceReport()
@@ -1010,22 +1010,22 @@ checkWorkspace|func(root: String, stdlib: module_loader.StdlibOption, strict: Bo
     let entry: EntryUnits = loadEntry(root = root, stdlib = stdlib, includeTests = false)
     let loadMs: I32 = (module_loader.loadClockMillis() - loadStart) as I32
     if len(entry.plan.errors) > 0:
-        return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
+        return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [], language = language)
     if !entry.ok:
-        return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, withDrift = true, stdlib = stdlib, loadMs = loadMs)
+        return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [], language = language)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, withDrift = true, stdlib = stdlib, loadMs = loadMs, language = language)
 
 ; 构建与测试门禁：按同一套检查链判语义和类型，不判接口台账漂移；台账由构建自己改写。
 ; 目标非空时只装这些包的依赖闭包，与测试装配的收窄范围一致。
-checkWorkspaceForGate|func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool, targets: Array<String>,) -> (WorkspaceReport,):
+checkWorkspaceForGate|func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool, targets: Array<String>, language: diagnosticsModule.Language,) -> (WorkspaceReport,):
     let loadStart: I64 = module_loader.loadClockMillis()
     let entry: EntryUnits = loadEntryTargetedMany(root = root, targets = targets, stdlib = stdlib, includeTests = includeTests)
     let loadMs: I32 = (module_loader.loadClockMillis() - loadStart) as I32
     if len(entry.plan.errors) > 0:
-        return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [])
+        return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [], language = language)
     if !entry.ok:
-        return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [])
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = false, withDrift = false, stdlib = stdlib, loadMs = loadMs)
+        return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [], language = language)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = false, withDrift = false, stdlib = stdlib, loadMs = loadMs, language = language)
 
 ; 检查主体：装载之后的全部阶段；包图由调用方给，单文件与工作区共用这一条链。
 ; `strict` 只加严格类型的缺口，其余阶段的判据与默认模式逐条相同。
@@ -1038,6 +1038,7 @@ checkUnits|func(
     withDrift: Bool,
     stdlib: module_loader.StdlibOption,
     loadMs: I32,
+    language: diagnosticsModule.Language,
 ) -> (WorkspaceReport,):
     let totalStart: I64 = module_loader.loadClockMillis()
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
@@ -1071,7 +1072,7 @@ checkUnits|func(
         diagnostics = diagnostics.append(warnings[i])
         i = i + 1
     if errorCountOf(items = diagnostics) > 0:
-        return finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units)
+        return finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units, language = language)
     let envStart: I64 = module_loader.loadClockMillis()
     let build: EnvBuild = buildEnv(units = units, packages = ws.packages)
     let envMs: I32 = (module_loader.loadClockMillis() - envStart) as I32
@@ -1275,10 +1276,10 @@ checkUnits|func(
         let machine: Array<String> = machinePaths(units = units)
         final = dropMachineGapDiagnostics(items = diagnostics, paths = machine)
         finalGaps = dropMachineGaps(items = gaps, paths = machine)
-    var report: WorkspaceReport = finishReport(root = root, packages = packages, diagnostics = final, units = units)
+    var report: WorkspaceReport = finishReport(root = root, packages = packages, diagnostics = final, units = units, language = language)
     report.gaps = finalGaps
     if cacheable && !drifted && !strict && withDrift:
-        let reportKey: String = checkReportKey(root = root, plan = plan, stdlib = stdlib, states = states)
+        let reportKey: String = checkReportKey(root = root, plan = plan, stdlib = stdlib, states = states, language = language)
         writeCheckReport(root = root, profile = plan.profile, key = reportKey, packages = report.packages, errorCount = report.errorCount, exitCode = report.exitCode, text = report.text, tsv = report.tsv, diagnostics = report.diagnostics)
     let tailMs: I32 = (module_loader.loadClockMillis() - tailStart) as I32
     let totalMs: I32 = (module_loader.loadClockMillis() - totalStart) as I32

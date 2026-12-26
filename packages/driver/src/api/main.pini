@@ -7,6 +7,7 @@ backend_kit = "../../../backend-kit"
 backend_dump = "../../../backend-dump"
 backend_llvm = "../../../backend-llvm"
 hostproc = "../../../hostproc"
+diagnosticsModule = "../../../diagnostics"
 
 ; 驱动主程序：无参数只装配清单并打印产物行；子命令的根取位置参数，缺省从模块根上溯。
 ; check 跑完整检查，build 落构建计划，plan 打印计划，lower 走降载，dump 出结构转储，emit 出 LLVM 文本。
@@ -14,6 +15,7 @@ hostproc = "../../../hostproc"
 main|func() -> ():
     var args: Array<String> = []
     var stdlib: StdlibOption = module_loader.StdlibOption()
+    var languageName: String = ""
     let raw: Array<String> = argv()
     var q: I32 = 0
     while q < len(raw):
@@ -29,6 +31,12 @@ main|func() -> ():
             stdlib.path = one.slice(9, len(one))
             stdlib.enabled = true
             q = q + 1
+        elif one == "--lang" && q + 1 < len(raw):
+            languageName = raw[q + 1]
+            q = q + 2
+        elif one.indexOf("--lang=") == 0:
+            languageName = one.slice(7, len(one))
+            q = q + 1
         else:
             args = args.append(one)
             q = q + 1
@@ -37,6 +45,7 @@ main|func() -> ():
         let fromExe: String = module_loader.findStdlibRoot(start = hostproc.executableDir())
         if len(fromExe) > 0:
             stdlib.path = fromExe + "/stdlib/src"
+    let language: diagnosticsModule.Language = diagnosticsModule.languageOf(languageName)
     var root: String = workspaceRootOf(start = moduleRoot())
     var fullMode: Bool = false
     var structured: Bool = false
@@ -212,7 +221,7 @@ main|func() -> ():
                     print("Error: expand 要且只要一个 .pini 路径")
                     assert(false, "展开参数不合规")
                     return
-                runExpand(path = entryPathOf(raw = args[1]))
+                runExpand(path = entryPathOf(raw = args[1]), language = language)
                 return
             case "parse":
                 var target: String = ""
@@ -261,11 +270,11 @@ main|func() -> ():
                     assert(false, "开关互斥")
                     return
                 if shared:
-                    runBuildShared(path = root, outputPath = outputPath, stdlib = stdlib)
+                    runBuildShared(path = root, outputPath = outputPath, stdlib = stdlib, language = language)
                 elif showPlan:
                     printBuildPlan(path = root)
                 else:
-                    runBuild(root = root, stdlib = stdlib, structured = structured)
+                    runBuild(root = root, stdlib = stdlib, structured = structured, language = language)
                 return
             case "plan":
                 var waves: Bool = false
@@ -283,7 +292,7 @@ main|func() -> ():
                     print(package.planText(planned))
                 return
     if fullMode:
-        let report: WorkspaceReport = checkWorkspace(root = root, stdlib = stdlib, strict = strict)
+        let report: WorkspaceReport = checkWorkspace(root = root, stdlib = stdlib, strict = strict, language = language)
         if structured:
             if len(report.tsv) > 0:
                 print(report.tsv)
@@ -385,7 +394,7 @@ main|func() -> ():
             print("Error: compile command requires a file path")
             assert(false, "compile 缺路径")
             return
-        runCompile(path = entryPathOf(raw = compilePath), stdlib = stdlib)
+        runCompile(path = entryPathOf(raw = compilePath), stdlib = stdlib, language = language)
         return
     ; 即时执行在本版没有登记后端：报一句话并非零退出，不落到未知命令的兜底路径。
     if len(args) > 0 && isWithheldCommand(name = args[0]):
@@ -404,7 +413,7 @@ main|func() -> ():
                     print("Error: run-llvm command requires a file path")
                     assert(false, "run-llvm 缺路径")
                     return
-                runLLI(path = entryPathOf(raw = runPath), stdlib = stdlib)
+                runLLI(path = entryPathOf(raw = runPath), stdlib = stdlib, language = language)
                 return
             case "bind":
                 var options: BindOptions = BindOptions()
@@ -513,9 +522,9 @@ printBareCases|func(units: Array<module_loader.CompilationUnit>, env: semantics.
 ; 执行期：补输入指纹、数缺头文件的步、落计划；自举侧不翻译，生成文本由宿主 bind 产出。
 ; 单文件入口与宿主同口径：只做检查、不落产物，输出与 `check` 那条腿一致。
 ; 结构化开关只改单文件那条腿的输出形态；计划面是纯数据，两种形态共用一份文本。
-runBuild|func(root: String, stdlib: module_loader.StdlibOption, structured: Bool,) -> ():
+runBuild|func(root: String, stdlib: module_loader.StdlibOption, structured: Bool, language: diagnosticsModule.Language,) -> ():
     if exists(root) && !isDir(root):
-        let report: WorkspaceReport = checkWorkspace(root = root, stdlib = stdlib, strict = false)
+        let report: WorkspaceReport = checkWorkspace(root = root, stdlib = stdlib, strict = false, language = language)
         if structured:
             if len(report.tsv) > 0:
                 print(report.tsv)
@@ -590,9 +599,9 @@ dumpWorkspace|func(root: String, stdlib: module_loader.StdlibOption,) -> ():
 ; 编译命令：单文件 → 发射 → clang 链成原生程序 → 运行。
 ; 宿主同名命令只收单文件，这里同口径；目录入口不在此列。
 ; 注意 退出码只对齐「零 / 非零」：自举侧没有逐值退出原语，非零一律落到断言的 1。
-runCompile|func(path: String, stdlib: module_loader.StdlibOption,) -> ():
+runCompile|func(path: String, stdlib: module_loader.StdlibOption, language: diagnosticsModule.Language,) -> ():
     ; 检查先行：降载不跑语法与类型诊断，直接下去会把坏源码送进 clang，错因落成链接失败。
-    let report: WorkspaceReport = checkWorkspace(root = path, stdlib = stdlib, strict = false)
+    let report: WorkspaceReport = checkWorkspace(root = path, stdlib = stdlib, strict = false, language = language)
     if report.errorCount > 0 || report.exitCode != 0:
         if len(report.text) > 0:
             print(report.text)
