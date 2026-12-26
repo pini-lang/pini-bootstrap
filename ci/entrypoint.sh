@@ -62,6 +62,10 @@ run_body() {
         # 码表从种子的 zh 资源生成：两边码集漂移时这里先红，运行时不读 TOML。
         python3 tools/gen-diagnostics-table.py --check
         ;;
+    "诊断消息目录门禁")
+        # 双语消息目录由消息表生成：源码模板改了而目录没重生成时这里先红。
+        python3 tools/gen-diagnostics-messages.py --check
+        ;;
     "IR 契约清单门禁")
         # 清单表由种子里的契约生成：契约加了节点而没重新生成时先红。
         python3 tools/gen-ir-contract-table.py --check
