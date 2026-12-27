@@ -5,6 +5,7 @@
 semantics = "../../../semantics"
 ir = "../../../ir"
 backend_kit = "../../../backend-kit"
+diagnosticsModule = "../../../diagnostics"
 
 ; 发射上下文：行容器、临时值水位、标签水位、循环帧、缺口与失败位；每函数一份。
 ; 行容器是引用，函数级状态是值：上下文复制便宜，状态也不互相污染。
@@ -12,7 +13,7 @@ backend_kit = "../../../backend-kit"
 lines: LineSink = LineSink()
 temp: I32 = 0
 label: I32 = 0
-gaps: Array<String> = []
+gaps: Array<diagnosticsModule.Text> = []
 failed: Bool = false
 fnIndex: I32 = 0
 closed: Bool = false
@@ -586,12 +587,12 @@ labelName|func(prefix: String, index: I32,) -> (String,):
     return prefix + semantics.countText(index)
 
 ; 记缺口：去重后追加；同一类别码只留一条，行数不随节点数膨胀。
-addGap|func(ctx: BodyCtx, gap: String,) -> (BodyCtx,):
+addGap|func(ctx: BodyCtx, gap: diagnosticsModule.Text,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     out.failed = true
     var i: I32 = 0
     while i < len(out.gaps):
-        if out.gaps[i] == gap:
+        if diagnosticsModule.sameText(left = out.gaps[i], right = gap):
             return out
         i = i + 1
     out.gaps = out.gaps.append(gap)
@@ -607,15 +608,15 @@ hasFamily|func(ids: Array<I32>, family: I32,) -> (Bool,):
     return false
 
 ; 缺口按声明写：先认类别码，再认族；族未声明与「族已声明但没接」分开说，不混成一类。
-nodeGap|func(ctx: BodyCtx, kind: I32,) -> (String,):
+nodeGap|func(ctx: BodyCtx, kind: I32,) -> (diagnosticsModule.Text,):
     var family: I32 = -1
     if kind >= 0 && kind < len(ctx.families):
         family = ctx.families[kind]
     if family < 0:
-        return "类别码 " + semantics.countText(kind) + " 不在契约表"
+        return diagnosticsModule.textOf("类别码 {0} 不在契约表", [diagnosticsModule.textRaw(semantics.countText(kind))])
     if !hasFamily(ids = ctx.declared, family = family):
-        return "族未声明 " + backend_kit.backendFamilyName(code = family) + " 类别码 " + semantics.countText(kind)
-    return "类别码 " + semantics.countText(kind) + " 未接"
+        return diagnosticsModule.textOf("族未声明 {0} 类别码 {1}", [diagnosticsModule.textRaw(backend_kit.backendFamilyName(code = family)), diagnosticsModule.textRaw(semantics.countText(kind))])
+    return diagnosticsModule.textOf("类别码 {0} 未接", [diagnosticsModule.textRaw(semantics.countText(kind))])
 
 ; 节点类型是否为浮点：二元与一元据此换指令族。
 isFloatNode|func(module: ir.IrModule, nodeId: I32,) -> (Bool,):
@@ -830,7 +831,7 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
     out.ctx = ctx
     out.text = "0"
     if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
-        out.ctx = addGap(ctx = out.ctx, gap = "悬空表达式")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("悬空表达式"))
         return out
     let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
     let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
@@ -924,7 +925,7 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
                 return emitArrayPopCall(ctx = out.ctx, module = module, node = node)
             declaredAt = ir.findExternFunction(module = module, name = callee)
             if declaredAt < 0 && len(externSignature(name = callee)) == 0:
-                out.ctx = addGap(ctx = out.ctx, gap = "外部调用 " + callee)
+                out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("外部调用 {0}", [diagnosticsModule.textRaw(callee)]))
                 return out
             symbol = runtimeSymbolOf(name = callee)
             useExtern(use = out.ctx.externs, name = symbol)
@@ -952,7 +953,7 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
                     if adapterAt >= 0 && len(module.functions[adapterAt].adapterTarget) > 0:
                         handed = "ptr @" + ir.mangleName(name = module.functions[adapterAt].adapterTarget)
                 if len(handed) == 0:
-                    out.ctx = addGap(ctx = out.ctx, gap = "C 函数指针位只收具名函数")
+                    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("C 函数指针位只收具名函数"))
                     out.text = ""
                     return out
                 args = args + handed
@@ -1034,12 +1035,12 @@ emitExprCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,)
         return emitSubscriptGet(out = out, module = module, node = node)
     if node.kind == 22:
         if len(node.kids) == 0:
-            out.ctx = addGap(ctx = out.ctx, gap = "长度缺实参")
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("长度缺实参"))
             return out
         let tag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
         let row: BuiltinEntry = builtinLookup(table = out.ctx.builtins, name = "len", receiver = tag)
         if len(row.symbol) == 0:
-            out.ctx = addGap(ctx = out.ctx, gap = "长度不支持 类别码 " + semantics.countText(tag))
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("长度不支持 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
             return out
         return emitHandleCount(ctx = out.ctx, module = module, argId = node.kids[0], symbol = row.symbol)
     if node.kind == 23:
@@ -1172,7 +1173,7 @@ emitEnumCompareTyped|func(
     done.ctx = ctx
     let agg: String = llvmAggregateName(pool = module.types, typeId = typeId)
     if len(agg) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "枚举比较的操作数没有聚合名")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("枚举比较的操作数没有聚合名"))
         return done
     let decl: IrDecl = ir.declAt(table = module.decls, typeId = typeId)
     let result: ExprOut = allocSlot(ctx = done.ctx, typeName = "i1")
@@ -1398,7 +1399,7 @@ tupleComponentCompare|func(
         return out
     if tag == 7:
         if op != 6 && op != 7:
-            out.ctx = addGap(ctx = out.ctx, gap = "布尔分量只支持相等比较")
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("布尔分量只支持相等比较"))
             return out
         let id: I32 = out.ctx.temp
         out.ctx.temp = id + 1
@@ -1411,7 +1412,7 @@ tupleComponentCompare|func(
         return out
     if tag == 15:
         if op != 6 && op != 7:
-            out.ctx = addGap(ctx = out.ctx, gap = "枚举分量只支持相等比较")
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("枚举分量只支持相等比较"))
             return out
         return emitEnumCompareTyped(ctx = out.ctx, module = module, typeId = typeId, op = op, left = left, right = right)
     if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 5:
@@ -1446,7 +1447,7 @@ tupleComponentCompare|func(
         appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " " + spelling + " " + left + ", " + right)
         out.text = name
         return out
-    out.ctx = addGap(ctx = out.ctx, gap = "元组分量不支持比较 类别码 " + semantics.countText(tag))
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("元组分量不支持比较 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
     return out
 
 ; 元组比较：逐成员提取后递归；相等逐位与，大小按首个不等分量定，空元组按全等收口。
@@ -1556,7 +1557,7 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     let rhsTag: I32 = typeTagOf(module = module, nodeId = node.kids[1])
     if lhsTag == 19 || rhsTag == 19:
         if lhsTag != 19 || rhsTag != 19 || node.op < 6 || node.op > 11:
-            done.ctx = addGap(ctx = done.ctx, gap = "元组二元只支持两侧同型比较 码 " + semantics.countText(node.op))
+            done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("元组二元只支持两侧同型比较 码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
             return done
         return tupleCompareValues(ctx = done.ctx, module = module, typeId = leftType, op = node.op, left = left.text, right = right.text)
     if lhsTag == 9 || rhsTag == 9 || lhsTag == 8 || rhsTag == 8:
@@ -1564,7 +1565,7 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     if lhsTag == 15 || rhsTag == 15:
         if node.op == 6 || node.op == 7:
             return emitEnumCompare(out = done, module = module, node = node, left = left.text, right = right.text)
-        done.ctx = addGap(ctx = done.ctx, gap = "枚举比较只支持等与不等 码 " + semantics.countText(node.op))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("枚举比较只支持等与不等 码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
         return done
     let operandType: I32 = binaryOperandType(module = module, node = node)
     let opType: String = llvmTypeName(pool = module.types, typeId = operandType)
@@ -1576,7 +1577,7 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
     let rightText: String = shapedRight.text
     if node.op == 17 || node.op == 18:
         if opType == "double" || opType == "i1":
-            done.ctx = addGap(ctx = done.ctx, gap = "二元运算码 " + semantics.countText(node.op))
+            done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("二元运算码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
             return done
         let id: I32 = done.ctx.temp
         done.ctx.temp = id + 1
@@ -1604,7 +1605,7 @@ emitBinary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut
         return done
     let opText: String = binaryOpText(op = node.op, isFloat = isFloat)
     if len(opText) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "二元运算码 " + semantics.countText(node.op))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("二元运算码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
         return done
     let id: I32 = done.ctx.temp
     done.ctx.temp = id + 1
@@ -1668,7 +1669,7 @@ emitStringFaceBinary|func(
             appendLine(sink = done.ctx.lines, text = "  call void @pini_str_release(ptr " + rhsPtr.text + ")")
         return done
     if node.op < 6 || node.op > 11:
-        done.ctx = addGap(ctx = done.ctx, gap = "字符串面二元运算码 " + semantics.countText(node.op))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("字符串面二元运算码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
         return done
     if lhsTag == 9 && rhsTag == 9 && (node.op == 6 || node.op == 7):
         var cmp: String = "icmp ne"
@@ -1763,7 +1764,7 @@ emitUnary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,
         return emitCast(ctx = done.ctx, module = module, node = node, text = one.text)
     if node.op == 4:
         if opType == "double" || opType == "i1":
-            done.ctx = addGap(ctx = done.ctx, gap = "绝对值不支持 " + opType)
+            done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("绝对值不支持 {0}", [diagnosticsModule.textRaw(opType)]))
             return done
         let negId: I32 = done.ctx.temp
         done.ctx.temp = negId + 1
@@ -1781,7 +1782,7 @@ emitUnary|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,
         return done
     let opText: String = unaryOpText(op = node.op)
     if len(opText) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "一元运算码 " + semantics.countText(node.op))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("一元运算码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
         return done
     let id: I32 = done.ctx.temp
     done.ctx.temp = id + 1
@@ -1893,7 +1894,7 @@ emitConvert|func(ctx: BodyCtx, module: ir.IrModule, text: String, srcType: I32, 
                     appendLine(sink = out.ctx.lines, text = "  " + resName + " = insertvalue " + dstName + " " + baseName + ", " + dstErrSp + " " + errName + ", 2")
                     out.text = resName
                     return out
-        out.ctx = addGap(ctx = out.ctx, gap = "转换 " + srcName + " 到 " + dstName)
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("转换 {0} 到 {1}", [diagnosticsModule.textRaw(srcName), diagnosticsModule.textRaw(dstName)]))
         return out
     let id: I32 = out.ctx.temp
     out.ctx.temp = id + 1
@@ -1945,7 +1946,7 @@ emitBuiltinCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, row: Bu
         return emitChanNew(ctx = done.ctx, module = module, node = node)
     if row.shape == (ShapeCodes.chanSelect as I32) && len(node.kids) >= 2:
         return emitChanSelect(ctx = done.ctx, module = module, node = node)
-    done.ctx = addGap(ctx = done.ctx, gap = "内建形状 " + row.name + " " + semantics.countText(row.shape))
+    done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("内建形状 {0} {1}", [diagnosticsModule.textRaw(row.name), diagnosticsModule.textRaw(semantics.countText(row.shape))]))
     return done
 
 ; 带锁调用：取锁、调闭包、释锁三段；闭包的出口一律回到这里，故释锁盖住全部出口。
@@ -2066,7 +2067,7 @@ emitElementAppend|func(
     let widthText: String = elementWidthText(pool = module.types, typeId = valueType, pointerBytes = ctx.pointerBytes)
     let tag: I32 = arrayElementTag(pool = module.types, typeId = valueType)
     if len(widthText) == 0 || tag < 0:
-        out.ctx = addGap(ctx = out.ctx, gap = "元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = valueType)))
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = valueType)))]))
         return out
     let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = valueId)
     out.ctx = value.ctx
@@ -2111,7 +2112,7 @@ emitPairVoidCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     if len(node.kids) < 2:
-        out.ctx = addGap(ctx = out.ctx, gap = "双参直呼缺操作数")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("双参直呼缺操作数"))
         return out
     let first: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
     let second: ExprOut = emitExpr(ctx = first.ctx, module = module, nodeId = node.kids[1])
@@ -2216,7 +2217,7 @@ emitArrayPopCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (E
     var out: ExprOut = ExprOut()
     let kids: Array<I32> = ir.irTypeAt(pool = module.types, id = node.typeId).kids
     if len(kids) < 2:
-        out.ctx = addGap(ctx = ctx, gap = "出栈结果缺数组或元素类型")
+        out.ctx = addGap(ctx = ctx, gap = diagnosticsModule.textKey("出栈结果缺数组或元素类型"))
         return out
     let resultArrayType: I32 = kids[0]
     let popElemType: I32 = kids[1]
@@ -2472,17 +2473,17 @@ emitChanNew|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOu
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     if node.typeId < 0 || node.typeId >= ir.irTypeCount(module.types):
-        out.ctx = addGap(ctx = out.ctx, gap = "通道构造缺类型")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道构造缺类型"))
         return out
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(entry.kids) != 1:
-        out.ctx = addGap(ctx = out.ctx, gap = "通道构造缺元素类型")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道构造缺元素类型"))
         return out
     let elemType: I32 = entry.kids[0]
     let widthText: String = elementWidthText(pool = module.types, typeId = elemType, pointerBytes = out.ctx.pointerBytes)
     let tag: I32 = arrayElementTag(pool = module.types, typeId = elemType)
     if len(widthText) == 0 || tag < 0:
-        out.ctx = addGap(ctx = out.ctx, gap = "通道元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = elemType)))
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("通道元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = elemType)))]))
         return out
     var capText: String = "0"
     if len(node.kids) == 1:
@@ -2508,15 +2509,15 @@ emitChanMember|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name: St
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     if len(node.kids) < 1:
-        out.ctx = addGap(ctx = out.ctx, gap = "通道成员缺接收者")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道成员缺接收者"))
         return out
     let recvType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     if recvType < 0 || recvType >= ir.irTypeCount(module.types):
-        out.ctx = addGap(ctx = out.ctx, gap = "通道成员接收者类型缺失")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道成员接收者类型缺失"))
         return out
     let recvEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = recvType)
     if len(recvEntry.kids) != 1:
-        out.ctx = addGap(ctx = out.ctx, gap = "通道成员缺元素类型")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道成员缺元素类型"))
         return out
     let elemType: I32 = recvEntry.kids[0]
     let member: String = name.substring(5, len(name))
@@ -2527,7 +2528,7 @@ emitChanMember|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name: St
     let chan: String = chanOut.text
     if member == "send" || member == "sendWithin" || member == "trySend":
         if len(node.kids) < 2:
-            out.ctx = addGap(ctx = out.ctx, gap = "通道发送缺元素")
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道发送缺元素"))
             return out
         let boxSlot: ExprOut = allocSlot(ctx = out.ctx, typeName = spelling)
         out.ctx = boxSlot.ctx
@@ -2703,7 +2704,7 @@ emitChanMember|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name: St
             appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_len(ptr " + chan + ")")
             out.text = raw
             return out
-    out.ctx = addGap(ctx = out.ctx, gap = "通道成员 " + member)
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("通道成员 {0}", [diagnosticsModule.textRaw(member)]))
     return out
 
 ; 句柄字：把 ptr 句柄转成运行时收的 i64 字，带回更新后的上下文与临时名。
@@ -2727,7 +2728,7 @@ emitCondvarMember|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name:
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     if len(node.kids) < 1:
-        out.ctx = addGap(ctx = out.ctx, gap = "条件变量成员缺接收者")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("条件变量成员缺接收者"))
         return out
     let member: String = name.substring(8, len(name))
     let recv: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
@@ -2736,7 +2737,7 @@ emitCondvarMember|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name:
     out.ctx = condWord.ctx
     if member == "wait" || member == "waitWithin":
         if len(node.kids) < 2:
-            out.ctx = addGap(ctx = out.ctx, gap = "条件变量等待缺锁")
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("条件变量等待缺锁"))
             return out
         let mutex: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
         out.ctx = mutex.ctx
@@ -2770,7 +2771,7 @@ emitCondvarMember|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name:
         appendLine(sink = out.ctx.lines, text = "  call void @pini_cond_broadcast(i64 " + condWord.text + ")")
         out.text = ""
         return out
-    out.ctx = addGap(ctx = out.ctx, gap = "条件变量成员 " + member)
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("条件变量成员 {0}", [diagnosticsModule.textRaw(member)]))
     return out
 
 ; 多路等待：先排通道句柄区，再等运行时交付下标、有无值与元素字节；结果按可选与元组装。
@@ -2778,24 +2779,24 @@ emitChanSelect|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (Exp
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     if len(node.kids) < 2:
-        out.ctx = addGap(ctx = out.ctx, gap = "select 缺实参")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 缺实参"))
         return out
     if node.typeId < 0 || node.typeId >= ir.irTypeCount(module.types):
-        out.ctx = addGap(ctx = out.ctx, gap = "select 缺结果类型")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 缺结果类型"))
         return out
     let resultEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(resultEntry.kids) < 1:
-        out.ctx = addGap(ctx = out.ctx, gap = "select 结果缺元组")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 结果缺元组"))
         return out
     let pairType: I32 = resultEntry.kids[0]
     let pairEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = pairType)
     if len(pairEntry.kids) != 2:
-        out.ctx = addGap(ctx = out.ctx, gap = "select 结果缺下标与可选")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 结果缺下标与可选"))
         return out
     let optType: I32 = pairEntry.kids[1]
     let optEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = optType)
     if len(optEntry.kids) != 1:
-        out.ctx = addGap(ctx = out.ctx, gap = "select 可选缺元素类型")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 可选缺元素类型"))
         return out
     let elemType: I32 = optEntry.kids[0]
     var handles: String = ""
@@ -3031,7 +3032,7 @@ emitTryReadCall|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol:
 emitPointerLoad|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "指针读缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("指针读缺操作数"))
         return done
     let pointer: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = pointer.ctx
@@ -3048,7 +3049,7 @@ emitPointerLoad|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Ex
 emitPointerStore|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 2:
-        done.ctx = addGap(ctx = done.ctx, gap = "指针写缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("指针写缺操作数"))
         return done
     var element: I32 = -1
     let pointerType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
@@ -3057,7 +3058,7 @@ emitPointerStore|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
         if ir.irTypeTag(target.kind) == 21 && len(target.kids) > 0:
             element = target.kids[0]
     if element < 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "指针写缺元素类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("指针写缺元素类型"))
         return done
     let pointer: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = pointer.ctx
@@ -3171,12 +3172,12 @@ emitLazyRefConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -
     done.ctx = closure.ctx
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(entry.kids) != 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "惰性引用缺元素类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("惰性引用缺元素类型"))
         return done
     let element: I32 = entry.kids[0]
     let bytes: I32 = lazyRefBytes(pool = module.types, id = element)
     if bytes < 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "惰性引用元素不支持装箱")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("惰性引用元素不支持装箱"))
         return done
     let wrapper: String = ensureLazyRefWrapper(defs = done.ctx.lazyDefs, pool = module.types, element = element)
     let codeAt: I32 = done.ctx.temp
@@ -3351,7 +3352,7 @@ emitForeignDataAddress|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,)
 emitFileWrite|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 2:
-        done.ctx = addGap(ctx = done.ctx, gap = "文件写缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("文件写缺操作数"))
         return done
     let path: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = path.ctx
@@ -3391,7 +3392,7 @@ guardMissingRead|func(ctx: BodyCtx, handle: String,) -> (BodyCtx,):
 emitFileRead|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "文件读缺路径")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("文件读缺路径"))
         return done
     let path: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = path.ctx
@@ -3420,7 +3421,7 @@ emitReadLine|func(out: ExprOut, module: ir.IrModule,) -> (ExprOut,):
 emitTryUnitWrite|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 2:
-        done.ctx = addGap(ctx = done.ctx, gap = "可接住写缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("可接住写缺操作数"))
         return done
     let path: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = path.ctx
@@ -3476,7 +3477,7 @@ emitArrayLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
     let width: I32 = elementWidth(pool = module.types, typeId = elementType, pointerBytes = done.ctx.pointerBytes)
     let widthText: String = elementWidthText(pool = module.types, typeId = elementType, pointerBytes = done.ctx.pointerBytes)
     if len(widthText) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "数组元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = elementType)))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("数组元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = elementType)))]))
         return done
     useExtern(use = done.ctx.externs, name = "pini_array_create")
     let at: I32 = done.ctx.temp
@@ -3512,7 +3513,7 @@ emitElementSet|func(
     let widthText: String = elementWidthText(pool = module.types, typeId = elementType, pointerBytes = ctx.pointerBytes)
     let tag: I32 = arrayElementTag(pool = module.types, typeId = elementType)
     if len(widthText) == 0 || tag < 0:
-        out.ctx = addGap(ctx = out.ctx, gap = "元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = elementType)))
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = elementType)))]))
         return out
     let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = valueId)
     out.ctx = value.ctx
@@ -3540,7 +3541,7 @@ emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, el: Emi
     var done: ExprOut = out
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(entry.kids) < 2:
-        done.ctx = addGap(ctx = done.ctx, gap = "字典字面量缺键值类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字典字面量缺键值类型"))
         return done
     let keyType: I32 = entry.kids[0]
     let valueType: I32 = entry.kids[1]
@@ -3549,7 +3550,7 @@ emitDictLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, el: Emi
     let valueWidth: I32 = elementWidth(pool = module.types, typeId = valueType, pointerBytes = done.ctx.pointerBytes)
     let valueTag: I32 = elementTag(pool = module.types, typeId = valueType)
     if keyWidth == 0 || keyTag < 0 || valueWidth == 0 || valueTag < 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "字典条目装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = keyType)))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("字典条目装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = keyType)))]))
         return done
     let keyName: String = llvmTypeName(pool = module.types, typeId = keyType)
     let valueName: String = llvmTypeName(pool = module.types, typeId = valueType)
@@ -3588,13 +3589,13 @@ emitSetLiteral|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Exp
     var done: ExprOut = out
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(entry.kids) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "集合字面量缺元素类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("集合字面量缺元素类型"))
         return done
     let elementType: I32 = entry.kids[0]
     let width: I32 = elementWidth(pool = module.types, typeId = elementType, pointerBytes = done.ctx.pointerBytes)
     let tag: I32 = elementTag(pool = module.types, typeId = elementType)
     if width == 0 || tag < 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "集合元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = elementType)))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("集合元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = elementType)))]))
         return done
     useExtern(use = done.ctx.externs, name = "pini_set_create")
     let at: I32 = done.ctx.temp
@@ -3620,7 +3621,7 @@ emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valu
     let width: I32 = elementWidth(pool = module.types, typeId = valueType, pointerBytes = ctx.pointerBytes)
     let tag: I32 = elementTag(pool = module.types, typeId = valueType)
     if width == 0 || tag < 0:
-        out.ctx = addGap(ctx = out.ctx, gap = "集合元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = valueType)))
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("集合元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = valueType)))]))
         return out
     let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = valueId)
     out.ctx = value.ctx
@@ -3640,7 +3641,7 @@ emitSetAppend|func(ctx: BodyCtx, module: ir.IrModule, receiverText: String, valu
 emitSliceToArray|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "切片转数组缺接收者")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("切片转数组缺接收者"))
         return done
     let source: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = source.ctx
@@ -3656,16 +3657,16 @@ emitSliceToArray|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
 emitDictToArray|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "字典转数组缺接收者")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字典转数组缺接收者"))
         return done
     let arrayEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(arrayEntry.kids) != 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "字典转数组结果缺元素类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字典转数组结果缺元素类型"))
         return done
     let elemType: I32 = arrayEntry.kids[0]
     let pairEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = elemType)
     if len(pairEntry.kids) != 2:
-        done.ctx = addGap(ctx = done.ctx, gap = "字典转数组元素不是二元组")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字典转数组元素不是二元组"))
         return done
     let keyType: I32 = pairEntry.kids[0]
     let valueType: I32 = pairEntry.kids[1]
@@ -3782,17 +3783,17 @@ emitDictToArray|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Ex
 emitSetToArray|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "集合转数组缺接收者")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("集合转数组缺接收者"))
         return done
     let arrayEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
     if len(arrayEntry.kids) != 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "集合转数组结果缺元素类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("集合转数组结果缺元素类型"))
         return done
     let elemType: I32 = arrayEntry.kids[0]
     let widthText: String = elementWidthText(pool = module.types, typeId = elemType, pointerBytes = done.ctx.pointerBytes)
     let tag: I32 = arrayElementTag(pool = module.types, typeId = elemType)
     if len(widthText) == 0 || tag < 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "集合转数组元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = elemType)))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("集合转数组元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = elemType)))]))
         return done
     let source: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = source.ctx
@@ -3952,7 +3953,7 @@ emitEnumPrint|func(ctx: BodyCtx, module: ir.IrModule, text: String, typeId: I32,
     var out: BodyCtx = ctx
     let decl: IrDecl = ir.declAt(table = module.decls, typeId = typeId)
     if len(decl.cases) == 0:
-        return addGap(ctx = out, gap = "打印枚举缺用例表")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("打印枚举缺用例表"))
     let agg: String = llvmAggregateName(pool = module.types, typeId = typeId)
     ; 枚举值在运行时是指针，标签与载荷要先按聚合类型装回值再取。
     let loadId: I32 = out.temp
@@ -4044,7 +4045,7 @@ emitArrayPrint|func(ctx: BodyCtx, module: ir.IrModule, arrayText: String, elemTy
     let elemTag: I32 = typeTagAt(module = module, typeId = elemType)
     let printable: Bool = elemTag == 1 || elemTag == 2 || elemTag == 3 || elemTag == 4 || elemTag == 5
     if !printable && elemTag != 6 && elemTag != 7 && elemTag != 8 && elemTag != 9 && elemTag != 12 && elemTag != 16 && elemTag != 19:
-        out = addGap(ctx = out, gap = "打印数组元素 类别码 " + semantics.countText(elemTag))
+        out = addGap(ctx = out, gap = diagnosticsModule.textOf("打印数组元素 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(elemTag))]))
         return out
     useExtern(use = out.externs, name = "pini_array_len")
     useExtern(use = out.externs, name = "pini_array_get")
@@ -4111,7 +4112,7 @@ emitSetPrint|func(ctx: BodyCtx, module: ir.IrModule, setText: String, elemType: 
     let elemTag: I32 = typeTagAt(module = module, typeId = elemType)
     let printable: Bool = elemTag == 1 || elemTag == 2 || elemTag == 3 || elemTag == 4 || elemTag == 5
     if !printable && elemTag != 6 && elemTag != 7 && elemTag != 8 && elemTag != 9 && elemTag != 12 && elemTag != 16 && elemTag != 19:
-        out = addGap(ctx = out, gap = "打印集合元素 类别码 " + semantics.countText(elemTag))
+        out = addGap(ctx = out, gap = diagnosticsModule.textOf("打印集合元素 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(elemTag))]))
         return out
     useExtern(use = out.externs, name = "pini_set_len")
     useExtern(use = out.externs, name = "pini_set_at")
@@ -4271,18 +4272,18 @@ printAnyValue|func(ctx: BodyCtx, module: ir.IrModule, text: String, typeId: I32,
     if tag == 12 || tag == 30:
         let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
         if len(entry.kids) == 0:
-            return addGap(ctx = ctx, gap = "打印数组缺元素类型")
+            return addGap(ctx = ctx, gap = diagnosticsModule.textKey("打印数组缺元素类型"))
         return emitArrayPrint(ctx = ctx, module = module, arrayText = text, elemType = entry.kids[0])
     match tag:
         case 17:
             let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
             if len(entry.kids) == 0:
-                return addGap(ctx = ctx, gap = "打印集合缺元素类型")
+                return addGap(ctx = ctx, gap = diagnosticsModule.textKey("打印集合缺元素类型"))
             return emitSetPrint(ctx = ctx, module = module, setText = text, elemType = entry.kids[0])
         case 16:
             let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
             if len(entry.kids) < 2:
-                return addGap(ctx = ctx, gap = "打印字典缺键值类型")
+                return addGap(ctx = ctx, gap = diagnosticsModule.textKey("打印字典缺键值类型"))
             return emitDictPrint(ctx = ctx, module = module, dictText = text, keyType = entry.kids[0], valueType = entry.kids[1])
         case 19:
             return emitTuplePrint(ctx = ctx, module = module, text = text, typeId = typeId)
@@ -4329,7 +4330,7 @@ testLocTextOf|func(ctx: BodyCtx, node: I32,) -> (String,):
 ; 记录表容量 64：满了只置失败位，报告少几条但不改判定。
 emitAssert|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, nodeId: I32,) -> (BodyCtx,):
     if !ctx.testExit && node.op == 2:
-        return addGap(ctx = ctx, gap = "expect 只在测试里可用")
+        return addGap(ctx = ctx, gap = diagnosticsModule.textKey("expect 只在测试里可用"))
     var out: BodyCtx = ctx
     if !out.testExit:
         useExtern(use = out.externs, name = "pini_panic")
@@ -4398,7 +4399,7 @@ emitAssert|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, nodeId: I32,
 ; 按值陷阱：消息求值后走与断言失败同一条出口；测试模式登记本用例失败并退出该用例。
 emitPanicValue|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, nodeId: I32,) -> (BodyCtx,):
     if len(node.kids) == 0:
-        return addGap(ctx = ctx, gap = "panic 缺消息")
+        return addGap(ctx = ctx, gap = diagnosticsModule.textKey("panic 缺消息"))
     var out: BodyCtx = ctx
     let msg: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
     out = msg.ctx
@@ -4489,7 +4490,7 @@ emitConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Expr
     var done: ExprOut = out
     let agg: String = llvmAggregateName(pool = module.types, typeId = node.typeId)
     if len(agg) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "构造的类型不是名义类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("构造的类型不是名义类型"))
         return done
     let box: ExprOut = nominalAlloc(ctx = done.ctx, agg = agg, typeId = node.typeId)
     done.ctx = box.ctx
@@ -4528,14 +4529,14 @@ emitConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Expr
 emitConstantEnumText|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) != 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "常量枚举文本缺值操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("常量枚举文本缺值操作数"))
         return done
     let value: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = value.ctx
     let enumName: String = ir.textAt(module = module, id = node.text)
     let decl: IrDecl = ir.declByName(table = module.decls, name = enumName)
     if decl.constantUnderlying < 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "常量枚举文本引用非常量枚举 " + enumName)
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("常量枚举文本引用非常量枚举 {0}", [diagnosticsModule.textRaw(enumName)]))
         return done
     let underlying: String = llvmTypeName(pool = module.types, typeId = decl.constantUnderlying)
     let unknownAt: I32 = internString(pool = done.ctx.strings, value = "<unknown>")
@@ -4597,7 +4598,7 @@ emitEnumConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (
     var done: ExprOut = out
     let agg: String = llvmAggregateName(pool = module.types, typeId = node.typeId)
     if len(agg) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "枚举构造的类型不是枚举")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("枚举构造的类型不是枚举"))
         return done
     let box: ExprOut = nominalAlloc(ctx = done.ctx, agg = agg, typeId = node.typeId)
     done.ctx = box.ctx
@@ -4628,14 +4629,14 @@ emitEnumConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (
 emitFieldGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "字段读缺接收者")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字段读缺接收者"))
         return done
     let base: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = base.ctx
     let baseType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
     if len(agg) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "字段读的接收者不是名义类型")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字段读的接收者不是名义类型"))
         return done
     let at: ExprOut = slotPtr(ctx = done.ctx, agg = agg, base = base.text, slot = ir.fieldSlotIndex(table = module.slots, fieldIndex = node.op))
     done.ctx = at.ctx
@@ -4651,7 +4652,7 @@ emitFieldGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprO
 emitFieldStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if len(node.kids) < 2:
-        return addGap(ctx = out, gap = "字段写缺操作数")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("字段写缺操作数"))
     let base: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
     out = base.ctx
     let value: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[1])
@@ -4659,7 +4660,7 @@ emitFieldStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (Bod
     let baseType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
     if len(agg) == 0:
-        return addGap(ctx = out, gap = "字段写的接收者不是名义类型")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("字段写的接收者不是名义类型"))
     let at: ExprOut = slotPtr(ctx = out, agg = agg, base = base.text, slot = ir.fieldSlotIndex(table = module.slots, fieldIndex = node.op))
     out = at.ctx
     let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
@@ -4678,7 +4679,7 @@ emitFieldStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (Bod
 emitEnumTagGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "标签读缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("标签读缺操作数"))
         return done
     let base: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = base.ctx
@@ -4687,7 +4688,7 @@ emitEnumTagGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Exp
     if tag == 15:
         let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
         if len(agg) == 0:
-            done.ctx = addGap(ctx = done.ctx, gap = "标签读的枚举没有聚合名")
+            done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("标签读的枚举没有聚合名"))
             return done
         let at: ExprOut = slotPtr(ctx = done.ctx, agg = agg, base = base.text, slot = module.slots.headSlots)
         done.ctx = at.ctx
@@ -4709,14 +4710,14 @@ emitEnumTagGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Exp
         appendLine(sink = done.ctx.lines, text = "  " + name + " = trunc i64 " + wide + " to i32")
         done.text = name
         return done
-    done.ctx = addGap(ctx = done.ctx, gap = "标签读的操作数不是带标签值 类别码 " + semantics.countText(tag))
+    done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("标签读的操作数不是带标签值 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
     return done
 
 ; 载荷读：枚举按载荷窗口取格，结果按用例名分 ok 与错误字两格，可选只有一格。
 emitEnumPayloadGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "载荷读缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("载荷读缺操作数"))
         return done
     let base: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = base.ctx
@@ -4726,7 +4727,7 @@ emitEnumPayloadGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> 
     if tag == 15:
         let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
         if len(agg) == 0:
-            done.ctx = addGap(ctx = done.ctx, gap = "载荷读的枚举没有聚合名")
+            done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("载荷读的枚举没有聚合名"))
             return done
         let at: ExprOut = slotPtr(ctx = done.ctx, agg = agg, base = base.text, slot = module.slots.payloadBase + node.op)
         done.ctx = at.ctx
@@ -4749,7 +4750,7 @@ emitEnumPayloadGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> 
         appendLine(sink = done.ctx.lines, text = "  " + name + " = extractvalue " + agg + " " + base.text + ", " + semantics.countText(slot))
         done.text = name
         return done
-    done.ctx = addGap(ctx = done.ctx, gap = "载荷读的操作数不是带标签值 类别码 " + semantics.countText(tag))
+    done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("载荷读的操作数不是带标签值 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
     return done
 
 ; 可选构造：两槽聚合（标签 · 载荷），标签 some 记 0、none 记 1，与匹配面的固定标签同源。
@@ -4783,7 +4784,7 @@ emitTupleConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> 
 emitTupleIndexGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "元组成员读没有接收者")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("元组成员读没有接收者"))
         return done
     let base: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = base.ctx
@@ -4808,7 +4809,7 @@ emitOptionalConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) 
         done.text = tagged
         return done
     if len(node.kids) == 0:
-        done.ctx = addGap(ctx = done.ctx, gap = "可选构造缺载荷")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("可选构造缺载荷"))
         return done
     let one: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = one.ctx
@@ -4835,7 +4836,7 @@ emitOptionalConstruct|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) 
 emitOptionalGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 2:
-        done.ctx = addGap(ctx = done.ctx, gap = "宽容读缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("宽容读缺操作数"))
         return done
     let container: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = container.ctx
@@ -4848,7 +4849,7 @@ emitOptionalGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (Ex
     elif containerTag == 8:
         lenSymbol = "pini_string_count"
     else:
-        done.ctx = addGap(ctx = done.ctx, gap = "宽容读容器 类别码 " + semantics.countText(containerTag))
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("宽容读容器 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(containerTag))]))
         return done
     let agg: String = llvmTypeName(pool = module.types, typeId = node.typeId)
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
@@ -4968,7 +4969,7 @@ tailIndex|func(ctx: BodyCtx, containerText: String, indexText: String,) -> (Expr
 emitSubscriptGet|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 2:
-        done.ctx = addGap(ctx = done.ctx, gap = "下标读缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("下标读缺操作数"))
         return done
     let container: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = container.ctx
@@ -5009,7 +5010,7 @@ emitDictGet|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, containerTe
     let width: I32 = elementWidth(pool = module.types, typeId = keyType, pointerBytes = out.ctx.pointerBytes)
     let keyTag: I32 = elementTag(pool = module.types, typeId = keyType)
     if width == 0 || keyTag < 0:
-        out.ctx = addGap(ctx = out.ctx, gap = "字典键装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = keyType)))
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("字典键装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = keyType)))]))
         return out
     let keyName: String = llvmTypeName(pool = module.types, typeId = keyType)
     let box: ExprOut = allocSlot(ctx = out.ctx, typeName = keyName)
@@ -5085,7 +5086,7 @@ uniqueContainer|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOu
                 keyTag = elementTag(pool = module.types, typeId = keyType)
                 keyName = llvmTypeName(pool = module.types, typeId = keyType)
                 if keyWidth == 0 || keyTag < 0:
-                    out.ctx = addGap(ctx = out.ctx, gap = "独占化键装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = keyType)))
+                    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("独占化键装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = keyType)))]))
                     return out
             let subscript: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
             out.ctx = subscript.ctx
@@ -5111,7 +5112,7 @@ uniqueContainer|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOu
 emitSubscriptStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if len(node.kids) < 3:
-        return addGap(ctx = out, gap = "下标写缺操作数")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("下标写缺操作数"))
     let container: ExprOut = uniqueContainer(ctx = out, module = module, nodeId = node.kids[0])
     out = container.ctx
     let index: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[1])
@@ -5126,7 +5127,7 @@ emitSubscriptStore|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> 
         elemTag = elementTag(pool = module.types, typeId = node.typeId)
         widthText = semantics.countText(width)
     if len(widthText) == 0 || elemTag < 0:
-        return addGap(ctx = out, gap = "下标写元素装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = node.typeId)))
+        return addGap(ctx = out, gap = diagnosticsModule.textOf("下标写元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = node.typeId)))]))
     let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
     let box: ExprOut = allocSlot(ctx = out, typeName = typeName)
     out = box.ctx
@@ -5161,7 +5162,7 @@ emitDictStore|func(
     let keyWidth: I32 = elementWidth(pool = module.types, typeId = keyType, pointerBytes = out.pointerBytes)
     let keyTag: I32 = elementTag(pool = module.types, typeId = keyType)
     if keyWidth == 0 || keyTag < 0:
-        return addGap(ctx = out, gap = "字典写键装箱 类别码 " + semantics.countText(typeTagAt(module = module, typeId = keyType)))
+        return addGap(ctx = out, gap = diagnosticsModule.textOf("字典写键装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = keyType)))]))
     let keyName: String = llvmTypeName(pool = module.types, typeId = keyType)
     let keyBox: ExprOut = allocSlot(ctx = out, typeName = keyName)
     out = keyBox.ctx
@@ -5198,7 +5199,7 @@ storeHandleBack|func(ctx: BodyCtx, module: ir.IrModule, containerId: I32, text: 
 emitSliceCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 3:
-        done.ctx = addGap(ctx = done.ctx, gap = "切片缺操作数")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("切片缺操作数"))
         return done
     let container: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = container.ctx
@@ -5303,7 +5304,7 @@ emitShortCircuit|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (E
 emitStringUnaryCall|func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
     var done: ExprOut = out
     if len(node.kids) < 1:
-        done.ctx = addGap(ctx = done.ctx, gap = "字串一元成员缺接收者")
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字串一元成员缺接收者"))
         return done
     let receiver: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
     done.ctx = receiver.ctx
@@ -5382,7 +5383,7 @@ emitPiece|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,):
     var out: ExprOut = ExprOut()
     out.ctx = ctx
     if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
-        out.ctx = addGap(ctx = out.ctx, gap = "悬空插值段")
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("悬空插值段"))
         return out
     let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
     let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
@@ -5445,7 +5446,7 @@ renderValue|func(ctx: BodyCtx, module: ir.IrModule, text: String, typeId: I32,) 
         return out
     if tag == 12 || tag == 30:
         return renderArray(ctx = out.ctx, module = module, text = text, typeId = typeId)
-    out.ctx = addGap(ctx = out.ctx, gap = "插值段 类别码 " + semantics.countText(tag))
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("插值段 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
     return out
 
 ; 数组渲染：`[` 加逐元素递归再加 `]`，首个元素前不补分隔符，空数组得 `[]`。
@@ -5693,7 +5694,7 @@ emitStmt|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,):
 emitStmtCore|func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
-        return addGap(ctx = out, gap = "悬空语句")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("悬空语句"))
     let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
     match node.kind:
         case 101:
@@ -5836,7 +5837,7 @@ runDefersKeeping|func(ctx: BodyCtx, module: ir.IrModule, floor: I32, mark: I32,)
 emitJump|func(ctx: BodyCtx, module: ir.IrModule, depth: I32, isBreak: Bool,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if depth < 1 || depth > len(out.loopEnds):
-        return addGap(ctx = out, gap = "跳出深度 " + semantics.countText(depth))
+        return addGap(ctx = out, gap = diagnosticsModule.textOf("跳出深度 {0}", [diagnosticsModule.textRaw(semantics.countText(depth))]))
     let at: I32 = len(out.loopEnds) - depth
     out = runDefersKeeping(ctx = out, module = module, floor = at, mark = 0)
     var target: String = out.loopEnds[at]
@@ -5961,7 +5962,7 @@ emitWhile|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,
 emitForIn|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if len(node.kids) < 2:
-        return addGap(ctx = out, gap = "遍历缺目标或体")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("遍历缺目标或体"))
     let iterable: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
     out = iterable.ctx
     let iterText: String = iterable.text
@@ -5970,7 +5971,7 @@ emitForIn|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,
     out = forgetShare(ctx = out, name = iterText)
     let iterType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     if iterType < 0 || iterType >= ir.irTypeCount(module.types):
-        return addGap(ctx = out, gap = "遍历目标类型未定")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("遍历目标类型未定"))
     if !iterOwned:
         out = adoptValue(ctx = out, module = module, name = iterText, typeId = iterType, adopt = 3)
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = iterType)
@@ -5989,7 +5990,7 @@ emitForIn|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,
         if len(entry.kids) > 0:
             elemType = entry.kids[0]
     if elemType < 0 || kind == 2 && keyType < 0:
-        return addGap(ctx = out, gap = "遍历元素类型缺")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("遍历元素类型缺"))
     let elemName: String = llvmTypeName(pool = module.types, typeId = elemType)
     var firstType: I32 = elemType
     if kind == 2:
@@ -6132,13 +6133,13 @@ emitForBind|func(
 emitTry|func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
     var out: BodyCtx = ctx
     if len(node.kids) < 1:
-        return addGap(ctx = out, gap = "错误处理缺操作数")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("错误处理缺操作数"))
     let operand: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
     out = operand.ctx
     let owned: Bool = isHeld(ctx = out, name = operand.text)
     let typeId: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
     if typeId < 0 || typeId >= ir.irTypeCount(module.types):
-        return addGap(ctx = out, gap = "错误处理操作数类型未定")
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("错误处理操作数类型未定"))
     let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
     let aggregate: String = llvmTypeName(pool = module.types, typeId = typeId)
     var errSpelling: String = "i64"

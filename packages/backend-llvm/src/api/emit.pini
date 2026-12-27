@@ -5,6 +5,7 @@
 semantics = "../../../semantics"
 ir = "../../../ir"
 backend_kit = "../../../backend-kit"
+diagnosticsModule = "../../../diagnostics"
 
 ; 计划里的测试组：标签、包根绝对路径与它在选中清单里的那一段。
 (EmitTestGroup)
@@ -155,33 +156,33 @@ copyLines|func(sink: LineSink, from: Array<String>,) -> ():
     return
 
 ; 缺口合并：按类别全局去重，同一类只留一条；跨函数重复不再按函数计数。
-mergeGap|func(gaps: Array<String>, gap: String,) -> (Array<String>,):
+mergeGap|func(gaps: Array<diagnosticsModule.Text>, gap: diagnosticsModule.Text,) -> (Array<diagnosticsModule.Text>,):
     var i: I32 = 0
     while i < len(gaps):
-        if gaps[i] == gap:
+        if diagnosticsModule.sameText(left = gaps[i], right = gap):
             return gaps
         i = i + 1
     return gaps.append(gap)
 
 ; 重名定义：整图发射只留首个同名定义，第二份会被静默跳过，调用点便接到错的体。
 ; 有体重名即拒发并指出后一处；测试助手跨包重名靠这条在发射期显形。
-duplicateDefinition|func(module: ir.IrModule,) -> (String,):
+duplicateDefinition|func(module: ir.IrModule,) -> (diagnosticsModule.Text,):
     var seen: Array<String> = []
     var i: I32 = 0
     while i < len(module.functions):
         let fn: IrFunction = module.functions[i]
         if needsBody(fn = fn):
             if alreadyEmitted(names = seen, name = fn.name):
-                return fn.name + "（" + fn.sourceFile + "）"
+                return diagnosticsModule.textOf("{0}（{1}）", [diagnosticsModule.textRaw(fn.name), diagnosticsModule.textRaw(fn.sourceFile)])
             seen = seen.append(fn.name)
         i = i + 1
-    return ""
+    return diagnosticsModule.Text()
 
 ; 发射走一遍：字符串池、外部符号、缺口与已发函数名随函数表累积，两处入口共用这一份状态。
 {EmitPass}
 strings: StringPool = StringPool()
 externs: ExternUse = ExternUse()
-gaps: Array<String> = []
+gaps: Array<diagnosticsModule.Text> = []
 emitted: Array<String> = []
 lazyDefs: LazyRefDefs = LazyRefDefs()
 taskDefs: TaskDefs = TaskDefs()
@@ -374,25 +375,25 @@ emitConstants|func(sink: LineSink, extra: Array<String>, bundle: EmitPass,) -> (
     return
 
 ; 测试期重名：跳过不发射的非测试 main，多个可执行入口因此不互撞。
-duplicateDefinitionForTest|func(module: ir.IrModule,) -> (String,):
+duplicateDefinitionForTest|func(module: ir.IrModule,) -> (diagnosticsModule.Text,):
     var seen: Array<String> = []
     var i: I32 = 0
     while i < len(module.functions):
         let fn: IrFunction = module.functions[i]
         if needsBody(fn = fn) && !(fn.name == "main" && !fn.isTest):
             if alreadyEmitted(names = seen, name = fn.name):
-                return fn.name + "（" + fn.sourceFile + "）"
+                return diagnosticsModule.textOf("{0}（{1}）", [diagnosticsModule.textRaw(fn.name), diagnosticsModule.textRaw(fn.sourceFile)])
             seen = seen.append(fn.name)
         i = i + 1
-    return ""
+    return diagnosticsModule.Text()
 
 ; 发射：档次不是本机码即拒；缺口按类别去重，决定是否出文本。
 emitModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, module: ir.IrModule, using el: EmitLiterals,) -> (backend_kit.EmitResult,):
     if backend_kit.backendOutputCode(entry.output) != backend_kit.outputNativeCode as I32:
-        return backend_kit.failedEmit(detail = "LLVM 后端不接受档次 " + backend_kit.backendOutputName(entry.output))
-    let duplicate: String = duplicateDefinition(module = module)
-    if len(duplicate) > 0:
-        return backend_kit.failedEmit(detail = "同名函数重复定义：" + duplicate)
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textOf("LLVM 后端不接受档次 {0}", [diagnosticsModule.textRaw(backend_kit.backendOutputName(entry.output))]))
+    let duplicate: diagnosticsModule.Text = duplicateDefinition(module = module)
+    if diagnosticsModule.hasTextContent(duplicate):
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textOf("同名函数重复定义：{0}", [duplicate]))
     var sink: LineSink = LineSink()
     let head: Array<String> = llvmHeader(entry = entry, target = target)
     var i: I32 = 0
@@ -477,17 +478,17 @@ emitModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfi
 ; 测试发射：与普通发射同一条骨架，差别只在跳过非测试 main、追加跑器与报告常量。
 emitTestModule|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, module: ir.IrModule, plan: EmitTestPlan,) -> (backend_kit.EmitResult,):
     if backend_kit.backendOutputCode(entry.output) != backend_kit.outputNativeCode as I32:
-        return backend_kit.failedEmit(detail = "LLVM 后端不接受档次 " + backend_kit.backendOutputName(entry.output))
-    let duplicate: String = duplicateDefinitionForTest(module = module)
-    if len(duplicate) > 0:
-        return backend_kit.failedEmit(detail = "同名函数重复定义：" + duplicate)
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textOf("LLVM 后端不接受档次 {0}", [diagnosticsModule.textRaw(backend_kit.backendOutputName(entry.output))]))
+    let duplicate: diagnosticsModule.Text = duplicateDefinitionForTest(module = module)
+    if diagnosticsModule.hasTextContent(duplicate):
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textOf("同名函数重复定义：{0}", [duplicate]))
     if len(plan.selection) == 0:
-        return backend_kit.failedEmit(detail = "测试清单为空")
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textKey("测试清单为空"))
     if len(plan.fmtGroup) == 0 || len(plan.fmtFail) == 0 || len(plan.fmtResult) == 0:
-        return backend_kit.failedEmit(detail = "测试报告格式缺失")
-    let planError: String = testPlanError(module = module, plan = plan)
-    if len(planError) > 0:
-        return backend_kit.failedEmit(detail = planError)
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textKey("测试报告格式缺失"))
+    let planError: diagnosticsModule.Text = testPlanError(module = module, plan = plan)
+    if diagnosticsModule.hasTextContent(planError):
+        return backend_kit.failedEmit(detailText = planError)
     var sink: LineSink = LineSink()
     let head: Array<String> = llvmHeader(entry = entry, target = target)
     var i: I32 = 0
@@ -613,10 +614,10 @@ partitionGluesOf|func(releaseGlues: Array<String>, copyGlues: Array<String>, agg
 ; 分区发射：只出 owned 名单内的定义，其余有体函数出声明；胶水带 linkonce 以便分份链接。
 emitPartition|func(entry: backend_kit.BackendEntry, target: backend_kit.TargetProfile, module: ir.IrModule, owned: Array<String>, using el: EmitLiterals,) -> (backend_kit.EmitResult,):
     if backend_kit.backendOutputCode(entry.output) != backend_kit.outputNativeCode as I32:
-        return backend_kit.failedEmit(detail = "LLVM 后端不接受档次 " + backend_kit.backendOutputName(entry.output))
-    let duplicate: String = duplicateDefinition(module = module)
-    if len(duplicate) > 0:
-        return backend_kit.failedEmit(detail = "同名函数重复定义：" + duplicate)
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textOf("LLVM 后端不接受档次 {0}", [diagnosticsModule.textRaw(backend_kit.backendOutputName(entry.output))]))
+    let duplicate: diagnosticsModule.Text = duplicateDefinition(module = module)
+    if diagnosticsModule.hasTextContent(duplicate):
+        return backend_kit.failedEmit(detailText = diagnosticsModule.textOf("同名函数重复定义：{0}", [duplicate]))
     var sink: LineSink = LineSink()
     let head: Array<String> = llvmHeader(entry = entry, target = target)
     var i: I32 = 0
