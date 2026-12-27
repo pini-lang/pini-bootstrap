@@ -4,6 +4,7 @@
 [foreign_type|import]
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
 
 ; 位置：外部函数的形参、返回与外部数据符号；同一类型换个位置可能成立或不成立。
 [ForeignPosition]
@@ -30,7 +31,7 @@ kind: ForeignTypeErrorKind = .foreignTypeNotRepresentable
 file: String = ""
 offset: I32 = 0
 name: String = ""
-detail: String = ""
+detailText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 判型结果：错误表与失败标记；错误已按文件与偏移排序。
 (ForeignTypeCheck)
@@ -117,13 +118,13 @@ isForeignPosition|func(position: ForeignPosition, expected: ForeignPosition,) ->
     return foreignPositionName(position) == foreignPositionName(expected)
 
 ; 造错误：偏移取符号条目起点，理由只填一句，不拼文件名。
-makeForeignTypeError|func(kind: ForeignTypeErrorKind, file: String, offset: I32, name: String, detail: String,) -> (ForeignTypeError,):
+makeForeignTypeError|func(kind: ForeignTypeErrorKind, file: String, offset: I32, name: String, detailText: diagnosticsModule.Text,) -> (ForeignTypeError,):
     var out: ForeignTypeError = ForeignTypeError()
     out.kind = kind
     out.file = file
     out.offset = offset
     out.name = name
-    out.detail = detail
+    out.detailText = detailText
     return out
 
 ; 追加错误：结果其余字段原样保留，错误不中断后续条目。
@@ -133,10 +134,10 @@ appendForeignTypeError|func(
     offset: I32,
     kind: ForeignTypeErrorKind,
     name: String,
-    detail: String,
+    detailText: diagnosticsModule.Text,
 ) -> (ForeignTypeCheck,):
     var done: ForeignTypeCheck = out
-    done.errors = done.errors.append(makeForeignTypeError(kind = kind, file = unit.path, offset = offset, name = name, detail = detail))
+    done.errors = done.errors.append(makeForeignTypeError(kind = kind, file = unit.path, offset = offset, name = name, detailText = detailText))
     return done
 
 ; C 边界上的标量：只有 IR 有宽度的七种。
@@ -196,22 +197,22 @@ isConstantEnumName|func(units: Array<module_loader.CompilationUnit>, name: Strin
     return syntax.isEnumDeclCode(decl.kind) && declHasConstantCase(unit = unit, decl = decl)
 
 ; 类别理由：不在白名单内的名字，按类别给一句可读的原因。
-foreignClassReason|func(_kind: TypeClass,) -> (String,):
+foreignClassReason|func(_kind: TypeClass,) -> (diagnosticsModule.Text,):
     if isTypeClass(kind = _kind, expected = .typeClassStruct):
-        return "按值结构体没有 C 布局"
+        return diagnosticsModule.textKey("按值结构体没有 C 布局")
     if isTypeClass(kind = _kind, expected = .typeClassObject):
-        return "对象受 ARC 隔离"
+        return diagnosticsModule.textKey("对象受 ARC 隔离")
     if isTypeClass(kind = _kind, expected = .typeClassEnum):
-        return "枚举在 C 面没有稳定的标签布局"
+        return diagnosticsModule.textKey("枚举在 C 面没有稳定的标签布局")
     if isTypeClass(kind = _kind, expected = .typeClassOptional):
-        return "可选需要标签"
+        return diagnosticsModule.textKey("可选需要标签")
     if isTypeClass(kind = _kind, expected = .typeClassResult):
-        return "结果需要标签"
+        return diagnosticsModule.textKey("结果需要标签")
     if isTypeClass(kind = _kind, expected = .typeClassCollection):
-        return "集合没有 C 布局"
+        return diagnosticsModule.textKey("集合没有 C 布局")
     if isTypeClass(kind = _kind, expected = .typeClassGeneric):
-        return "泛型实例在 C 面没有布局"
-    return "不是 C 兼容标量或指针"
+        return diagnosticsModule.textKey("泛型实例在 C 面没有布局")
+    return diagnosticsModule.textKey("不是 C 兼容标量或指针")
 
 ; 标量位：`String` 只在形参位借出，其余按白名单两分。
 checkForeignScalar|func(
@@ -224,15 +225,15 @@ checkForeignScalar|func(
 ) -> (ForeignTypeCheck,):
     if typeName == "String":
         if isForeignPosition(position = position, expected = .foreignPositionData):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "外部数据符号只能是标量或指针")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textKey("外部数据符号只能是标量或指针"))
         if isForeignPosition(position = position, expected = .foreignPositionResult):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignStringInReturn, name = name, detail = "C 返回的指针归属不明，取回用 fromCString")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignStringInReturn, name = name, detailText = diagnosticsModule.textKey("C 返回的指针归属不明，取回用 fromCString"))
         return out
     if isForeignScalarName(typeName):
         return out
     if isWidthOutsideIR(typeName):
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeWidthNotInIR, name = name, detail = typeName)
-    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = typeName + " 不是 C 兼容标量")
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeWidthNotInIR, name = name, detailText = diagnosticsModule.textRaw(typeName))
+    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("{0} 不是 C 兼容标量", [diagnosticsModule.textRaw(typeName)]))
 
 ; 指针目标：标量与指针可继续递归；`String`、句柄、元组与名义类型都不是 C 指针目标。
 checkForeignPointerTarget|func(
@@ -249,27 +250,27 @@ checkForeignPointerTarget|func(
     let entry: TypeEntry = pool.entries[id]
     if isTypeClass(kind = entry.kind, expected = .typeClassScalar):
         if entry.name == "String":
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "`String` 只在形参位借出，不能作 `*T` 的目标")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textKey("`String` 只在形参位借出，不能作 `*T` 的目标"))
         if isForeignScalarName(entry.name):
             return out
         if isWidthOutsideIR(entry.name):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeWidthNotInIR, name = name, detail = entry.name)
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = entry.name + " 不能作 `*T` 的目标")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeWidthNotInIR, name = name, detailText = diagnosticsModule.textRaw(entry.name))
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("{0} 不能作 `*T` 的目标", [diagnosticsModule.textRaw(entry.name)]))
     if isTypeClass(kind = entry.kind, expected = .typeClassEnum):
         if len(foreignConstantEnumUnderlying(units = units, name = entry.name)) > 0:
             return out
         if isConstantEnumName(units = units, name = entry.name):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "`" + entry.name + "` 不能作 `*T` 的目标：常量枚举须声明实现 Raw 且底层为 Raw 标量")
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "`" + entry.name + "` 不能作 `*T` 的目标：普通枚举不是 Raw")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：常量枚举须声明实现 Raw 且底层为 Raw 标量", [diagnosticsModule.textRaw(entry.name)]))
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：普通枚举不是 Raw", [diagnosticsModule.textRaw(entry.name)]))
     if isTypeClass(kind = entry.kind, expected = .typeClassOpaque):
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "句柄是不透明指针，不能再套一层 `*`")
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textKey("句柄是不透明指针，不能再套一层 `*`"))
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         if len(entry.kids) == 0:
             return out
         return checkForeignPointerTarget(out = out, unit = unit, units = units, pool = pool, id = entry.kids[0], name = name, offset = offset)
     if len(rawPoolFailure(units = units, pool = pool, id = id, path = "", depth = 0)) == 0:
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = typeText(pool = pool, id = id) + " 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）")
-    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "指针目标只能是 C 标量或指针")
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("{0} 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）", [diagnosticsModule.textRaw(typeText(pool = pool, id = id))]))
+    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textKey("指针目标只能是 C 标量或指针"))
 
 ; 回调位：只收标量与指针；`Bool` 表示不同、`String` 与句柄没有回调侧的归属约定。
 checkForeignCallbackElement|func(
@@ -288,27 +289,27 @@ checkForeignCallbackElement|func(
     if isTypeClass(kind = entry.kind, expected = .typeClassEnum):
         let underlying: String = foreignConstantEnumUnderlying(units = units, name = entry.name)
         if len(underlying) == 0:
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "回调" + positionText + "的常量枚举须声明实现 Raw 且底层为 Raw 标量")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("回调{0}的常量枚举须声明实现 Raw 且底层为 Raw 标量", [diagnosticsModule.textKey(positionText)]))
         if underlying == "Bool":
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackBoolean, name = name, detail = positionText)
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackBoolean, name = name, detailText = diagnosticsModule.textKey(positionText))
         return out
     if isTypeClass(kind = entry.kind, expected = .typeClassScalar):
         if entry.name == "Bool":
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackBoolean, name = name, detail = positionText)
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackBoolean, name = name, detailText = diagnosticsModule.textKey(positionText))
         if entry.name == "String":
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "回调" + positionText + "不能写 String：C 传的是裸字节")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("回调{0}不能写 String：C 传的是裸字节", [diagnosticsModule.textKey(positionText)]))
         if isForeignScalarName(entry.name):
             return out
         if isWidthOutsideIR(entry.name):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeWidthNotInIR, name = name, detail = entry.name)
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "回调" + positionText + "只能是 C 标量或指针")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeWidthNotInIR, name = name, detailText = diagnosticsModule.textRaw(entry.name))
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("回调{0}只能是 C 标量或指针", [diagnosticsModule.textKey(positionText)]))
     if isTypeClass(kind = entry.kind, expected = .typeClassOpaque):
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "回调" + positionText + "不能出现句柄：计数要落在说定的那一侧")
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("回调{0}不能出现句柄：计数要落在说定的那一侧", [diagnosticsModule.textKey(positionText)]))
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         if len(entry.kids) == 0:
             return out
         return checkForeignPointerTarget(out = out, unit = unit, units = units, pool = pool, id = entry.kids[0], name = name, offset = offset)
-    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "回调" + positionText + "只能是 C 标量或指针")
+    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textOf("回调{0}只能是 C 标量或指针", [diagnosticsModule.textKey(positionText)]))
 
 ; 回调签名：逐个形参加至多一个返回；空返回按 `()` 处理，不算元组。
 checkForeignCallback|func(
@@ -352,11 +353,11 @@ checkForeignValue|func(
         if len(foreignConstantEnumUnderlying(units = units, name = entry.name)) > 0:
             return out
         if isConstantEnumName(units = units, name = entry.name):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "常量枚举须声明实现 Raw 且底层为 Raw 标量")
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = foreignClassReason(entry.kind))
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textKey("常量枚举须声明实现 Raw 且底层为 Raw 标量"))
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = foreignClassReason(entry.kind))
     if isTypeClass(kind = entry.kind, expected = .typeClassOpaque):
         if isForeignPosition(position = position, expected = .foreignPositionData):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "外部数据符号只能是标量或指针")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textKey("外部数据符号只能是标量或指针"))
         return out
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         if len(entry.kids) == 0:
@@ -364,13 +365,13 @@ checkForeignValue|func(
         return checkForeignPointerTarget(out = out, unit = unit, units = units, pool = pool, id = entry.kids[0], name = name, offset = offset)
     if isTypeClass(kind = entry.kind, expected = .typeClassFunction):
         if !isForeignPosition(position = position, expected = .foreignPositionParam):
-            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackOutsideParameter, name = name, detail = "返回位没有可持有的一等函数指针值")
+            return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignCallbackOutsideParameter, name = name, detailText = diagnosticsModule.textKey("返回位没有可持有的一等函数指针值"))
         return checkForeignCallback(out = out, unit = unit, units = units, pool = pool, entry = entry, name = name, offset = offset)
     if isTypeClass(kind = entry.kind, expected = .typeClassTuple):
         if len(entry.kids) == 0 && isForeignPosition(position = position, expected = .foreignPositionResult):
             return out
-        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = "元组不是 C 布局")
-    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detail = foreignClassReason(entry.kind))
+        return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = diagnosticsModule.textKey("元组不是 C 布局"))
+    return appendForeignTypeError(out = out, unit = unit, offset = offset, kind = .foreignTypeNotRepresentable, name = name, detailText = foreignClassReason(entry.kind))
 
 ; 标志：只认三个；未知、重复与放错位置各报一条，位置指向标志本身。
 checkForeignFlags|func(out: ForeignTypeCheck, unit: module_loader.CompilationUnit, symbol: syntax.DeclNode, name: String, isFunction: Bool,) -> (ForeignTypeCheck,):
@@ -382,15 +383,15 @@ checkForeignFlags|func(out: ForeignTypeCheck, unit: module_loader.CompilationUni
         let flag: DeclNode = unit.ast.decls[symbol.kids[i]]
         let text: String = decodeRange(bytes = bytes, start = flag.nameStart, end = flag.nameEnd)
         if !isKnownForeignFlag(text):
-            working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignFlagUnknown, name = text, detail = "可用的是 readonly / macro / varargs")
+            working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignFlagUnknown, name = text, detailText = diagnosticsModule.textKey("可用的是 readonly / macro / varargs"))
         elif containsFlagText(items = seen, name = text):
-            working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignFlagDuplicated, name = text, detail = name)
+            working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignFlagDuplicated, name = text, detailText = diagnosticsModule.textRaw(name))
         else:
             seen = seen.append(text)
             if isFunction && text != "varargs":
-                working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignFlagMisplaced, name = text, detail = "`|" + text + "` 只适用于数据符号")
+                working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignFlagMisplaced, name = text, detailText = diagnosticsModule.textOf("`|{0}` 只适用于数据符号", [diagnosticsModule.textRaw(text)]))
             if !isFunction && text == "varargs":
-                working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignVarargsOnNonFunction, name = name, detail = "数据符号没有调用点")
+                working = appendForeignTypeError(out = working, unit = unit, offset = flag.start, kind = .foreignVarargsOnNonFunction, name = name, detailText = diagnosticsModule.textKey("数据符号没有调用点"))
         i = i + 1
     return working
 
@@ -417,7 +418,7 @@ checkForeignSymbol|func(
         return working
     ; 宏常量只收标量：与头文件无关，写法本身不成立，故在声明处报，不降级。
     if !isFunction && containsFlagText(items = foreignFlagTexts(ast = unit.ast, bytes = bytes, decl = symbol), name = "macro") && !isForeignScalarType(pool = types.pool, id = typeId):
-        return appendForeignTypeError(out = working, unit = unit, offset = symbol.start, kind = .foreignMacroNotScalar, name = name, detail = "只收 I8 / U8 / I32 / I64 / U64 / F64 / Bool；字符串、指针与结构宏不进常量面")
+        return appendForeignTypeError(out = working, unit = unit, offset = symbol.start, kind = .foreignMacroNotScalar, name = name, detailText = diagnosticsModule.textKey("只收 I8 / U8 / I32 / I64 / U64 / F64 / Bool；字符串、指针与结构宏不进常量面"))
     if !isFunction:
         return checkForeignValue(out = working, unit = unit, units = units, pool = types.pool, id = typeId, position = .foreignPositionData, name = name, offset = symbol.start)
     let entry: TypeEntry = types.pool.entries[typeId]
