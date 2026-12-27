@@ -2,6 +2,7 @@
 ; 槽号是帧内偏移，实际位置由帧基址加偏移算出，故字段宽度只定单帧上限。
 ; 常量表与跳转目标都落在十四位内；扩展字随聚合族补，届时按溢出判据拼接。
 [code|import]
+diagnosticsModule = "../../../diagnostics"
 ir = "../../../ir"
 
 ; 翻译产物：一个函数一份，首次调用时建，之后只读。
@@ -201,7 +202,7 @@ evalInstruction|func(op: I32, a: I32, b: I32, c: I32, d: I32,) -> (I64,):
 
 ; 下标溢出：超限值装进字段后会被掩码截成另一个号，故在下标进字段之前就置失败位。
 ; 槽号另受单帧上限约束，这里只守常量表与跳转目标两类无界下标。
-evalFieldOverflow|func(emit: EvalEmit, what: String, value: I32,) -> (EvalEmit,):
+evalFieldOverflow|func(emit: EvalEmit, what: diagnosticsModule.Text, value: I32,) -> (EvalEmit,):
     var out: EvalEmit = emit
     if (value as I64) <= EvalMasks.fieldMask as I64:
         return out
@@ -338,7 +339,7 @@ evalPatchBlockJumps|func(emit: EvalEmit,) -> (EvalEmit,):
         let target: I32 = evalBlockStart(code = out.code, block = out.jumpBlock[i])
         if target < 0:
             out.failed = true
-            out.error = evalError(code = "E5-011", message = "块号不存在：" + evalTextOfInt(value = out.jumpBlock[i] as I64))
+            out.error = evalError(code = "E5-011", message = diagnosticsModule.textOf("块号不存在：{0}", [diagnosticsModule.textRaw(evalTextOfInt(value = out.jumpBlock[i] as I64))]))
             return out
         out = evalPatchJump(emit = out, at = at, target = target)
         i = i + 1
@@ -577,7 +578,7 @@ evalEmitAlloc|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     let slot: I32 = node.intValue as I32
     if evalHasDeclared(slots = out.declSlots, slot = slot):
         out.failed = true
-        out.error = evalError(code = "E5-011", message = "同一函数里两个声明落到同一槽：" + evalTextOfInt(value = slot as I64))
+        out.error = evalError(code = "E5-011", message = diagnosticsModule.textOf("同一函数里两个声明落到同一槽：{0}", [diagnosticsModule.textRaw(evalTextOfInt(value = slot as I64))]))
         return out
     out.declSlots = out.declSlots.append(slot)
     let temp: I32 = out.nextTemp
@@ -632,7 +633,7 @@ evalPatchJump|func(emit: EvalEmit, at: I32, target: I32,) -> (EvalEmit,):
     var out: EvalEmit = emit
     if at < 0 || at >= len(out.code.words):
         return out
-    out = evalFieldOverflow(emit = out, what = "跳转目标", value = target)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("跳转目标"), value = target)
     if out.failed:
         return out
     let word: I64 = out.code.words[at]
@@ -873,7 +874,7 @@ evalEmitInt|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEm
     var value: I64 = node.intValue
     if evalIsByteType(module = module, id = node.typeId):
         value = evalSignedByteOf(raw = value)
-    out = evalFieldOverflow(emit = out, what = "常量表", value = index)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("常量表"), value = index)
     if out.failed:
         return out
     out.code.constants = out.code.constants.append(value)
@@ -883,7 +884,7 @@ evalEmitInt|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEm
 evalEmitFloat|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     var out: EvalEmit = emit
     let index: I32 = len(out.code.floats)
-    out = evalFieldOverflow(emit = out, what = "浮点常量表", value = index)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("浮点常量表"), value = index)
     if out.failed:
         return out
     out.code.floats = out.code.floats.append(node.floatValue)
@@ -893,7 +894,7 @@ evalEmitFloat|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,)
 evalEmitText|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     var out: EvalEmit = emit
     let index: I32 = len(out.code.texts)
-    out = evalFieldOverflow(emit = out, what = "文本表", value = index)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("文本表"), value = index)
     if out.failed:
         return out
     out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
@@ -942,7 +943,7 @@ evalEmitConstantEnumText|func(module: ir.IrModule, node: ir.IrNode, target: I32,
     if len(node.kids) != 1:
         return evalFail(emit = out, error = evalGap(kindCode = node.kind, offset = -1))
     let index: I32 = len(out.code.texts)
-    out = evalFieldOverflow(emit = out, what = "文本表", value = index)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("文本表"), value = index)
     if out.failed:
         return out
     out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
@@ -1011,7 +1012,7 @@ evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
     if name == "pini_error_message":
         if len(node.kids) == 1:
             return evalEmitTextOp(module = module, node = node, target = target, sub = TextSubCodes.textSubErrorMessage as I32, emit = out)
-        return evalFail(emit = out, error = evalError(code = "E5-008", message = "值不可调用：" + name))
+        return evalFail(emit = out, error = evalError(code = "E5-008", message = diagnosticsModule.textOf("值不可调用：{0}", [diagnosticsModule.textRaw(name)])))
     let builtin: I32 = evalBuiltinOf(name = name)
     if builtin > 0:
         let first: I32 = out.nextTemp
@@ -1047,9 +1048,9 @@ evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
         let externIndex: I32 = evalExternIndex(module = module, name = name)
         if externIndex >= 0:
             if module.externs[externIndex].isVarargs:
-                return evalFail(emit = out, error = evalError(code = "E5-019", message = "变参只在原生通道成立：" + name))
+                return evalFail(emit = out, error = evalError(code = "E5-019", message = diagnosticsModule.textOf("变参只在原生通道成立：{0}", [diagnosticsModule.textRaw(name)])))
             if evalExternUsesHandle(module = module, index = externIndex):
-                return evalFail(emit = out, error = evalError(code = "E5-020", message = "字符串句柄只在原生通道与 build --shared 成立：" + name))
+                return evalFail(emit = out, error = evalError(code = "E5-020", message = diagnosticsModule.textOf("字符串句柄只在原生通道与 build --shared 成立：{0}", [diagnosticsModule.textRaw(name)])))
             let foreignCode: I32 = evalForeignOf(name = name)
             if foreignCode > 0:
                 let first: I32 = out.nextTemp
@@ -1062,11 +1063,10 @@ evalEmitCall|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: EvalE
                 out.nextTemp = first
                 return evalAppend(emit = out, word = evalInstruction(op = EvalCodes.opBuiltin as I32, a = target, b = first, c = count, d = foreignCode))
             ; 声明过却没有码：说清差在哪一层，不退回「值不可调用」那种笼统口径。
-            let reason: String = evalForeignUnwiredReason(name = name)
-            if len(reason) > 0:
-                let message: String = "外来符号未接入解释面：" + name + "（" + reason + "）"
-                return evalFail(emit = out, error = evalError(code = "E5-011", message = message))
-        return evalFail(emit = out, error = evalError(code = "E5-008", message = "值不可调用：" + name))
+            let reason: diagnosticsModule.Text = evalForeignUnwiredReason(name = name)
+            if diagnosticsModule.hasTextContent(reason):
+                return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textOf("外来符号未接入解释面：{0}（{1}）", [diagnosticsModule.textRaw(name), reason])))
+        return evalFail(emit = out, error = evalError(code = "E5-008", message = diagnosticsModule.textOf("值不可调用：{0}", [diagnosticsModule.textRaw(name)])))
     let base: I32 = out.nextTemp
     let argc: I32 = len(node.kids)
     out.nextTemp = base + argc
@@ -1229,7 +1229,7 @@ evalEmitPayloadGet|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit:
 evalEmitPanic|func(module: ir.IrModule, node: ir.IrNode, nodeId: I32, emit: EvalEmit,) -> (EvalEmit,):
     var out: EvalEmit = emit
     let index: I32 = len(out.code.texts)
-    out = evalFieldOverflow(emit = out, what = "陷阱文本表", value = index)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("陷阱文本表"), value = index)
     if out.failed:
         return out
     out.code.texts = out.code.texts.append(ir.textAt(module = module, id = node.text))
@@ -1262,7 +1262,7 @@ evalEmitAssert|func(module: ir.IrModule, node: ir.IrNode, nodeId: I32, emit: Eva
         let msgNode: IrNode = ir.irNodeAt(pool = module.nodes, id = node.kids[1])
         message = ir.textAt(module = module, id = msgNode.text)
     let index: I32 = len(out.code.texts)
-    out = evalFieldOverflow(emit = out, what = "断言文本表", value = index)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("断言文本表"), value = index)
     if out.failed:
         return out
     out.code.texts = out.code.texts.append(message)
@@ -1393,7 +1393,7 @@ evalEmitSubscriptStore|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit
     elif base.kind == ir.irExprTag(.irFieldGet):
         out = evalEmitExpr(module = module, nodeId = baseId, target = holder, emit = out)
     else:
-        return evalFail(emit = out, error = evalError(code = "E5-011", message = "解释后端尚不支持该位置的下标写"))
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textKey("解释后端尚不支持该位置的下标写")))
     var containers: Array<I32> = [holder]
     var indices: Array<I32> = []
     ; 下钻前先把这一层占为己有：共享时换盒，后面改叶子才不会改到别名那份。
@@ -1438,12 +1438,12 @@ evalEmitWriteBack|func(module: ir.IrModule, siteId: I32, value: I32, emit: EvalE
         out = evalEmitExpr(module = module, nodeId = node.kids[0], target = receiver, emit = out)
         out.nextTemp = receiver
         return evalAppend(emit = out, word = evalInstruction(op = EvalCodes.opFieldSet as I32, a = receiver, b = value, c = node.op, d = EvalCodes.adoptKeepOld as I32))
-    return evalFail(emit = out, error = evalError(code = "E5-011", message = "解释后端尚不支持该位置的写回"))
+    return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textKey("解释后端尚不支持该位置的写回")))
 
 ; 取址：槽号由降载期落在 intValue，翻译期原样进指令；扩展字按需处理，不截断槽号。
 evalEmitAddressOf|func(node: ir.IrNode, target: I32, emit: EvalEmit,) -> (EvalEmit,):
     if node.intValue < 0 || node.intValue > EvalMasks.fieldMask as I64:
-        return evalFail(emit = emit, error = evalError(code = "E5-011", message = "解释后端尚不支持超限的取址槽号"))
+        return evalFail(emit = emit, error = evalError(code = "E5-011", message = diagnosticsModule.textKey("解释后端尚不支持超限的取址槽号")))
     let word: I64 = evalInstruction(op = EvalCodes.opAddress as I32, a = target, b = 0, c = 0, d = node.intValue as I32)
     return evalAppend(emit = emit, word = word)
 
@@ -1478,7 +1478,7 @@ evalEmitRecordConstruct|func(module: ir.IrModule, node: ir.IrNode, target: I32, 
     var out: EvalEmit = emit
     let kind: I32 = evalRecordKindOf(module = module, typeId = node.typeId)
     if kind == 0:
-        return evalFail(emit = out, error = evalError(code = "E5-011", message = "解释后端尚不支持该名义类型"))
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textKey("解释后端尚不支持该名义类型")))
     out = evalAppend(emit = out, word = evalInstruction(op = EvalCodes.opNewRecord as I32, a = target, b = node.typeId, c = kind, d = 0))
     var k: I32 = 0
     while k + 1 < len(node.kids):
@@ -1528,7 +1528,7 @@ evalEmitGiven|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: Eval
     if fn < 0:
         fn = evalFindFunction(module = module, name = "__given_make_" + ir.mangleName(name = entry.name))
     if fn < 0:
-        return evalFail(emit = out, error = evalError(code = "E5-011", message = "给定实例缺构造函数：" + entry.name))
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textOf("给定实例缺构造函数：{0}", [diagnosticsModule.textRaw(entry.name)])))
     return evalAppend(emit = out, word = evalInstruction(op = EvalCodes.opGiven as I32, a = target, b = node.typeId, c = fn, d = 0))
 
 ; 弱引用构造：目标算进临时槽，只记下标。
@@ -1568,7 +1568,7 @@ evalEmitTry|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Eval
     let zero: I32 = out.nextTemp
     out.nextTemp = zero + 1
     let constAt: I32 = len(out.code.constants)
-    out = evalFieldOverflow(emit = out, what = "常量表", value = constAt)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("常量表"), value = constAt)
     if out.failed:
         return out
     out.code.constants = out.code.constants.append(0)
@@ -1619,7 +1619,7 @@ evalEmitClosureLiteral|func(module: ir.IrModule, node: ir.IrNode, target: I32, e
     let name: String = ir.textAt(module = module, id = node.text)
     let fn: I32 = evalFindFunction(module = module, name = name)
     if fn < 0:
-        return evalFail(emit = out, error = evalError(code = "E5-011", message = "闭包缺合成函数：" + name))
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textOf("闭包缺合成函数：{0}", [diagnosticsModule.textRaw(name)])))
     out = evalAppend(emit = out, word = evalInstruction(op = EvalCodes.opClosure as I32, a = target, b = fn, c = 0, d = 0))
     var i: I32 = 0
     while i < len(node.captureSlots):
@@ -1637,7 +1637,7 @@ evalEmitFunctionValue|func(module: ir.IrModule, node: ir.IrNode, target: I32, em
     if fn < 0:
         fn = evalFindFunction(module = module, name = name)
     if fn < 0:
-        return evalFail(emit = out, error = evalError(code = "E5-011", message = "函数值缺目标函数：" + name))
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textOf("函数值缺目标函数：{0}", [diagnosticsModule.textRaw(name)])))
     return evalAppend(emit = out, word = evalInstruction(op = EvalCodes.opClosure as I32, a = target, b = fn, c = 0, d = 0))
 
 ; 间接调用：被调方与实参各算进连续临时槽，指令带起始槽与个数。
@@ -1706,7 +1706,7 @@ evalEmitLazyValue|func(module: ir.IrModule, node: ir.IrNode, target: I32, emit: 
 evalEmitForIn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (EvalEmit,):
     var out: EvalEmit = emit
     if len(node.kids) < 2:
-        return evalFail(emit = out, error = evalError(code = "E5-011", message = "遍历缺目标或体"))
+        return evalFail(emit = out, error = evalError(code = "E5-011", message = diagnosticsModule.textKey("遍历缺目标或体")))
     let kind: I32 = node.op
     let iterSlot: I32 = out.nextTemp
     out.nextTemp = iterSlot + 1
@@ -1714,7 +1714,7 @@ evalEmitForIn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     let idxSlot: I32 = out.nextTemp
     out.nextTemp = idxSlot + 1
     let zeroAt: I32 = len(out.code.constants)
-    out = evalFieldOverflow(emit = out, what = "常量表", value = zeroAt)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("常量表"), value = zeroAt)
     if out.failed:
         return out
     out.code.constants = out.code.constants.append(0)
@@ -1726,7 +1726,7 @@ evalEmitForIn|func(module: ir.IrModule, node: ir.IrNode, emit: EvalEmit,) -> (Ev
     let oneSlot: I32 = out.nextTemp
     out.nextTemp = oneSlot + 1
     let oneAt: I32 = len(out.code.constants)
-    out = evalFieldOverflow(emit = out, what = "常量表", value = oneAt)
+    out = evalFieldOverflow(emit = out, what = diagnosticsModule.textKey("常量表"), value = oneAt)
     if out.failed:
         return out
     out.code.constants = out.code.constants.append(1)

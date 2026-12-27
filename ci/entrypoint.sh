@@ -65,6 +65,9 @@ run_body() {
     "诊断消息目录门禁")
         # 双语消息目录由消息表生成：源码模板改了而目录没重生成时这里先红。
         python3 tools/gen-diagnostics-messages.py --check
+        # 键面全登记、未登记中文只在白名单；门禁自身自检先证判据会开火。
+        python3 tools/diagnostics-cjk-scan.py --self-test
+        python3 tools/diagnostics-cjk-scan.py
         ;;
     "IR 契约清单门禁")
         # 清单表由种子里的契约生成：契约加了节点而没重新生成时先红。
