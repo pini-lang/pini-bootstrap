@@ -3,6 +3,7 @@
 [raw_type|import]
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
 
 ; 类型所在位置：单元下标与声明节点下标（decls 池下标）；未找到时 unit 为 -1。
 (RawTypeLoc)
@@ -17,16 +18,16 @@ isRawScalarName|func(_name: String,) -> (Bool,):
         return true
     return false
 
-rawMemberJoin|func(prefix: String, name: String,) -> (String,):
-    if len(prefix) == 0:
+rawMemberJoin|func(prefix: diagnosticsModule.Text, name: diagnosticsModule.Text,) -> (diagnosticsModule.Text,):
+    if !diagnosticsModule.hasTextContent(prefix):
         return name
-    return prefix + "." + name
+    return diagnosticsModule.textOf("{0}.{1}", [prefix, name])
 
 ; 失败文案：与宿主 rawFailureDetail 同形，路径为空指类型自身不成立。
-rawFailureText|func(path: String, typeName: String,) -> (String,):
-    if len(path) == 0:
-        return "成员类型 " + typeName + " 不是 Raw 类型"
-    return "字段 / 成员 " + path + " 的类型 " + typeName + " 不是 Raw 类型"
+rawFailureText|func(path: diagnosticsModule.Text, typeName: diagnosticsModule.Text,) -> (diagnosticsModule.Text,):
+    if !diagnosticsModule.hasTextContent(path):
+        return diagnosticsModule.textOf("成员类型 {0} 不是 Raw 类型", [typeName])
+    return diagnosticsModule.textOf("字段 / 成员 {0} 的类型 {1} 不是 Raw 类型", [path, typeName])
 
 ; 按名字找名义类型声明（结构 / 对象 / 枚举 / 给定）；跨单元同包查找。
 rawFindTypeDecl|func(units: Array<module_loader.CompilationUnit>, name: String,) -> (RawTypeLoc,):
@@ -118,119 +119,119 @@ rawPointerTargetNode|func(units: Array<CompilationUnit>, unit: CompilationUnit, 
     return false
 
 ; AST 类型节点的结构失败文案；通过答空串。depth 防递归类型无限下钻。
-rawAstNodeFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, node: I32, path: String, depth: I32,) -> (String,):
+rawAstNodeFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, node: I32, path: diagnosticsModule.Text, depth: I32,) -> (diagnosticsModule.Text,):
     if node < 0 || node >= len(unit.ast.types) || depth > 12:
-        return ""
+        return diagnosticsModule.Text()
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     let n: TypeNode = unit.ast.typeAt(node)
     if syntax.isNamedTypeCode(n.kind):
         let name: String = decodeRange(bytes = bytes, start = n.nameStart, end = n.nameEnd)
         if isRawScalarName(name):
-            return ""
+            return diagnosticsModule.Text()
         let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = name)
         if loc.unit < 0:
-            return rawFailureText(path = path, typeName = name)
+            return rawFailureText(path = path, typeName = diagnosticsModule.textRaw(name))
         let ownerUnit: CompilationUnit = units[loc.unit]
         let ownerDecl: DeclNode = ownerUnit.ast.decls[loc.decl]
         if syntax.isObjectDeclCode(ownerDecl.kind):
-            return rawFailureText(path = path, typeName = "object " + name)
+            return rawFailureText(path = path, typeName = diagnosticsModule.textOf("object {0}", [diagnosticsModule.textRaw(name)]))
         if syntax.isEnumDeclCode(ownerDecl.kind):
             if !declHasConstantCase(unit = ownerUnit, decl = ownerDecl):
-                return rawFailureText(path = path, typeName = "枚举 " + name)
+                return rawFailureText(path = path, typeName = diagnosticsModule.textOf("枚举 {0}", [diagnosticsModule.textRaw(name)]))
             let underlying: String = firstConstantScalarName(unit = ownerUnit, bytes = module_loader.unitBytes(ownerUnit), decl = ownerDecl)
             if !isRawScalarName(underlying):
-                return rawFailureText(path = path, typeName = "枚举 " + name)
+                return rawFailureText(path = path, typeName = diagnosticsModule.textOf("枚举 {0}", [diagnosticsModule.textRaw(name)]))
             if !rawDeclaresRaw(units = units, typeName = name, loc = loc):
-                return rawFailureText(path = path, typeName = name + "（未声明实现 Raw）")
-            return ""
+                return rawFailureText(path = path, typeName = diagnosticsModule.textOf("{0}（未声明实现 Raw）", [diagnosticsModule.textRaw(name)]))
+            return diagnosticsModule.Text()
         if !rawDeclaresRaw(units = units, typeName = name, loc = loc):
-            return rawFailureText(path = path, typeName = name + "（未声明实现 Raw）")
+            return rawFailureText(path = path, typeName = diagnosticsModule.textOf("{0}（未声明实现 Raw）", [diagnosticsModule.textRaw(name)]))
         return rawFieldsFailure(units = units, unit = ownerUnit, decl = ownerDecl, path = path, depth = depth + 1)
     if syntax.isPointerTypeCode(n.kind):
         if len(n.kids) != 1:
-            return rawFailureText(path = path, typeName = "指针目标")
+            return rawFailureText(path = path, typeName = diagnosticsModule.textKey("指针目标"))
         if !rawPointerTargetNode(units = units, unit = unit, bytes = bytes, node = n.kids[0]):
             let target: TypeNode = unit.ast.typeAt(n.kids[0])
             let targetName: String = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
-            return rawFailureText(path = path, typeName = "指针目标 " + targetName)
+            return rawFailureText(path = path, typeName = diagnosticsModule.textOf("指针目标 {0}", [diagnosticsModule.textRaw(targetName)]))
         if syntax.isPointerTypeCode(unit.ast.typeAt(n.kids[0]).kind):
-            return rawAstNodeFailure(units = units, unit = unit, node = n.kids[0], path = rawMemberJoin(prefix = path, name = "指针目标"), depth = depth + 1)
-        return ""
+            return rawAstNodeFailure(units = units, unit = unit, node = n.kids[0], path = rawMemberJoin(prefix = path, name = diagnosticsModule.textKey("指针目标")), depth = depth + 1)
+        return diagnosticsModule.Text()
     if syntax.isTupleTypeCode(n.kind):
         var i: I32 = 0
         while i < len(n.kids):
-            let f: String = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = "第 " + countText(i + 1) + " 个元素"), depth = depth + 1)
-            if len(f) > 0:
+            let f: diagnosticsModule.Text = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = diagnosticsModule.textOf("第 {0} 个元素", [diagnosticsModule.textRaw(countText(i + 1))])), depth = depth + 1)
+            if diagnosticsModule.hasTextContent(f):
                 return f
             i = i + 1
-        return ""
+        return diagnosticsModule.Text()
     if syntax.isOptionalTypeCode(n.kind) || syntax.isResultTypeCode(n.kind):
         var i: I32 = 0
         while i < len(n.kids):
-            let f: String = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = "实参 " + countText(i + 1)), depth = depth + 1)
-            if len(f) > 0:
+            let f: diagnosticsModule.Text = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = diagnosticsModule.textOf("实参 {0}", [diagnosticsModule.textRaw(countText(i + 1))])), depth = depth + 1)
+            if diagnosticsModule.hasTextContent(f):
                 return f
             i = i + 1
-        return ""
+        return diagnosticsModule.Text()
     if syntax.isGenericTypeCode(n.kind):
         let gname: String = decodeRange(bytes = bytes, start = n.nameStart, end = n.nameEnd)
         if gname == "Optional" || gname == "Result":
             var i: I32 = 0
             while i < len(n.kids):
-                let f: String = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = gname + " 第 " + countText(i + 1) + " 个实参"), depth = depth + 1)
-                if len(f) > 0:
+                let f: diagnosticsModule.Text = rawAstNodeFailure(units = units, unit = unit, node = n.kids[i], path = rawMemberJoin(prefix = path, name = diagnosticsModule.textOf("{0} 第 {1} 个实参", [diagnosticsModule.textRaw(gname), diagnosticsModule.textRaw(countText(i + 1))])), depth = depth + 1)
+                if diagnosticsModule.hasTextContent(f):
                     return f
                 i = i + 1
-            return ""
-        return rawFailureText(path = path, typeName = gname)
-    return rawFailureText(path = path, typeName = "函数 / 其他类型")
+            return diagnosticsModule.Text()
+        return rawFailureText(path = path, typeName = diagnosticsModule.textRaw(gname))
+    return rawFailureText(path = path, typeName = diagnosticsModule.textKey("函数 / 其他类型"))
 
 ; 字段逐个校验：按声明序，命中首个不满足项。
-rawFieldsFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, decl: DeclNode, path: String, depth: I32,) -> (String,):
+rawFieldsFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, decl: DeclNode, path: diagnosticsModule.Text, depth: I32,) -> (diagnosticsModule.Text,):
     let bytes: Array<U8> = module_loader.unitBytes(unit)
     var i: I32 = 0
     while i < len(decl.kids):
         let kid: DeclNode = unit.ast.decls[decl.kids[i]]
         if syntax.isFieldDeclCode(kid.kind):
             let fname: String = decodeRange(bytes = bytes, start = kid.nameStart, end = kid.nameEnd)
-            let child: String = rawMemberJoin(prefix = path, name = fname)
+            let child: diagnosticsModule.Text = rawMemberJoin(prefix = path, name = diagnosticsModule.textRaw(fname))
             if kid.typeId >= 0:
-                let f: String = rawAstNodeFailure(units = units, unit = unit, node = kid.typeId, path = child, depth = depth + 1)
-                if len(f) > 0:
+                let f: diagnosticsModule.Text = rawAstNodeFailure(units = units, unit = unit, node = kid.typeId, path = child, depth = depth + 1)
+                if diagnosticsModule.hasTextContent(f):
                     return f
         i = i + 1
-    return ""
+    return diagnosticsModule.Text()
 
 ; 声明面入口：对象直接否；普通枚举否；常量枚举按底层 Raw 标量且声明实现 Raw；结构 / 给定逐字段校验。
-rawTypeDeclFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, decl: DeclNode, typeName: String,) -> (String,):
+rawTypeDeclFailure|func(units: Array<CompilationUnit>, unit: CompilationUnit, decl: DeclNode, typeName: String,) -> (diagnosticsModule.Text,):
     if syntax.isObjectDeclCode(decl.kind):
-        return rawFailureText(path = "", typeName = "object " + typeName)
+        return rawFailureText(path = diagnosticsModule.Text(), typeName = diagnosticsModule.textOf("object {0}", [diagnosticsModule.textRaw(typeName)]))
     if syntax.isEnumDeclCode(decl.kind):
         if !declHasConstantCase(unit = unit, decl = decl):
-            return rawFailureText(path = "", typeName = "枚举 " + typeName)
+            return rawFailureText(path = diagnosticsModule.Text(), typeName = diagnosticsModule.textOf("枚举 {0}", [diagnosticsModule.textRaw(typeName)]))
         let underlying: String = firstConstantScalarName(unit = unit, bytes = module_loader.unitBytes(unit), decl = decl)
         if !isRawScalarName(underlying):
-            return rawFailureText(path = "", typeName = "枚举 " + typeName)
+            return rawFailureText(path = diagnosticsModule.Text(), typeName = diagnosticsModule.textOf("枚举 {0}", [diagnosticsModule.textRaw(typeName)]))
         let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = typeName)
         if loc.unit < 0 || !rawDeclaresRaw(units = units, typeName = typeName, loc = loc):
-            return rawFailureText(path = "", typeName = typeName + "（未声明实现 Raw）")
-        return ""
+            return rawFailureText(path = diagnosticsModule.Text(), typeName = diagnosticsModule.textOf("{0}（未声明实现 Raw）", [diagnosticsModule.textRaw(typeName)]))
+        return diagnosticsModule.Text()
     if !syntax.isStructDeclCode(decl.kind) && !syntax.isGivenDeclCode(decl.kind):
-        return rawFailureText(path = "", typeName = typeName)
-    return rawFieldsFailure(units = units, unit = unit, decl = decl, path = "", depth = 0)
+        return rawFailureText(path = diagnosticsModule.Text(), typeName = diagnosticsModule.textRaw(typeName))
+    return rawFieldsFailure(units = units, unit = unit, decl = decl, path = diagnosticsModule.Text(), depth = 0)
 
 ; 类型池条目判 Raw：供泛型约束求解；返回失败文案，通过答空串。
-rawPoolFailure|func(units: Array<CompilationUnit>, pool: TypePool, id: I32, path: String, depth: I32,) -> (String,):
+rawPoolFailure|func(units: Array<CompilationUnit>, pool: TypePool, id: I32, path: diagnosticsModule.Text, depth: I32,) -> (diagnosticsModule.Text,):
     if id < 0 || id >= len(pool.entries) || depth > 12:
-        return ""
+        return diagnosticsModule.Text()
     let entry: TypeEntry = pool.entries[id]
     if isTypeClass(kind = entry.kind, expected = .typeClassScalar):
         if isRawScalarName(entry.name):
-            return ""
-        return rawFailureText(path = path, typeName = entry.name)
+            return diagnosticsModule.Text()
+        return rawFailureText(path = path, typeName = diagnosticsModule.textRaw(entry.name))
     if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
         if len(entry.kids) != 1:
-            return rawFailureText(path = path, typeName = "指针")
+            return rawFailureText(path = path, typeName = diagnosticsModule.textKey("指针"))
         let target: TypeEntry = pool.entries[entry.kids[0]]
         var targetOk: Bool = false
         if isTypeClass(kind = target.kind, expected = .typeClassScalar) && isRawScalarName(target.name):
@@ -240,44 +241,44 @@ rawPoolFailure|func(units: Array<CompilationUnit>, pool: TypePool, id: I32, path
         elif isTypeClass(kind = target.kind, expected = .typeClassEnum) && rawConstantEnumTargetOk(units = units, name = target.name):
             targetOk = true
         if !targetOk:
-            return rawFailureText(path = path, typeName = "指针目标 " + typeText(pool = pool, id = entry.kids[0]))
+            return rawFailureText(path = path, typeName = diagnosticsModule.textOf("指针目标 {0}", [diagnosticsModule.textRaw(typeText(pool = pool, id = entry.kids[0]))]))
         if isTypeClass(kind = target.kind, expected = .typeClassPointer):
-            return rawPoolFailure(units = units, pool = pool, id = entry.kids[0], path = rawMemberJoin(prefix = path, name = "指针目标"), depth = depth + 1)
-        return ""
+            return rawPoolFailure(units = units, pool = pool, id = entry.kids[0], path = rawMemberJoin(prefix = path, name = diagnosticsModule.textKey("指针目标")), depth = depth + 1)
+        return diagnosticsModule.Text()
     if isTypeClass(kind = entry.kind, expected = .typeClassTuple):
         var i: I32 = 0
         while i < len(entry.kids):
-            let f: String = rawPoolFailure(units = units, pool = pool, id = entry.kids[i], path = rawMemberJoin(prefix = path, name = "第 " + countText(i + 1) + " 个元素"), depth = depth + 1)
-            if len(f) > 0:
+            let f: diagnosticsModule.Text = rawPoolFailure(units = units, pool = pool, id = entry.kids[i], path = rawMemberJoin(prefix = path, name = diagnosticsModule.textOf("第 {0} 个元素", [diagnosticsModule.textRaw(countText(i + 1))])), depth = depth + 1)
+            if diagnosticsModule.hasTextContent(f):
                 return f
             i = i + 1
-        return ""
+        return diagnosticsModule.Text()
     if isTypeClass(kind = entry.kind, expected = .typeClassOptional) || isTypeClass(kind = entry.kind, expected = .typeClassResult):
         var i: I32 = 0
         while i < len(entry.kids):
-            let f: String = rawPoolFailure(units = units, pool = pool, id = entry.kids[i], path = rawMemberJoin(prefix = path, name = "实参 " + countText(i + 1)), depth = depth + 1)
-            if len(f) > 0:
+            let f: diagnosticsModule.Text = rawPoolFailure(units = units, pool = pool, id = entry.kids[i], path = rawMemberJoin(prefix = path, name = diagnosticsModule.textOf("实参 {0}", [diagnosticsModule.textRaw(countText(i + 1))])), depth = depth + 1)
+            if diagnosticsModule.hasTextContent(f):
                 return f
             i = i + 1
-        return ""
+        return diagnosticsModule.Text()
     if isTypeClass(kind = entry.kind, expected = .typeClassStruct) || isTypeClass(kind = entry.kind, expected = .typeClassEnum):
         let loc: RawTypeLoc = rawFindTypeDecl(units = units, name = entry.name)
         if loc.unit < 0:
-            return rawFailureText(path = path, typeName = entry.name)
+            return rawFailureText(path = path, typeName = diagnosticsModule.textRaw(entry.name))
         let ownerUnit: CompilationUnit = units[loc.unit]
         let ownerDecl: DeclNode = ownerUnit.ast.decls[loc.decl]
         if syntax.isObjectDeclCode(ownerDecl.kind):
-            return rawFailureText(path = path, typeName = "object " + entry.name)
+            return rawFailureText(path = path, typeName = diagnosticsModule.textOf("object {0}", [diagnosticsModule.textRaw(entry.name)]))
         if syntax.isEnumDeclCode(ownerDecl.kind):
             if !declHasConstantCase(unit = ownerUnit, decl = ownerDecl):
-                return rawFailureText(path = path, typeName = "枚举 " + entry.name)
+                return rawFailureText(path = path, typeName = diagnosticsModule.textOf("枚举 {0}", [diagnosticsModule.textRaw(entry.name)]))
             let underlying: String = firstConstantScalarName(unit = ownerUnit, bytes = module_loader.unitBytes(ownerUnit), decl = ownerDecl)
             if !isRawScalarName(underlying):
-                return rawFailureText(path = path, typeName = "枚举 " + entry.name)
+                return rawFailureText(path = path, typeName = diagnosticsModule.textOf("枚举 {0}", [diagnosticsModule.textRaw(entry.name)]))
             if !rawDeclaresRaw(units = units, typeName = entry.name, loc = loc):
-                return rawFailureText(path = path, typeName = entry.name + "（未声明实现 Raw）")
-            return ""
+                return rawFailureText(path = path, typeName = diagnosticsModule.textOf("{0}（未声明实现 Raw）", [diagnosticsModule.textRaw(entry.name)]))
+            return diagnosticsModule.Text()
         if !rawDeclaresRaw(units = units, typeName = entry.name, loc = loc):
-            return rawFailureText(path = path, typeName = entry.name + "（未声明实现 Raw）")
+            return rawFailureText(path = path, typeName = diagnosticsModule.textOf("{0}（未声明实现 Raw）", [diagnosticsModule.textRaw(entry.name)]))
         return rawFieldsFailure(units = units, unit = ownerUnit, decl = ownerDecl, path = path, depth = depth + 1)
-    return rawFailureText(path = path, typeName = typeText(pool = pool, id = id))
+    return rawFailureText(path = path, typeName = diagnosticsModule.textRaw(typeText(pool = pool, id = id)))

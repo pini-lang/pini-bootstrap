@@ -4,6 +4,7 @@
 [variable|import]
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
 
 ; 语句错误：声明、赋值与分支循环共用一条通道，按类别给码。
 ; 前八类是声明与赋值，后五类是条件、遍历与跳出；位置一律指向语句或表达式起点。
@@ -28,15 +29,15 @@ storeReadonlyParamWrite
 storeReadonlyReceiverCall
 storeUsingParamWrite
 
-; 存储错误：类别、文件、源内偏移、相关名字、运算符与期望/实得文本。
+; 存储错误：类别、文件、源内偏移、相关名字、运算符与键控期望/实得文本。
 (StoreError)
 kind: StoreErrorKind = .storeValueMismatch
 file: String = ""
 offset: I32 = 0
 name: String = ""
 op: String = ""
-expected: String = ""
-got: String = ""
+expected: diagnosticsModule.Text = diagnosticsModule.Text()
+got: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 语句检查结果：池、类型表、作用域、错误、声明清单与循环深度；匹配诊断与延迟记录各有其表。
 ; 循环深度只数外层 while 与 for：进循环体加一，出循环还原；break 与 continue 靠它判位置。
@@ -166,8 +167,8 @@ makeStoreError|func(
     offset: I32,
     name: String,
     op: String,
-    expected: String,
-    got: String,
+    expected: diagnosticsModule.Text,
+    got: diagnosticsModule.Text,
 ) -> (StoreError,):
     var out: StoreError = StoreError()
     out.kind = kind
@@ -187,8 +188,8 @@ appendStoreError|func(
     kind: StoreErrorKind,
     name: String,
     op: String,
-    expected: String,
-    got: String,
+    expected: diagnosticsModule.Text,
+    got: diagnosticsModule.Text,
 ) -> (StoreCheck,):
     var done: StoreCheck = out
     done.errors = done.errors.append(makeStoreError(kind = kind, file = unit.path, offset = offset, name = name, op = op, expected = expected, got = got))
@@ -202,8 +203,8 @@ appendStoreWarning|func(
     kind: StoreErrorKind,
     name: String,
     op: String,
-    expected: String,
-    got: String,
+    expected: diagnosticsModule.Text,
+    got: diagnosticsModule.Text,
 ) -> (StoreCheck,):
     var done: StoreCheck = out
     done.warnings = done.warnings.append(makeStoreError(kind = kind, file = unit.path, offset = offset, name = name, op = op, expected = expected, got = got))
@@ -280,7 +281,7 @@ checkContainerInitializer|func(
     var done: TypedValue = TypedValue()
     if expected >= 0 && containerNameOf(pool = working.pool, id = expected) != kindName:
         ; 目标不是同形容器：按类型不符报，不报缺少期望。
-        working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[node].start, kind = .storeValueMismatch, name = name, op = "", expected = storeTypeText(pool = working.pool, id = expected), got = kindName + " 字面量")
+        working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[node].start, kind = .storeValueMismatch, name = name, op = "", expected = diagnosticsModule.textRaw(storeTypeText(pool = working.pool, id = expected)), got = diagnosticsModule.textOf("{0} 字面量", [diagnosticsModule.textRaw(kindName)]))
         done.check = working
         done.typeId = TypeIds.errorTypeId as I32
         return done
@@ -339,7 +340,7 @@ checkInitializer|func(
         working.types = typed.types
         if typed.failed:
             if isLiteralError(error = typed.error, kind = .literalNeedsExpectation):
-                working = appendStoreError(out = working, unit = unit, offset = typed.error.offset, kind = .storeValueUnknown, name = name, op = "", expected = "", got = "")
+                working = appendStoreError(out = working, unit = unit, offset = typed.error.offset, kind = .storeValueUnknown, name = name, op = "", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
             else:
                 working = appendStoreError(out = working, unit = unit, offset = typed.error.offset, kind = .storeValueMismatch, name = name, op = "", expected = typed.error.expected, got = typed.error.got)
             typeId = TypeIds.errorTypeId as I32
@@ -373,7 +374,7 @@ declareStoreAs|func(
 ) -> (StoreCheck,):
     let declared: ScopeDeclare = declareLocal(stack = out.scope, kind = kind, spelling = name, typeId = typeId, mutable = mutable, file = unit.path, offset = offset, decl = -1)
     if declared.failed:
-        return appendStoreError(out = out, unit = unit, offset = declared.error.offset, kind = .storeDuplicateName, name = name, op = "", expected = "", got = "")
+        return appendStoreError(out = out, unit = unit, offset = declared.error.offset, kind = .storeDuplicateName, name = name, op = "", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
     var done: StoreCheck = out
     done.scope = declared.stack
     done.declared = done.declared.append(declared.stack.localAt(declared.index))
@@ -406,11 +407,11 @@ checkDestructure|func(
                 components = entry.kids
             else:
                 let got: String = typeText(pool = working.pool, id = typed.typeId)
-                working = appendStoreError(out = working, unit = unit, offset = offset, kind = .storeDestructureArity, name = "", op = "", expected = "元组", got = got)
+                working = appendStoreError(out = working, unit = unit, offset = offset, kind = .storeDestructureArity, name = "", op = "", expected = diagnosticsModule.textKey("元组"), got = diagnosticsModule.textRaw(got))
     if knownTuple && len(components) != len(kids):
         let expected: String = countText(len(components))
         let got: String = countText(len(kids))
-        working = appendStoreError(out = working, unit = unit, offset = offset, kind = .storeDestructureArity, name = "", op = "", expected = expected, got = got)
+        working = appendStoreError(out = working, unit = unit, offset = offset, kind = .storeDestructureArity, name = "", op = "", expected = diagnosticsModule.textRaw(expected), got = diagnosticsModule.textRaw(got))
     ; 严格模式：初值推不出分量，缺口记在声明行；各名字改记已判错，下游不再各报一条。
     if working.strict && init >= 0 && !knownTuple:
         working.gaps = noteValueGap(items = working.gaps, unit = unit, offset = offset, site = .gapInitializer, value = init, name = "", scope = working.scope)
@@ -429,7 +430,7 @@ checkDestructure|func(
                     typeId = TypeIds.errorTypeId as I32
                 working = declareStore(out = working, unit = unit, name = name, typeId = typeId, mutable = mutable, offset = expr.start)
         else:
-            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[kid].start, kind = .storeBadPattern, name = "", op = "", expected = "名字", got = "其他形态")
+            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[kid].start, kind = .storeBadPattern, name = "", op = "", expected = diagnosticsModule.textKey("名字"), got = diagnosticsModule.textKey("其他形态"))
         i = i + 1
     return working
 
@@ -452,7 +453,7 @@ checkVariableDecl|func(env: MemberEnv, unit: module_loader.CompilationUnit, unit
     if unit.ast.isTupleExpr(pattern):
         return checkDestructure(env = env, unit = unit, unitIndex = unitIndex, pattern = pattern, init = init, mutable = mutable, offset = stmt.start, out = working)
     if !unit.ast.isIdentifierExpr(pattern):
-        return appendStoreError(out = working, unit = unit, offset = stmt.start, kind = .storeBadPattern, name = "", op = "", expected = "名字或元组", got = "其他形态")
+        return appendStoreError(out = working, unit = unit, offset = stmt.start, kind = .storeBadPattern, name = "", op = "", expected = diagnosticsModule.textKey("名字或元组"), got = diagnosticsModule.textKey("其他形态"))
     let expr: ExprNode = unit.ast.exprAt(pattern)
     let name: String = decodeRange(bytes = storeBytes(unit = unit, out = working), start = expr.nameStart, end = expr.nameEnd)
     var initType: I32 = -1
@@ -463,7 +464,7 @@ checkVariableDecl|func(env: MemberEnv, unit: module_loader.CompilationUnit, unit
         if annotation >= 0 && initType >= 0 && !isAssignable(pool = working.pool, from = initType, to = annotation):
             let expected: String = storeTypeText(pool = working.pool, id = annotation)
             let got: String = storeTypeText(pool = working.pool, id = initType)
-            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[init].start, kind = .storeValueMismatch, name = name, op = "", expected = expected, got = got)
+            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[init].start, kind = .storeValueMismatch, name = name, op = "", expected = diagnosticsModule.textRaw(expected), got = diagnosticsModule.textRaw(got))
     ; 严格模式：声明处必须写类型。推不出来的报「写不出来」，推得出来的报「没写」并给出类型文本。
     ; 判「有没有类型」读类型表，不看 `checkInitializer` 的返回值：容器与字面量在那里恒为未定，
     ; 那是值位比对的旧口径，拿它判缺口会把 `let xs = [1]` 全报成缺口。
@@ -518,8 +519,8 @@ guardMemberCall|func(
     if !methodWritesSelf(env = env, typeName = typeName, methodName = methodName):
         return working
     if isUsingParamLocal(unit = unit, local = local):
-        return appendStoreWarning(out = working, unit = unit, offset = member.start, kind = .storeUsingParamWrite, name = rootName, op = "", expected = "", got = "")
-    return appendStoreError(out = working, unit = unit, offset = member.start, kind = .storeReadonlyReceiverCall, name = rootName + "." + methodName, op = "", expected = "", got = "")
+        return appendStoreWarning(out = working, unit = unit, offset = member.start, kind = .storeUsingParamWrite, name = rootName, op = "", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
+    return appendStoreError(out = working, unit = unit, offset = member.start, kind = .storeReadonlyReceiverCall, name = rootName + "." + methodName, op = "", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
 
 ; 表达式调用扫描：递归经过常见表达式子节点，发现成员调用即交守卫判定。
 guardExprCalls|func(
@@ -580,11 +581,11 @@ checkAssignStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
                 var badKind: StoreErrorKind = .storeLetImmutable
                 if isParamLocal(local.kind):
                     badKind = .storeParamReassign
-                return appendStoreError(out = working, unit = unit, offset = offset, kind = badKind, name = name, op = "=", expected = "", got = "")
+                return appendStoreError(out = working, unit = unit, offset = offset, kind = badKind, name = name, op = "=", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
         else:
-            let reason: String = readonlyWriteReason(env = env, name = name)
-            if len(reason) > 0:
-                return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeForeignReadonly, name = name, op = "=", expected = "", got = reason)
+            let reason: diagnosticsModule.Text = readonlyWriteReason(env = env, name = name)
+            if diagnosticsModule.hasTextContent(reason):
+                return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeForeignReadonly, name = name, op = "=", expected = diagnosticsModule.Text(), got = reason)
     elif unit.ast.isMemberExpr(target) || unit.ast.isSubscriptExpr(target):
         let rootName: String = rootWriteName(unit = unit, bytes = storeBytes(unit = unit, out = working), node = target)
         if len(rootName) > 0 && rootName != "self":
@@ -593,15 +594,15 @@ checkAssignStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
                 let rootLocal: LocalSymbol = working.scope.localAt(rootAt)
                 if !rootLocal.mutable && !isWritableRefType(pool = working.pool, id = rootLocal.typeId):
                     if isUsingParamLocal(unit = unit, local = rootLocal):
-                        working = appendStoreWarning(out = working, unit = unit, offset = offset, kind = .storeUsingParamWrite, name = rootName, op = "=", expected = "", got = "")
+                        working = appendStoreWarning(out = working, unit = unit, offset = offset, kind = .storeUsingParamWrite, name = rootName, op = "=", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
                     elif isParamLocal(rootLocal.kind):
-                        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeReadonlyParamWrite, name = rootName, op = "=", expected = "", got = "")
+                        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeReadonlyParamWrite, name = rootName, op = "=", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
                     else:
-                        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeLetImmutable, name = rootName, op = "=", expected = "", got = "")
+                        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeLetImmutable, name = rootName, op = "=", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
         targetType = exprTypeAt(table = working.types, unit = unitIndex, node = target)
     else:
         let got: String = storeTypeText(pool = working.pool, id = typeOfExprNode(unit = unit, unitIndex = unitIndex, node = target, scope = working.scope, types = working.types, pool = working.pool))
-        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeBadTarget, name = "", op = "=", expected = "", got = got)
+        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeBadTarget, name = "", op = "=", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(got))
     ; 严格模式：消费位需要的类型没有，就在给出那个类型的地方报一条。
     ; 先看目标侧（成员与下标的接收者），再看右侧：一侧挡住另一侧时只报挡住的那条。
     if working.strict:
@@ -613,7 +614,7 @@ checkAssignStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
         if targetType >= 0 && typed.typeId >= 0 && !isAssignable(pool = working.pool, from = typed.typeId, to = targetType):
             let expected: String = storeTypeText(pool = working.pool, id = targetType)
             let got: String = storeTypeText(pool = working.pool, id = typed.typeId)
-            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[value].start, kind = .storeValueMismatch, name = name, op = "=", expected = expected, got = got)
+            working = appendStoreError(out = working, unit = unit, offset = unit.ast.exprs[value].start, kind = .storeValueMismatch, name = name, op = "=", expected = diagnosticsModule.textRaw(expected), got = diagnosticsModule.textRaw(got))
         if working.strict && targetType >= 0:
             working = noteValueSideGap(unit = unit, unitIndex = unitIndex, target = target, value = value, out = working)
         return working
@@ -631,7 +632,7 @@ checkAssignStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIn
     if !isAssignable(pool = working.pool, from = result.typeId, to = targetType):
         let expected: String = storeTypeText(pool = working.pool, id = targetType)
         let got: String = storeTypeText(pool = working.pool, id = result.typeId)
-        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeValueMismatch, name = name, op = symbol, expected = expected, got = got)
+        return appendStoreError(out = working, unit = unit, offset = offset, kind = .storeValueMismatch, name = name, op = symbol, expected = diagnosticsModule.textRaw(expected), got = diagnosticsModule.textRaw(got))
     return working
 
 ; 赋值位名：目标形态决定这一处记成赋值、字段写还是元素写，三者的处置是同一句。
@@ -692,7 +693,7 @@ walkStoreStmt|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitInde
     ; 延迟体只做清理：体内出现出口即拒，位置落在那条语句上。
     if out.inDeferBody && (ast.isReturnStmt(stmtId) || ast.isBreakStmt(stmtId) || ast.isContinueStmt(stmtId)):
         let keyword: String = deferExitKeyword(ast = ast, stmtId = stmtId)
-        return appendStoreError(out = out, unit = unit, offset = ast.stmts[stmtId].start, kind = .storeDeferBodyExit, name = keyword, op = "", expected = "", got = "")
+        return appendStoreError(out = out, unit = unit, offset = ast.stmts[stmtId].start, kind = .storeDeferBodyExit, name = keyword, op = "", expected = diagnosticsModule.textRaw(""), got = diagnosticsModule.textRaw(""))
     if ast.isVariableStmt(stmtId):
         return checkVariableDecl(env = env, unit = unit, unitIndex = unitIndex, stmtId = stmtId, out = out)
     if ast.isAssignStmt(stmtId):
