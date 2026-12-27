@@ -3,6 +3,7 @@
 ; 标量只收 IR 有宽度的九种；I16、U16、U32、F32 与用户泛型实例不在其中，照宿主同规拒绝。
 [type_map|import]
 semantics = "../../../semantics"
+diagnosticsModule = "../../../diagnostics"
 
 ; 映射表：IR 池、逐语义下标的像、布尔类型下标与错误；未映射答 -1。
 ; `booleanId` 与 `charId` 供降载的类型后备用：比较与逻辑的结果、字符串下标的元素
@@ -37,9 +38,9 @@ setMapped|func(map: TypeMap, semanticId: I32, irId: I32,) -> (TypeMap,):
     return out
 
 ; 记错误：映射失败只累积，不抛；调用方看错误数决定要不要继续。
-addMapError|func(map: TypeMap, kind: LowerErrorKind, detail: String,) -> (TypeMap,):
+addMapError|func(map: TypeMap, kind: LowerErrorKind, detailText: diagnosticsModule.Text,) -> (TypeMap,):
     var out: TypeMap = map
-    out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = kind, file = "", offset = -1, detail = detail))
+    out.errors = appendLowerError(errors = out.errors, error = makeLowerError(kind = kind, file = "", offset = -1, detailText = detailText))
     return out
 
 ; 标量映射：只收 IR 有宽度的九种；名字未登记即能力缺口。
@@ -103,7 +104,7 @@ mapScalar|func(map: TypeMap, name: String, semanticId: I32,) -> (TypeMap,):
             let inserted: IrTypeInsert = irScalarType(pool = out.pool, kind = .irTypeCondvar, name = "Condvar")
             out.pool = inserted.pool
             return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
-    return addMapError(map = out, kind = .lowerUnsupportedType, detail = name)
+    return addMapError(map = out, kind = .lowerUnsupportedType, detailText = diagnosticsModule.textRaw(name))
 
 ; 容器映射：按语义名分四类；实参先递归映射，任一缺席即放弃父类型。
 mapCollection|func(map: TypeMap, pool: semantics.TypePool, name: String, kids: Array<I32>, semanticId: I32,) -> (TypeMap,):
@@ -144,13 +145,13 @@ mapCollection|func(map: TypeMap, pool: semantics.TypePool, name: String, kids: A
         let inserted: IrTypeInsert = irPairType(pool = out.pool, kind = .irTypeDict, name = "", firstKid = key, secondKid = value)
         out.pool = inserted.pool
         return setMapped(map = out, semanticId = semanticId, irId = inserted.id)
-    return addMapError(map = out, kind = .lowerUnsupportedType, detail = name)
+    return addMapError(map = out, kind = .lowerUnsupportedType, detailText = diagnosticsModule.textRaw(name))
 
 ; 单层包装：可选与指针共用；实参缺席即放弃父类型。
 mapWrapped|func(map: TypeMap, pool: semantics.TypePool, kind: IrTypeClass, kids: Array<I32>, semanticId: I32,) -> (TypeMap,):
     var out: TypeMap = map
     if len(kids) != 1:
-        return addMapError(map = out, kind = .lowerUnsupportedType, detail = irTypeClassNameFor(kind = kind))
+        return addMapError(map = out, kind = .lowerUnsupportedType, detailText = diagnosticsModule.textKey(irTypeClassNameFor(kind = kind)))
     out = mapSemanticType(map = out, pool = pool, id = kids[0])
     let inner: I32 = irIdOf(map = out, semanticId = kids[0])
     if inner < 0:
@@ -210,7 +211,7 @@ mapFunction|func(map: TypeMap, pool: semantics.TypePool, entry: semantics.TypeEn
 mapResult|func(map: TypeMap, pool: semantics.TypePool, kids: Array<I32>, semanticId: I32,) -> (TypeMap,):
     var out: TypeMap = map
     if len(kids) < 2:
-        return addMapError(map = out, kind = .lowerUnsupportedType, detail = "结果缺实参")
+        return addMapError(map = out, kind = .lowerUnsupportedType, detailText = diagnosticsModule.textKey("结果缺实参"))
     out = mapSemanticType(map = out, pool = pool, id = kids[0])
     out = mapSemanticType(map = out, pool = pool, id = kids[1])
     let ok: I32 = irIdOf(map = out, semanticId = kids[0])
@@ -241,7 +242,7 @@ mapSemanticType|func(map: TypeMap, pool: semantics.TypePool, id: I32,) -> (TypeM
             let inserted: IrTypeInsert = irInternType(pool = out.pool, kind = .irTypeStringHandle, name = "stringHandle", kids = [], ret = -1, uses = [], flags = 0)
             out.pool = inserted.pool
             return setMapped(map = out, semanticId = id, irId = inserted.id)
-        return addMapError(map = out, kind = .lowerUnsupportedType, detail = entry.name)
+        return addMapError(map = out, kind = .lowerUnsupportedType, detailText = diagnosticsModule.textRaw(entry.name))
     if semantics.isPointerClass(entry.kind):
         return mapWrapped(map = out, pool = pool, kind = .irTypePointer, kids = entry.kids, semanticId = id)
     if semantics.isOptionalClass(entry.kind):
@@ -310,10 +311,10 @@ mapSemanticType|func(map: TypeMap, pool: semantics.TypePool, id: I32,) -> (TypeM
             let inserted: IrTypeInsert = irWrapType(pool = out.pool, kind = .irTypeChan, name = "", inner = element)
             out.pool = inserted.pool
             return setMapped(map = out, semanticId = id, irId = inserted.id)
-        return addMapError(map = out, kind = .lowerUnsupportedType, detail = entry.name)
+        return addMapError(map = out, kind = .lowerUnsupportedType, detailText = diagnosticsModule.textRaw(entry.name))
     if semantics.isFunctionClass(entry.kind):
         return mapFunction(map = out, pool = pool, entry = entry, semanticId = id)
-    return addMapError(map = out, kind = .lowerUnsupportedType, detail = entry.name)
+    return addMapError(map = out, kind = .lowerUnsupportedType, detailText = diagnosticsModule.textRaw(entry.name))
 
 ; 建表：先铺满未映射槽，再逐条映射；递归在槽已铺好之后进行，故无需另设环检测。
 ; 收尾驻留布尔：它不一定在语义池里出现过，但比较与逻辑的结果要用它。
