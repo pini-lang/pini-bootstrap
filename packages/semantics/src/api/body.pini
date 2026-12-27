@@ -4,6 +4,7 @@
 [body|import]
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
 
 ; 体错误：参数重名、返回缺值、空返回带值、返回类型不符与缺失返回五类。
 [BodyErrorKind]
@@ -13,14 +14,14 @@ bodyReturnValueForbidden
 bodyReturnValueMismatch
 bodyReturnMissing
 
-; 体错误：类别、文件、源内偏移、相关名字与期望/实得文本。
+; 体错误：类别、文件、源内偏移、相关名字与键控期望/实得文本。
 (BodyError)
 kind: BodyErrorKind = .bodyParamDuplicated
 file: String = ""
 offset: I32 = 0
 name: String = ""
-expected: String = ""
-got: String = ""
+expected: diagnosticsModule.Text = diagnosticsModule.Text()
+got: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 体检查结果：池、播种后的作用域、返回类型、错误与返回读数。
 ; `gaps` 只在严格模式采集：返回值推不出类型的记录，`strict` 为假时恒为空表。
@@ -76,8 +77,8 @@ makeBodyError|func(
     file: String,
     offset: I32,
     name: String,
-    expected: String,
-    got: String,
+    expected: diagnosticsModule.Text,
+    got: diagnosticsModule.Text,
 ) -> (BodyError,):
     var out: BodyError = BodyError()
     out.kind = kind
@@ -95,8 +96,8 @@ appendBodyError|func(
     offset: I32,
     kind: BodyErrorKind,
     name: String,
-    expected: String,
-    got: String,
+    expected: diagnosticsModule.Text,
+    got: diagnosticsModule.Text,
 ) -> (BodyCheck,):
     var done: BodyCheck = out
     done.errors = done.errors.append(makeBodyError(kind = kind, file = unit.path, offset = offset, name = name, expected = expected, got = got))
@@ -166,10 +167,10 @@ checkReturnValue|func(unit: module_loader.CompilationUnit, unitIndex: I32, stmtI
     if isVoidReturn(pool = out.pool, id = out.returnType):
         if value >= 0:
             let got: String = bodyValueText(unit = unit, unitIndex = unitIndex, node = value, types = types, pool = out.pool)
-            return appendBodyError(out = out, unit = unit, offset = offset, kind = .bodyReturnValueForbidden, name = "", expected = "()", got = got)
+            return appendBodyError(out = out, unit = unit, offset = offset, kind = .bodyReturnValueForbidden, name = "", expected = diagnosticsModule.textRaw("()"), got = diagnosticsModule.textRaw(got))
         return out
     if value < 0:
-        return appendBodyError(out = out, unit = unit, offset = offset, kind = .bodyReturnValueMissing, name = "", expected = typeText(pool = out.pool, id = out.returnType), got = "()")
+        return appendBodyError(out = out, unit = unit, offset = offset, kind = .bodyReturnValueMissing, name = "", expected = diagnosticsModule.textRaw(typeText(pool = out.pool, id = out.returnType)), got = diagnosticsModule.textRaw("()"))
     var valueType: I32 = exprTypeAt(table = types, unit = unitIndex, node = value)
     ; 已判错的 -2 不再回退：那是别的判定报过的行，不能当未定再报一遍。
     if valueType == TypeIds.unsetTypeId as I32:
@@ -182,7 +183,7 @@ checkReturnValue|func(unit: module_loader.CompilationUnit, unitIndex: I32, stmtI
         return working
     if isAssignable(pool = working.pool, from = valueType, to = working.returnType):
         return working
-    return appendBodyError(out = working, unit = unit, offset = offset, kind = .bodyReturnValueMismatch, name = "", expected = typeText(pool = working.pool, id = working.returnType), got = typeText(pool = working.pool, id = valueType))
+    return appendBodyError(out = working, unit = unit, offset = offset, kind = .bodyReturnValueMismatch, name = "", expected = diagnosticsModule.textRaw(typeText(pool = working.pool, id = working.returnType)), got = diagnosticsModule.textRaw(typeText(pool = working.pool, id = valueType)))
 
 ; 走一条语句：只查 return 的值，不声明局部；控制流节点逐个下钻到块。
 walkBodyStmt|func(
@@ -449,7 +450,7 @@ seedFunctionScope|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array
         if ownerId >= 0:
             let selfDecl: ScopeDeclare = declareSelf(stack = stack, spelling = "self", typeId = ownerId, file = unit.path, offset = decl.start)
             if selfDecl.failed:
-                out.errors = out.errors.append(makeBodyError(kind = .bodyParamDuplicated, file = unit.path, offset = selfDecl.error.offset, name = selfDecl.error.spelling, expected = "", got = ""))
+                out.errors = out.errors.append(makeBodyError(kind = .bodyParamDuplicated, file = unit.path, offset = selfDecl.error.offset, name = selfDecl.error.spelling, expected = diagnosticsModule.Text(), got = diagnosticsModule.Text()))
             else:
                 stack = selfDecl.stack
     var i: I32 = 0
@@ -459,7 +460,7 @@ seedFunctionScope|func(env: MemberEnv, unitIndex: I32, declId: I32, bytes: Array
             let typeId: I32 = env.types.typeOf(unit = unitIndex, decl = kid)
             let declared: ScopeDeclare = declareParam(stack = stack, decl = unit.ast.decls[kid], declId = kid, typeId = typeId, file = unit.path, bytes = view)
             if declared.failed:
-                out.errors = out.errors.append(makeBodyError(kind = .bodyParamDuplicated, file = unit.path, offset = declared.error.offset, name = declared.error.spelling, expected = "", got = ""))
+                out.errors = out.errors.append(makeBodyError(kind = .bodyParamDuplicated, file = unit.path, offset = declared.error.offset, name = declared.error.spelling, expected = diagnosticsModule.Text(), got = diagnosticsModule.Text()))
             else:
                 stack = declared.stack
         i = i + 1
@@ -516,7 +517,7 @@ checkFunctionBodyWith|func(
         if len(view) == 0:
             view = module_loader.unitBytes(unit)
         let name: String = decodeRange(bytes = view, start = decl.nameStart, end = decl.nameEnd)
-        out = appendBodyError(out = out, unit = unit, offset = decl.start, kind = .bodyReturnMissing, name = name, expected = typeText(pool = out.pool, id = out.returnType), got = "()")
+        out = appendBodyError(out = out, unit = unit, offset = decl.start, kind = .bodyReturnMissing, name = name, expected = diagnosticsModule.textRaw(typeText(pool = out.pool, id = out.returnType)), got = diagnosticsModule.textRaw("()"))
     out.failed = len(out.errors) > 0
     return out
 

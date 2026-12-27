@@ -2,6 +2,7 @@
 support = "../../../support"
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
 
 ; 错误码表：`|c` 导出面可达的错误类型各占一个码，三条来源同处一表，分配与查重在一处做。
 ; 派生按类型序左移八位或上用例 tag；手写码来自 `码()`；自动码从 0x4000 起让开已占位。
@@ -19,7 +20,7 @@ file: String = ""
 offset: I32 = 0
 typeName: String = ""
 code: I32 = 0
-detail: String = ""
+detailText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 (ErrorCodeCheck)
 issues: Array<ErrorCodeIssue> = []
@@ -45,7 +46,7 @@ offset: I32 = 0
 (DeclaredCode)
 state: I32 = 0
 value: I32 = 0
-reason: String = ""
+reasonText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 排码中间量：问题表、已定条目、已占码与自动码游标。
 (CodePlan)
@@ -209,27 +210,27 @@ readCodeBody|func(unit: module_loader.CompilationUnit, bytes: Array<U8>, method:
     var out: DeclaredCode = DeclaredCode()
     out.state = 1
     if method.body < 0:
-        out.reason = "`码()` 需要函数体：一条 `return <整数字面量>`"
+        out.reasonText = diagnosticsModule.textKey("`码()` 需要函数体：一条 `return <整数字面量>`")
         return out
     if !unit.ast.isBlockStmt(method.body) || len(unit.ast.stmts[method.body].kids) != 1:
-        out.reason = "`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码"
+        out.reasonText = diagnosticsModule.textKey("`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码")
         return out
     let stmtId: I32 = unit.ast.stmts[method.body].kids[0]
     if !unit.ast.isReturnStmt(stmtId) || len(unit.ast.stmts[stmtId].kids) != 1:
-        out.reason = "`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码"
+        out.reasonText = diagnosticsModule.textKey("`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码")
         return out
     let exprId: I32 = unit.ast.stmts[stmtId].kids[0]
     if !unit.ast.isIntegerExpr(exprId):
-        out.reason = "`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码"
+        out.reasonText = diagnosticsModule.textKey("`码()` 的函数体只能是一条 `return <整数字面量>`：表达式算不出稳定码")
         return out
     let expr: ExprNode = unit.ast.exprAt(exprId)
     let spelling: String = decodeSpelling(bytes = bytes, start = expr.start, end = expr.end)
     let value: I64 = support.intSpellingValue(text = spelling)
     if value < ErrorCodeBounds.reservedBelow as I32:
-        out.reason = "手写码 " + countText(value as I32) + " 与固定码相撞：0 是成功、1 未归类、2 取消，三者不可占用"
+        out.reasonText = diagnosticsModule.textOf("手写码 {0} 与固定码相撞：0 是成功、1 未归类、2 取消，三者不可占用", [diagnosticsModule.textRaw(countText(value as I32))])
         return out
     if value > 2147483647:
-        out.reason = "手写码超出 i32 范围"
+        out.reasonText = diagnosticsModule.textKey("手写码超出 i32 范围")
         return out
     out.state = 2
     out.value = value as I32
@@ -267,7 +268,7 @@ makeCodeIssue|func(
     offset: I32,
     typeName: String,
     code: I32,
-    detail: String,
+    detailText: diagnosticsModule.Text,
 ) -> (ErrorCodeIssue,):
     var out: ErrorCodeIssue = ErrorCodeIssue()
     out.kind = kind
@@ -275,7 +276,7 @@ makeCodeIssue|func(
     out.offset = offset
     out.typeName = typeName
     out.code = code
-    out.detail = detail
+    out.detailText = detailText
     return out
 
 ; 派生区排码：类型序左移八位或上用例 tag；容量越界逐条报，不中断排码。
@@ -286,9 +287,9 @@ planDerived|func(plan: CodePlan, types: Array<ErrorTypeDecl>,) -> (CodePlan,):
     while index < len(ordered):
         let entry: ErrorTypeDecl = ordered[index]
         if index == ErrorCodeBounds.derivedCapacity as I32:
-            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "派生区只容 " + countText(ErrorCodeBounds.derivedCapacity as I32) + " 个错误类型，它起与自动区重叠：改用 `稳定码` 或手写码"))
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detailText = diagnosticsModule.textOf("派生区只容 {0} 个错误类型，它起与自动区重叠：改用 `稳定码` 或手写码", [diagnosticsModule.textRaw(countText(ErrorCodeBounds.derivedCapacity as I32))])))
         if len(entry.cases) > ErrorCodeBounds.casesPerType as I32:
-            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "'" + entry.name + "' 有 " + countText(len(entry.cases)) + " 个用例，超出一个字节的 tag 空间（" + countText(ErrorCodeBounds.casesPerType as I32) + "）：多出的用例码会溢到下一个类型的基址"))
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detailText = diagnosticsModule.textOf("'{0}' 有 {1} 个用例，超出一个字节的 tag 空间（{2}）：多出的用例码会溢到下一个类型的基址", [diagnosticsModule.textRaw(entry.name), diagnosticsModule.textRaw(countText(len(entry.cases))), diagnosticsModule.textRaw(countText(ErrorCodeBounds.casesPerType as I32))])))
         let base: I32 = index + 1 << 8
         var tag: I32 = 0
         while tag < len(entry.cases):
@@ -315,7 +316,7 @@ planNonEnums|func(plan: CodePlan, env: MemberEnv, types: Array<ErrorTypeDecl>,) 
         let declared: DeclaredCode = declaredCodeOf(env = env, typeName = entry.name)
         if declared.state == 1:
             claimed = claimed.append(entry.name)
-            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = declared.reason))
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detailText = declared.reasonText))
         elif declared.state == 2:
             claimed = claimed.append(entry.name)
             var one: CodeEntry = CodeEntry()
@@ -340,7 +341,7 @@ planNonEnums|func(plan: CodePlan, env: MemberEnv, types: Array<ErrorTypeDecl>,) 
             one.offset = entry.offset
             out.entries = out.entries.append(one)
             out.used = out.used.append(out.nextAutomatic)
-            out.issues = out.issues.append(makeCodeIssue(kind = .codeAutomatic, file = entry.file, offset = entry.offset, typeName = entry.name, code = out.nextAutomatic, detail = ""))
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeAutomatic, file = entry.file, offset = entry.offset, typeName = entry.name, code = out.nextAutomatic, detailText = diagnosticsModule.Text()))
             out.nextAutomatic = out.nextAutomatic + 1
         index = index + 1
     return out
@@ -352,7 +353,7 @@ checkEnumCodeCarriers|func(plan: CodePlan, env: MemberEnv, types: Array<ErrorTyp
     while i < len(types):
         let entry: ErrorTypeDecl = types[i]
         if declaredCodeOf(env = env, typeName = entry.name).state != 0:
-            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detail = "`码()` 在 enum 上不生效：用例码由类型序与用例 tag 派生，要跨版本稳定请改写 `实现: 稳定码`"))
+            out.issues = out.issues.append(makeCodeIssue(kind = .codeCarrierInvalid, file = entry.file, offset = entry.offset, typeName = entry.name, code = 0, detailText = diagnosticsModule.textKey("`码()` 在 enum 上不生效：用例码由类型序与用例 tag 派生，要跨版本稳定请改写 `实现: 稳定码`")))
         i = i + 1
     return out
 
@@ -399,14 +400,15 @@ planDuplicates|func(plan: CodePlan,) -> (CodePlan,):
                             others = others.append(display)
                         m = m + 1
                     let sorted: Array<String> = sortTextItems(items = others)
-                    var joined: String = ""
+                    var joined: diagnosticsModule.Text = diagnosticsModule.Text()
                     m = 0
                     while m < len(sorted):
                         if m > 0:
-                            joined = joined + "、"
-                        joined = joined + "'" + sorted[m] + "'"
+                            joined = diagnosticsModule.textOf("{0}、{1}", [joined, diagnosticsModule.textRaw("'" + sorted[m] + "'")])
+                        else:
+                            joined = diagnosticsModule.textRaw("'" + sorted[m] + "'")
                         m = m + 1
-                    out.issues = out.issues.append(makeCodeIssue(kind = .codeDuplicated, file = anchorFile, offset = anchorOffset, typeName = anchorName, code = current, detail = joined))
+                    out.issues = out.issues.append(makeCodeIssue(kind = .codeDuplicated, file = anchorFile, offset = anchorOffset, typeName = anchorName, code = current, detailText = joined))
         i = i + 1
     return out
 

@@ -4,6 +4,7 @@
 [pattern|import]
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
 
 ; 模式形态：通配、枚举项、字面量、空值与无法识别五类。
 [PatternForm]
@@ -31,14 +32,14 @@ matchBadPattern
 matchBindingDuplicated
 matchNilOnNonNullable
 
-; 匹配错误：类别、文件、偏移、用例名、缺项与补充说明；缺项只给穷尽性错误。
+; 匹配错误：类别、文件、偏移、用例名、缺项与键控补充说明；缺项只给穷尽性错误。
 (MatchError)
 kind: MatchErrorKind = .matchUnknownCase
 file: String = ""
 offset: I32 = 0
 caseName: String = ""
 missing: Array<String> = []
-detail: String = ""
+detailText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 匹配结果：错误表、已覆盖项、缺项、通配标记与待定标记。
 (MatchResult)
@@ -116,24 +117,28 @@ matchErrorCode|func(_kind: MatchErrorKind,) -> (String,):
     return "E3-006"
 
 ; 诊断文本：类别名起头，依次补用例名、缺项与补充说明，没有的段跳过。
-matchErrorText|func(error: MatchError,) -> (String,):
-    var text: String = matchErrorName(error.kind)
+matchErrorText|func(error: MatchError,) -> (diagnosticsModule.Text,):
+    var text: diagnosticsModule.Text = diagnosticsModule.textKey(matchErrorName(error.kind))
     if len(error.caseName) > 0:
-        text = text + "：" + error.caseName
+        text = diagnosticsModule.textOf("{0}：{1}", [text, diagnosticsModule.textRaw(error.caseName)])
     if len(error.missing) > 0:
-        text = text + "：缺少 " + error.missing.join("、")
-    if len(error.detail) > 0:
-        text = text + "（" + error.detail + "）"
+        text = diagnosticsModule.textOf("{0}：缺少 {1}", [text, diagnosticsModule.textRaw(error.missing[0])])
+        var k: I32 = 1
+        while k < len(error.missing):
+            text = diagnosticsModule.textOf("{0}、{1}", [text, diagnosticsModule.textRaw(error.missing[k])])
+            k = k + 1
+    if diagnosticsModule.hasTextContent(error.detailText):
+        text = diagnosticsModule.textOf("{0}（{1}）", [text, error.detailText])
     return text
 
-; 造错误：用例名与补充说明由调用方给。
-makeMatchError|func(kind: MatchErrorKind, file: String, offset: I32, caseName: String, detail: String,) -> (MatchError,):
+; 造错误：用例名与键控补充说明由调用方给。
+makeMatchError|func(kind: MatchErrorKind, file: String, offset: I32, caseName: String, detailText: diagnosticsModule.Text,) -> (MatchError,):
     var out: MatchError = MatchError()
     out.kind = kind
     out.file = file
     out.offset = offset
     out.caseName = caseName
-    out.detail = detail
+    out.detailText = detailText
     return out
 
 ; 追加错误：结果其余字段原样保留。
@@ -143,15 +148,15 @@ appendMatchError|func(
     offset: I32,
     kind: MatchErrorKind,
     caseName: String,
-    detail: String,
+    detailText: diagnosticsModule.Text,
 ) -> (MatchResult,):
     var done: MatchResult = out
-    done.errors = done.errors.append(makeMatchError(kind = kind, file = unit.path, offset = offset, caseName = caseName, detail = detail))
+    done.errors = done.errors.append(makeMatchError(kind = kind, file = unit.path, offset = offset, caseName = caseName, detailText = detailText))
     return done
 
 ; 追加穷尽性错误：缺项随错误一起带走，渲染与测试从错误自身取，不回查语句。
-appendExhaustiveError|func(out: MatchResult, unit: module_loader.CompilationUnit, offset: I32, detail: String,) -> (MatchResult,):
-    var error: MatchError = makeMatchError(kind = .matchNotExhaustive, file = unit.path, offset = offset, caseName = "", detail = detail)
+appendExhaustiveError|func(out: MatchResult, unit: module_loader.CompilationUnit, offset: I32, detailText: diagnosticsModule.Text,) -> (MatchResult,):
+    var error: MatchError = makeMatchError(kind = .matchNotExhaustive, file = unit.path, offset = offset, caseName = "", detailText = detailText)
     error.missing = out.missing
     var done: MatchResult = out
     done.errors = done.errors.append(error)
@@ -450,27 +455,27 @@ checkOneArm|func(
         return wild
     if isPatternForm(form = info.form, expected = .patternLiteral):
         if len(enumName) > 0:
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchLiteralOnEnum, caseName = info.name, detail = enumName)
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchLiteralOnEnum, caseName = info.name, detailText = diagnosticsModule.textRaw(enumName))
         if isResultType(pool = env.types.pool, id = subjectType):
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchLiteralOnEnum, caseName = info.name, detail = "Result")
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchLiteralOnEnum, caseName = info.name, detailText = diagnosticsModule.textRaw("Result"))
         return out
     if isPatternForm(form = info.form, expected = .patternNil):
         if !isNullableType(pool = env.types.pool, id = subjectType):
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchNilOnNonNullable, caseName = info.name, detail = typeText(pool = env.types.pool, id = subjectType))
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchNilOnNonNullable, caseName = info.name, detailText = diagnosticsModule.textRaw(typeText(pool = env.types.pool, id = subjectType)))
         return addCovered(out = out, name = "none")
     if !isPatternForm(form = info.form, expected = .patternEnumCase):
-        return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBadPattern, caseName = info.name, detail = "")
+        return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBadPattern, caseName = info.name, detailText = diagnosticsModule.Text())
     if len(enumName) > 0:
         if len(info.owner) > 0 && info.owner != enumName:
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = info.owner)
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detailText = diagnosticsModule.textRaw(info.owner))
         let slots: I32 = variantSlotCount(env = env, enumName = enumName, caseName = info.name)
         if slots < 0:
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = enumName)
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detailText = diagnosticsModule.textRaw(enumName))
         if len(info.bindings) != slots:
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detail = countText(slots) + " / " + countText(len(info.bindings)))
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detailText = diagnosticsModule.textOf("{0} / {1}", [diagnosticsModule.textRaw(countText(slots)), diagnosticsModule.textRaw(countText(len(info.bindings)))]))
         let dup: String = duplicateBinding(info)
         if len(dup) > 0:
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBindingDuplicated, caseName = dup, detail = info.name)
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBindingDuplicated, caseName = dup, detailText = diagnosticsModule.textRaw(info.name))
         return addCovered(out = out, name = info.name)
     if isOptionalType(pool = env.types.pool, id = subjectType):
         if info.name == "some" || info.name == "none":
@@ -478,22 +483,22 @@ checkOneArm|func(
             if info.name == "some":
                 slots = 1
             if len(info.bindings) != slots:
-                return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detail = countText(slots) + " / " + countText(len(info.bindings)))
+                return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detailText = diagnosticsModule.textOf("{0} / {1}", [diagnosticsModule.textRaw(countText(slots)), diagnosticsModule.textRaw(countText(len(info.bindings)))]))
             return addCovered(out = out, name = info.name)
-        return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = "可选")
+        return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detailText = diagnosticsModule.textKey("可选"))
     if isResultType(pool = env.types.pool, id = subjectType):
         if len(info.owner) > 0 && info.owner != "Result":
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = info.owner)
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detailText = diagnosticsModule.textRaw(info.owner))
         if info.name != "ok" && info.name != "err":
-            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = "Result")
+            return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detailText = diagnosticsModule.textRaw("Result"))
         let done: MatchResult = addCovered(out = out, name = info.name)
         if len(info.bindings) != 1:
-            return appendMatchError(out = done, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detail = "1 / " + countText(len(info.bindings)))
+            return appendMatchError(out = done, unit = unit, offset = info.offset, kind = .matchBindingCount, caseName = info.name, detailText = diagnosticsModule.textOf("{0} / {1}", [diagnosticsModule.textRaw("1"), diagnosticsModule.textRaw(countText(len(info.bindings)))]))
         let dup: String = duplicateBinding(info)
         if len(dup) > 0:
-            return appendMatchError(out = done, unit = unit, offset = info.offset, kind = .matchBindingDuplicated, caseName = dup, detail = info.name)
+            return appendMatchError(out = done, unit = unit, offset = info.offset, kind = .matchBindingDuplicated, caseName = dup, detailText = diagnosticsModule.textRaw(info.name))
         return done
-    return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detail = typeText(pool = env.types.pool, id = subjectType))
+    return appendMatchError(out = out, unit = unit, offset = info.offset, kind = .matchUnknownCase, caseName = info.name, detailText = diagnosticsModule.textRaw(typeText(pool = env.types.pool, id = subjectType)))
 
 ; 判定入口：主体类型未定即待定；枚举与结果主体在收尾处补穷尽性。
 checkMatch|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: I32, stmt: I32, types: ExprTypes,) -> (MatchResult,):
@@ -525,7 +530,7 @@ checkMatch|func(env: MemberEnv, unit: module_loader.CompilationUnit, unitIndex: 
             out.missing = missingCases(all = all, covered = out.covered)
             if len(out.missing) > 0:
                 let offset: I32 = unit.ast.stmts[stmt].start
-                out = appendExhaustiveError(out = out, unit = unit, offset = offset, detail = typeText(pool = env.types.pool, id = subjectType))
+                out = appendExhaustiveError(out = out, unit = unit, offset = offset, detailText = diagnosticsModule.textRaw(typeText(pool = env.types.pool, id = subjectType)))
     return out
 
 ; 绑定入臂：进匹配臂帧后逐位声明，`_` 与空位不占局部，类型取变体形参。
@@ -546,7 +551,7 @@ bindArm|func(env: MemberEnv, unit: module_loader.CompilationUnit, subjectType: I
                 typeId = paramTypes[slot]
             let declared: ScopeDeclare = declareLocal(stack = out.scope, kind = .localBinding, spelling = name, typeId = typeId, mutable = false, file = unit.path, offset = info.offset, decl = -1)
             if declared.failed:
-                out.errors = out.errors.append(makeMatchError(kind = .matchBindingDuplicated, file = declared.error.file, offset = declared.error.offset, caseName = declared.error.spelling, detail = ""))
+                out.errors = out.errors.append(makeMatchError(kind = .matchBindingDuplicated, file = declared.error.file, offset = declared.error.offset, caseName = declared.error.spelling, detailText = diagnosticsModule.Text()))
             else:
                 out.scope = declared.stack
                 out.boundCount = out.boundCount + 1
