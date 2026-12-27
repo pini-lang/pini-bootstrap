@@ -1069,7 +1069,7 @@ else
         echo " 行不通  [测试自检] 头翻译两次生成不同" >&2
         fail=1
     fi
-    if ! grep -q "跳过 calc_point：按值结构体不生成" "$work/bind-self.out"; then
+    if ! grep -q "跳过 calc_point：by-value struct is not generated: Pini's ABI surface cannot carry it" "$work/bind-self.out"; then
         echo " 行不通  [测试自检] 头翻译跳过项缺理由" >&2
         fail=1
     fi
@@ -1104,9 +1104,9 @@ if [ -x "$host_bin" ]; then
             fail=1
         fi
     done
-    if ! grep -Fq "跳过 wide_under：枚举不生成：底层宽度不在 IR（\`__int128\`）" "$work/bind-enums-self.out" || \
-        ! grep -Fq "跳过 unsigned_under：枚举不生成：底层宽度不在 IR（\`unsigned int\`）" "$work/bind-enums-self.out" || \
-        ! grep -Fq "跳过 ANON_ONLY：枚举不生成：匿名且无 typedef 名" "$work/bind-enums-self.out"; then
+    if ! grep -Fq "跳过 wide_under：enum is not generated: underlying width is outside IR (`__int128`)" "$work/bind-enums-self.out" || \
+        ! grep -Fq "跳过 unsigned_under：enum is not generated: underlying width is outside IR (`unsigned int`)" "$work/bind-enums-self.out" || \
+        ! grep -Fq "跳过 ANON_ONLY：enum is not generated: anonymous and has no typedef name" "$work/bind-enums-self.out"; then
         echo " 行不通  [测试自检] 枚举头翻译跳过项缺理由" >&2
         fail=1
     fi
