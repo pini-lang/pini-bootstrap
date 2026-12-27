@@ -1104,8 +1104,8 @@ if [ -x "$host_bin" ]; then
             fail=1
         fi
     done
-    if ! grep -Fq "跳过 wide_under：enum is not generated: underlying width is outside IR (`__int128`)" "$work/bind-enums-self.out" || \
-        ! grep -Fq "跳过 unsigned_under：enum is not generated: underlying width is outside IR (`unsigned int`)" "$work/bind-enums-self.out" || \
+    if ! grep -Fq "跳过 wide_under：enum is not generated: underlying width is outside IR (\`__int128\`)" "$work/bind-enums-self.out" || \
+        ! grep -Fq "跳过 unsigned_under：enum is not generated: underlying width is outside IR (\`unsigned int\`)" "$work/bind-enums-self.out" || \
         ! grep -Fq "跳过 ANON_ONLY：enum is not generated: anonymous and has no typedef name" "$work/bind-enums-self.out"; then
         echo " 行不通  [测试自检] 枚举头翻译跳过项缺理由" >&2
         fail=1
