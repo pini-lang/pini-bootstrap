@@ -5,6 +5,7 @@
 support = "../../../support"
 syntax = "../../../syntax"
 module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
 
 ; 导出错误类别：目标形态、名字形态、重复面与类型准入各成一类。
 [ExportErrorKind]
@@ -23,7 +24,7 @@ kind: ExportErrorKind = .exportTargetUnknown
 file: String = ""
 offset: I32 = 0
 name: String = ""
-detail: String = ""
+detailText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 导出检查结果：错误表与失败标记；错误按文件与偏移排好。
 (ExportCheck)
@@ -65,14 +66,14 @@ isExportError|func(error: ExportError, kind: ExportErrorKind,) -> (Bool,):
 exportErrorCode|func(_kind: ExportErrorKind,) -> (String,):
     return "E4-026"
 
-; 造错误：位置取条目或声明的起点。
-makeExportError|func(kind: ExportErrorKind, file: String, offset: I32, name: String, detail: String,) -> (ExportError,):
+; 造错误：位置取条目或声明的起点；细节存文本载荷，渲染时才按语言定文。
+makeExportError|func(kind: ExportErrorKind, file: String, offset: I32, name: String, detailText: diagnosticsModule.Text,) -> (ExportError,):
     var out: ExportError = ExportError()
     out.kind = kind
     out.file = file
     out.offset = offset
     out.name = name
-    out.detail = detail
+    out.detailText = detailText
     return out
 
 ; 追加错误：其余字段原样保留。
@@ -82,10 +83,10 @@ appendExportError|func(
     offset: I32,
     kind: ExportErrorKind,
     name: String,
-    detail: String,
+    detailText: diagnosticsModule.Text,
 ) -> (ExportCheck,):
     var done: ExportCheck = out
-    done.errors = done.errors.append(makeExportError(kind = kind, file = unit.path, offset = offset, name = name, detail = detail))
+    done.errors = done.errors.append(makeExportError(kind = kind, file = unit.path, offset = offset, name = name, detailText = detailText))
     return done
 
 ; 错误次序：先按文件字节序，再按偏移，最后按类别名。
@@ -191,129 +192,129 @@ typeShapeName|func(typeId: I32, unit: module_loader.CompilationUnit,) -> (String
     return "未知标注"
 
 ; 回调元素：参数与返回都只收标量与标量指针；Bool 单列一条，i1 与 _Bool 约定不同。
-callbackElementRejection|func(unit: module_loader.CompilationUnit, units: Array<module_loader.CompilationUnit>, bytes: Array<U8>, typeId: I32,) -> (String,):
+callbackElementRejection|func(unit: module_loader.CompilationUnit, units: Array<module_loader.CompilationUnit>, bytes: Array<U8>, typeId: I32,) -> (diagnosticsModule.Text,):
     if typeId < 0:
-        return ""
+        return diagnosticsModule.Text()
     let node: TypeNode = unit.ast.types[typeId]
     if syntax.isNamedTypeCode(node.kind):
         let name: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
         if name == "Bool":
-            return "不能是 Bool：`i1` 与 `_Bool` 的约定不同，改用 I32"
+            return diagnosticsModule.textKey("不能是 Bool：`i1` 与 `_Bool` 的约定不同，改用 I32")
         if isCExportScalar(name):
-            return ""
+            return diagnosticsModule.Text()
         let underlying: String = foreignConstantEnumUnderlying(units = units, name = name)
         if len(underlying) > 0:
             if underlying == "Bool":
-                return "不能是底层 Bool：`i1` 与 `_Bool` 的约定不同，改用 I32"
-            return ""
-        return "`" + name + "` 不是 C 兼容标量"
+                return diagnosticsModule.textKey("不能是底层 Bool：`i1` 与 `_Bool` 的约定不同，改用 I32")
+            return diagnosticsModule.Text()
+        return diagnosticsModule.textOf("`{0}` 不是 C 兼容标量", [diagnosticsModule.textRaw(name)])
     if syntax.isPointerTypeCode(node.kind):
         if len(node.kids) == 0:
-            return "指针缺元素类型"
-        let why: String = exportPointerTargetRejection(unit = unit, units = units, bytes = bytes, typeId = node.kids[0])
-        if len(why) == 0:
-            return ""
-        return "指针目标" + why
-    return "`" + typeShapeName(typeId = typeId, unit = unit) + "` 不是 C 标量或指针"
+            return diagnosticsModule.textKey("指针缺元素类型")
+        let why: diagnosticsModule.Text = exportPointerTargetRejection(unit = unit, units = units, bytes = bytes, typeId = node.kids[0])
+        if !diagnosticsModule.hasTextContent(why):
+            return diagnosticsModule.Text()
+        return diagnosticsModule.textOf("指针目标 {0}", [why])
+    return diagnosticsModule.textOf("`{0}` 不是 C 标量或指针", [diagnosticsModule.textKey(typeShapeName(typeId = typeId, unit = unit))])
 
 ; 指针目标判据：标量、声明实现 Raw 的常量枚举或另一层指针；Raw 聚合仍拒。
-exportPointerTargetRejection|func(unit: module_loader.CompilationUnit, units: Array<module_loader.CompilationUnit>, bytes: Array<U8>, typeId: I32,) -> (String,):
+exportPointerTargetRejection|func(unit: module_loader.CompilationUnit, units: Array<module_loader.CompilationUnit>, bytes: Array<U8>, typeId: I32,) -> (diagnosticsModule.Text,):
     if typeId < 0:
-        return "缺元素类型"
+        return diagnosticsModule.textKey("缺元素类型")
     let node: TypeNode = unit.ast.types[typeId]
     if syntax.isNamedTypeCode(node.kind):
         let name: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
         if isCExportScalar(name):
-            return ""
+            return diagnosticsModule.Text()
         if len(foreignConstantEnumUnderlying(units = units, name = name)) > 0:
-            return ""
+            return diagnosticsModule.Text()
         if isConstantEnumName(units = units, name = name):
-            return " `" + name + "` 不能作 `*T` 的目标：常量枚举须声明实现 Raw 且底层为 Raw 标量"
+            return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：常量枚举须声明实现 Raw 且底层为 Raw 标量", [diagnosticsModule.textRaw(name)])
         if len(rawAstNodeFailure(units = units, unit = unit, node = typeId, path = "", depth = 0)) == 0:
-            return " `" + name + "` 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）"
-        return " `" + name + "` 不能作 `*T` 的目标：不是 C 标量或指针"
+            return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）", [diagnosticsModule.textRaw(name)])
+        return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：不是 C 标量或指针", [diagnosticsModule.textRaw(name)])
     if syntax.isPointerTypeCode(node.kind):
         if len(node.kids) == 0:
-            return "缺元素类型"
+            return diagnosticsModule.textKey("缺元素类型")
         return exportPointerTargetRejection(unit = unit, units = units, bytes = bytes, typeId = node.kids[0])
-    return "不是 C 标量或指针"
+    return diagnosticsModule.textKey("不是 C 标量或指针")
 
 ; 一种标注能否写成 C 类型：空串表示可以，否则给一句原因。
 ; 位置是判据的一部分：`String` 只在形参位成立，`^T` 只在返回位成立。
-cExportRejection|func(unit: module_loader.CompilationUnit, units: Array<module_loader.CompilationUnit>, bytes: Array<U8>, typeId: I32, position: CExportPosition,) -> (String,):
+cExportRejection|func(unit: module_loader.CompilationUnit, units: Array<module_loader.CompilationUnit>, bytes: Array<U8>, typeId: I32, position: CExportPosition,) -> (diagnosticsModule.Text,):
     if typeId < 0:
-        return ""
+        return diagnosticsModule.Text()
     let node: TypeNode = unit.ast.types[typeId]
     if syntax.isNamedTypeCode(node.kind):
         let name: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
         if name == "StringHandle":
             if isCExportPosition(position = position, expected = .cExportField):
-                return "`StringHandle` 不作给定块字段：字段区是进程级存储，句柄的计数无从落账"
-            return ""
+                return diagnosticsModule.textKey("`StringHandle` 不作给定块字段：字段区是进程级存储，句柄的计数无从落账")
+            return diagnosticsModule.Text()
         if name == "String":
             if isCExportPosition(position = position, expected = .cExportParam):
-                return ""
-            return "`String` 只在导出函数的形参位成立，C 侧是借出的 `const char*`"
+                return diagnosticsModule.Text()
+            return diagnosticsModule.textKey("`String` 只在导出函数的形参位成立，C 侧是借出的 `const char*`")
         if isCExportScalar(name):
-            return ""
+            return diagnosticsModule.Text()
         if len(foreignConstantEnumUnderlying(units = units, name = name)) > 0:
-            return ""
+            return diagnosticsModule.Text()
         if isConstantEnumName(units = units, name = name):
-            return "`" + name + "` 不能跨界：常量枚举须声明实现 Raw 且底层为 Raw 标量"
-        return "`" + name + "` 不是 C 兼容标量"
+            return diagnosticsModule.textOf("`{0}` 不能跨界：常量枚举须声明实现 Raw 且底层为 Raw 标量", [diagnosticsModule.textRaw(name)])
+        return diagnosticsModule.textOf("`{0}` 不是 C 兼容标量", [diagnosticsModule.textRaw(name)])
     ; `Result<T, E>` 只在返回位成立：状态码由 T 的有无决定，E 进错误集、不走 C 类型。
     ; E 自身写不成声明由错误码表判 E4-027，与这里分开，免得同一处报两条。
     if syntax.isGenericTypeCode(node.kind):
         let head: String = decodeRange(bytes = bytes, start = node.nameStart, end = node.nameEnd)
         if head != "Result":
-            return "`" + head + "` 是不可跨越 C 边界的泛型类型"
+            return diagnosticsModule.textOf("`{0}` 是不可跨越 C 边界的泛型类型", [diagnosticsModule.textRaw(head)])
         if !isCExportPosition(position = position, expected = .cExportResult):
-            return "`Result` 只能作返回类型"
+            return diagnosticsModule.textKey("`Result` 只能作返回类型")
         if len(node.kids) == 0:
-            return "`Result` 缺载荷类型"
+            return diagnosticsModule.textKey("`Result` 缺载荷类型")
         let payload: String = typeNameOf(unit = unit, bytes = bytes, typeId = node.kids[0])
         if !isCExportScalar(payload) && len(foreignConstantEnumUnderlying(units = units, name = payload)) == 0:
-            return "`Result` 的载荷须是 C 兼容标量"
-        return ""
+            return diagnosticsModule.textKey("`Result` 的载荷须是 C 兼容标量")
+        return diagnosticsModule.Text()
     if syntax.isPointerTypeCode(node.kind):
         if len(node.kids) == 0:
-            return "指针缺元素类型"
-        let why: String = exportPointerTargetRejection(unit = unit, units = units, bytes = bytes, typeId = node.kids[0])
-        if len(why) == 0:
-            return ""
-        return "指针目标" + why
+            return diagnosticsModule.textKey("指针缺元素类型")
+        let why: diagnosticsModule.Text = exportPointerTargetRejection(unit = unit, units = units, bytes = bytes, typeId = node.kids[0])
+        if !diagnosticsModule.hasTextContent(why):
+            return diagnosticsModule.Text()
+        return diagnosticsModule.textOf("指针目标 {0}", [why])
     if syntax.isResultTypeCode(node.kind):
         if !isCExportPosition(position = position, expected = .cExportResult):
-            return "`^T` 只能作返回类型"
+            return diagnosticsModule.textKey("`^T` 只能作返回类型")
         if len(node.kids) == 0:
-            return "`^T` 缺载荷类型"
+            return diagnosticsModule.textKey("`^T` 缺载荷类型")
         let payload: String = typeNameOf(unit = unit, bytes = bytes, typeId = node.kids[0])
         if isCExportScalar(payload) || len(foreignConstantEnumUnderlying(units = units, name = payload)) > 0:
-            return ""
-        return "`^T` 的载荷须是 C 兼容标量"
+            return diagnosticsModule.Text()
+        return diagnosticsModule.textKey("`^T` 的载荷须是 C 兼容标量")
     if syntax.isTupleTypeCode(node.kind):
         if len(node.kids) == 0:
-            return ""
-        return "元组不可跨越 C 边界"
+            return diagnosticsModule.Text()
+        return diagnosticsModule.textKey("元组不可跨越 C 边界")
     if syntax.isFunctionTypeCode(node.kind):
         if !isCExportPosition(position = position, expected = .cExportParam):
-            return "函数类型只作导出函数的形参：返回位没有可承载它的 C 形状"
+            return diagnosticsModule.textKey("函数类型只作导出函数的形参：返回位没有可承载它的 C 形状")
         var i: I32 = 0
         while i < len(node.kids):
-            let why: String = callbackElementRejection(unit = unit, units = units, bytes = bytes, typeId = node.kids[i])
-            if len(why) > 0:
-                return "回调第 " + countText(i + 1) + " 个参数" + why
+            let why: diagnosticsModule.Text = callbackElementRejection(unit = unit, units = units, bytes = bytes, typeId = node.kids[i])
+            if diagnosticsModule.hasTextContent(why):
+                return diagnosticsModule.textOf("回调第 {0} 个参数{1}", [diagnosticsModule.textRaw(countText(i + 1)), why])
             i = i + 1
-        let retWhy: String = callbackElementRejection(unit = unit, units = units, bytes = bytes, typeId = node.ret)
-        if len(retWhy) > 0:
-            return "回调返回" + retWhy
-        return ""
+        let retWhy: diagnosticsModule.Text = callbackElementRejection(unit = unit, units = units, bytes = bytes, typeId = node.ret)
+        if diagnosticsModule.hasTextContent(retWhy):
+            return diagnosticsModule.textOf("回调返回{0}", [retWhy])
+        return diagnosticsModule.Text()
     if syntax.isGenericTypeCode(node.kind):
         let name: String = typeNameOf(unit = unit, bytes = bytes, typeId = typeId)
         if len(name) == 0:
-            return "泛型类型不可跨越 C 边界"
-        return "`" + name + "` 不可跨越 C 边界"
-    return "`" + typeShapeName(typeId = typeId, unit = unit) + "` 不可跨越 C 边界"
+            return diagnosticsModule.textKey("泛型类型不可跨越 C 边界")
+        return diagnosticsModule.textOf("`{0}` 不可跨越 C 边界", [diagnosticsModule.textRaw(name)])
+    return diagnosticsModule.textOf("`{0}` 不可跨越 C 边界", [diagnosticsModule.textKey(typeShapeName(typeId = typeId, unit = unit))])
 
 ; 位置判定：枚举相等比较不可用，按名称比。
 isCExportPosition|func(position: CExportPosition, expected: CExportPosition,) -> (Bool,):
@@ -334,14 +335,14 @@ cExportPositionName|func(position: CExportPosition,) -> (String,):
 checkExportNameShape|func(unit: module_loader.CompilationUnit, offset: I32, name: String, out: ExportCheck,) -> (ExportCheck,):
     var done: ExportCheck = out
     if support.cNameCollidesWithEscape(name):
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detail = "含与转义输出同形的 `_u` 加 6 位十六进制")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detailText = diagnosticsModule.textKey("含与转义输出同形的 `_u` 加 6 位十六进制"))
         return done
     let escaped: String = support.cNameEscape(name)
     if !support.isCNameIdentifier(escaped):
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detail = "转写后是 `" + escaped + "`，不是合法 C 标识符")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detailText = diagnosticsModule.textOf("转写后是 `{0}`，不是合法 C 标识符", [diagnosticsModule.textRaw(escaped)]))
         return done
     if support.isCNameReserved(escaped):
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detail = "转写后是 `" + escaped + "`，落在 C 保留区")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameShape, name = name, detailText = diagnosticsModule.textOf("转写后是 `{0}`，落在 C 保留区", [diagnosticsModule.textRaw(escaped)]))
     return done
 
 ; 已见 C 名判定：逐条比字符串。
@@ -375,34 +376,34 @@ checkExportFunction|func(
     var done: ExportCheck = out
     let offset: I32 = decl.start
     if name == "main":
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "`main` 是程序入口，不进 C 面")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detailText = diagnosticsModule.textKey("`main` 是程序入口，不进 C 面"))
     if decl.isTest:
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "`|test` 函数不进 C 面")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detailText = diagnosticsModule.textKey("`|test` 函数不进 C 面"))
     if len(decl.generic) > 0:
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "泛型函数不进 C 面")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detailText = diagnosticsModule.textKey("泛型函数不进 C 面"))
     if decl.isAsync:
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "异步函数不进 C 面")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detailText = diagnosticsModule.textKey("异步函数不进 C 面"))
     if decl.typeId >= 0:
         let ret: TypeNode = unit.ast.types[decl.typeId]
         if syntax.isTupleTypeCode(ret.kind) && len(ret.kids) > 1:
-            done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "多返回值不跨 C 边界：" + countText(len(ret.kids)) + " 个返回位")
+            done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detailText = diagnosticsModule.textOf("多返回值不跨 C 边界：{0} 个返回位", [diagnosticsModule.textRaw(countText(len(ret.kids)))]))
     var i: I32 = 0
     while i < len(decl.kids):
         let param: DeclNode = unit.ast.decls[decl.kids[i]]
         if syntax.isParamDeclCode(param.kind) && !param.isUsing:
             if param.typeId < 0:
                 let paramName: String = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
-                done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detail = "形参 `" + paramName + "` 缺类型标注，无法写出 C 原型")
+                done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detailText = diagnosticsModule.textOf("形参 `{0}` 缺类型标注，无法写出 C 原型", [diagnosticsModule.textRaw(paramName)]))
             else:
-                let why: String = cExportRejection(unit = unit, units = units, bytes = bytes, typeId = param.typeId, position = .cExportParam)
-                if len(why) > 0:
+                let why: diagnosticsModule.Text = cExportRejection(unit = unit, units = units, bytes = bytes, typeId = param.typeId, position = .cExportParam)
+                if diagnosticsModule.hasTextContent(why):
                     let paramName: String = decodeRange(bytes = bytes, start = param.nameStart, end = param.nameEnd)
-                    done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detail = "形参 `" + paramName + "`：" + why)
+                    done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detailText = diagnosticsModule.textOf("形参 `{0}`：{1}", [diagnosticsModule.textRaw(paramName), why]))
         i = i + 1
     if decl.typeId >= 0:
-        let why: String = cExportRejection(unit = unit, units = units, bytes = bytes, typeId = decl.typeId, position = .cExportResult)
-        if len(why) > 0:
-            done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detail = "返回位：" + why)
+        let why: diagnosticsModule.Text = cExportRejection(unit = unit, units = units, bytes = bytes, typeId = decl.typeId, position = .cExportResult)
+        if diagnosticsModule.hasTextContent(why):
+            done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detailText = diagnosticsModule.textOf("返回位：{0}", [why]))
     return done
 
 ; 错误位准入：`Result<T, E>` 的 E 必须声明为实现 `Error` 特征的类型。
@@ -421,11 +422,11 @@ checkErrorAdmissionOf|func(env: MemberEnv, unit: module_loader.CompilationUnit, 
         return done
     let second: TypeNode = unit.ast.types[node.kids[1]]
     if !syntax.isNamedTypeCode(second.kind):
-        return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detail = "返回位：`Result` 的错误位须是实现 `Error` 特征的类型")
+        return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detailText = diagnosticsModule.textKey("返回位：`Result` 的错误位须是实现 `Error` 特征的类型"))
     let errorName: String = decodeRange(bytes = bytes, start = second.nameStart, end = second.nameEnd)
     if isErrorTraitType(env = env, name = errorName):
         return done
-    return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detail = "返回位：`Result` 的错误位须是实现 `Error` 特征的类型，`" + errorName + "` 不是")
+    return appendExportError(out = done, unit = unit, offset = second.start, kind = .exportTypeRejected, name = name, detailText = diagnosticsModule.textOf("返回位：`Result` 的错误位须是实现 `Error` 特征的类型，`{0}` 不是", [diagnosticsModule.textRaw(errorName)]))
 
 ; 类型是否实现了错误特征：找不到声明、或两检任一不过，都算没实现。
 isErrorTraitType|func(env: MemberEnv, name: String,) -> (Bool,):
@@ -452,9 +453,9 @@ checkExportGiven|func(
     var done: ExportCheck = out
     let offset: I32 = decl.start
     if len(decl.kids) == 0:
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "给定块没有字段，C 结构体无成员")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detailText = diagnosticsModule.textKey("给定块没有字段，C 结构体无成员"))
     if len(decl.generic) > 0:
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detail = "泛型给定块要按实参特化，当前不进 C 面")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportFormForbidden, name = name, detailText = diagnosticsModule.textKey("泛型给定块要按实参特化，当前不进 C 面"))
     var seen: Array<String> = []
     var i: I32 = 0
     while i < len(decl.kids):
@@ -464,11 +465,11 @@ checkExportGiven|func(
             done = checkExportNameShape(unit = unit, offset = offset, name = fieldName, out = done)
             let escaped: String = support.cNameEscape(fieldName)
             if hasCName(seen = seen, name = escaped):
-                done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameCollision, name = fieldName, detail = "字段转写后同为 `" + escaped + "`")
+                done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportNameCollision, name = fieldName, detailText = diagnosticsModule.textOf("字段转写后同为 `{0}`", [diagnosticsModule.textRaw(escaped)]))
             seen = seen.append(escaped)
-            let why: String = cExportRejection(unit = unit, units = units, bytes = bytes, typeId = field.typeId, position = .cExportField)
-            if len(why) > 0:
-                done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detail = "字段 `" + name + "." + fieldName + "`：" + why)
+            let why: diagnosticsModule.Text = cExportRejection(unit = unit, units = units, bytes = bytes, typeId = field.typeId, position = .cExportField)
+            if diagnosticsModule.hasTextContent(why):
+                done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportTypeRejected, name = name, detailText = diagnosticsModule.textOf("字段 `{0}.{1}`：{2}", [diagnosticsModule.textRaw(name), diagnosticsModule.textRaw(fieldName), why]))
         i = i + 1
     return done
 
@@ -484,11 +485,11 @@ checkExportTarget|func(
     var done: ExportCheck = out
     let symbolAt: I32 = lookupTop(index = env.symbols, key = keyOfText(symbolName))
     if symbolAt < 0:
-        return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = "未声明为函数或给定块")
+        return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detailText = diagnosticsModule.textKey("未声明为函数或给定块"))
     let symbol: Symbol = env.table.symbolAt(symbolAt)
     let ref: DeclRef = lookupDecl(index = env.decls, file = symbol.file, offset = symbol.offset)
     if ref.unit < 0 || ref.decl < 0:
-        return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = "声明定位失败")
+        return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detailText = diagnosticsModule.textKey("声明定位失败"))
     let target: DeclNode = env.units[ref.unit].ast.decls[ref.decl]
     let targetBytes: Array<U8> = module_loader.unitBytes(env.units[ref.unit])
     if syntax.isFunctionDeclCode(target.kind):
@@ -496,8 +497,8 @@ checkExportTarget|func(
         return checkErrorAdmissionOf(env = env, unit = env.units[ref.unit], decl = target, name = symbolName, out = done)
     if syntax.isGivenDeclCode(target.kind):
         return checkExportGiven(unit = env.units[ref.unit], units = env.units, bytes = targetBytes, decl = target, name = symbolName, out = done)
-    let detail: String = "它是" + symbolKindName(symbol.kind) + "；C 面只收自由函数与给定块"
-    return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detail = detail)
+    let detailText: diagnosticsModule.Text = diagnosticsModule.textOf("它是{0}；C 面只收自由函数与给定块", [diagnosticsModule.textKey(symbolKindName(symbol.kind))])
+    return appendExportError(out = done, unit = unit, offset = offset, kind = .exportTargetUnknown, name = symbolName, detailText = detailText)
 
 ; 条目：右端名字取标识符节点，`|c` 目标只认字面 `c`。
 checkExportEntry|func(
@@ -512,14 +513,14 @@ checkExportEntry|func(
     let cName: String = decodeRange(bytes = bytes, start = entry.nameStart, end = entry.nameEnd)
     let offset: I32 = entry.start
     if cName == blockCName + "_init" || cName == blockCName + "_shutdown":
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportLifecycleCollision, name = cName, detail = "与生成的生命周期符号同名，换一个名字")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportLifecycleCollision, name = cName, detailText = diagnosticsModule.textKey("与生成的生命周期符号同名，换一个名字"))
     done = checkExportNameShape(unit = unit, offset = offset, name = cName, out = done)
     var symbolName: String = ""
     if len(entry.kids) > 0:
         let target: ExprNode = unit.ast.exprAt(entry.kids[0])
         symbolName = decodeRange(bytes = bytes, start = target.nameStart, end = target.nameEnd)
     if foreignNameTaken(env = env, name = symbolName):
-        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportForeignCollision, name = symbolName, detail = "已被导入的外部符号占用，发布它会定义同一个符号")
+        done = appendExportError(out = done, unit = unit, offset = offset, kind = .exportForeignCollision, name = symbolName, detailText = diagnosticsModule.textKey("已被导入的外部符号占用，发布它会定义同一个符号"))
     if len(symbolName) == 0:
         return done
     return checkExportTarget(unit = unit, bytes = bytes, env = env, offset = offset, symbolName = symbolName, out = done)
@@ -549,7 +550,7 @@ checkExportBlock|func(
         return done
     let blockName: String = decodeRange(bytes = bytes, start = decl.nameStart, end = decl.nameEnd)
     if len(firstSurface) > 0:
-        done = appendExportError(out = done, unit = unit, offset = decl.start, kind = .exportSurfaceDuplicated, name = blockName, detail = "`" + firstSurface + "` 与 `" + unit.path + "` 都带 `|c` 条目；一个模块只出一个 C 面")
+        done = appendExportError(out = done, unit = unit, offset = decl.start, kind = .exportSurfaceDuplicated, name = blockName, detailText = diagnosticsModule.textOf("`{0}` 与 `{1}` 都带 `|c` 条目；一个模块只出一个 C 面", [diagnosticsModule.textRaw(firstSurface), diagnosticsModule.textRaw(unit.path)]))
     done = checkExportNameShape(unit = unit, offset = decl.start, name = blockName, out = done)
     let blockCName: String = support.cNameEscape(blockName)
     var seen: Array<String> = []
@@ -559,7 +560,7 @@ checkExportBlock|func(
         let cName: String = decodeRange(bytes = bytes, start = entry.nameStart, end = entry.nameEnd)
         let escaped: String = support.cNameEscape(cName)
         if hasCName(seen = seen, name = escaped):
-            done = appendExportError(out = done, unit = unit, offset = entry.start, kind = .exportNameCollision, name = cName, detail = "转写后同为 C 名 `" + escaped + "`")
+            done = appendExportError(out = done, unit = unit, offset = entry.start, kind = .exportNameCollision, name = cName, detailText = diagnosticsModule.textOf("转写后同为 C 名 `{0}`", [diagnosticsModule.textRaw(escaped)]))
         seen = seen.append(escaped)
         done = checkExportEntry(unit = unit, bytes = bytes, env = env, entry = entry, blockCName = blockCName, out = done)
         k = k + 1
