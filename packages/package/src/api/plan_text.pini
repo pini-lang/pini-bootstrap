@@ -1,0 +1,135 @@
+[plan_text|import]
+support = "../../../support"
+diagnosticsModule = "../../../diagnostics"
+unicode = "../../../unicode"
+
+; 计划文本解码：宿主写入的 dt1:base64(JSON) 载荷还原成 Text；非 dt1 或读不出按原样文本收。
+planTextDecode|func(raw: String,) -> (diagnosticsModule.Text,):
+    if len(raw) < 5 || raw.slice(0, 4) != "dt1:":
+        return diagnosticsModule.textRaw(raw)
+    let bytes: Array<U8> = planBase64Bytes(raw = raw.slice(4, len(raw)))
+    let text: String = planBytesText(bytes = bytes)
+    if len(text) == 0:
+        return diagnosticsModule.textRaw(raw)
+    let doc: support.JsonDocument = support.parseJson(text)
+    if !doc.ok:
+        return diagnosticsModule.textRaw(raw)
+    return planJsonNodeText(doc = doc, at = 0)
+
+; 基址值：字母表内答 0..63；填充号答 -1 由调用方收尾，其余非法答 -2。
+planBase64Value|func(code: I32,) -> (I32,):
+    if code >= 65 && code <= 90:
+        return code - 65
+    if code >= 97 && code <= 122:
+        return code - 97 + 26
+    if code >= 48 && code <= 57:
+        return code - 48 + 52
+    if code == 43:
+        return 62
+    if code == 47:
+        return 63
+    if code == 61:
+        return -1
+    return -2
+
+; 基址解码：遇填充或非法字答空表，由调用方退回原样文本。
+planBase64Bytes|func(raw: String,) -> (Array<U8>,):
+    var bytes: Array<U8> = []
+    var buffer: I32 = 0
+    var bits: I32 = 0
+    var i: I32 = 0
+    while i < len(raw):
+        let value: I32 = planBase64Value(code = ord(raw[i]))
+        if value < 0:
+            return bytes
+        buffer = buffer << 6 | value
+        bits = bits + 6
+        if bits >= 8:
+            bits = bits - 8
+            bytes = bytes.append(tempIntToByte(buffer >> bits & 255))
+        i = i + 1
+    return bytes
+
+; 字节解码成文本：非法 UTF-8 答空串，由调用方按解码失败处理。
+planBytesText|func(bytes: Array<U8>,) -> (String,):
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(bytes):
+        let unit: Utf8Step = unicode.decodeScalarAt(bytes = bytes, offset = i)
+        if unit.length == 0:
+            return ""
+        out = out + "${chr(unit.code)}"
+        i = i + unit.length
+    return out
+
+; 取字段：父节点必须是对象，缺字段答 -1。
+planJsonFieldAt|func(doc: support.JsonDocument, at: I32, key: String,) -> (I32,):
+    if at < 0 || support.jsonKindTagOf(doc, at) != 5:
+        return -1
+    return support.jsonMemberValueOf(doc, at, key)
+
+; 取字符串字段：缺席或不是字符串答空串。
+planJsonFieldText|func(doc: support.JsonDocument, at: I32, key: String,) -> (String,):
+    let field: I32 = planJsonFieldAt(doc = doc, at = at, key = key)
+    if field < 0 || support.jsonKindTagOf(doc, field) != 3:
+        return ""
+    return support.jsonTextOf(doc, field)
+
+; 取嵌套句：缺席答空文本；否则递归还原成一个 Text。
+planJsonNestedText|func(doc: support.JsonDocument, at: I32, key: String,) -> (diagnosticsModule.Text,):
+    let nested: I32 = planJsonFieldAt(doc = doc, at = at, key = "nested")
+    let field: I32 = planJsonFieldAt(doc = doc, at = nested, key = key)
+    if field < 0:
+        return diagnosticsModule.Text()
+    return planJsonNodeText(doc = doc, at = field)
+
+; 节点解码：无键按 literal 收原样文本；有键按 E4-046 理由码取模板并填参。
+planJsonNodeText|func(doc: support.JsonDocument, at: I32,) -> (diagnosticsModule.Text,):
+    let key: String = planJsonFieldText(doc = doc, at = at, key = "key")
+    if len(key) == 0:
+        return diagnosticsModule.textRaw(planJsonFieldText(doc = doc, at = at, key = "literal"))
+    let args: I32 = planJsonFieldAt(doc = doc, at = at, key = "args")
+    let a0: String = planJsonFieldText(doc = doc, at = args, key = "a0")
+    let a1: String = planJsonFieldText(doc = doc, at = args, key = "a1")
+    let nested0: diagnosticsModule.Text = planJsonNestedText(doc = doc, at = at, key = "a0")
+    let nested1: diagnosticsModule.Text = planJsonNestedText(doc = doc, at = at, key = "a1")
+    return planSkipReasonText(key = key, a0 = a0, a1 = a1, nested0 = nested0, nested1 = nested1)
+
+; 跳过理由还原：宿主理由码对到本仓模板；未登记的码原样答码，不借文案。
+planSkipReasonText|func(key: String, a0: String, a1: String, nested0: diagnosticsModule.Text, nested1: diagnosticsModule.Text,) -> (diagnosticsModule.Text,):
+    match key:
+        case "E4-046_r01":
+            return diagnosticsModule.textKey("同名重复声明，保留第一处")
+        case "E4-046_r02":
+            return diagnosticsModule.textKey("结构体")
+        case "E4-046_r03":
+            return diagnosticsModule.textKey("联合")
+        case "E4-046_r04":
+            return diagnosticsModule.textOf("按值{0}不生成：Pini 的 ABI 面接不住", [nested0])
+        case "E4-046_r05":
+            return diagnosticsModule.textKey("typedef 不生成：它是 C 侧的名字，不是符号")
+        case "E4-046_r06":
+            return diagnosticsModule.textKey("枚举不生成：匿名且无 typedef 名")
+        case "E4-046_r07":
+            return diagnosticsModule.textKey("枚举不生成：没有常量用例")
+        case "E4-046_r08":
+            return diagnosticsModule.textOf("枚举不生成：底层宽度不在 IR（`{0}`）", [diagnosticsModule.textRaw(a0)])
+        case "E4-046_r09":
+            return diagnosticsModule.textOf("枚举不生成：常量 `{0}` 的值超出 `{1}` 的可表示范围", [diagnosticsModule.textRaw(a0), diagnosticsModule.textRaw(a1)])
+        case "E4-046_r10":
+            return diagnosticsModule.textKey("静态函数没有外部符号，链接期找不到它")
+        case "E4-046_r11":
+            return diagnosticsModule.textKey("声明为 = delete")
+        case "E4-046_r12":
+            return diagnosticsModule.textOf("第 {0} 个形参 `{1}` 超出 Pini 的 ABI 面", [diagnosticsModule.textRaw(a0), diagnosticsModule.textRaw(a1)])
+        case "E4-046_r13":
+            return diagnosticsModule.textOf("返回类型 `{0}` 超出 Pini 的 ABI 面", [diagnosticsModule.textRaw(a0)])
+        case "E4-046_r14":
+            return diagnosticsModule.textOf("类型 `{0}` 超出 Pini 的 ABI 面", [diagnosticsModule.textRaw(a0)])
+        case "E4-046_r15":
+            return diagnosticsModule.textKey("函数式宏要实参才能展开，不能取成常量；要用请写 C shim")
+        case "E4-046_r16":
+            return diagnosticsModule.textKey("空宏没有值")
+        case "E4-046_r17":
+            return diagnosticsModule.textOf("展开结果 `{0}` 不是数值常量", [diagnosticsModule.textRaw(a0)])
+    return diagnosticsModule.textRaw(key)

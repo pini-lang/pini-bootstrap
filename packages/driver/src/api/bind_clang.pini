@@ -4,6 +4,7 @@
 unicode = "../../../unicode"
 support = "../../../support"
 hostproc = "../../../hostproc"
+diagnosticsModule = "../../../diagnostics"
 
 ; 浮点字面量：宏展开后的十进制写法交给运行时 strtod 口径解析。
 [float|foreign]
@@ -33,13 +34,13 @@ file: String = ""
 macros: Array<BindMacro> = []
 skipped: Array<BindSkip> = []
 ok: Bool = true
-detail: String = ""
+detailText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 展开结果：与入参同名同序；工具失败时 ok 为零。
 (BindBodySet)
 bodies: Array<String> = []
 ok: Bool = true
-detail: String = ""
+detailText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 翻译结果：块名、文本、跳过项与来自被包含头文件的条数。
 (BindResult)
@@ -48,7 +49,7 @@ text: String = ""
 skipped: Array<BindSkip> = []
 fromIncluded: I32 = 0
 ok: Bool = true
-detail: String = ""
+detailText: diagnosticsModule.Text = diagnosticsModule.Text()
 
 ; 宏求值的中间值：ok 为零即失败；浮点只来自字面量。
 (BindNumber)
@@ -357,7 +358,7 @@ bindScanEnumDecl|func(_scan: BindScan, _doc: support.JsonDocument, _node: I32, _
         _scan.typedefNames = _scan.typedefNames.append("enum " + decl.name)
         _scan.typedefSpellings = _scan.typedefSpellings.append(bindEscapeName(decl.name))
     else:
-        _scan.skipped = _scan.skipped.append(bindMakeSkip(result.skipName, result.reason, false))
+        _scan.skipped = _scan.skipped.append(bindMakeSkip(result.skipName, result.reasonText, false))
 
 ; 顶级声明：typedef 表先收，再按 isImplicit 过滤；结构体、不可翻枚举与 typedef 记跳过。
 bindScanTop|func(
@@ -393,11 +394,11 @@ bindScanTop|func(
         var what: String = "结构体"
         if bindNodeText(_doc, _node, "tagUsed") == "union":
             what = "联合"
-        _scan.skipped = _scan.skipped.append(bindMakeSkip(name, "按值" + what + "不生成：Pini 的 ABI 面接不住", false))
+        _scan.skipped = _scan.skipped.append(bindMakeSkip(name, diagnosticsModule.textOf("按值{0}不生成：Pini 的 ABI 面接不住", [diagnosticsModule.textKey(what)]), false))
     elif kind == "EnumDecl" && inHeader:
         bindScanEnumDecl(_scan, _doc, _node, _longWidth)
     elif kind == "TypedefDecl" && inHeader && len(name) > 0 && !bindTypedefRefersEnum(_doc, _node):
-        _scan.skipped = _scan.skipped.append(bindMakeSkip(name, "typedef 不生成：它是 C 侧的名字，不是符号", false))
+        _scan.skipped = _scan.skipped.append(bindMakeSkip(name, diagnosticsModule.textKey("typedef 不生成：它是 C 侧的名字，不是符号"), false))
     bindScanDescend(_scan, _doc, _node, _cwd)
 
 ; 顶级声明挂在根的 `inner` 数组上；根对象的其余成员是 id、loc 一类元数据。
@@ -513,7 +514,7 @@ bindCollectMacros|func(_clang: String, _options: BindOptions, _headerAbs: String
     let run: ProcessOutcome = bindRunTool(_clang, args)
     if run.code != 0:
         out.ok = false
-        out.detail = "C 工具执行失败：`" + bindCommandText(_clang, args) + "`\n" + run.stderrText
+        out.detailText = diagnosticsModule.textOf("format.lines", [diagnosticsModule.textOf("C 工具执行失败：`{0}`", [diagnosticsModule.textRaw(bindCommandText(_clang, args))]), diagnosticsModule.textRaw(run.stderrText)])
         return out
     let lines: Array<String> = run.stdoutText.split("\n")
     var currentFile: String = ""
@@ -549,9 +550,9 @@ bindCollectMacros|func(_clang: String, _options: BindOptions, _headerAbs: String
         let macro: BindMacro = out.macros[i]
         if macro.file == _headerAbs:
             if macro.isFunctionLike:
-                out.skipped = out.skipped.append(bindMakeSkip(macro.name, "函数式宏要实参才能展开，不能取成常量；要用请写 C shim", true))
+                out.skipped = out.skipped.append(bindMakeSkip(macro.name, diagnosticsModule.textKey("函数式宏要实参才能展开，不能取成常量；要用请写 C shim"), true))
             elif len(macro.body) == 0:
-                out.skipped = out.skipped.append(bindMakeSkip(macro.name, "空宏没有值", true))
+                out.skipped = out.skipped.append(bindMakeSkip(macro.name, diagnosticsModule.textKey("空宏没有值"), true))
         i = i + 1
     return out
 
@@ -579,7 +580,7 @@ bindExpandMacros|func(_clang: String, _options: BindOptions, _headerAbs: String,
     hostproc.removeFile(path = probe)
     if run.code != 0:
         out.ok = false
-        out.detail = "C 工具执行失败：`" + bindCommandText(_clang, args) + "`\n" + run.stderrText
+        out.detailText = diagnosticsModule.textOf("format.lines", [diagnosticsModule.textOf("C 工具执行失败：`{0}`", [diagnosticsModule.textRaw(bindCommandText(_clang, args))]), diagnosticsModule.textRaw(run.stderrText)])
         return out
     out.bodies = bindExtractBodies(run.stdoutText, len(_names))
     return out
@@ -1024,17 +1025,17 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
     let headerAbs: String = bindAbsolutePath(cwd, _options.header)
     if !exists(headerAbs):
         out.ok = false
-        out.detail = "头文件不存在：" + headerAbs
+        out.detailText = diagnosticsModule.textOf("头文件不存在：{0}", [diagnosticsModule.textRaw(headerAbs)])
         return out
     let clang: String = bindClangPath()
     if len(clang) == 0:
         out.ok = false
-        out.detail = "找不到 clang：AST 只有 clang 会输出。装一份，或用 PINI_CLANG 指定路径"
+        out.detailText = diagnosticsModule.textKey("找不到 clang：AST 只有 clang 会输出。装一份，或用 PINI_CLANG 指定路径")
         return out
     let widthRun: ProcessOutcome = bindRunTool(clang, ["-dM", "-E", "-x", "c", "/dev/null"])
     if widthRun.code != 0:
         out.ok = false
-        out.detail = "C 工具执行失败：`" + bindCommandText(clang, ["-dM", "-E", "-x", "c", "/dev/null"]) + "`\n" + widthRun.stderrText
+        out.detailText = diagnosticsModule.textOf("format.lines", [diagnosticsModule.textOf("C 工具执行失败：`{0}`", [diagnosticsModule.textRaw(bindCommandText(clang, ["-dM", "-E", "-x", "c", "/dev/null"]))]), diagnosticsModule.textRaw(widthRun.stderrText)])
         return out
     let target: BindTarget = bindParseTarget(widthRun.stdoutText)
     var astArgs: Array<String> = ["-Xclang", "-ast-dump=json", "-fsyntax-only", "-fno-builtin"]
@@ -1047,12 +1048,12 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
     let astRun: ProcessOutcome = bindRunTool(clang, astArgs)
     if astRun.code != 0:
         out.ok = false
-        out.detail = "C 工具执行失败：`" + bindCommandText(clang, astArgs) + "`\n" + astRun.stderrText
+        out.detailText = diagnosticsModule.textOf("format.lines", [diagnosticsModule.textOf("C 工具执行失败：`{0}`", [diagnosticsModule.textRaw(bindCommandText(clang, astArgs))]), diagnosticsModule.textRaw(astRun.stderrText)])
         return out
     let doc: JsonDocument = support.parseJson(astRun.stdoutText)
     if !doc.ok:
         out.ok = false
-        out.detail = "C 工具执行失败：`" + bindCommandText(clang, astArgs) + "`\nAST 输出不是 JSON"
+        out.detailText = diagnosticsModule.textOf("format.lines", [diagnosticsModule.textOf("C 工具执行失败：`{0}`", [diagnosticsModule.textRaw(bindCommandText(clang, astArgs))]), diagnosticsModule.textKey("AST 输出不是 JSON")])
         return out
     let scan: BindScan = bindScanAst(doc, headerAbs, cwd, target.longWidth)
     var entries: Array<String> = []
@@ -1064,17 +1065,17 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
         let entry: BindEntry = bindEntryOfDecl(decl, scan.typedefNames, scan.typedefSpellings, target.longWidth)
         if entry.ok:
             if bindContains(seen, decl.name):
-                skipped = skipped.append(bindMakeSkip(decl.name, "同名重复声明，保留第一处", false))
+                skipped = skipped.append(bindMakeSkip(decl.name, diagnosticsModule.textKey("同名重复声明，保留第一处"), false))
             else:
                 seen = seen.append(decl.name)
                 entries = entries.append(entry.text)
-        elif len(entry.reason) > 0:
-            skipped = skipped.append(bindMakeSkip(decl.name, entry.reason, false))
+        elif diagnosticsModule.hasTextContent(entry.reasonText):
+            skipped = skipped.append(bindMakeSkip(decl.name, entry.reasonText, false))
         i = i + 1
     let macroSet: BindMacroSet = bindCollectMacros(clang, _options, headerAbs, cwd)
     if !macroSet.ok:
         out.ok = false
-        out.detail = macroSet.detail
+        out.detailText = macroSet.detailText
         return out
     var names: Array<String> = []
     var objectLike: Array<BindMacro> = []
@@ -1088,7 +1089,7 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
     let expanded: BindBodySet = bindExpandMacros(clang, _options, headerAbs, names)
     if !expanded.ok:
         out.ok = false
-        out.detail = expanded.detail
+        out.detailText = expanded.detailText
         return out
     var macroFailures: Array<BindSkip> = []
     i = 0
@@ -1099,7 +1100,7 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
         if value.ok:
             entries = entries.append(macro.name + "|macro: " + bindMacroTypeName(value))
         elif macro.file == headerAbs:
-            macroFailures = macroFailures.append(bindMakeSkip(macro.name, "展开结果 `" + body + "` 不是数值常量", true))
+            macroFailures = macroFailures.append(bindMakeSkip(macro.name, diagnosticsModule.textOf("展开结果 `{0}` 不是数值常量", [diagnosticsModule.textRaw(body)]), true))
         i = i + 1
     i = 0
     while i < len(macroSet.skipped):
@@ -1120,10 +1121,10 @@ bindTranslate|func(_options: BindOptions,) -> (BindResult,):
     return out
 
 ; 命令入口：参数由 main 解析好再交进来；写入与报告都走标准输出。
-runBind|func(_options: BindOptions,) -> ():
+runBind|func(_options: BindOptions, language: diagnosticsModule.Language,) -> ():
     let result: BindResult = bindTranslate(_options)
     if !result.ok:
-        print("Error: " + result.detail)
+        print("Error: " + diagnosticsModule.renderText(text = result.detailText, language = language))
         assert(false, "bind 失败")
         return
     if len(_options.outputPath) > 0:
@@ -1133,7 +1134,7 @@ runBind|func(_options: BindOptions,) -> ():
         print(bindTrimTrailingNewline(result.text))
     var i: I32 = 0
     while i < len(result.skipped):
-        print("跳过 " + result.skipped[i].name + "：" + result.skipped[i].reason)
+        print("跳过 " + result.skipped[i].name + "：" + diagnosticsModule.renderText(text = result.skipped[i].reasonText, language = language))
         i = i + 1
     if result.fromIncluded > 0:
         print("其中 " + bindCountText(result.fromIncluded) + " 条声明来自被包含的头文件")
