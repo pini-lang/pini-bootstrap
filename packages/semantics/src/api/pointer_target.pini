@@ -62,6 +62,65 @@ pointerTargetFailure|func(units: Array<module_loader.CompilationUnit>, unit: mod
         return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）", [diagnosticsModule.textRaw(text)])
     return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：不在 C 兼容白名单里", [diagnosticsModule.textRaw(text)])
 
+; 池中类型是否携带 object：先看自身类别，名义类型查成员表，容器 / 元组 / 泛型下钻分量。
+objectInPoolType|func(members: Array<TypeMember>, pool: TypePool, typeId: I32, depth: I32,) -> (String,):
+    if depth > 32 || typeId < 0 || typeId >= len(pool.entries):
+        return ""
+    let entry: TypeEntry = pool.entries[typeId]
+    if isTypeClass(kind = entry.kind, expected = .typeClassObject):
+        return entry.name
+    if isTypeClass(kind = entry.kind, expected = .typeClassStruct) || isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        let at: I32 = memberIndexOf(members = members, key = entry.key)
+        if at >= 0:
+            var i: I32 = 0
+            while i < len(members[at].types):
+                let hit: String = objectInPoolType(members = members, pool = pool, typeId = members[at].types[i], depth = depth + 1)
+                if len(hit) > 0:
+                    return hit
+                i = i + 1
+            return ""
+    var k: I32 = 0
+    while k < len(entry.kids):
+        let hit2: String = objectInPoolType(members = members, pool = pool, typeId = entry.kids[k], depth = depth + 1)
+        if len(hit2) > 0:
+            return hit2
+        k = k + 1
+    if entry.ret >= 0:
+        return objectInPoolType(members = members, pool = pool, typeId = entry.ret, depth = depth + 1)
+    return ""
+
+; 池化目标的成句理由：可作目标答空文本；与声明级同判，供 `&` 创建点与局部标注使用。
+; 允许集为七个 Raw 标量、合法常量枚举与另一层指针；object 与含 object 的复合类型按 ARC 隔离拒。
+pointerTargetPoolFailure|func(env: MemberEnv, pool: TypePool, typeId: I32,) -> (diagnosticsModule.Text,):
+    if typeId < 0 || typeId >= len(pool.entries):
+        return diagnosticsModule.Text()
+    let entry: TypeEntry = pool.entries[typeId]
+    if isTypeClass(kind = entry.kind, expected = .typeClassPointer):
+        if len(entry.kids) != 1:
+            return diagnosticsModule.textKey("缺元素类型")
+        return pointerTargetPoolFailure(env = env, pool = pool, typeId = entry.kids[0])
+    if isTypeClass(kind = entry.kind, expected = .typeClassScalar):
+        if isRawScalarName(entry.name):
+            return diagnosticsModule.Text()
+        return pointerScalarSentence(name = entry.name)
+    let leaked: String = objectInPoolType(members = env.types.members, pool = pool, typeId = typeId, depth = 0)
+    if len(leaked) > 0:
+        if isTypeClass(kind = entry.kind, expected = .typeClassObject):
+            return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：它是 object，受 ARC 隔离", [diagnosticsModule.textRaw(entry.name)])
+        return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：含 object `{1}`，受 ARC 隔离", [diagnosticsModule.textRaw(typeText(pool = pool, id = typeId)), diagnosticsModule.textRaw(leaked)])
+    if isTypeClass(kind = entry.kind, expected = .typeClassEnum):
+        if rawConstantEnumTargetOk(units = env.units, name = entry.name):
+            return diagnosticsModule.Text()
+        let table: Array<ConstantEnumInfo> = buildConstantEnumTable(units = env.units)
+        let info: ConstantEnumInfo = findConstantEnum(entries = table, name = entry.name)
+        if len(info.underlying) > 0:
+            return diagnosticsModule.textOf("`{0}` 里的 `{0}` 不能作 `*T` 的目标：常量枚举 {0} 的底层须为 Raw 标量且声明实现 Raw", [diagnosticsModule.textRaw(entry.name)])
+        return pointerScalarSentence(name = entry.name)
+    let rawFailure: diagnosticsModule.Text = rawPoolFailure(units = env.units, pool = pool, id = typeId, path = diagnosticsModule.Text(), depth = 0)
+    if !diagnosticsModule.hasTextContent(rawFailure):
+        return diagnosticsModule.textOf("`{0}` 不能作 `*T` 的目标：Raw 成立但表示未落地（聚合值指针尚未实现）", [diagnosticsModule.textRaw(typeText(pool = pool, id = typeId))])
+    return pointerScalarSentence(name = typeText(pool = pool, id = typeId))
+
 ; 追加问题：文件取单元路径，位置指向指针起点，目标名取元素拼写。
 appendPointerTargetIssue|func(
     out: Array<PointerTargetIssue>,
@@ -139,7 +198,20 @@ checkDeclPointerTargets|func(out: Array<PointerTargetIssue>, units: Array<module
         i = i + 1
     return done
 
-; 检查入口：逐单元逐顶层声明过一遍；CheckSet 裁剪让按包缓存只算脏包。
+; 局部变量标注：函数体内的 `var` / `let` 标注过同一判据，扫单元语句池即可覆盖嵌套块。
+checkLocalPointerTargets|func(out: Array<PointerTargetIssue>, units: Array<module_loader.CompilationUnit>, unit: module_loader.CompilationUnit, bytes: Array<U8>,) -> (Array<PointerTargetIssue>,):
+    var done: Array<PointerTargetIssue> = out
+    let count: I32 = unit.ast.stmtCount()
+    var s: I32 = 0
+    while s < count:
+        if unit.ast.isVariableStmt(s):
+            let stmt: StmtNode = unit.ast.stmtAt(s)
+            if stmt.typeId >= 0:
+                done = checkPointerAnnotation(out = done, units = units, unit = unit, bytes = bytes, typeId = stmt.typeId)
+        s = s + 1
+    return done
+
+; 检查入口：逐单元逐顶层声明与局部变量过一遍；CheckSet 裁剪让按包缓存只算脏包。
 checkPointerTargets|func(units: Array<module_loader.CompilationUnit>, checked: CheckSet,) -> (Array<PointerTargetIssue>,):
     var out: Array<PointerTargetIssue> = []
     var u: I32 = 0
@@ -153,5 +225,6 @@ checkPointerTargets|func(units: Array<module_loader.CompilationUnit>, checked: C
         while i < len(unit.ast.items):
             out = checkDeclPointerTargets(out = out, units = units, unit = unit, bytes = bytes, decl = unit.ast.decls[unit.ast.items[i]])
             i = i + 1
+        out = checkLocalPointerTargets(out = out, units = units, unit = unit, bytes = bytes)
         u = u + 1
     return out

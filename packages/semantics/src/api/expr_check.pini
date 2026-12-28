@@ -1209,6 +1209,54 @@ operatorOffsetOf|func(bytes: Array<U8>, from: I32, to: I32, op: String,) -> (I32
         i = i + 1
     return from
 
+; 取址 `&`：只在 unsafe 区间内，操作数须是变量或外部数据符号，目标须合指针目标白名单。
+; 其余一元运算归运算面判，这里不处理。
+checkUnaryNode|func(
+    env: MemberEnv,
+    unit: module_loader.CompilationUnit,
+    unitIndex: I32,
+    bytes: Array<U8>,
+    types: ExprTypes,
+    ranges: UnsafeRanges,
+    node: I32,
+    out: ExprCheck,
+) -> (ExprCheck,):
+    let expr: ExprNode = unit.ast.exprAt(node)
+    if syntax.opSymbol(expr.op) != "&":
+        return out
+    let operand: I32 = unit.ast.childOf(id = node, index = 0)
+    if !inUnsafeRange(ranges = ranges, offset = expr.start):
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textKey("`&` 取地址在非 unsafe 上下文"), code = "E4-001")
+    if operand < 0 || !unit.ast.isIdentifierExpr(operand):
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textKey("`&` 的操作数须是变量或外部数据符号的标识符"), code = "E4-001")
+    let operandExpr: ExprNode = unit.ast.exprAt(operand)
+    let name: String = decodeRange(bytes = bytes, start = operandExpr.nameStart, end = operandExpr.nameEnd)
+    if foreignMacroName(env = env, name = name):
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textOf("`{0}` 是 |macro 宏常量，没有地址可取", [diagnosticsModule.textRaw(name)]), code = "E4-001")
+    let locals: Array<String> = localOnlyNames(unit = unit)
+    let isVariable: Bool = hasName(items = locals, value = name)
+    let isForeign: Bool = foreignDataSymbolType(env = env, name = name) >= 0
+    if !isVariable && !isForeign:
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textKey("`&` 的操作数须是变量或外部数据符号的标识符"), code = "E4-001")
+    let targetType: I32 = exprTypeAt(table = types, unit = unitIndex, node = operand)
+    if targetType < 0:
+        return out
+    let failure: diagnosticsModule.Text = pointerTargetPoolFailure(env = env, pool = env.types.pool, typeId = targetType)
+    if !diagnosticsModule.hasTextContent(failure):
+        return out
+    let detail: diagnosticsModule.Text = diagnosticsModule.textOf("期望 C 兼容的 `*T` 目标（标量 / 常量枚举 / 另一层指针），实得 {0}", [failure])
+    return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = detail, code = "E4-001")
+
+; 外部宏常量判定：命中顶层外部符号且带 macro 标志。
+foreignMacroName|func(env: MemberEnv, name: String,) -> (Bool,):
+    let symbol: I32 = lookupTopByName(index = env.symbols, name = name)
+    if symbol < 0:
+        return false
+    let entry: Symbol = env.table.symbolAt(symbol)
+    if !entry.isForeign:
+        return false
+    return containsFlagText(items = entry.foreignFlags, name = "macro")
+
 ; 二元运算：两侧推导出类型时按运算规则复核；不合即报类型不匹配，主标签落在运算符。
 checkBinaryNode|func(
     env: MemberEnv,
@@ -1346,6 +1394,8 @@ checkUnitExprsGated|func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skips
         elif unit.ast.isSubscriptExpr(i) || unit.ast.isSliceExpr(i):
             if strict:
                 out = noteIndexGaps(unit = unit, unitIndex = unitIndex, node = i, types = types, out = out)
+        elif unit.ast.isUnaryExpr(i):
+            out = checkUnaryNode(env = env, unit = unit, unitIndex = unitIndex, bytes = bytes, types = types, ranges = ranges, node = i, out = out)
         elif unit.ast.isBinaryExpr(i):
             out = checkBinaryNode(env = env, unit = unit, unitIndex = unitIndex, types = types, node = i, out = out)
         elif unit.ast.isCastExpr(i):
