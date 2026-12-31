@@ -254,32 +254,6 @@ reportAt::self(code: String, message: diagnosticsModule.Text, start: I32, end: I
     d = d.addLabel(diagnosticsModule.makeLabelText(start = start, end = end, text = message, primary = true))
     self.diagnostics = self.diagnostics.append(d)
     return
-; 声明与标签分隔符：新 `::` 直接认，旧 `|` 过渡期仍认并由 acceptSeparator 记警告。
-atSeparator::self() -> (Bool,):
-    return self.at(.doubleColon) || self.at(.opBitOr)
-; 偏移位分隔符判定：前瞻与既有规则同一套。
-isSeparatorAt::self(offset: I32,) -> (Bool,):
-    return self.isKindAt(offset = offset, kind = .doubleColon) || self.isKindAt(offset = offset, kind = .opBitOr)
-; 消费当前分隔符；旧 `|` 在消费前登记定向错误，位置指向该记号。
-acceptSeparator::self() -> ():
-    if self.at(.opBitOr):
-        let tok: Token = self.current()
-        var before: String = ""
-        var after: String = ""
-        if self.pos > 0:
-            let prev: Token = self.tokens[self.pos - 1]
-            before = spellOf(bytes = self.bytes, start = prev.start, end = prev.end)
-        if self.pos + 1 < self.total:
-            let next: Token = self.tokens[self.pos + 1]
-            after = spellOf(bytes = self.bytes, start = next.start, end = next.end)
-        let old: String = before + "|" + after
-        let new: String = before + "::" + after
-        let message: diagnosticsModule.Text = diagnosticsModule.textOf("声明与标签分隔符的旧写法已废弃：`{0}` 请改写作 `{1}`；旧写法已不再接受", [diagnosticsModule.textRaw(old), diagnosticsModule.textRaw(new)])
-        var d: diagnosticsModule.Diagnostic = diagnosticsModule.makeDiagnosticText(file = self.file, category = diagnosticsModule.syntaxCategory(), severity = diagnosticsModule.errorSeverity(), code = "temp-double-colon-error", text = message)
-        d = d.addLabel(diagnosticsModule.makeLabelText(start = tok.start, end = tok.end, text = message, primary = true))
-        self.diagnostics = self.diagnostics.append(d)
-    self.advance()
-    return
 ; 期望某类记号：命中即消费并答真，否则记 E2-001 并答假。
 ; 已到文件末尾时改记 E2-023——「记号不符」与「文件写断了」是两件事。
 expect::self(kind: TokenKind, what: String,) -> (Bool,):
@@ -343,7 +317,7 @@ parseTopLevel::self() -> ():
         if id >= 0:
             self.ast.addItem(id)
         return
-    if self.at(.identifier) && self.isSeparatorAt(offset = 1):
+    if self.at(.identifier) && self.isKindAt(offset = 1, kind = .doubleColon):
         let id: I32 = self.parseFunctionDecl(position = .usingAtFreeFunction, allowEmptyBody = false)
         if id >= 0:
             self.ast.addItem(id)
@@ -423,9 +397,9 @@ parseTraitBody::self(_isImpl: Bool,) -> (Array<I32>,):
             entries = entries.append(self.parseBraceTraitSignature())
             self.skipNewlines()
             continue
-        if self.at(.identifier) && self.isSeparatorAt(offset = 1) && (self.isKindAt(offset = 2, kind = .kwFunc) || self.isKindAt(offset = 2, kind = .kwTest) || self.isKindAt(offset = 2, kind = .kwForeign)):
+        if self.at(.identifier) && self.isKindAt(offset = 1, kind = .doubleColon) && (self.isKindAt(offset = 2, kind = .kwFunc) || self.isKindAt(offset = 2, kind = .kwTest) || self.isKindAt(offset = 2, kind = .kwForeign)):
             break
-        if self.at(.identifier) && self.isSeparatorAt(offset = 1):
+        if self.at(.identifier) && self.isKindAt(offset = 1, kind = .doubleColon):
             entries = entries.append(self.parseTraitSignature())
             self.skipNewlines()
             continue
@@ -459,8 +433,8 @@ finishTraitSignature::self(start: I32, nameStart: I32, nameEnd: I32,) -> (I32,):
     var isOwn: Bool = false
     var isForeign: Bool = false
     var isUnsafe: Bool = false
-    if self.atSeparator():
-        self.acceptSeparator()
+    if self.at(.doubleColon):
+        self.advance()
         if self.at(.kwSelf):
             isSelf = true
             self.advance()
@@ -610,8 +584,8 @@ parseBracketDecl::self() -> (I32,):
         var header: ImplHeaderKind = .implHeaderSugar
         var traits: Array<I32> = []
         var constraints: Array<I32> = []
-        if self.atSeparator():
-            self.acceptSeparator()
+        if self.at(.doubleColon):
+            self.advance()
             if self.at(.kwStruct):
                 self.advance()
                 form = .implFormStruct
@@ -676,8 +650,8 @@ parseBracketDecl::self() -> (I32,):
         return -1
     let generics: Array<I32> = self.parseGenericParams()
     var modifier: I32 = 0
-    if self.atSeparator():
-        self.acceptSeparator()
+    if self.at(.doubleColon):
+        self.advance()
         if self.at(.kwImport):
             self.advance()
             self.expectAs(kind = .rightBracket, what = "`]`", code = "E2-010")
@@ -779,7 +753,7 @@ parseExportBody::self(start: I32, nameStart: I32, nameEnd: I32,) -> (I32,):
     var entries: Array<I32> = []
     self.skipNewlines()
     while self.at(.identifier):
-        let hasTarget: Bool = self.isSeparatorAt(offset = 1) && self.isKindAt(offset = 2, kind = .identifier) && self.isKindAt(offset = 3, kind = .opAssign)
+        let hasTarget: Bool = self.isKindAt(offset = 1, kind = .doubleColon) && self.isKindAt(offset = 2, kind = .identifier) && self.isKindAt(offset = 3, kind = .opAssign)
         if !self.isKindAt(offset = 1, kind = .opAssign) && !hasTarget:
             break
         let entryStart: I32 = self.current().start
@@ -788,7 +762,7 @@ parseExportBody::self(start: I32, nameStart: I32, nameEnd: I32,) -> (I32,):
         self.advance()
         var target: I32 = -1
         if hasTarget:
-            self.acceptSeparator()
+            self.advance()
             let targetStart: I32 = self.current().nameStart
             let targetEnd: I32 = self.current().nameEnd
             self.advance()
@@ -827,7 +801,7 @@ parseForeignLines::self() -> (Array<I32>,):
     self.skipNewlines()
     while self.at(.identifier):
         let afterColon: Bool = self.isKindAt(offset = 1, kind = .colon)
-        let afterFlag: Bool = self.isSeparatorAt(offset = 1) && self.isKindAt(offset = 2, kind = .identifier)
+        let afterFlag: Bool = self.isKindAt(offset = 1, kind = .doubleColon) && self.isKindAt(offset = 2, kind = .identifier)
         if !afterColon && !afterFlag:
             break
         if afterColon && self.lineHasAssign():
@@ -845,8 +819,8 @@ parseForeignSymbol::self() -> (I32,):
     let nameEnd: I32 = self.current().nameEnd
     self.advance()
     var flags: Array<I32> = []
-    while self.atSeparator():
-        self.acceptSeparator()
+    while self.at(.doubleColon):
+        self.advance()
         let flagStart: I32 = self.current().nameStart
         let flagEnd: I32 = self.current().nameEnd
         if !self.expect(kind = .identifier, what = "外部符号标志"):
@@ -989,7 +963,7 @@ parseFieldLines::self() -> (Array<I32>,):
         return fields
     ; 类型体里的方法行：方法须移到实现块并写明 `::self` 或 `::own`。
     ; `名::func`、`名::unsafe` 是顶级函数修饰符，本块到此闭合，不算块内函数。
-    if self.at(.identifier) && self.isSeparatorAt(offset = 1) && (self.isKindAt(offset = 2, kind = .kwSelf) || self.isKindAt(offset = 2, kind = .kwOwn)):
+    if self.at(.identifier) && self.isKindAt(offset = 1, kind = .doubleColon) && (self.isKindAt(offset = 2, kind = .kwSelf) || self.isKindAt(offset = 2, kind = .kwOwn)):
         self.report(code = "E2-024", message = diagnosticsModule.textKey("块内函数必须显式声明 self 修饰符"))
         self.recover()
     return fields
@@ -1048,7 +1022,7 @@ parseStructBlock::self() -> (Array<I32>,):
 parseStructFields::self() -> (Array<I32>,):
     var fields: Array<I32> = []
     self.skipNewlines()
-    if self.at(.identifier) && !self.isKindAt(offset = 1, kind = .colon) && !self.isSeparatorAt(offset = 1) && !self.isKindAt(offset = 1, kind = .leftParen):
+    if self.at(.identifier) && !self.isKindAt(offset = 1, kind = .colon) && !self.isKindAt(offset = 1, kind = .doubleColon) && !self.isKindAt(offset = 1, kind = .leftParen):
         let token: Token = self.current()
         self.advance()
         let id: I32 = self.newDecl(kind = .declField, start = token.start, end = token.end)
@@ -1084,7 +1058,7 @@ parseVariantLines::self() -> (Array<I32>,):
             variants = variants.append(self.parseImplementsLine())
             self.skipNewlines()
             continue
-        if self.isSeparatorAt(offset = 1):
+        if self.isKindAt(offset = 1, kind = .doubleColon):
             if self.isKindAt(offset = 2, kind = .kwSelf) || self.isKindAt(offset = 2, kind = .kwOwn):
                 self.report(code = "E2-024", message = diagnosticsModule.textKey("块内函数必须显式声明 self 修饰符"))
                 self.recover()
@@ -1096,8 +1070,8 @@ parseVariantLines::self() -> (Array<I32>,):
         let nameStart: I32 = self.current().nameStart
         let nameEnd: I32 = self.current().nameEnd
         self.advance()
-        if self.atSeparator():
-            self.acceptSeparator()
+        if self.at(.doubleColon):
+            self.advance()
             self.advance()
         var fields: Array<I32> = []
         var constantType: I32 = -1
@@ -1157,7 +1131,7 @@ parseVariantPayload::self() -> (Array<I32>,):
 ; 方法块：`名字::self(_...)` 逐行读取，遇到非方法行即收尾。
 ; 实现块成员判定：名字后跟 `::self` 或 `::own` 才算方法；`::func` 等顶层声明即闭合本块。
 isMethodLine::self() -> (Bool,):
-    if !self.at(.identifier) || !self.isSeparatorAt(offset = 1):
+    if !self.at(.identifier) || !self.isKindAt(offset = 1, kind = .doubleColon):
         return false
     return self.isKindAt(offset = 2, kind = .kwSelf) || self.isKindAt(offset = 2, kind = .kwOwn)
 ; 方法体：四种实现块的成员，缩进开闭在此成对处理；方法自身块体各开一层。
@@ -1178,7 +1152,7 @@ parseMethodLines::self(allowEmptyBody: Bool,) -> (Array<I32>,):
             methods = methods.append(id)
         self.skipNewlines()
     ; 行首竖线：方法名空缺，`::self` / `::own` 修饰符悬空。
-    if self.atSeparator():
+    if self.at(.doubleColon):
         self.report(code = "E2-016", message = diagnosticsModule.textKey("缺少方法名"))
         self.recover()
         return methods
@@ -1196,8 +1170,8 @@ parseFunctionDecl::self(position: UsingParamPosition, allowEmptyBody: Bool,) -> 
     var isOwn: Bool = false
     var isForeign: Bool = false
     var isUnsafe: Bool = false
-    if self.atSeparator():
-        self.acceptSeparator()
+    if self.at(.doubleColon):
+        self.advance()
         if self.at(.kwTest):
             isTest = true
             self.advance()
@@ -2154,8 +2128,8 @@ parseInlineBlock::self() -> (I32,):
 parseStatement::self() -> (I32,):
     if self.at(.kwCapture):
         return self.parseCapture()
-    ; 行首分隔符后紧跟控制流关键字：标签名被漏写。
-    if self.atSeparator() && (self.isKindAt(offset = 1, kind = .kwIf) || self.isKindAt(offset = 1, kind = .kwWhile) || self.isKindAt(offset = 1, kind = .kwFor)):
+    ; 行首 `::` 后紧跟控制流关键字：标签名被漏写。
+    if self.at(.doubleColon) && (self.isKindAt(offset = 1, kind = .kwIf) || self.isKindAt(offset = 1, kind = .kwWhile) || self.isKindAt(offset = 1, kind = .kwFor)):
         self.report(code = "E2-022", message = diagnosticsModule.textKey("缺少标签"))
         self.advance()
     if self.at(.identifier) && self.isKindAt(offset = 1, kind = .doubleColon):
@@ -2171,12 +2145,6 @@ parseStatement::self() -> (I32,):
             return self.parseLabelled(what = .kwIf)
         if self.isKindAt(offset = 2, kind = .kwWhile):
             return self.parseLabelled(what = .kwWhile)
-        return self.parseLabelled(what = .kwFor)
-    if self.at(.identifier) && self.isSeparatorAt(offset = 1) && self.isKindAt(offset = 2, kind = .kwIf):
-        return self.parseLabelled(what = .kwIf)
-    if self.at(.identifier) && self.isSeparatorAt(offset = 1) && self.isKindAt(offset = 2, kind = .kwWhile):
-        return self.parseLabelled(what = .kwWhile)
-    if self.at(.identifier) && self.isSeparatorAt(offset = 1) && self.isKindAt(offset = 2, kind = .kwFor):
         return self.parseLabelled(what = .kwFor)
     if self.at(.kwVar) || self.at(.kwLet):
         return self.parseVariableDecl()
@@ -2216,7 +2184,7 @@ parseLabelled::self(what: TokenKind,) -> (I32,):
     let labelStart: I32 = self.current().nameStart
     let labelEnd: I32 = self.current().nameEnd
     self.advance()
-    self.acceptSeparator()
+    self.advance()
     var id: I32 = -1
     if kindTag(what) == kindTag(.kwIf):
         id = self.parseIf()
@@ -2290,7 +2258,7 @@ parseDefer::self() -> (I32,):
     if body >= 0:
         self.pushStmtKid(id = id, kid = body)
     return id
-; 变量语句：`var|let` 后接名字或元组模式，可选类型与初值。
+; 变量语句：`var` / `let` 后接名字或元组模式，可选类型与初值。
 ; 变量声明：`var` / `let` 开头，只在块内成立；顶层没有这一形态，行首同名写法交顶级分派报错。
 ; 解构写在括号里，标注与初值按序读；无初值的形态只有标注。
 parseVariableDecl::self() -> (I32,):
