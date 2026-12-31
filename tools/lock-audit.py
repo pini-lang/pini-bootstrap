@@ -50,8 +50,8 @@ CALL_RE = re.compile(
 LOCK_RE = re.compile(r"\bevalLockGroup\(")
 UNLOCK_RE = re.compile(r"\bevalUnlockGroup\(")
 GLOBAL_LOCK_RE = re.compile(r"\bevalGlobal(?:Lock|Unlock)\(")
-DEF_RE = re.compile(r"^([^\s#;\[\|]+)\|(?:self|own|func|test|unsafe|foreign)\b")
-STAGE_RE = re.compile(r"evalLockStage\|func\(\)\s*->\s*\(I32,\):\s*return\s+(\d+)")
+DEF_RE = re.compile(r"^([^\s#;\[\|]+)::(?:self|own|func|test|unsafe|foreign)\b")
+STAGE_RE = re.compile(r"evalLockStage::func\(\)\s*->\s*\(I32,\):\s*return\s+(\d+)")
 STAGE_NAME = {0: "整片锁", 1: "共指锁", 2: "分族锁"}
 COMMENT_PREFIX = (";", "#")
 

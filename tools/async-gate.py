@@ -99,13 +99,13 @@ def eval_leg(bootstrap, fixture):
         )
         text = fixture.read_text(encoding="utf-8")
         # 库只放场景与入口；夹具自带的测试函数不复制，由包内测试文件统一调用改名后的入口。
-        cut = re.search(r"(?m)^\S+\|test\(\)", text)
+        cut = re.search(r"(?m)^\S+::test\(\)", text)
         if cut:
             text = text[: cut.start()]
-        text = text.replace("main|func() -> ():", "entry|func() -> ():")
+        text = text.replace("main::func() -> ():", "entry::func() -> ():")
         (pkg / "src" / "api.pini").write_text(text, encoding="utf-8")
         (pkg / "tests" / "gate_test.pini").write_text(
-            "门|test() -> ():\n    entry()\n    return\n", encoding="utf-8"
+            "门::test() -> ():\n    entry()\n    return\n", encoding="utf-8"
         )
         merged = dict(os.environ)
         merged["PINI_YIELD_REPORT"] = "1"

@@ -305,7 +305,7 @@ if phase == 'cold' then
 
   local assembly_lines = vim.api.nvim_buf_get_lines(assembly_buf, 0, -1, false)
   local assembly_uri = vim.uri_from_bufnr(assembly_buf)
-  local decl_pos = find_pos(assembly_lines, 'assemblePackages|func(', 3)
+  local decl_pos = find_pos(assembly_lines, 'assemblePackages::func(', 3)
   local assembly_hover = raw_request(client, 'textDocument/hover', {
     textDocument = { uri = assembly_uri },
     position = decl_pos,
@@ -323,7 +323,7 @@ if phase == 'cold' then
   -- 重命名：写帧函数仅在 server.pini 内使用，经 Neovim 客户端请求并把返回编辑应用到临时副本缓冲。
   local decl_line = nil
   for i, line in ipairs(server_lines) do
-    if line == 'writeFrames|func(_items: Array<String>,) -> ():' then
+    if line == 'writeFrames::func(_items: Array<String>,) -> ():' then
       decl_line = i
     end
   end
@@ -343,7 +343,7 @@ if phase == 'cold' then
   check('rename-edit', type(rename_changes) == 'table' and #rename_changes >= 8, vim.inspect(rename_edit):sub(1, 400))
   vim.lsp.util.apply_text_edits(rename_changes, server_buf, client.offset_encoding or 'utf-8')
   local renamed_text = table.concat(vim.api.nvim_buf_get_lines(server_buf, 0, -1, false), '\n')
-  check('rename', renamed_text:find('写帧|func', 1, true) ~= nil and renamed_text:find('写帧(tick.outputs)', 1, true) ~= nil,
+  check('rename', renamed_text:find('写帧::func', 1, true) ~= nil and renamed_text:find('写帧(tick.outputs)', 1, true) ~= nil,
     renamed_text:sub(1, 500))
 
   -- 语法层格式化：不依赖语义快照，经客户端请求编辑并应用到代表文件旁的小样本缓冲。

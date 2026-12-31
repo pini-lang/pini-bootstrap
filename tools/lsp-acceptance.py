@@ -376,7 +376,7 @@ def rebuild_with_probes(lsp, workspace, started, probes, timeout=None):
 def cold_session(workspace, bin_path, target, relative_file, text, cache_dir):
     uri = uri_of(target)
     usage = position_of(text, "writeFrames(tick.outputs)", 3)
-    hover_pos = position_of(text, "writeFrames|func(_items: Array<String>,)", 3)
+    hover_pos = position_of(text, "writeFrames::func(_items: Array<String>,)", 3)
     member_pos = position_of(text, "server.indexStartRequested", 7)
     call_pos = position_of(text, "writeFrames(tick.outputs)", len("writeFrames("))
 
@@ -614,7 +614,7 @@ def cold_session(workspace, bin_path, target, relative_file, text, cache_dir):
 def cache_hit_session(workspace, bin_path, target, relative_file, text, cache_dir):
     uri = uri_of(target)
     usage = position_of(text, "writeFrames(tick.outputs)", 3)
-    hover_pos = position_of(text, "writeFrames|func(_items: Array<String>,)", 3)
+    hover_pos = position_of(text, "writeFrames::func(_items: Array<String>,)", 3)
     lsp = StdioLsp([str(bin_path)], workspace)
     report = {"cache_before": dir_stats(cache_dir)}
     try:

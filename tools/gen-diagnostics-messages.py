@@ -78,15 +78,15 @@ def build(entries):
         "; 只收消息模板；严重度、类别名等界面词句仍在 catalog.pini。",
         "",
         "; 已登记的消息模板条数。",
-        "diagnosticMessageTemplateCount|func() -> (I32,):",
+        "diagnosticMessageTemplateCount::func() -> (I32,):",
         "    return %d" % len(entries),
         "",
         "; 中文消息模板：键即模板本身，原样返回；未登记答空串。",
-        "messageZh|func(key: String,) -> (String,):",
+        "messageZh::func(key: String,) -> (String,):",
     ]
     lines += match_block(entries, 0)
     lines += ["", "; 英语消息模板：按中文源模板查英文；未登记答空串，由渲染层退回键本身。",
-              "messageEn|func(key: String,) -> (String,):"]
+              "messageEn::func(key: String,) -> (String,):"]
     lines += match_block(entries, 1)
     lines.append("")
     return "\n".join(lines)

@@ -262,7 +262,7 @@ if [ ! -f "$gen_plan" ]; then
     fail=1
 fi
 cat > "$gen_out" <<'EOF'
-[cstr|foreign]
+[cstr::foreign]
 pini_double: (I32,) -> (I32,)
 EOF
 gen_report="$("$pini" check "$gen_fixture" 2>&1)"
@@ -366,15 +366,15 @@ cp "$iface_fixture/support/src/api.pini" "$work/iface-support.bak"
 cp "$iface_fixture/app/src/api.pini" "$work/iface-app.bak"
 cat > "$iface_fixture/support/src/api.pini" <<EOF
 ; 支持包：返回值改成 I64，公开接口变化。
-公开|func(x: I32,) -> (I64,):
+公开::func(x: I32,) -> (I64,):
     return (x + 1) as I64
 EOF
 cat > "$iface_fixture/app/src/api.pini" <<EOF
-[api|import]
+[api::import]
 _support = "../../support"
 
 ; 跨包调用支持包的公开函数；返回值随支持包一起加宽，调用处才自洽。
-调用|func(x: I32,) -> (I64,):
+调用::func(x: I32,) -> (I64,):
     return 公开(x = x)
 EOF
 iface_expect "公开接口变化应报 E3-021" "E3-021" "$("$pini" check "$iface_fixture" --no-stdlib 2>&1)"
@@ -387,7 +387,7 @@ iface_expect "还原后检查应通过" "workspace-ok" "$("$pini" check "$iface_
 mkdir -p "$iface_fixture/support/src/_internal"
 cat > "$iface_fixture/support/src/_internal/helper.pini" <<EOF
 ; 内部文件：不进公开接口。
-辅助|func(x: I32,) -> (I32,):
+辅助::func(x: I32,) -> (I32,):
     return x + 2
 EOF
 iface_expect "仅内部改动应只重算自身" "interfaces-ok 2 1 1" "$("$pini" interfaces "$iface_fixture" --no-stdlib 2>&1)"
@@ -481,7 +481,7 @@ fi
 cp "$pkg_fixture/support/src/api.pini" "$work/pkg-support.bak"
 cat > "$pkg_fixture/support/src/api.pini" <<EOF
 ; 支持包：实现加一改成加二，公开面不变。
-公开|func(x: I32,) -> (I32,):
+公开::func(x: I32,) -> (I32,):
     return x + 2
 EOF
 pkg_expect "实现改动应只重算支持包" "interfaces-ok 3 1 2" "$("$pini" interfaces "$pkg_fixture" --no-stdlib 2>&1)"
@@ -490,7 +490,7 @@ pkg_expect "实现改动应只重发支持包" "emit-packages-ok 3 1 2 " "$emit_
 pkg_expect "实现改动应只降支持包" "emit-sliced 1 1" "$emit_out"
 cat > "$pkg_fixture/support/src/api.pini" <<EOF
 ; 支持包：返回值改成 I64，公开接口变化。
-公开|func(x: I32,) -> (I64,):
+公开::func(x: I32,) -> (I64,):
     return (x + 1) as I64
 EOF
 pkg_expect "公开面变化应报 E3-021" "E3-021" "$("$pini" check "$pkg_fixture" --no-stdlib 2>&1)"
@@ -502,7 +502,7 @@ pkg_expect "还原后应再重发下游一层" "emit-packages-ok 3 2 1 " "$("$pi
 mkdir -p "$pkg_fixture/support/src/_internal"
 cat > "$pkg_fixture/support/src/_internal/helper.pini" <<EOF
 ; 内部文件：不进公开接口，也不该让下游重发。
-辅助|func(x: I32,) -> (I32,):
+辅助::func(x: I32,) -> (I32,):
     return x + 3
 EOF
 pkg_expect "内部改动应只重算支持包" "interfaces-ok 3 1 2" "$("$pini" interfaces "$pkg_fixture" --no-stdlib 2>&1)"
@@ -558,7 +558,7 @@ else
         fail=1
     fi
 fi
-# 导出面：`|c` 条目出 C 入口与两个生命周期符号，判据在链接后的符号表，不在文本。
+# 导出面：`::c` 条目出 C 入口与两个生命周期符号，判据在链接后的符号表，不在文本。
 export_fixture="$root/fixtures/export-c"
 export_ll="$work/export-c.ll"
 export_lib="$work/libcalc.dylib"
@@ -748,11 +748,11 @@ cat > "$bad_dir/pkg/src/api/calc.pini" <<'PINI'
 x: I32 = 0
 
 ((点))
-取|self() -> (I32,):
+取::self() -> (I32,):
     return 1
 
-[calc|export]
-取|c = 取
+[calc::export]
+取::c = 取
 PINI
 bad_report="$("$pini" check "$bad_dir" 2>&1)"
 if ! echo "$bad_report" | grep -q "E4-026"; then
@@ -865,7 +865,7 @@ version = "1.0.0"
 name = "alpha"
 entry = "src/api/alpha.pini"
 TOML
-    printf '甲|func() -> (I32,):\n    return 1\n' > "$repo/src/api/alpha.pini"
+    printf '甲::func() -> (I32,):\n    return 1\n' > "$repo/src/api/alpha.pini"
     "$git_bin" -C "$repo" init -q
     "$git_bin" -C "$repo" add -A
     "$git_bin" -C "$repo" -c user.name=pini -c user.email=pini@example.com commit -qm v1
@@ -893,7 +893,7 @@ alpha = "^1.0"
 name = "app"
 entry = "src/api/app.pini"
 TOML
-    printf '[app|import]\nalpha = "../../deps/alpha"\n\n入口|func() -> (I32,):\n    return 1\n' > "$app_copy/src/api/app.pini"
+    printf '[app::import]\nalpha = "../../deps/alpha"\n\n入口::func() -> (I32,):\n    return 1\n' > "$app_copy/src/api/app.pini"
     git_refresh="$("$pini" "${stdlib_args[@]}" mod refresh "$app_copy" 2>&1)"
     case "$git_refresh" in
     *"已生成（19 行）"*) ;;
@@ -1096,7 +1096,7 @@ if [ -x "$host_bin" ]; then
         echo " 行不通  [测试自检] 枚举头翻译两次生成不同" >&2
         fail=1
     fi
-    for line in "[shade]" "SHADE_MID: I32 = 5" "[[shade|impl Raw]]" "[bind_mode]" \
+    for line in "[shade]" "SHADE_MID: I32 = 5" "[[shade::impl Raw]]" "[bind_mode]" \
         "MODE_ON: I32 = 9" "NEG_STEP: I32 = -3" "FLAG_ON: Bool = true" \
         "shade_apply: (shade, bind_mode,) -> (I32,)"; do
         if ! grep -Fq "$line" "$work/bind-enums-host.pini"; then

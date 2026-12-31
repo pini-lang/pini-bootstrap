@@ -275,12 +275,12 @@ def self_structural_families(relative: str, marker: str):
 
 def self_json_families():
     """自举 json 后端：入口函数 jsonModule，源文件 json.pini。"""
-    return self_structural_families("backend-json/src/api/json.pini", "jsonModule|func")
+    return self_structural_families("backend-json/src/api/json.pini", "jsonModule::func")
 
 
 def self_c_families():
     """自举 C 头后端：入口函数 cHeaderModule，源文件 c_header.pini。"""
-    return self_structural_families("backend-c/src/api/c_header.pini", "cHeaderModule|func")
+    return self_structural_families("backend-c/src/api/c_header.pini", "cHeaderModule::func")
 
 
 def channels_table():

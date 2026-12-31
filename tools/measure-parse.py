@@ -48,78 +48,78 @@ entry = "tests"
 """
 
 PROBE = """; 探测：确认测量模块可加载。
-probeReady|func() -> (Bool,):
+probeReady::func() -> (Bool,):
     return true
 """
 
 # 取段：切行后切片再拼接；逐行累加会自己引入二次方，不能用。
 # 每条尺子单列一个用例，靠 --filter 选择，保证编译与启动成本在各档之间相同。
-HARNESS = """[throughput_test|import]
+HARNESS = """[throughput_test::import]
 _syntax = "{syntax}"
 
 ; 取前 1/divisor 行：切行后切片再拼接，避免逐行累加带来的二次方准备开销。
-取段|func(_path: String, _divisor: I32,) -> (String,):
+取段::func(_path: String, _divisor: I32,) -> (String,):
     let lines = readFile(_path).split("\\n")
     let keep = len(lines) / _divisor
     return lines.slice(start = 0, end = keep).join("\\n")
 
 ; 底噪：只做准备不解析，用来扣掉读文件与切行拼接的开销。
-尺底噪|test() -> ():
+尺底噪::test() -> ():
     let text = 取段("{parser}", 2)
     assert(len(text) > 0, "有内容")
     return
 
 ; 全文件行数的八分之一。
-尺八|test() -> ():
+尺八::test() -> ():
     let text = 取段("{parser}", 8)
     let result = parseText(text)
     assert(result.ast.itemCount() > 0, "有顶层声明")
     return
 
 ; 全文件行数的四分之一。
-尺四|test() -> ():
+尺四::test() -> ():
     let text = 取段("{parser}", 4)
     let result = parseText(text)
     assert(result.ast.itemCount() > 0, "有顶层声明")
     return
 
 ; 全文件行数的二分之一。
-尺半|test() -> ():
+尺半::test() -> ():
     let text = 取段("{parser}", 2)
     let result = parseText(text)
     assert(result.ast.itemCount() > 0, "有顶层声明")
     return
 
 ; 整份文件：阶梯的最高档，用来核对外推。
-尺全|test() -> ():
+尺全::test() -> ():
     let text = 取段("{parser}", 1)
     let result = parseText(text)
     assert(result.ast.itemCount() > 0, "有顶层声明")
     return
 
 ; 跨文件对照：scan.pini 的前一半。
-尺扫半|test() -> ():
+尺扫半::test() -> ():
     let text = 取段("{scan}", 2)
     let result = parseText(text)
     assert(result.ast.itemCount() > 0, "有顶层声明")
     return
 
 ; 只走词法：四分之一与二分之一两档，用来把词法代价从整链里切开。
-尺词四|test() -> ():
+尺词四::test() -> ():
     let text = 取段("{parser}", 4)
     let result = lexText(text)
     assert(result.tokenCount() > 0, "有记号")
     return
 
 ; 只走词法：二分之一档。
-尺词半|test() -> ():
+尺词半::test() -> ():
     let text = 取段("{parser}", 2)
     let result = lexText(text)
     assert(result.tokenCount() > 0, "有记号")
     return
 
 ; 全工作区：逐文件装载并解析，声明总数用来确认真的解析过。
-尺整解|test() -> ():
+尺整解::test() -> ():
     let 文件: Array<String> = [{ws_list}]
     var i = 0
     var 声明数 = 0
@@ -131,7 +131,7 @@ _syntax = "{syntax}"
     return
 
 ; 全工作区只读：同一批文件只装载不解析，作为 I/O 底数。
-尺整读|test() -> ():
+尺整读::test() -> ():
     let 文件: Array<String> = [{ws_list}]
     var i = 0
     var 总长 = 0

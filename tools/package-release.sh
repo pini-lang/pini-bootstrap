@@ -97,7 +97,7 @@ fi
 # 再编一个程序：标准库与运行时库都随包落位，包外目录里也要能编译并运行。
 smoke="$(mktemp -d)" || exit 1
 trap 'rm -rf "$smoke"' EXIT
-printf 'main|func() -> ():\n    print("pkg-ok")\n    return\n' > "$smoke/hello.pini"
+printf 'main::func() -> ():\n    print("pkg-ok")\n    return\n' > "$smoke/hello.pini"
 greeted="$(
     cd "$smoke" && env -u PINI_RUNTIME_LIB -u PINI_HOST_BIN -u PINI_SEED_ROOT "$stage/bin/pini" compile hello.pini 2>&1
 )" || {
