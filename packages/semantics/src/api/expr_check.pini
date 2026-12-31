@@ -1209,6 +1209,10 @@ operatorOffsetOf::func(bytes: Array<U8>, from: I32, to: I32, op: String,) -> (I3
         i = i + 1
     return from
 
+; 期望与实得成句：与宿主类型不匹配的诊断口径同句，取址各门禁共用。
+expectedGotDetail::func(expected: diagnosticsModule.Text, got: diagnosticsModule.Text,) -> (diagnosticsModule.Text,):
+    return diagnosticsModule.textOf("期望 {0}，实得 {1}", [expected, got])
+
 ; 取址 `&`：只在 unsafe 区间内，操作数须是变量或外部数据符号，目标须合指针目标白名单。
 ; 其余一元运算归运算面判，这里不处理。
 checkUnaryNode::func(
@@ -1225,26 +1229,30 @@ checkUnaryNode::func(
     if syntax.opSymbol(expr.op) != "&":
         return out
     let operand: I32 = unit.ast.childOf(id = node, index = 0)
+    let variableExpected: diagnosticsModule.Text = diagnosticsModule.textKey("变量或外部数据符号")
+    let variableGot: diagnosticsModule.Text = diagnosticsModule.textKey("`&` 只能取变量或外部数据符号的地址")
     if !inUnsafeRange(ranges = ranges, offset = expr.start):
-        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textKey("`&` 取地址在非 unsafe 上下文"), code = "E4-001")
+        let detail: diagnosticsModule.Text = expectedGotDetail(expected = diagnosticsModule.textKey("unsafe 上下文（`::unsafe` 函数体或 `unsafe (...)` 消耗点）"), got = diagnosticsModule.textKey("& 取地址在非 unsafe 上下文"))
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = detail, code = "E4-001")
     if operand < 0 || !unit.ast.isIdentifierExpr(operand):
-        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textKey("`&` 的操作数须是变量或外部数据符号的标识符"), code = "E4-001")
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = expectedGotDetail(expected = variableExpected, got = variableGot), code = "E4-001")
     let operandExpr: ExprNode = unit.ast.exprAt(operand)
     let name: String = decodeRange(bytes = bytes, start = operandExpr.nameStart, end = operandExpr.nameEnd)
     if foreignMacroName(env = env, name = name):
-        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textOf("`{0}` 是 ::macro 宏常量，没有地址可取", [diagnosticsModule.textRaw(name)]), code = "E4-001")
+        let macroGot: diagnosticsModule.Text = diagnosticsModule.textOf("`{0}` 是 ::macro 宏常量，没有地址可取", [diagnosticsModule.textRaw(name)])
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = expectedGotDetail(expected = diagnosticsModule.textKey("有存储的外部符号"), got = macroGot), code = "E4-001")
     let locals: Array<String> = localOnlyNames(unit = unit)
     let isVariable: Bool = hasName(items = locals, value = name)
     let isForeign: Bool = foreignDataSymbolType(env = env, name = name) >= 0
     if !isVariable && !isForeign:
-        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = diagnosticsModule.textKey("`&` 的操作数须是变量或外部数据符号的标识符"), code = "E4-001")
+        return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = expectedGotDetail(expected = variableExpected, got = variableGot), code = "E4-001")
     let targetType: I32 = exprTypeAt(table = types, unit = unitIndex, node = operand)
     if targetType < 0:
         return out
     let failure: diagnosticsModule.Text = pointerTargetPoolFailure(env = env, pool = env.types.pool, typeId = targetType)
     if !diagnosticsModule.hasTextContent(failure):
         return out
-    let detail: diagnosticsModule.Text = diagnosticsModule.textOf("期望 C 兼容的 `*T` 目标（标量 / 常量枚举 / 另一层指针），实得 {0}", [failure])
+    let detail: diagnosticsModule.Text = expectedGotDetail(expected = diagnosticsModule.textKey("C 兼容的 `*T` 目标（标量 / 常量枚举 / 另一层指针）"), got = failure)
     return appendExprError(out = out, unit = unit, offset = expr.start, kind = .exprOperandMismatch, name = "", detailText = detail, code = "E4-001")
 
 ; 外部宏常量判定：命中顶层外部符号且带 macro 标志。

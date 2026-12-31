@@ -2,6 +2,7 @@
 ; 含 object 的复合类型与直接 object 同按 ARC 隔离拒；检查走完整推导后再跑表达式检查。
 [pointer_create_test::import]
 module_loader = "../../module-loader"
+diagnosticsModule = "../../diagnostics"
 
 ; 指针创建样例：环境、单元与推导后的表达式类型表。
 (指针创建样例)
@@ -49,7 +50,7 @@ types: ExprTypes = ExprTypes()
     assert(check.errors[0].code == "E4-001", "实得 " + check.errors[0].code)
     return
 
-; 含 object 复合：结构包装与数组元素里的 object 都按 ARC 隔离拒。
+; 含 object 复合：结构字段、数组、元组、可选、结果与泛型实参里的 object 都按 ARC 隔离拒。
 含对象复合拒::test() -> ():
     let 结构: ExprCheck = 跑指针创建检查("{盒}\n值: I32 = 7\n\n(包装)\n内: 盒 = 盒()\n\nf::func() -> ():\n    var 包 = 包装()\n    let 针 = unsafe (&包)\n    return\n")
     assert(len(结构.errors) == 1, "结构应报一条，实得 " + "${len(结构.errors)}")
@@ -57,6 +58,37 @@ types: ExprTypes = ExprTypes()
     let 数组: ExprCheck = 跑指针创建检查("{盒}\n值: I32 = 7\n\nf::func() -> ():\n    var 群: Array<盒> = [盒(),]\n    let 针 = unsafe (&群)\n    return\n")
     assert(len(数组.errors) == 1, "数组应报一条，实得 " + "${len(数组.errors)}")
     assert(数组.errors[0].code == "E4-001", "实得 " + 数组.errors[0].code)
+    let 元组: ExprCheck = 跑指针创建检查("{盒}\n值: I32 = 7\n\nf::func() -> ():\n    var 合 = (盒(), 1)\n    let 针 = unsafe (&合)\n    return\n")
+    assert(len(元组.errors) == 1, "元组应报一条，实得 " + "${len(元组.errors)}")
+    assert(元组.errors[0].code == "E4-001", "实得 " + 元组.errors[0].code)
+    let 可选: ExprCheck = 跑指针创建检查("{盒}\n值: I32 = 7\n\nf::func() -> ():\n    var 可: ?盒 = .some(盒())\n    let 针 = unsafe (&可)\n    return\n")
+    assert(len(可选.errors) == 1, "可选应报一条，实得 " + "${len(可选.errors)}")
+    assert(可选.errors[0].code == "E4-001", "实得 " + 可选.errors[0].code)
+    let 结果: ExprCheck = 跑指针创建检查("{盒}\n值: I32 = 7\n\nf::func() -> ():\n    var 结: ^盒 = .ok(盒())\n    let 针 = unsafe (&结)\n    return\n")
+    assert(len(结果.errors) == 1, "结果应报一条，实得 " + "${len(结果.errors)}")
+    assert(结果.errors[0].code == "E4-001", "实得 " + 结果.errors[0].code)
+    let 泛型: ExprCheck = 跑指针创建检查("{盒}\n值: I32 = 7\n\n[格子<T>::struct]\n值: T\n\nf::func() -> ():\n    var 格: 格子<盒> = 格子<盒>()\n    let 针 = unsafe (&格)\n    return\n")
+    assert(len(泛型.errors) == 1, "泛型应报一条，实得 " + "${len(泛型.errors)}")
+    assert(泛型.errors[0].code == "E4-001", "实得 " + 泛型.errors[0].code)
+    assert(diagnosticsModule.renderText(text = 泛型.errors[0].detailText, language = diagnosticsModule.languageOf("zh")).contains("含 object"), "泛型实参里的 object 应给 ARC 隔离理由")
+    return
+
+; 既有目标规则：String 按运行时表示拒，纯值 struct 按 Raw 成立但表示未落地拒。
+既有目标规则拒::test() -> ():
+    let 串: ExprCheck = 跑指针创建检查("f::func() -> ():\n    var 文 = \"hi\"\n    let 针 = unsafe (&文)\n    return\n")
+    assert(len(串.errors) == 1, "字符串应报一条，实得 " + "${len(串.errors)}")
+    assert(串.errors[0].code == "E4-001", "实得 " + 串.errors[0].code)
+    assert(diagnosticsModule.renderText(text = 串.errors[0].detailText, language = diagnosticsModule.languageOf("zh")).contains("有运行时表示"), "String 应说无 C 布局")
+    let 点: ExprCheck = 跑指针创建检查("(点)\nx: I32 = 0\n\n[[点::impl Raw]]\n\nf::func() -> ():\n    var 点值 = 点()\n    let 针 = unsafe (&点值)\n    return\n")
+    assert(len(点.errors) == 1, "纯值结构应报一条，实得 " + "${len(点.errors)}")
+    assert(点.errors[0].code == "E4-001", "实得 " + 点.errors[0].code)
+    assert(diagnosticsModule.renderText(text = 点.errors[0].detailText, language = diagnosticsModule.languageOf("zh")).contains("Raw 成立但表示未落地"), "纯值结构应指未落地")
+    return
+
+; 取址放行补充：形参标注与外部数据符号都可作取址目标。
+形参与外部数据取址::test() -> ():
+    let check: ExprCheck = 跑指针创建检查("[libc::foreign]\nerrno::readonly: I64\n\n取参::func(参: I64,) -> (I64,):\n    let p = unsafe (&参)\n    return unsafe load(p)\n\nf::func() -> ():\n    let 外 = unsafe (&errno)\n    return\n")
+    assert(len(check.errors) == 0, "形参与外部数据取址不该报，实得 " + "${len(check.errors)}")
     return
 
 ; 上下文与操作数：unsafe 外取址、非变量操作数、宏常量取址各报一条 E4-001。
@@ -72,11 +104,19 @@ types: ExprTypes = ExprTypes()
     assert(宏.errors[0].code == "E4-001", "实得 " + 宏.errors[0].code)
     return
 
-; 局部变量标注：函数体内的 `var p: *盒` 走声明级同判，报一条 object 隔离。
+; 局部变量标注：函数体、方法体与闭包体里的 `var p: *盒` 走声明级同判，各报一条 object 隔离。
 局部标注拒::test() -> ():
     let 样例: 指针创建样例 = 造指针创建样例("{盒}\n值: I32 = 7\n\nf::func() -> ():\n    var 针: *盒 = nil\n    return\n")
     let units: Array<CompilationUnit> = [样例.unit]
     let issues: Array<PointerTargetIssue> = checkPointerTargets(units = units, checked = CheckSet())
     assert(len(issues) == 1, "应报一条，实得 " + "${len(issues)}")
     assert(issues[0].name == "盒", "实得 " + issues[0].name)
+    let 方法样例: 指针创建样例 = 造指针创建样例("{盒}\n值: I32 = 7\n\n[容器::struct]\n数: I32 = 0\n\n[[容器::struct]]\n查::self() -> (I32,):\n    var 针: *盒 = nil\n    return self.数\n")
+    let 方法问题: Array<PointerTargetIssue> = checkPointerTargets(units = [方法样例.unit], checked = CheckSet())
+    assert(len(方法问题) == 1, "方法体应报一条，实得 " + "${len(方法问题)}")
+    assert(方法问题[0].name == "盒", "方法体实得 " + 方法问题[0].name)
+    let 闭包样例: 指针创建样例 = 造指针创建样例("{盒}\n值: I32 = 7\n\nf::func() -> ():\n    let 闭 = func() -> ():\n        var 针: *盒 = nil\n        return\n    return\n")
+    let 闭包问题: Array<PointerTargetIssue> = checkPointerTargets(units = [闭包样例.unit], checked = CheckSet())
+    assert(len(闭包问题) == 1, "闭包体应报一条，实得 " + "${len(闭包问题)}")
+    assert(闭包问题[0].name == "盒", "闭包体实得 " + 闭包问题[0].name)
     return
