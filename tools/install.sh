@@ -60,10 +60,17 @@ fi
 
 mkdir -p "$prefix/bin" "$prefix/lib" || exit 1
 # 复制而非链接：装到别处的东西不能靠构建树活着；-L 解掉构建树里那份软链。
-cp "$binary" "$prefix/bin/pini" || exit 1
-cp "$lsp_binary" "$prefix/bin/pini-lsp" || exit 1
-cp -L "$lib" "$prefix/lib/$(basename "$lib")" || exit 1
-chmod 755 "$prefix/bin/pini" "$prefix/bin/pini-lsp" || exit 1
+# 先写临时文件再改名：原地覆盖会复用 inode，macOS 按 inode 缓存的签名校验会判「页无效」。
+install_file() {
+    local src="$1" dest="$2" tmp
+    tmp="$(dirname "$dest")/.$(basename "$dest").install.$$"
+    cp -L "$src" "$tmp" || return 1
+    chmod 755 "$tmp" || return 1
+    mv -f "$tmp" "$dest"
+}
+install_file "$binary" "$prefix/bin/pini" || exit 1
+install_file "$lsp_binary" "$prefix/bin/pini-lsp" || exit 1
+install_file "$lib" "$prefix/lib/$(basename "$lib")" || exit 1
 
 # 标准库随编译器落位：装好的 pini 从自己的目录上溯找它，不依赖调用方的工作目录。
 stdlib="$root/stdlib"
