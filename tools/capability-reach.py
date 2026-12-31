@@ -40,7 +40,7 @@ def contract_entries():
 
 def family_names():
     text = CONTRACT.read_text(encoding="utf-8")
-    block = text.split("contractFamilyNames|func", 1)[1].split("return out", 1)[0]
+    block = text.split("contractFamilyNames::func", 1)[1].split("return out", 1)[0]
     return FAMILY_RE.findall(block)
 
 
@@ -77,7 +77,7 @@ def emitted_tags():
 
 def declared_families():
     text = EMIT.read_text(encoding="utf-8")
-    block = text.split("llvmFamilies|func", 1)[1].split("]", 1)[0]
+    block = text.split("llvmFamilies::func", 1)[1].split("]", 1)[0]
     return {int(code) for code in re.findall(r"\d+", block.split("[", 1)[1])}
 
 

@@ -83,11 +83,11 @@ def build(codes, zh, en):
         "; 源自主机诊断资源的 en 与 zh 两表；只收码段，载荷段与标签组不入表。",
         "",
         "; 已登记的诊断码数量，供门禁核对表规模。",
-        "diagnosticCodeCount|func() -> (I32,):",
+        "diagnosticCodeCount::func() -> (I32,):",
         "    return %d" % len(codes),
         "",
         "; 码的消息模板：按语言取；未登记答空串。",
-        "diagnosticMessage|func(_code: String, _language: Language,) -> (String,):",
+        "diagnosticMessage::func(_code: String, _language: Language,) -> (String,):",
         "    if _language == .languageZh:",
     ]
     lines += ["    " + one for one in match_block(codes, zh, 0)]
@@ -95,7 +95,7 @@ def build(codes, zh, en):
     lines += [
         "",
         "; 码的修复建议模板：按语言取；没有建议与未登记都答空串。",
-        "diagnosticSuggestion|func(_code: String, _language: Language,) -> (String,):",
+        "diagnosticSuggestion::func(_code: String, _language: Language,) -> (String,):",
         "    if _language == .languageZh:",
     ]
     lines += ["    " + one for one in match_block(codes, zh, 1)]

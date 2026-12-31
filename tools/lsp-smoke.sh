@@ -63,7 +63,7 @@ if info.get("name") != "pini-lsp" or ("Pini " + info.get("version", "")) != expe
 send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
     "textDocument": {"uri": "file:///tmp/a.pini", "languageId": "pini", "version": 1,
-                     "text": "甲|func() -> ():\n    return\n"}}})
+                     "text": "甲::func() -> ():\n    return\n"}}})
 send({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
     "textDocument": {"uri": "file:///tmp/a.pini", "version": 2},
     "contentChanges": [{"range": {"start": {"line": 0, "character": 0},

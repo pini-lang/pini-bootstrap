@@ -25,12 +25,12 @@ for item in pini.toml packages lsp stdlib fixtures; do
 done
 
 cat > "$work/self/lsp/src/api/acceptance_fmt.pini" <<'EOF'
-形|func(a: I32,) -> (I32,):
+形::func(a: I32,) -> (I32,):
     return a+1
 EOF
 cat > "$work/self/lsp/src/api/acceptance_diag.pini" <<'EOF'
 ; 诊断样品：字符串塞进整数触发语义错误码。
-坏|func() -> (I32,):
+坏::func() -> (I32,):
     let 数: I32 = "文本"
     return 数
 EOF

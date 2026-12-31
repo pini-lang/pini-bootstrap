@@ -89,7 +89,7 @@ done
 # 冒烟一律在临时目录、清空三个种子变量：产物一旦依赖构建树，这里就会露。
 work="$(mktemp -d)" || exit 1
 trap 'rm -rf "$work"' EXIT
-printf 'main|func() -> ():\n    print("install-ok")\n    return\n' > "$work/hello.pini"
+printf 'main::func() -> ():\n    print("install-ok")\n    return\n' > "$work/hello.pini"
 
 run_clean() {
     ( cd "$work" && env -u PINI_RUNTIME_LIB -u PINI_HOST_BIN -u PINI_SEED_ROOT "$@" )

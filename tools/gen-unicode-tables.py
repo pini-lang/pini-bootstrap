@@ -112,10 +112,10 @@ def hex_text(records):
 def emit_table(lines, name, records, value_width, note):
     """产出一张表：数据串、表描述与查表入口；查表由 table_search.pini 的通用二分承担。"""
     lines.append(note)
-    lines.append("%sData|func() -> (String,):" % name)
+    lines.append("%sData::func() -> (String,):" % name)
     lines.append('    return "%s"' % hex_text(records))
     lines.append("")
-    lines.append("%sTable|func() -> (HexTable,):" % name)
+    lines.append("%sTable::func() -> (HexTable,):" % name)
     lines.append("    var out = HexTable()")
     lines.append("    out.limit = %d" % len(records))
     lines.append("    out.recordWidth = %d" % sum(width for _, width in records[0]))
@@ -258,7 +258,7 @@ def build_scripts(ranges):
         "; 脚本表：每条 = 区间起点 6 位 + 脚本号 2 位，覆盖 0 到 U+10FFFF。")
     lines += [
         "; 码点脚本号：只区分三个高风险脚本，其余一律 0；越界码点按 0。",
-        "scriptClassOf|func(_code: I32,) -> (I32,):",
+        "scriptClassOf::func(_code: I32,) -> (I32,):",
         "    if _code < 0:",
         "        return 0",
         "    if _code > %s:" % hex_literal(MAX_CODE),
@@ -319,7 +319,7 @@ def build_class(ranges):
         "; 分类表：每条 = 区间起点 6 位 + 类别 1 位，覆盖 0 到 U+10FFFF。")
     lines += [
         "; 码点分类：0 其它，1 字母，2 数字，3 空白；越界码点一律按其它。",
-        "unicodeClassOf|func(_code: I32,) -> (I32,):",
+        "unicodeClassOf::func(_code: I32,) -> (I32,):",
         "    if _code < 0:",
         "        return 0",
         "    if _code > %s:" % hex_literal(MAX_CODE),
@@ -327,7 +327,7 @@ def build_class(ranges):
         "    return lookupRange(bytes = tempUtf8Bytes(unicodeClassData()), table = unicodeClassTable(), code = _code)",
         "",
         "; 已持字节视图时用它：同一份表多次查询只转一次。",
-        "unicodeClassOfIn|func(_data: Array<U8>, _code: I32,) -> (I32,):",
+        "unicodeClassOfIn::func(_data: Array<U8>, _code: I32,) -> (I32,):",
         "    if _code < 0:",
         "        return 0",
         "    if _code > %s:" % hex_literal(MAX_CODE),
@@ -335,7 +335,7 @@ def build_class(ranges):
         "    return lookupRange(bytes = _data, table = unicodeClassTable(), code = _code)",
         "",
         "; 数据版本，供上层核对表与规范声明是否同版。",
-        "unicodeDataVersion|func() -> (String,):",
+        "unicodeDataVersion::func() -> (String,):",
         '    return "%s"' % UNICODE_VERSION,
         "",
     ]
@@ -359,7 +359,7 @@ def build_nfc(table, ccc, groups):
         "; 数据版本 Unicode %s；记录为定宽十六进制，按码点升序。" % UNICODE_VERSION,
         "",
         "; 全量规范分解池：每个目标串都是递归分解后的结果，韩文不在表内。",
-        "decompositionPool|func() -> (String,):",
+        "decompositionPool::func() -> (String,):",
         '    return "%s"' % pini_string(pool),
         "",
     ]
@@ -368,11 +368,11 @@ def build_nfc(table, ccc, groups):
         "; 分解索引：每条 = 码点 6 位 + 池内位置 8 位（字节偏移左移 %d 位或上字节长）。" % DECOMP_SHIFT)
     lines += [
         "; 码点的分解在池中的位置；未列出的码点答 -1。",
-        "decompositionPacked|func(_code: I32,) -> (I32,):",
+        "decompositionPacked::func(_code: I32,) -> (I32,):",
         "    return lookupExact(bytes = tempUtf8Bytes(decompositionData()), table = decompositionTable(), code = _code)",
         "",
         "; 已持字节视图时用它：同一份表多次查询只转一次。",
-        "decompositionPackedIn|func(_data: Array<U8>, _code: I32,) -> (I32,):",
+        "decompositionPackedIn::func(_data: Array<U8>, _code: I32,) -> (I32,):",
         "    return lookupExact(bytes = _data, table = decompositionTable(), code = _code)",
         "",
     ]
@@ -381,7 +381,7 @@ def build_nfc(table, ccc, groups):
         "; 组合类表：每条 = 区间起点 6 位 + 组合类 2 位，覆盖 0 到 U+10FFFF。")
     lines += [
         "; 组合类（Canonical_Combining_Class）：0 为起始字符，越界码点答 0。",
-        "combiningClassOf|func(_code: I32,) -> (I32,):",
+        "combiningClassOf::func(_code: I32,) -> (I32,):",
         "    if _code < 0:",
         "        return 0",
         "    if _code > %s:" % hex_literal(MAX_CODE),
@@ -389,7 +389,7 @@ def build_nfc(table, ccc, groups):
         "    return lookupRange(bytes = tempUtf8Bytes(combiningData()), table = combiningTable(), code = _code)",
         "",
         "; 已持字节视图时用它：同一份表多次查询只转一次。",
-        "combiningClassOfIn|func(_data: Array<U8>, _code: I32,) -> (I32,):",
+        "combiningClassOfIn::func(_data: Array<U8>, _code: I32,) -> (I32,):",
         "    if _code < 0:",
         "        return 0",
         "    if _code > %s:" % hex_literal(MAX_CODE),
@@ -402,11 +402,11 @@ def build_nfc(table, ccc, groups):
         "; 组合表：每条 = 首字符 6 位 + 次字符 6 位 + 合成码点 6 位，按两码点升序。")
     lines += [
         "; 单步规范组合：两个标量合成一个码点，-1 表示不成对；韩文由调用方算术处理。",
-        "compositionOf|func(first: I32, second: I32,) -> (I32,):",
+        "compositionOf::func(first: I32, second: I32,) -> (I32,):",
         "    return lookupPair(bytes = tempUtf8Bytes(compositionData()), table = compositionTable(), first = first, second = second)",
         "",
         "; 已持字节视图时用它：同一份表多次查询只转一次。",
-        "compositionOfIn|func(_data: Array<U8>, _first: I32, _second: I32,) -> (I32,):",
+        "compositionOfIn::func(_data: Array<U8>, _first: I32, _second: I32,) -> (I32,):",
         "    return lookupPair(bytes = _data, table = compositionTable(), first = _first, second = _second)",
         "",
     ]
@@ -424,7 +424,7 @@ def build_confusable(table):
         "; 数据版本 UTS39 %s，源自随仓库提交的 confusables 数据。" % UNICODE_VERSION,
         "",
         "; 混淆目标池：按源码点升序拼接的 UTF-8 字节，含多标量目标。",
-        "confusablePool|func() -> (String,):",
+        "confusablePool::func() -> (String,):",
         '    return "%s"' % pini_string(pool),
         "",
     ]
@@ -433,11 +433,11 @@ def build_confusable(table):
         "; 混淆索引：每条 = 源码点 6 位 + 池内位置 8 位（字节偏移左移 %d 位或上字节长）。" % CONFUSABLE_SHIFT)
     lines += [
         "; 源码点的目标在池中的位置；未列出的码点答 -1。",
-        "confusablePacked|func(_code: I32,) -> (I32,):",
+        "confusablePacked::func(_code: I32,) -> (I32,):",
         "    return lookupExact(bytes = tempUtf8Bytes(confusableData()), table = confusableTable(), code = _code)",
         "",
         "; 已持字节视图时用它：同一份表多次查询只转一次。",
-        "confusablePackedIn|func(_data: Array<U8>, _code: I32,) -> (I32,):",
+        "confusablePackedIn::func(_data: Array<U8>, _code: I32,) -> (I32,):",
         "    return lookupExact(bytes = _data, table = confusableTable(), code = _code)",
         "",
     ]
