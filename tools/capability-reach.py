@@ -9,7 +9,7 @@ WHY THIS EXISTS
 
 WHAT IT MEASURES
     lowering   `packages/ir/src/api` 里 `irExprTag(.irX)` / `irStmtTag(.irX)` 的产出点
-    emitting   `backend-llvm/src/_internal/bodies.pini` 里的 `node.kind == <类别码>` 分派
+    emitting   `backend-llvm/src/_internal/bodies.pini` 里的 `node.kind` 比较（数字码或 `irExprTag` 符号名）
     declared   `backend-llvm/src/api/emit.pini` 的 `llvmFamilies()` 族码表
 
 `--check` 只判两条：接通即声明、声明即至少接一条。族已声明而个别节点未接是
@@ -57,6 +57,11 @@ def produced_kinds():
 def emitted_tags():
     text = BODIES.read_text(encoding="utf-8")
     tags = {int(tag) for tag in re.findall(r"node\.kind == (\d+)", text)}
+    by_name = {name.lower(): tag for tag, name, _ in contract_entries()}
+    for kind in re.findall(r"ir(?:Expr|Stmt)Tag\(\.(ir[A-Z]\w+)\)", text):
+        key = kind[2:].lower()
+        if key in by_name:
+            tags.add(by_name[key])
     match_indent = None
     for line in text.splitlines():
         m = re.match(r"^(\s*)match node\.kind:\s*$", line)
