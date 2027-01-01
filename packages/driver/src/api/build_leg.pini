@@ -1088,57 +1088,15 @@ translateWorkspaceBuild::func(root: String, plan: package.BuildPlan, stdlib: mod
     if !requireNoLowerGaps(module = module, language = language):
         print("build-gaps", len(module.errors))
         return false
-    var interfaces: Array<HostInterfaceEntry> = []
-    var ifaceTexts: Array<String> = []
-    var p: I32 = 0
-    while p < len(plan.packages):
-        let pkg: package.PackagePlan = plan.packages[p]
-        let target: package.TargetPlan = buildInterfaceTargetOf(pkg = pkg)
-        let group: module_loader.PackageUnits = buildGroupOf(ws = fh.units, name = pkg.name)
-        let paths: Array<String> = buildTargetSelectedPaths(pkg = pkg, target = target, units = group.units)
-        let selected: Array<module_loader.CompilationUnit> = buildUnitsAtPaths(ws = fh.units, pkgName = pkg.name, paths = paths)
-        let text: String = hostInterfaceText(name = pkg.name, units = selected)
-        var row: HostInterfaceEntry = HostInterfaceEntry()
-        row.name = pkg.name
-        row.hash = package.sha256Hex(text)
-        row.source = hostSourceDigest(root = root, pkg = pkg, scanPkg = scan.packages[p])
-        interfaces = interfaces.append(row)
-        ifaceTexts = ifaceTexts.append(text)
-        p = p + 1
-    p = 0
-    while p < len(plan.packages):
-        let pkg: package.PackagePlan = plan.packages[p]
-        let deps: String = buildDepsTextOf(plan = plan, requires = pkg.requires, interfaceOf = interfaces)
-        interfaces[p].deps = deps
-        p = p + 1
-    var dirty: Array<Bool> = []
-    p = 0
-    while p < len(plan.packages):
-        let pkg: package.PackagePlan = plan.packages[p]
-        var changed: Bool = true
-        let idx: I32 = buildCacheIndexOf(entries = prev.entries, name = pkg.name)
-        if prev.ok && idx >= 0:
-            let entry: BuildCacheEntry = prev.entries[idx]
-            if entry.source == interfaces[p].source && entry.deps == interfaces[p].deps && entry.identity == identity && entry.interface == interfaces[p].hash:
-                changed = false
-        if !allArtifactsPresent(root = root, profile = plan.profile, pkg = pkg):
-            changed = true
-        if !changed:
-            var d: I32 = 0
-            while d < len(pkg.requires):
-                let dep: String = pkg.requires[d]
-                var depP: I32 = 0
-                while depP < len(plan.packages):
-                    if plan.packages[depP].name == dep && dirty[depP]:
-                        changed = true
-                    depP = depP + 1
-                d = d + 1
-        dirty = dirty.append(changed)
-        p = p + 1
+    let prefetched = translateWorkspaceInterfaces(root = root, plan = plan, scan = scan, fh = fh, prev = prev, identity = identity)
+    var interfaces: Array<HostInterfaceEntry> = prefetched.0
+    var ifaceTexts: Array<String> = prefetched.1
+    let dirty: Array<Bool> = prefetched.2
     writeSelfInterfacesCache(root = root, plan = plan, ws = fh.units, scan = scan, env = fh.env, shapes = fh.shapes)
     var ownList: Array<Array<String>> = []
     var depList: Array<Array<String>> = []
     var paths: Array<String> = []
+    var p: I32 = 0
     p = 0
     while p < len(plan.packages):
         let pkg: package.PackagePlan = plan.packages[p]
@@ -1241,3 +1199,60 @@ translateWorkspaceBuild::func(root: String, plan: package.BuildPlan, stdlib: mod
     writeTextIfChanged(path = hostLedgerPathOf(root = root, profile = plan.profile), text = hostInterfacesText(profile = plan.profile, entries = interfaces))
     writeTextIfChanged(path = statePath, text = buildStateText(profile = plan.profile, entries = entries))
     return true
+
+translateWorkspaceInterfaces::func(
+    root: String,
+    plan: package.BuildPlan,
+    scan: module_loader.WorkspaceScan,
+    fh: FrontHalf,
+    prev: BuildCache,
+    identity: String,
+) -> (Array<HostInterfaceEntry>, Array<String>, Array<Bool>,):
+    var interfaces: Array<HostInterfaceEntry> = []
+    var ifaceTexts: Array<String> = []
+    var p: I32 = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        let target: package.TargetPlan = buildInterfaceTargetOf(pkg = pkg)
+        let group: module_loader.PackageUnits = buildGroupOf(ws = fh.units, name = pkg.name)
+        let paths: Array<String> = buildTargetSelectedPaths(pkg = pkg, target = target, units = group.units)
+        let selected: Array<module_loader.CompilationUnit> = buildUnitsAtPaths(ws = fh.units, pkgName = pkg.name, paths = paths)
+        let text: String = hostInterfaceText(name = pkg.name, units = selected)
+        var row: HostInterfaceEntry = HostInterfaceEntry()
+        row.name = pkg.name
+        row.hash = package.sha256Hex(text)
+        row.source = hostSourceDigest(root = root, pkg = pkg, scanPkg = scan.packages[p])
+        interfaces = interfaces.append(row)
+        ifaceTexts = ifaceTexts.append(text)
+        p = p + 1
+    p = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        let deps: String = buildDepsTextOf(plan = plan, requires = pkg.requires, interfaceOf = interfaces)
+        interfaces[p].deps = deps
+        p = p + 1
+    var dirty: Array<Bool> = []
+    p = 0
+    while p < len(plan.packages):
+        let pkg: package.PackagePlan = plan.packages[p]
+        var changed: Bool = true
+        let idx: I32 = buildCacheIndexOf(entries = prev.entries, name = pkg.name)
+        if prev.ok && idx >= 0:
+            let entry: BuildCacheEntry = prev.entries[idx]
+            if entry.source == interfaces[p].source && entry.deps == interfaces[p].deps && entry.identity == identity && entry.interface == interfaces[p].hash:
+                changed = false
+        if !allArtifactsPresent(root = root, profile = plan.profile, pkg = pkg):
+            changed = true
+        if !changed:
+            var d: I32 = 0
+            while d < len(pkg.requires):
+                let dep: String = pkg.requires[d]
+                var depP: I32 = 0
+                while depP < len(plan.packages):
+                    if plan.packages[depP].name == dep && dirty[depP]:
+                        changed = true
+                    depP = depP + 1
+                d = d + 1
+        dirty = dirty.append(changed)
+        p = p + 1
+    return (interfaces, ifaceTexts, dirty,)

@@ -7,6 +7,19 @@ module_loader = "../../../module-loader"
 
 ; 导入别名判定：本文件有这条导入且同名的局部量不在作用域里，接收者才按别名解释。
 ; 局部量优先：别名表按合并后的包建，别的文件的同名别名会顶掉本包的局部变量。
+
+; 被调解析中间量：成员分支填好后交回调用端，供后续用例/内建/默认方法分流。
+(CalleeResolution)
+resolved: IrCallee = IrCallee()
+receiver: I32 = -1
+builtinMember: String = ""
+builtinType: I32 = -1
+maybeCase: String = ""
+caseOwner: String = ""
+qualifiedCase: Bool = false
+traitDefaultName: String = ""
+traitDefaultReceiver: I32 = -1
+
 isImportAliasName::func(frame: LowerFrame, unit: module_loader.CompilationUnit, bytes: Array<U8>, recvNode: I32,) -> (Bool,):
     if !unit.ast.isIdentifierExpr(recvNode):
         return false
@@ -863,127 +876,19 @@ lowerCall::func(
             return empty
         return lowerLazyRefConstruct(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = callee)
     if unit.ast.isMemberExpr(callee):
-        let member: ExprNode = unit.ast.exprAt(callee)
-        if len(member.kids) < 1:
-            return missExpr(out = done, unit = unit, id = id, what = diagnosticsModule.textKey("无接收者的成员被调"))
-        let memberName: String = semantics.decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
-        let recvNode: I32 = member.kids[0]
-        ; 限定用例构造：接收者是类型名时没有值可降，直接按 `类型.用例(载荷)` 处理。
-        let qualifier: String = typeQualifierName(frame = done.frame, unit = unit, bytes = bytes, id = recvNode)
-        if len(qualifier) > 0 && isCaseMember(frame = done.frame, owner = qualifier, name = memberName):
-            maybeCase = memberName
-            caseOwner = qualifier
-            qualifiedCase = true
-        else:
-            resolved = calleeOfOwnType(frame = done.frame, unit = unit, bytes = bytes, recvNode = recvNode, memberName = memberName)
-        if len(qualifier) == 0 && !resolved.found:
-            resolved = calleeOfAlias(frame = done.frame, map = map, unit = unit, bytes = bytes, recvNode = recvNode, memberName = memberName)
-        ; 别名限定的零参构造 `别名.类型()`：别名不是值，成员是另一模块的类型名；
-        ; 与裸名构造同一条路，缺这一条会把别名当变量降载并报「未声明」。
-        if !resolved.found && !qualifiedCase && len(expr.kids) == 1 && isImportAliasName(frame = done.frame, unit = unit, bytes = bytes, recvNode = recvNode):
-            let symbol: I32 = semantics.lookupTopByName(index = done.frame.env.symbols, name = memberName)
-            let ref: DeclRef = semantics.symbolDecl(env = done.frame.env, symbol = symbol)
-            if ref.unit >= 0:
-                let decl: DeclNode = done.frame.env.units[ref.unit].ast.decls[ref.decl]
-                var isObject: Bool = false
-                if syntax.isObjectDeclCode(decl.kind):
-                    isObject = true
-                if syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind):
-                    let typeId: I32 = zeroConstructType(map = map, name = memberName, isObject = isObject)
-                    if typeId >= 0:
-                        let shaped: LowerExpr = lowerConstructDefaults(out = done, map = map, types = types, ref = ref, typeId = typeId)
-                        done.pool = shaped.pool
-                        done.texts = shaped.texts
-                        done.frame = shaped.frame
-                        done.id = shaped.id
-                        return done
-        if resolved.found || qualifiedCase:
-            receiver = -1
-        else:
-            if len(qualifier) > 0:
-                return missNeed(out = done, unit = unit, id = id, what = diagnosticsModule.textOf("类型名 {0} 没有成员 {1}", [diagnosticsModule.textRaw(qualifier), diagnosticsModule.textRaw(memberName)]))
-            let recvOne: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = recvNode)
-            done.pool = recvOne.pool
-            done.texts = recvOne.texts
-            done.frame = recvOne.frame
-            if recvOne.failed:
-                return takeFailure(out = done, one = recvOne)
-            receiver = recvOne.id
-            ; 无主引用透传：接收者先解引用，方法在元素类型上派发；unsafe 门禁在检查面判过。
-            let recvType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = recvNode)
-            let unownedRecv: I32 = irUnownedRefElement(pool = map.pool, id = recvType)
-            if unownedRecv >= 0:
-                let unwrapped: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irUnownedRefValue), typeId = unownedRecv, op = 0, kids = [receiver])
-                done.pool = unwrapped.pool
-                receiver = unwrapped.id
-            ; `toArray` 内建：字串走 chars，数组共享句柄，字典与集合交发射层物化。
-            if memberName == "toArray" && len(expr.kids) == 1 && recvType >= 0 && recvType < irTypeCount(map.pool):
-                let recvTag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = recvType).kind)
-                if recvTag == irTypeTag(.irTypeArray):
-                    var direct: LowerExpr = done
-                    direct.id = receiver
-                    return direct
-                if recvTag == irTypeTag(.irTypeString) || recvTag == irTypeTag(.irTypeDict) || recvTag == irTypeTag(.irTypeSet) || recvTag == irTypeTag(.irTypeSlice):
-                    let outType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
-                    if outType < 0:
-                        return missType(out = done, unit = unit, id = id, bytes = bytes)
-                    var callName: String = "chars"
-                    if recvTag == irTypeTag(.irTypeDict):
-                        callName = "Dictionary.toArray"
-                    elif recvTag == irTypeTag(.irTypeSet):
-                        callName = "Set.toArray"
-                    elif recvTag == irTypeTag(.irTypeSlice):
-                        callName = "Slice.toArray"
-                    let placed: TextInsert = internText(texts = done.texts, value = callName)
-                    var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = outType)
-                    node.text = placed.id
-                    node.kids = [receiver]
-                    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
-                    done.texts = placed.texts
-                    done.pool = inserted.pool
-                    done.id = inserted.id
-                    return done
-            ; 特征默认方法：接收者遵循的特征有同名带体默认方法且无自有成员时，按默认体实例名直呼。
-            let recvSem: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = recvNode)
-            if recvSem >= 0 && recvSem < len(done.frame.env.types.pool.entries):
-                let recvEntry: TypeEntry = done.frame.env.types.pool.entries[recvSem]
-                let directMethod: I32 = semantics.lookupMemberByName(index = done.frame.env.symbols, owner = recvEntry.name, name = memberName)
-                if directMethod < 0:
-                    let dref: TraitImplRef = semantics.findReceiverDefault(env = done.frame.env, pool = done.frame.env.types.pool, typeId = recvSem, name = memberName)
-                    if dref.unit >= 0:
-                        traitDefaultName = memberName
-                        traitDefaultReceiver = recvSem
-            if len(traitDefaultName) > 0:
-                resolved.found = false
-            else:
-                resolved = calleeOfMethod(frame = done.frame, map = map, pool = done.pool, receiver = receiver, memberName = memberName)
-                if !resolved.found:
-                    let lazyElement: I32 = irLazyRefElement(pool = map.pool, id = recvType)
-                    if memberName == "value" && lazyElement >= 0 && len(expr.kids) == 1:
-                        let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irLazyRefValue), typeId = lazyElement, op = 0, kids = [receiver])
-                        done.pool = inserted.pool
-                        done.id = inserted.id
-                        return done
-                    if memberName == "cancel" && isFutureHandle(map = map, receiverType = recvType):
-                        ; 取消是句柄上的内建动作：按名字直呼，接收者随首个实参交给运行时。
-                        resolved.name = "cancel"
-                        resolved.found = true
-                        resolved.takesReceiver = true
-                    elif isArrayMember(memberName = memberName, receiverType = recvType, map = map):
-                        builtinMember = memberName
-                        builtinType = recvType
-                    elif isStringMember(memberName = memberName, receiverType = recvType, map = map):
-                        builtinMember = memberName
-                        builtinType = recvType
-                        if builtinType < 0:
-                            builtinType = map.stringId
-                    elif isSyncMember(memberName = memberName, receiverType = recvType, map = map):
-                        builtinMember = memberName
-                        builtinType = recvType
-                    else:
-                        return missExpr(out = done, unit = unit, id = id, what = diagnosticsModule.textOf("成员被调 {0}", [diagnosticsModule.textRaw(memberName)]))
-                if resolved.found && !resolved.takesReceiver:
-                    receiver = -1
+        let memberOutcome = lowerCallMember(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, callee = callee, expr = expr)
+        done = memberOutcome.0
+        if memberOutcome.2:
+            return done
+        resolved = memberOutcome.1.resolved
+        receiver = memberOutcome.1.receiver
+        builtinMember = memberOutcome.1.builtinMember
+        builtinType = memberOutcome.1.builtinType
+        maybeCase = memberOutcome.1.maybeCase
+        caseOwner = memberOutcome.1.caseOwner
+        qualifiedCase = memberOutcome.1.qualifiedCase
+        traitDefaultName = memberOutcome.1.traitDefaultName
+        traitDefaultReceiver = memberOutcome.1.traitDefaultReceiver
     elif unit.ast.isIdentifierExpr(callee):
         let calleeExpr: ExprNode = unit.ast.exprAt(callee)
         let name: String = semantics.decodeSpelling(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
@@ -1082,6 +987,142 @@ lowerCall::func(
     if resolved.found && resolved.ordered:
         return lowerNamedCall(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = resolved.name, actuals = actuals, params = resolved.params, leading = receiver, ret = resolved.ret)
     return lowerPlainCall(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = resolved.name, actuals = actuals, leading = receiver)
+
+
+lowerCallMember::func(
+    out: LowerExpr,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    id: I32,
+    callee: I32,
+    expr: ExprNode,
+) -> (LowerExpr, CalleeResolution, Bool,):
+    var done: LowerExpr = out
+    var plan: CalleeResolution = CalleeResolution()
+    let member: ExprNode = unit.ast.exprAt(callee)
+    if len(member.kids) < 1:
+        return (missExpr(out = done, unit = unit, id = id, what = diagnosticsModule.textKey("无接收者的成员被调")), plan, true,)
+    let memberName: String = semantics.decodeSpelling(bytes = bytes, start = member.nameStart, end = member.nameEnd)
+    let recvNode: I32 = member.kids[0]
+    ; 限定用例构造：接收者是类型名时没有值可降，直接按 `类型.用例(载荷)` 处理。
+    let qualifier: String = typeQualifierName(frame = done.frame, unit = unit, bytes = bytes, id = recvNode)
+    if len(qualifier) > 0 && isCaseMember(frame = done.frame, owner = qualifier, name = memberName):
+        plan.maybeCase = memberName
+        plan.caseOwner = qualifier
+        plan.qualifiedCase = true
+    else:
+        plan.resolved = calleeOfOwnType(frame = done.frame, unit = unit, bytes = bytes, recvNode = recvNode, memberName = memberName)
+    if len(qualifier) == 0 && !plan.resolved.found:
+        plan.resolved = calleeOfAlias(frame = done.frame, map = map, unit = unit, bytes = bytes, recvNode = recvNode, memberName = memberName)
+    ; 别名限定的零参构造 `别名.类型()`：别名不是值，成员是另一模块的类型名；
+    ; 与裸名构造同一条路，缺这一条会把别名当变量降载并报「未声明」。
+    if !plan.resolved.found && !plan.qualifiedCase && len(expr.kids) == 1 && isImportAliasName(frame = done.frame, unit = unit, bytes = bytes, recvNode = recvNode):
+        let symbol: I32 = semantics.lookupTopByName(index = done.frame.env.symbols, name = memberName)
+        let ref: DeclRef = semantics.symbolDecl(env = done.frame.env, symbol = symbol)
+        if ref.unit >= 0:
+            let decl: DeclNode = done.frame.env.units[ref.unit].ast.decls[ref.decl]
+            var isObject: Bool = false
+            if syntax.isObjectDeclCode(decl.kind):
+                isObject = true
+            if syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind) || syntax.isGivenDeclCode(decl.kind):
+                let typeId: I32 = zeroConstructType(map = map, name = memberName, isObject = isObject)
+                if typeId >= 0:
+                    let shaped: LowerExpr = lowerConstructDefaults(out = done, map = map, types = types, ref = ref, typeId = typeId)
+                    done.pool = shaped.pool
+                    done.texts = shaped.texts
+                    done.frame = shaped.frame
+                    done.id = shaped.id
+                    return (done, plan, true,)
+    if plan.resolved.found || plan.qualifiedCase:
+        plan.receiver = -1
+    else:
+        if len(qualifier) > 0:
+            return (missNeed(out = done, unit = unit, id = id, what = diagnosticsModule.textOf("类型名 {0} 没有成员 {1}", [diagnosticsModule.textRaw(qualifier), diagnosticsModule.textRaw(memberName)])), plan, true,)
+        let recvOne: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = recvNode)
+        done.pool = recvOne.pool
+        done.texts = recvOne.texts
+        done.frame = recvOne.frame
+        if recvOne.failed:
+            return (takeFailure(out = done, one = recvOne), plan, true,)
+        plan.receiver = recvOne.id
+        ; 无主引用透传：接收者先解引用，方法在元素类型上派发；unsafe 门禁在检查面判过。
+        let recvType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = recvNode)
+        let unownedRecv: I32 = irUnownedRefElement(pool = map.pool, id = recvType)
+        if unownedRecv >= 0:
+            let unwrapped: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irUnownedRefValue), typeId = unownedRecv, op = 0, kids = [plan.receiver])
+            done.pool = unwrapped.pool
+            plan.receiver = unwrapped.id
+        ; `toArray` 内建：字串走 chars，数组共享句柄，字典与集合交发射层物化。
+        if memberName == "toArray" && len(expr.kids) == 1 && recvType >= 0 && recvType < irTypeCount(map.pool):
+            let recvTag: I32 = irTypeTag(irTypeAt(pool = map.pool, id = recvType).kind)
+            if recvTag == irTypeTag(.irTypeArray):
+                done.id = plan.receiver
+                return (done, plan, true,)
+            if recvTag == irTypeTag(.irTypeString) || recvTag == irTypeTag(.irTypeDict) || recvTag == irTypeTag(.irTypeSet) || recvTag == irTypeTag(.irTypeSlice):
+                let outType: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+                if outType < 0:
+                    return (missType(out = done, unit = unit, id = id, bytes = bytes), plan, true,)
+                var callName: String = "chars"
+                if recvTag == irTypeTag(.irTypeDict):
+                    callName = "Dictionary.toArray"
+                elif recvTag == irTypeTag(.irTypeSet):
+                    callName = "Set.toArray"
+                elif recvTag == irTypeTag(.irTypeSlice):
+                    callName = "Slice.toArray"
+                let placed: TextInsert = internText(texts = done.texts, value = callName)
+                var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = outType)
+                node.text = placed.id
+                node.kids = [plan.receiver]
+                let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+                done.texts = placed.texts
+                done.pool = inserted.pool
+                done.id = inserted.id
+                return (done, plan, true,)
+        ; 特征默认方法：接收者遵循的特征有同名带体默认方法且无自有成员时，按默认体实例名直呼。
+        let recvSem: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = recvNode)
+        if recvSem >= 0 && recvSem < len(done.frame.env.types.pool.entries):
+            let recvEntry: TypeEntry = done.frame.env.types.pool.entries[recvSem]
+            let directMethod: I32 = semantics.lookupMemberByName(index = done.frame.env.symbols, owner = recvEntry.name, name = memberName)
+            if directMethod < 0:
+                let dref: TraitImplRef = semantics.findReceiverDefault(env = done.frame.env, pool = done.frame.env.types.pool, typeId = recvSem, name = memberName)
+                if dref.unit >= 0:
+                    plan.traitDefaultName = memberName
+                    plan.traitDefaultReceiver = recvSem
+        if len(plan.traitDefaultName) > 0:
+            plan.resolved.found = false
+        else:
+            plan.resolved = calleeOfMethod(frame = done.frame, map = map, pool = done.pool, receiver = plan.receiver, memberName = memberName)
+            if !plan.resolved.found:
+                let lazyElement: I32 = irLazyRefElement(pool = map.pool, id = recvType)
+                if memberName == "value" && lazyElement >= 0 && len(expr.kids) == 1:
+                    let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irLazyRefValue), typeId = lazyElement, op = 0, kids = [plan.receiver])
+                    done.pool = inserted.pool
+                    done.id = inserted.id
+                    return (done, plan, true,)
+                if memberName == "cancel" && isFutureHandle(map = map, receiverType = recvType):
+                    ; 取消是句柄上的内建动作：按名字直呼，接收者随首个实参交给运行时。
+                    plan.resolved.name = "cancel"
+                    plan.resolved.found = true
+                    plan.resolved.takesReceiver = true
+                elif isArrayMember(memberName = memberName, receiverType = recvType, map = map):
+                    plan.builtinMember = memberName
+                    plan.builtinType = recvType
+                elif isStringMember(memberName = memberName, receiverType = recvType, map = map):
+                    plan.builtinMember = memberName
+                    plan.builtinType = recvType
+                    if plan.builtinType < 0:
+                        plan.builtinType = map.stringId
+                elif isSyncMember(memberName = memberName, receiverType = recvType, map = map):
+                    plan.builtinMember = memberName
+                    plan.builtinType = recvType
+                else:
+                    return (missExpr(out = done, unit = unit, id = id, what = diagnosticsModule.textOf("成员被调 {0}", [diagnosticsModule.textRaw(memberName)])), plan, true,)
+            if plan.resolved.found && !plan.resolved.takesReceiver:
+                plan.receiver = -1
+    return (done, plan, false,)
 
 ; 集合默认方法调用：形参表取特征实现块成员，接收者作首实参，目标名按接收者类型键拼出。
 lowerTraitDefaultCallIr::func(
