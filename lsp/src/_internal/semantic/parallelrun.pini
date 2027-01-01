@@ -887,6 +887,145 @@ parallelBuildWorkspaceWithCache::func(
     cacheManifest: String,
 ) -> (ParallelBuildOut,):
     var out: ParallelBuildOut = ParallelBuildOut()
+    var s: ParallelScratch = ParallelScratch()
+    let preDiag = parallelPreDiagnostics(units = units)
+    s.preRows = preDiag.0
+    s.hasError = preDiag.1
+    s.preMs = preDiag.2
+    s = parallelSetupWaves(groups = groups, ws = ws, units = units, seedMode = seedMode, hasError = s.hasError, cacheManifest = cacheManifest)
+    let waveOutcome = parallelRunWaves(s = s, groups = groups, ws = ws, units = units, seedMode = seedMode, preRows = s.preRows, hasError = s.hasError)
+    s = waveOutcome.0
+    if waveOutcome.1:
+        out.cancelled = true
+        return out
+    if waveOutcome.2:
+        out.fallback = true
+        return out
+    var perGroup: Array<PackageParallelOut> = s.perGroup
+    var ifaces: Array<semantics.PackageInterface> = s.ifaces
+    var i: I32 = 0
+    if bgCancelled():
+        out.cancelled = true
+        return out
+    if seedMode == 1:
+        let seedOut: ParallelSeedSlot = parallelSeedSlot()
+        var capNames: Array<String> = []
+        var capResults: Array<PackageParallelOut> = []
+        var capIfaces: Array<semantics.PackageInterface> = []
+        i = 0
+        while i < len(groups):
+            capNames = capNames.append(groups[i].name)
+            capResults = capResults.append(perGroup[i])
+            capIfaces = capIfaces.append(ifaces[i])
+            i = i + 1
+        seedOut.names = capNames
+        seedOut.results = capResults
+        seedOut.ifaces = capIfaces
+        seedOut.captured = true
+    var states: Array<semantics.AssemblyState> = []
+    i = 0
+    while i < len(perGroup):
+        states = states.append(perGroup[i].assembly)
+        i = i + 1
+    let merged: semantics.MergedAssemblies = semantics.mergeIndependentAssemblies(states = states, groups = groups, previous = previous)
+    var state: semantics.AssemblyState = merged.state
+    s.state = state
+    ; 合并完成后逐包放掉任务装配态，免得重装载单元与任务副本留到回写结束。
+    i = 0
+    while i < len(states):
+        states[i] = semantics.AssemblyState()
+        i = i + 1
+    let remapped = parallelRemapSegments(s = s, merged = merged, groups = groups, units = units, seedMode = seedMode)
+    s = remapped
+    s = parallelFinishDiagnostics(s = s, ws = ws, units = units)
+    state = s.state
+    let hasError: Bool = s.hasError
+    let diagnostics: Array<diagnosticsModule.Diagnostic> = s.diagnostics
+    let pkgOcc: Array<PackageOccurrenceSlice> = s.pkgOcc
+    let pkgDiags: Array<PackageDiagnosticSlice> = s.pkgDiags
+    let unitDiagsOut: Array<UnitDiagnosticSlice> = s.unitDiagsOut
+    let globalRows: Array<diagnosticsModule.Diagnostic> = s.globalRows
+    let globalKey: String = s.globalKey
+    let payloads: Array<SegmentPayload> = s.payloads
+    let stageDir: String = s.stageDir
+    let freshCount: I32 = s.freshCount
+    let restoredCount: I32 = s.restoredCount
+    let totalBodyMs: I32 = s.totalBodyMs
+    let totalOccMs: I32 = s.totalOccMs
+    let remapMs: I32 = s.remapMs
+    let diagMs: I32 = s.diagMs
+    out.assembly = state
+    out.diagnostics = diagnostics
+    out.packageOccurrences = pkgOcc
+    out.packageDiagnostics = pkgDiags
+    out.unitDiagnostics = unitDiagsOut
+    out.globalDiagnostics = globalRows
+    out.globalDiagKey = globalKey
+    out.payloads = payloads
+    out.payloadStageDir = stageDir
+    out.payloadsFresh = freshCount
+    out.restoredPackages = restoredCount
+    out.occurrenceReused = 0
+    out.occurrenceRescanned = len(state.segments)
+    if hasError:
+        out.diagnosticReused = 0
+        out.diagnosticRescanned = 0
+        out.unitDiagnosticReused = 0
+        out.unitDiagnosticRescanned = 0
+    else:
+        out.diagnosticReused = 0
+        out.diagnosticRescanned = len(state.segments)
+        out.unitDiagnosticReused = 0
+        out.unitDiagnosticRescanned = len(units)
+    profileSetPhase(prof, "注册", state.registerMs)
+    profileSetPhase(prof, "类型解析", state.resolveMs)
+    profileSetPhase(prof, "成员环境", state.memberMs)
+    profileSetPhase(prof, "填表", state.fillMs)
+    profileSetPhase(prof, "泛型实例", state.genericMs)
+    profileSetPhase(prof, "体检查", totalBodyMs)
+    profileSetPhase(prof, "诊断", diagMs)
+    profileSetPhase(prof, "出现表索引", totalOccMs + remapMs)
+    if seedMode == 2:
+        parallelSeedClear()
+    if seedMode == 0:
+        onDemandPlanClear()
+    return out
+
+; 并行构建中间量：各阶段收进同一份，阶段助手只改自己那几项。
+(ParallelScratch)
+preRows: Array<diagnosticsModule.Diagnostic> = []
+hasError: Bool = false
+preMs: I32 = 0
+fileIndex: FilePackageIndex = FilePackageIndex()
+stdlibDigest: String = ""
+waves: Array<Array<I32>> = []
+perGroup: Array<PackageParallelOut> = []
+ifaces: Array<semantics.PackageInterface> = []
+runChecks: Bool = false
+stdlibIface: semantics.PackageInterface = semantics.PackageInterface()
+genDir: String = ""
+stageDir: String = ""
+payloads: Array<SegmentPayload> = []
+restoredFlags: Array<Bool> = []
+builtFlags: Array<Bool> = []
+restoredCount: I32 = 0
+seeded: Array<Bool> = []
+state: semantics.AssemblyState = semantics.AssemblyState()
+totalBodyMs: I32 = 0
+totalOccMs: I32 = 0
+pkgOcc: Array<PackageOccurrenceSlice> = []
+pkgDiags: Array<PackageDiagnosticSlice> = []
+unitDiagsOut: Array<UnitDiagnosticSlice> = []
+bodyRows: Array<diagnosticsModule.Diagnostic> = []
+remapMs: I32 = 0
+freshCount: I32 = 0
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+globalRows: Array<diagnosticsModule.Diagnostic> = []
+globalKey: String = ""
+diagMs: I32 = 0
+
+
+parallelPreDiagnostics::func(units: Array<module_loader.CompilationUnit>,) -> (Array<diagnosticsModule.Diagnostic>, Bool, I32,):
     let preStart: I64 = nowMillis()
     var preRows: Array<diagnosticsModule.Diagnostic> = []
     let pre: Array<diagnosticsModule.Diagnostic> = wsLexicalDiagnostics(units)
@@ -911,6 +1050,17 @@ parallelBuildWorkspaceWithCache::func(
             hasError = true
         i = i + 1
     let preMs: I32 = profileElapsed(preStart)
+    return (preRows, hasError, preMs,)
+
+parallelSetupWaves::func(
+    groups: Array<module_loader.PackageUnits>,
+    ws: module_loader.WorkspaceUnits,
+    units: Array<module_loader.CompilationUnit>,
+    seedMode: I32,
+    hasError: Bool,
+    cacheManifest: String,
+) -> (ParallelScratch,):
+    var i: I32 = 0
     let fileIndex: FilePackageIndex = buildFilePackageIndex(ws = ws)
     let stdlibDigest: String = semantics.stdlibDigestOfUnits(units = units)
     let waves: Array<Array<I32>> = packageDependencyWaves(groups = groups)
@@ -953,11 +1103,50 @@ parallelBuildWorkspaceWithCache::func(
                     k = k + 1
                 gi0 = gi0 + 1
     ensureUnitCheckSlots()
+    var result: ParallelScratch = ParallelScratch()
+    result.fileIndex = fileIndex
+    result.stdlibDigest = stdlibDigest
+    result.waves = waves
+    result.perGroup = perGroup
+    result.ifaces = ifaces
+    result.runChecks = runChecks
+    result.stdlibIface = stdlibIface
+    result.genDir = genDir
+    result.stageDir = stageDir
+    result.payloads = payloads
+    result.restoredFlags = restoredFlags
+    result.builtFlags = builtFlags
+    result.restoredCount = restoredCount
+    result.seeded = seeded
+    return result
+
+parallelRunWaves::func(
+    s: ParallelScratch,
+    groups: Array<module_loader.PackageUnits>,
+    ws: module_loader.WorkspaceUnits,
+    units: Array<module_loader.CompilationUnit>,
+    seedMode: I32,
+    preRows: Array<diagnosticsModule.Diagnostic>,
+    hasError: Bool,
+) -> (ParallelScratch, Bool, Bool,):
+    let fileIndex: FilePackageIndex = s.fileIndex
+    let stdlibDigest: String = s.stdlibDigest
+    let waves: Array<Array<I32>> = s.waves
+    var perGroup: Array<PackageParallelOut> = s.perGroup
+    var ifaces: Array<semantics.PackageInterface> = s.ifaces
+    let runChecks: Bool = s.runChecks
+    let stdlibIface: semantics.PackageInterface = s.stdlibIface
+    let genDir: String = s.genDir
+    let stageDir: String = s.stageDir
+    var payloads: Array<SegmentPayload> = s.payloads
+    var restoredFlags: Array<Bool> = s.restoredFlags
+    var builtFlags: Array<Bool> = s.builtFlags
+    var restoredCount: I32 = s.restoredCount
+    let seeded: Array<Bool> = s.seeded
     var wi: I32 = 0
     while wi < len(waves):
         if bgCancelled():
-            out.cancelled = true
-            return out
+            return (s, true, false,)
         let wave: Array<I32> = waves[wi]
         var todo: Array<I32> = []
         var ti: I32 = 0
@@ -998,8 +1187,7 @@ parallelBuildWorkspaceWithCache::func(
                 cnt = 8
             let batch: Array<PackageParallelOut> = runWaveChunk(groups = groups, wave = todo, base = base, count = cnt, ifaces = ifaces, stdlibIface = stdlibIface, stdlibDigest = stdlibDigest, filePaths = fileIndex.paths, filePackages = fileIndex.packages, runChecks = runChecks, stageDir = stageDir)
             if len(batch) != cnt:
-                out.fallback = true
-                return out
+                return (s, false, true,)
             waveResults = appendParallelOuts(out = waveResults, items = batch)
             base = base + cnt
         var wj: I32 = 0
@@ -1037,36 +1225,25 @@ parallelBuildWorkspaceWithCache::func(
             if doneEarly:
                 onDemandMarkPublished(version = pendingVer)
         wi = wi + 1
-    if bgCancelled():
-        out.cancelled = true
-        return out
-    if seedMode == 1:
-        let seedOut: ParallelSeedSlot = parallelSeedSlot()
-        var capNames: Array<String> = []
-        var capResults: Array<PackageParallelOut> = []
-        var capIfaces: Array<semantics.PackageInterface> = []
-        i = 0
-        while i < len(groups):
-            capNames = capNames.append(groups[i].name)
-            capResults = capResults.append(perGroup[i])
-            capIfaces = capIfaces.append(ifaces[i])
-            i = i + 1
-        seedOut.names = capNames
-        seedOut.results = capResults
-        seedOut.ifaces = capIfaces
-        seedOut.captured = true
-    var states: Array<semantics.AssemblyState> = []
-    i = 0
-    while i < len(perGroup):
-        states = states.append(perGroup[i].assembly)
-        i = i + 1
-    let merged: semantics.MergedAssemblies = semantics.mergeIndependentAssemblies(states = states, groups = groups, previous = previous)
-    var state: semantics.AssemblyState = merged.state
-    ; 合并完成后逐包放掉任务装配态，免得重装载单元与任务副本留到回写结束。
-    i = 0
-    while i < len(states):
-        states[i] = semantics.AssemblyState()
-        i = i + 1
+    var result: ParallelScratch = s
+    result.perGroup = perGroup
+    result.ifaces = ifaces
+    result.payloads = payloads
+    result.restoredFlags = restoredFlags
+    result.builtFlags = builtFlags
+    result.restoredCount = restoredCount
+    return (result, false, false,)
+
+parallelRemapSegments::func(s: ParallelScratch, merged: semantics.MergedAssemblies, groups: Array<module_loader.PackageUnits>, units: Array<module_loader.CompilationUnit>, seedMode: I32,) -> (ParallelScratch,):
+    var perGroup: Array<PackageParallelOut> = s.perGroup
+    var payloads: Array<SegmentPayload> = s.payloads
+    let restoredFlags: Array<Bool> = s.restoredFlags
+    var builtFlags: Array<Bool> = s.builtFlags
+    let stdlibDigest: String = s.stdlibDigest
+    let ifaces: Array<semantics.PackageInterface> = s.ifaces
+    let stageDir: String = s.stageDir
+    let hasError: Bool = s.hasError
+    var state: semantics.AssemblyState = s.state
     var totalBodyMs: I32 = 0
     var totalOccMs: I32 = 0
     var pkgOcc: Array<PackageOccurrenceSlice> = []
@@ -1165,6 +1342,28 @@ parallelBuildWorkspaceWithCache::func(
                 payloads[gi].fresh = true
             freshCount = freshCount + 1
         gi = gi + 1
+    var result: ParallelScratch = s
+    result.perGroup = perGroup
+    result.payloads = payloads
+    result.state = state
+    result.totalBodyMs = totalBodyMs
+    result.totalOccMs = totalOccMs
+    result.pkgOcc = pkgOcc
+    result.pkgDiags = pkgDiags
+    result.unitDiagsOut = unitDiagsOut
+    result.bodyRows = bodyRows
+    result.remapMs = remapMs
+    result.freshCount = freshCount
+    return result
+
+parallelFinishDiagnostics::func(s: ParallelScratch, ws: module_loader.WorkspaceUnits, units: Array<module_loader.CompilationUnit>,) -> (ParallelScratch,):
+    let hasError: Bool = s.hasError
+    let preRows: Array<diagnosticsModule.Diagnostic> = s.preRows
+    let preMs: I32 = s.preMs
+    let state: semantics.AssemblyState = s.state
+    let bodyRows: Array<diagnosticsModule.Diagnostic> = s.bodyRows
+    var pkgDiags: Array<PackageDiagnosticSlice> = s.pkgDiags
+    var unitDiagsOut: Array<UnitDiagnosticSlice> = s.unitDiagsOut
     var diagnostics: Array<diagnosticsModule.Diagnostic> = []
     var globalRows: Array<diagnosticsModule.Diagnostic> = []
     var globalKey: String = ""
@@ -1215,39 +1414,11 @@ parallelBuildWorkspaceWithCache::func(
             gi3 = gi3 + 1
         diagnostics = diagnosticsModule.sortDiagnostics(allRows)
     let diagMs: I32 = preMs + profileElapsed(diagStart)
-    out.assembly = state
-    out.diagnostics = diagnostics
-    out.packageOccurrences = pkgOcc
-    out.packageDiagnostics = pkgDiags
-    out.unitDiagnostics = unitDiagsOut
-    out.globalDiagnostics = globalRows
-    out.globalDiagKey = globalKey
-    out.payloads = payloads
-    out.payloadStageDir = stageDir
-    out.payloadsFresh = freshCount
-    out.restoredPackages = restoredCount
-    out.occurrenceReused = 0
-    out.occurrenceRescanned = len(state.segments)
-    if hasError:
-        out.diagnosticReused = 0
-        out.diagnosticRescanned = 0
-        out.unitDiagnosticReused = 0
-        out.unitDiagnosticRescanned = 0
-    else:
-        out.diagnosticReused = 0
-        out.diagnosticRescanned = len(state.segments)
-        out.unitDiagnosticReused = 0
-        out.unitDiagnosticRescanned = len(units)
-    profileSetPhase(prof, "注册", state.registerMs)
-    profileSetPhase(prof, "类型解析", state.resolveMs)
-    profileSetPhase(prof, "成员环境", state.memberMs)
-    profileSetPhase(prof, "填表", state.fillMs)
-    profileSetPhase(prof, "泛型实例", state.genericMs)
-    profileSetPhase(prof, "体检查", totalBodyMs)
-    profileSetPhase(prof, "诊断", diagMs)
-    profileSetPhase(prof, "出现表索引", totalOccMs + remapMs)
-    if seedMode == 2:
-        parallelSeedClear()
-    if seedMode == 0:
-        onDemandPlanClear()
-    return out
+    var result: ParallelScratch = s
+    result.diagnostics = diagnostics
+    result.globalRows = globalRows
+    result.globalKey = globalKey
+    result.diagMs = diagMs
+    result.pkgDiags = pkgDiags
+    result.unitDiagsOut = unitDiagsOut
+    return result

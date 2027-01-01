@@ -133,6 +133,130 @@ assembleBodyEdit::func(
 
 ; 分段装配入口：输入包组与本轮之前的装配状态，返回本快照的合并状态与重算/复用名单。
 assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (AssemblyState,):
+    let prep = assemblePrepUnits(groups = groups, previous = previous)
+    var s: AssembleScratch = prep.0
+    var state: AssemblyState = prep.1
+    let units: Array<CompilationUnit> = s.units
+    let groupNames: Array<String> = s.groupNames
+    let unitPaths: Array<String> = s.unitPaths
+    let unitPackages: Array<String> = s.unitPackages
+    let unitDigests: Array<String> = s.unitDigests
+    let changedUnits: Array<String> = s.changedUnits
+    let stdlibDigest: String = s.stdlibDigest
+    let reg = assembleRegisterPlans(groups = groups, previous = previous)
+    let plans: Array<GroupPlan> = reg.0
+    state.registerMs = reg.1
+    s.plans = plans
+    var p: I32 = 0
+    var bodyOnly: Bool = len(previous.segments) > 0 && len(previous.segments) == len(groups)
+    if bodyOnly:
+        if !sameTextList(first = previous.unitPaths, second = unitPaths) || !sameTextList(first = previous.unitPackages, second = unitPackages):
+            bodyOnly = false
+    if bodyOnly:
+        p = 0
+        while p < len(groups):
+            let plan: GroupPlan = plans[p]
+            let prevSeg: PackageSegment = previous.segments[p]
+            if prevSeg.name != plan.name:
+                bodyOnly = false
+            if prevSeg.stdlibDigest != stdlibDigest:
+                bodyOnly = false
+            if bodyOnly:
+                if !sameTextList(first = prevSeg.requires, second = plan.requires):
+                    bodyOnly = false
+            if bodyOnly:
+                if prevSeg.sourceDigest != plan.sourceDigest:
+                    if prevSeg.declSurface != plan.declSurface:
+                        bodyOnly = false
+            p = p + 1
+    if bodyOnly:
+        var fastState: AssemblyState = assembleBodyEdit(previous = previous, groups = groups, plans = plans, globalTable = previous.table, units = units, unitPaths = unitPaths, unitPackages = unitPackages, unitDigests = unitDigests, changedUnits = changedUnits)
+        fastState.registerMs = state.registerMs
+        return fastState
+    var globalTable: SymbolTable = SymbolTable()
+    p = 0
+    while p < len(groups):
+        let plan: GroupPlan = plans[p]
+        var si: I32 = 0
+        while si < len(plan.table.symbols):
+            globalTable.symbols = globalTable.symbols.append(plan.table.symbols[si])
+            si = si + 1
+        si = 0
+        while si < len(plan.table.imports):
+            globalTable.imports = globalTable.imports.append(plan.table.imports[si])
+            si = si + 1
+        si = 0
+        while si < len(plan.table.errors):
+            globalTable.errors = globalTable.errors.append(plan.table.errors[si])
+            si = si + 1
+        p = p + 1
+    globalTable = rebuildTopIndex(table = globalTable)
+    s.globalTable = globalTable
+    let resolveStart: I64 = module_loader.loadClockMillis()
+    s = assembleResolveSegments(s = s, groups = groups, previous = previous)
+    s = assembleRemapKeptSegments(s = s, previous = previous)
+    ; 阶段四：并表并判类型环，装配结果的本快照解析面就在这里定型。
+    let mergedBindings: Array<TypeBinding> = mergeBindings(units = s.units, unitPackages = s.unitPackages, segments = s.segments)
+    var mergedMembers: Array<TypeMember> = mergeMembers(units = s.units, unitPackages = s.unitPackages, segments = s.segments)
+    mergedMembers = mergeDuplicateOwners(members = mergedMembers)
+    let mergedErrors: Array<TypeError> = mergeResolutionErrors(units = s.units, unitPackages = s.unitPackages, unitPaths = s.unitPaths, segments = s.segments)
+    var poolErrors: TypePool = s.pool
+    poolErrors.errors = mergedErrors
+    var mergedTypes: TypeTable = TypeTable()
+    mergedTypes.pool = poolErrors
+    mergedTypes.bindings = mergedBindings
+    mergedTypes.members = mergedMembers
+    mergedTypes.unitStart = unitStarts(bindings = mergedBindings, unitCount = len(s.units))
+    var cycleStage: TypePass = TypePass()
+    cycleStage.pool = mergedTypes.pool
+    cycleStage.bindings = mergedTypes.bindings
+    cycleStage.members = mergedTypes.members
+    cycleStage = checkTypeCycles(cycleStage)
+    mergedTypes.pool = cycleStage.pool
+    state.table = s.globalTable
+    state.types = mergedTypes
+    state.resolveMs = (module_loader.loadClockMillis() - resolveStart) as I32
+    state.typeMapFromPrevious = s.oldToNew
+    let envStart: I64 = module_loader.loadClockMillis()
+    var env: MemberEnv = makeMemberEnv(units = s.units, table = s.globalTable, types = mergedTypes)
+    state.memberMs = (module_loader.loadClockMillis() - envStart) as I32
+    let filled = assembleFillAndGenerics(s = s, state = state, envIn = env, previous = previous)
+    s = filled.0
+    state = filled.1
+    state.segments = s.segments
+    state.recomputed = s.recomputed
+    state.reused = s.reused
+    state.env = s.env
+    state.exprTypes = s.exprTypes
+    state.generics = s.generics
+    return attachShardsTo(state = state, dirty = s.recomputed)
+
+; 装配中间量：阶段之间只传这一份，字段在各自阶段里成形。
+(AssembleScratch)
+units: Array<CompilationUnit> = []
+groupNames: Array<String> = []
+unitPaths: Array<String> = []
+unitPackages: Array<String> = []
+unitDigests: Array<String> = []
+changedUnits: Array<String> = []
+stdlibDigest: String = ""
+plans: Array<GroupPlan> = []
+globalTable: SymbolTable = SymbolTable()
+pool: TypePool = TypePool()
+segments: Array<PackageSegment> = []
+recomputed: Array<String> = []
+reused: Array<String> = []
+resolveKept: Array<String> = []
+resolveRecomputed: Array<String> = []
+tainted: Array<String> = []
+digests: Array<DependencyDigest> = []
+oldToNew: Array<I32> = []
+env: MemberEnv = MemberEnv()
+exprTypes: ExprTypes = ExprTypes()
+generics: GenericFill = GenericFill()
+
+
+assemblePrepUnits::func(groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (AssembleScratch, AssemblyState,):
     var state: AssemblyState = AssemblyState()
     state.revision = previous.revision + 1
     var allUnits: Array<module_loader.CompilationUnit> = []
@@ -178,9 +302,21 @@ assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: Asse
             changedUnits = changedUnits.append(unitPaths[i])
         i = i + 1
     let stdlibDigest: String = stdlibDigestOfUnits(units = units)
+    var packed: AssembleScratch = AssembleScratch()
+    packed.units = units
+    packed.groupNames = groupNames
+    packed.unitPaths = unitPaths
+    packed.unitPackages = unitPackages
+    packed.unitDigests = unitDigests
+    packed.changedUnits = changedUnits
+    packed.stdlibDigest = stdlibDigest
+    return (packed, state,)
+
+assembleRegisterPlans::func(groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (Array<GroupPlan>, I32,):
     ; 阶段一：按包复用或重算注册切片，再按包序并成全局符号表。
     let regStart: I64 = module_loader.loadClockMillis()
     var plans: Array<GroupPlan> = []
+    var p: I32 = 0
     p = 0
     while p < len(groups):
         let group: module_loader.PackageUnits = groups[p]
@@ -203,52 +339,17 @@ assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: Asse
             plan.registerMs = (module_loader.loadClockMillis() - registerAt) as I32
         plans = plans.append(plan)
         p = p + 1
-    state.registerMs = (module_loader.loadClockMillis() - regStart) as I32
-    var bodyOnly: Bool = len(previous.segments) > 0 && len(previous.segments) == len(groups)
-    if bodyOnly:
-        if !sameTextList(first = previous.unitPaths, second = unitPaths) || !sameTextList(first = previous.unitPackages, second = unitPackages):
-            bodyOnly = false
-    if bodyOnly:
-        p = 0
-        while p < len(groups):
-            let plan: GroupPlan = plans[p]
-            let prevSeg: PackageSegment = previous.segments[p]
-            if prevSeg.name != plan.name:
-                bodyOnly = false
-            if prevSeg.stdlibDigest != stdlibDigest:
-                bodyOnly = false
-            if bodyOnly:
-                if !sameTextList(first = prevSeg.requires, second = plan.requires):
-                    bodyOnly = false
-            if bodyOnly:
-                if prevSeg.sourceDigest != plan.sourceDigest:
-                    if prevSeg.declSurface != plan.declSurface:
-                        bodyOnly = false
-            p = p + 1
-    if bodyOnly:
-        var fastState: AssemblyState = assembleBodyEdit(previous = previous, groups = groups, plans = plans, globalTable = previous.table, units = units, unitPaths = unitPaths, unitPackages = unitPackages, unitDigests = unitDigests, changedUnits = changedUnits)
-        fastState.registerMs = state.registerMs
-        return fastState
-    var globalTable: SymbolTable = SymbolTable()
-    p = 0
-    while p < len(groups):
-        let plan: GroupPlan = plans[p]
-        var si: I32 = 0
-        while si < len(plan.table.symbols):
-            globalTable.symbols = globalTable.symbols.append(plan.table.symbols[si])
-            si = si + 1
-        si = 0
-        while si < len(plan.table.imports):
-            globalTable.imports = globalTable.imports.append(plan.table.imports[si])
-            si = si + 1
-        si = 0
-        while si < len(plan.table.errors):
-            globalTable.errors = globalTable.errors.append(plan.table.errors[si])
-            si = si + 1
-        p = p + 1
-    globalTable = rebuildTopIndex(table = globalTable)
-    ; 阶段二：逐包判定复用或重算；重算包只解析本包标注并现算包摘要。
-    let resolveStart: I64 = module_loader.loadClockMillis()
+    let registerMs: I32 = (module_loader.loadClockMillis() - regStart) as I32
+    return (plans, registerMs,)
+
+assembleResolveSegments::func(s: AssembleScratch, groups: Array<module_loader.PackageUnits>, previous: AssemblyState,) -> (AssembleScratch,):
+    let units: Array<CompilationUnit> = s.units
+    let groupNames: Array<String> = s.groupNames
+    let unitPaths: Array<String> = s.unitPaths
+    let plans: Array<GroupPlan> = s.plans
+    let stdlibDigest: String = s.stdlibDigest
+    var globalTable: SymbolTable = s.globalTable
+    var p: I32 = 0
     let params: TypeParams = collectTypeParams(units = units, pool = TypePool())
     var pool: TypePool = params.pool
     var envR: TypeEnv = TypeEnv()
@@ -366,6 +467,26 @@ assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: Asse
         digests = putDependencyDigest(items = digests, name = plan.name, digest = seg.interfaceDigest)
         segments = segments.append(seg)
         p = p + 1
+    var result: AssembleScratch = s
+    result.pool = pool
+    result.segments = segments
+    result.recomputed = recomputed
+    result.reused = reused
+    result.resolveKept = resolveKept
+    result.resolveRecomputed = resolveRecomputed
+    result.tainted = tainted
+    result.digests = digests
+    return result
+
+assembleRemapKeptSegments::func(s: AssembleScratch, previous: AssemblyState,) -> (AssembleScratch,):
+    var segments: Array<PackageSegment> = s.segments
+    let units: Array<CompilationUnit> = s.units
+    let unitPackages: Array<String> = s.unitPackages
+    let unitPaths: Array<String> = s.unitPaths
+    let resolveKept: Array<String> = s.resolveKept
+    let resolveRecomputed: Array<String> = s.resolveRecomputed
+    let changedUnits: Array<String> = s.changedUnits
+    var pool: TypePool = s.pool
     ; 阶段三：把复用段的绑定、成员、表达式类型与实例引用的类型收进闭包并回填到本池。
     var oldToNew: Array<I32> = []
     if len(resolveKept) > 0:
@@ -450,38 +571,31 @@ assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: Asse
             if isNameIn(items = resolveKept, value = segments[s].name):
                 segments[s] = remapSegment(seg = segments[s], previous = previous, oldToNew = oldToNew, unitPaths = unitPaths)
             s = s + 1
-    ; 阶段四：并表并判类型环，装配结果的本快照解析面就在这里定型。
-    let mergedBindings: Array<TypeBinding> = mergeBindings(units = units, unitPackages = unitPackages, segments = segments)
-    var mergedMembers: Array<TypeMember> = mergeMembers(units = units, unitPackages = unitPackages, segments = segments)
-    mergedMembers = mergeDuplicateOwners(members = mergedMembers)
-    let mergedErrors: Array<TypeError> = mergeResolutionErrors(units = units, unitPackages = unitPackages, unitPaths = unitPaths, segments = segments)
-    var poolErrors: TypePool = pool
-    poolErrors.errors = mergedErrors
-    var mergedTypes: TypeTable = TypeTable()
-    mergedTypes.pool = poolErrors
-    mergedTypes.bindings = mergedBindings
-    mergedTypes.members = mergedMembers
-    mergedTypes.unitStart = unitStarts(bindings = mergedBindings, unitCount = len(units))
-    var cycleStage: TypePass = TypePass()
-    cycleStage.pool = mergedTypes.pool
-    cycleStage.bindings = mergedTypes.bindings
-    cycleStage.members = mergedTypes.members
-    cycleStage = checkTypeCycles(cycleStage)
-    mergedTypes.pool = cycleStage.pool
-    state.table = globalTable
-    state.types = mergedTypes
-    state.resolveMs = (module_loader.loadClockMillis() - resolveStart) as I32
-    state.typeMapFromPrevious = oldToNew
-    ; 阶段五：建成员环境、填表达式类型与实例化；无复用包时走整工作区通道。
-    let envStart: I64 = module_loader.loadClockMillis()
-    var env: MemberEnv = makeMemberEnv(units = units, table = globalTable, types = mergedTypes)
-    state.memberMs = (module_loader.loadClockMillis() - envStart) as I32
-    var exprTypes: ExprTypes = ExprTypes()
-    var generics: GenericFill = GenericFill()
+    var result: AssembleScratch = s
+    result.pool = pool
+    result.segments = segments
+    result.oldToNew = oldToNew
+    return result
+
+assembleFillAndGenerics::func(s: AssembleScratch, state: AssemblyState, envIn: MemberEnv, previous: AssemblyState,) -> (AssembleScratch, AssemblyState,):
+    var st: AssemblyState = state
+    var env: MemberEnv = envIn
+    var exprTypes: ExprTypes = s.exprTypes
+    var generics: GenericFill = s.generics
+    var segments: Array<PackageSegment> = s.segments
+    let units: Array<CompilationUnit> = s.units
+    let unitPackages: Array<String> = s.unitPackages
+    let unitPaths: Array<String> = s.unitPaths
+    let resolveKept: Array<String> = s.resolveKept
+    let resolveRecomputed: Array<String> = s.resolveRecomputed
+    let reused: Array<String> = s.reused
+    let recomputed: Array<String> = s.recomputed
+    let changedUnits: Array<String> = s.changedUnits
+    let oldToNew: Array<I32> = s.oldToNew
     if len(reused) == 0:
         let fillStart: I64 = module_loader.loadClockMillis()
         let fill: ExprFill = fillExprTypes(env = env, units = units)
-        state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+        st.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
         var fu: I32 = 0
         while fu < len(units) && fu < len(fill.unitMs):
             let fillPkgAt: I32 = segmentIndexByName(segments = segments, name = unitPackages[fu])
@@ -495,7 +609,7 @@ assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: Asse
         env.types = tableEnv
         env = attachTypeInstances(env = env)
         exprTypes = generics.types
-        state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
+        st.genericMs = (module_loader.loadClockMillis() - genStart) as I32
         var gu: I32 = 0
         while gu < len(units) && gu < len(generics.unitMs):
             let genPkgAt: I32 = segmentIndexByName(segments = segments, name = unitPackages[gu])
@@ -527,7 +641,7 @@ assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: Asse
         var tableCur: TypeTable = env.types
         tableCur.pool = poolCur
         env.types = tableCur
-        state.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
+        st.fillMs = (module_loader.loadClockMillis() - fillStart) as I32
         let genStart: I64 = module_loader.loadClockMillis()
         let outcome: GenericOutcome = instantiateGenericsSegmented(env = env, units = units, exprTypes = exprTypes, pool = poolCur, previous = previous, resolveRecomputed = resolveRecomputed, resolveKept = resolveKept, changedUnits = changedUnits, unitPackages = unitPackages, oldToNew = oldToNew, unitPaths = unitPaths)
         var finalEnv: MemberEnv = outcome.env
@@ -539,14 +653,13 @@ assemblePackages::func(groups: Array<module_loader.PackageUnits>, previous: Asse
         generics = outcome.generics
         generics.pool = env.types.pool
         exprTypes = generics.types
-        state.genericMs = (module_loader.loadClockMillis() - genStart) as I32
-    state.segments = segments
-    state.recomputed = recomputed
-    state.reused = reused
-    state.env = env
-    state.exprTypes = exprTypes
-    state.generics = generics
-    return attachShardsTo(state = state, dirty = recomputed)
+        st.genericMs = (module_loader.loadClockMillis() - genStart) as I32
+    var result: AssembleScratch = s
+    result.segments = segments
+    result.env = env
+    result.exprTypes = exprTypes
+    result.generics = generics
+    return (result, st,)
 
 ; 装配入口：无前态时按全量包组装配，等价于首轮分段装配。
 assembleFresh::func(groups: Array<module_loader.PackageUnits>,) -> (AssemblyState,):
