@@ -1,0 +1,1108 @@
+[dispatchindex::import]
+diagnosticsModule = "../../../diagnostics"
+ir = "../../../ir"
+
+; 切片边界：整数直接收；可选值 some 取载荷、none 取兜底。边界缺省即开放。
+evalSliceBound::func(value: EvalValue, fallback: I32,) -> (I32,):
+    match value:
+        case .int64(number,):
+            return number as I32
+        case .tagged(tag, kids,):
+            if tag == 0 && len(kids) > 0:
+                return evalIntOf(value = kids[0]) as I32
+            return fallback
+        case _:
+            return fallback
+    return fallback
+
+; 取长：字典条目占两格，故长度折半；文本按字素计，交给同名内建。
+evalDoLen::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    match source:
+        case .collection(id,):
+            let count: I32 = evalBoxOf(machine = out, id = id).pairs
+            return evalSetSlot(machine = out, address = target, value = int64(count))
+        case .text(body,):
+            return evalSetSlot(machine = out, address = target, value = int64(len(body)))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：取长的不是容器"))
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：取长的不是容器"))
+    return out
+
+; 下标读：数组按序、字典按键；越界与缺键同码，与运行时的 panic 口径一致。
+; 集合没有下标读，类型检查本应拦下；走到这里即报无效操作，不按序兜底。
+evalDoItem::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let container: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let key: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
+    match container:
+        case .collection(id,):
+            let kind: I32 = evalBoxOf(machine = out, id = id).kind
+            let items: Array<EvalValue> = evalStorageItemsOf(machine = out, box = evalBoxOf(machine = out, id = id))
+            if kind == KindCodes.kindList as I32:
+                let total: I32 = evalBoxOf(machine = out, id = id).pairs
+                let index: I32 = evalIntOf(value = key) as I32
+                if index < 0 || index >= total:
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = diagnosticsModule.textOf("数组下标越界：{0}/{1}", [diagnosticsModule.textRaw(evalTextOfInt(value = index)), diagnosticsModule.textRaw(evalTextOfInt(value = total))]))
+                    return out
+                return evalSetSlotOwned(machine = out, address = target, value = evalVisibleAt(machine = out, id = id, at = index))
+            if kind == KindCodes.kindDict as I32:
+                let probe: EvalProbe = evalDictFind(machine = out, id = id, key = key)
+                if probe.found:
+                    return evalSetSlotOwned(machine = out, address = target, value = items[probe.pair * 2 + 1])
+                out.failed = true
+                out.error = evalError(code = "E5-005", message = diagnosticsModule.textKey("字典缺键"))
+                return out
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：集合没有下标读"))
+            return out
+        case .text(body,):
+            ; 字串下标按字素簇：负值尾计数，越界 panic；取一个字的子串即一个 Char。
+            let total: I32 = len(body)
+            var index: I32 = evalIntOf(value = key) as I32
+            if index < 0:
+                index = index + total
+            if index < 0 || index >= total:
+                out.failed = true
+                out.error = evalError(code = "E5-005", message = diagnosticsModule.textKey("字符串下标越界"))
+                return out
+            return evalSetSlot(machine = out, address = target, value = text(body.slice(index, index + 1)))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：下标读的不是容器"))
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：下标读的不是容器"))
+    return out
+
+; 元组成员读：序号在按需字段，成员按声明序取；成员读是借出，入槽时由接收动作定份额。
+; 不是元组或序号越界都记缺口：序号来自降载而非常量，越界说明 IR 形态不对，不按源码越界报。
+evalDoTupleItem::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let index: I32 = evalDOf(word = word)
+    var items: Array<EvalValue> = []
+    var arity: I32 = -1
+    match source:
+        case .collection(id,):
+            let box: EvalBox = evalBoxOf(machine = out, id = id)
+            if box.kind == KindCodes.kindTuple as I32:
+                items = evalStorageItemsOf(machine = out, box = box)
+                arity = len(items)
+        case _:
+            let notTuple: I32 = -1
+    if index < 0 || index >= arity:
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = diagnosticsModule.textOf("元组成员读越界：序号 {0}，个数 {1}", [diagnosticsModule.textRaw(evalTextOfInt(value = index as I64)), diagnosticsModule.textRaw(evalTextOfInt(value = arity as I64))]))
+        return out
+    return evalSetSlot(machine = out, address = target, value = items[index])
+
+; 负下标折尾：小于零即加长度，其余原样；折后仍在界外即未取到，由调用方判范围。
+evalFoldIndex::func(index: I32, total: I32,) -> (I32,):
+    if index < 0:
+        return index + total
+    return index
+
+; 宽容读：命中把元素接进载荷并留一份份额，与显式构造同口径；未取到落空载荷，不陷阱。
+; 接收者只认数组与字符串：其余形态由语义层拦下，走到这里即 IR 形态不对，记缺口。
+evalDoOptionalGet::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let index: I32 = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
+    var items: Array<EvalValue> = []
+    var body: String = ""
+    var isList: Bool = false
+    var isText: Bool = false
+    match source:
+        case .collection(id,):
+            let box: EvalBox = evalBoxOf(machine = out, id = id)
+            if box.kind == KindCodes.kindList as I32:
+                items = evalVisibleItems(machine = out, id = id)
+                isList = true
+        case .text(one,):
+            body = one
+            isText = true
+        case _:
+            let notContainer: I32 = -1
+    if !isList && !isText:
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = diagnosticsModule.textKey("宽容读的接收者不是数组或字符串"))
+        return out
+    if isList:
+        let at: I32 = evalFoldIndex(index = index, total = len(items))
+        if at >= 0 && at < len(items):
+            let one: EvalValue = items[at]
+            out = evalRetainValue(machine = out, value = one)
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = OptionalTags.optionalSomeTag as I32, payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = RecordKinds.freshAggregateId as I32)
+    else:
+        let at: I32 = evalFoldIndex(index = index, total = len(body))
+        if at >= 0 && at < len(body):
+            let one: EvalValue = text(body.slice(at, at + 1))
+            out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = OptionalTags.optionalSomeTag as I32, payload = [one]))
+            return evalMarkFresh(machine = out, address = target, id = RecordKinds.freshAggregateId as I32)
+    out = evalSetSlot(machine = out, address = target, value = evalMakeTagged(tag = OptionalTags.optionalNoneTag as I32, payload = []))
+    return evalMarkFresh(machine = out, address = target, id = RecordKinds.freshAggregateId as I32)
+
+; 按位置取项：数组与集合取元素，字典按 d 取键或值；遍历语句每轮调一次或两次。
+evalDoPos::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let container: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let position: I32 = evalIntOf(value = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))) as I32
+    match container:
+        case .collection(id,):
+            let box: EvalBox = evalBoxOf(machine = out, id = id)
+            let kind: I32 = box.kind
+            let items: Array<EvalValue> = evalStorageItemsOf(machine = out, box = box)
+            if kind == KindCodes.kindDict as I32:
+                let at: I32 = position * 2 + evalDOf(word = word)
+                if at < 0 || at >= len(items):
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = diagnosticsModule.textKey("遍历位置越界"))
+                    return out
+                return evalSetSlot(machine = out, address = target, value = items[at])
+            if position < 0 || position >= box.pairs:
+                out.failed = true
+                out.error = evalError(code = "E5-005", message = diagnosticsModule.textKey("遍历位置越界"))
+                return out
+            return evalSetSlot(machine = out, address = target, value = evalVisibleAt(machine = out, id = id, at = position))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：遍历目标不是容器"))
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：遍历目标不是容器"))
+    return out
+
+; 分离：把槽里句柄指的那条任务标成脱离父树；句柄本身不动，照旧可等。
+; 不是句柄的值照旧返回 —— 分离只认句柄，别的形状无从剪枝。
+evalDoDetach::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let at: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    match evalGetSlot(machine = out, address = at):
+        case .future(id,):
+            var i: I32 = 0
+            let total: I32 = evalTasksLen(machine = out)
+            while i < total:
+                var one: EvalTask = evalTasksAt(machine = out, id = i)
+                if one.handle == id:
+                    one.detached = true
+                    evalTasksSet(machine = out, id = i, value = one)
+                i = i + 1
+        case _:
+            return out
+    return out
+
+; 占为己有：共享容器换一块独占存储并写回本槽；独占或非容器原样返回。
+; 它是嵌套写的前置动作——只把这一层从共享里摘出来，不改内容。
+evalDoSeqOwn::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let at: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let value: EvalValue = evalGetSlot(machine = out, address = at)
+    match value:
+        case .collection(id,):
+            let one: I32 = evalBoxMutable(machine = out, id = id)
+            if one == id:
+                return out
+            return evalSetSlot(machine = out, address = at, value = collection(one))
+        case _:
+            return out
+
+; 下标写：值写回容器所在槽；数组按序、字典按键，缺键即追加到末尾。
+; 容器值取出来改再写回，共享存储按写时复制分裂，别的槽仍看旧值。
+evalDoItemSet::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let at: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let key: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let value: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalCOf(word = word)))
+    let container: EvalValue = evalGetSlot(machine = out, address = at)
+    match container:
+        case .collection(id,):
+            ; 先在独占盒上找键：命中就地改写值格，缺键就地并两格，都不重建整份存储。
+            let one: I32 = evalBoxMutable(machine = out, id = id)
+            let kind: I32 = out.shared.boxes[one].kind
+            let total: I32 = out.shared.boxes[one].pairs
+            if kind == KindCodes.kindList as I32:
+                let index: I32 = evalIntOf(value = key) as I32
+                if index < 0 || index >= total:
+                    out.failed = true
+                    out.error = evalError(code = "E5-005", message = diagnosticsModule.textOf("数组下标越界（写）：{0}/{1}", [diagnosticsModule.textRaw(evalTextOfInt(value = index)), diagnosticsModule.textRaw(evalTextOfInt(value = total))]))
+                    return out
+                let old: EvalValue = evalVisibleAt(machine = out, id = one, at = index)
+                evalBoxSetItem(machine = out, id = one, at = index, value = value)
+                out = evalReleaseValue(machine = out, value = old)
+                if evalNeedsCount(value = value):
+                    out.shared.boxes[one].counted = true
+                    out = evalRetainValue(machine = out, value = value)
+                return evalSetSlot(machine = out, address = at, value = collection(one))
+            if kind == KindCodes.kindDict as I32:
+                ; 查键时顺带拿到落位：命中就改写，缺键就用同一个槽落位，不再探第二遍。
+                let probe: EvalProbe = evalDictFind(machine = out, id = one, key = key)
+                if probe.found:
+                    let old: EvalValue = evalVisibleAt(machine = out, id = one, at = probe.pair * 2 + 1)
+                    evalBoxSetItem(machine = out, id = one, at = probe.pair * 2 + 1, value = value)
+                    out = evalReleaseValue(machine = out, value = old)
+                    out = evalRetainValue(machine = out, value = value)
+                    if evalNeedsCount(value = value):
+                        out.shared.boxes[one].counted = true
+                    return evalSetSlot(machine = out, address = at, value = collection(one))
+                evalBoxAppend(machine = out, id = one, value = key)
+                evalBoxAppend(machine = out, id = one, value = value)
+                out.shared.boxes[one].pairs = out.shared.boxes[one].pairs + 1
+                if evalNeedsCount(value = key) || evalNeedsCount(value = value):
+                    out.shared.boxes[one].counted = true
+                out = evalRetainValue(machine = out, value = key)
+                out = evalRetainValue(machine = out, value = value)
+                evalDictInserted(machine = out, id = one, key = key, hole = probe.hole)
+                return evalSetSlot(machine = out, address = at, value = collection(one))
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：集合没有下标写"))
+            return out
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：下标写的不是容器"))
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：下标写的不是容器"))
+    return out
+
+; 给定实例：首次取用调构造函数并缓存那一份，此后每次取用交出同一份。
+; 隐式取用拿到的是实例本身，取用点写它就是写缓存；显式实参才按值各持一份。
+evalDoGiven::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let typeId: I32 = evalBOf(word = word)
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    var i: I32 = 0
+    while i < evalGivensLen(machine = out):
+        if evalGivensAt(machine = out, id = i).typeId == typeId:
+            return evalSetSlot(machine = out, address = target, value = evalGivensAt(machine = out, id = i).value)
+        i = i + 1
+    let empty: Array<EvalValue> = []
+    let called: EvalCalled = evalCallReturning(machine = out, functionIndex = evalCOf(word = word), args = empty)
+    if out.failed:
+        return out
+    var entry: EvalGiven = EvalGiven()
+    entry.typeId = typeId
+    entry.value = called.value
+    let _ = evalGivensAdd(machine = out, value = entry)
+    return evalSetSlot(machine = out, address = target, value = called.value)
+
+; 弱引用构造：目标必须是名义记录；只记目标下标，不动强计数。
+; 下标取添表的答值：另取一次长度再减一，两条线程各添一条时会互拿对方的条目。
+evalDoWeakRef::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let id: I32 = evalHeldIdOf(value = source)
+    if id < 0 || id >= evalRecordsLen(machine = out):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：弱引用的目标不是名义实例"))
+        return out
+    var entry: EvalWeak = EvalWeak()
+    entry.target = id
+    let at: I32 = evalWeaksAdd(machine = out, value = entry)
+    return evalSetSlot(machine = out, address = target, value = weakRef(at))
+
+; 弱引用取值：目标仍在世包成 some，已回收或已归零包成 none；标签按可选约定。
+evalDoWeakValue::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    match source:
+        case .weakRef(id,):
+            if id >= 0 && id < evalWeaksLen(machine = out):
+                let held: I32 = evalWeaksAt(machine = out, id = id).target
+                if held >= 0 && held < evalRecordsLen(machine = out):
+                    let rec: EvalRecord = evalRecordsAt(machine = out, id = held)
+                    if !rec.dead && rec.refs > 0:
+                        let payload: Array<EvalValue> = [record(held)]
+                        return evalSetSlot(machine = out, address = target, value = tagged(0, payload))
+            let empty: Array<EvalValue> = []
+            return evalSetSlot(machine = out, address = target, value = tagged(1, empty))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：取值的不是弱引用"))
+            return out
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：取值的不是弱引用"))
+    return out
+
+; 值里的闭包、捕获引用与惰性引用下标：不是该形态一律答 -1，供三族各自核对身份。
+evalHeldClosureOf::func(value: EvalValue,) -> (I32,):
+    match value:
+        case .closure(id,):
+            return id
+        case _:
+            return -1
+    return -1
+
+; 槽引用下标：不是槽引用答 -1。
+evalHeldSlotRefOf::func(value: EvalValue,) -> (I32,):
+    match value:
+        case .slotRef(id,):
+            return id
+        case _:
+            return -1
+    return -1
+
+; 惰性引用下标：不是惰性引用答 -1。
+evalHeldLazyOf::func(value: EvalValue,) -> (I32,):
+    match value:
+        case .lazyRef(id,):
+            return id
+        case _:
+            return -1
+    return -1
+
+; 捕获帧：函数条目给体内槽号，闭包条目给盒下标，两张表按捕获序对齐。
+; 创建点记的是外层槽号，体内读的是自己的槽号；不按这条配对就会读错格子。
+evalCaptureFrameOf::func(machine: EvalMachine, closureId: I32, callee: I32,) -> (EvalCaptureFrame,):
+    var cap: EvalCaptureFrame = EvalCaptureFrame()
+    let fnCaptures: Array<IrCaptureSlot> = machine.shared.module.functions[callee].captures
+    let entry: EvalClosure = evalClosuresAt(machine = machine, id = closureId)
+    var i: I32 = 0
+    while i < len(fnCaptures) && i < len(entry.captureCells):
+        cap.slots = cap.slots.append(fnCaptures[i].localSlot)
+        cap.cells = cap.cells.append(entry.captureCells[i])
+        i = i + 1
+    return cap
+
+; 一元运算：取负、逻辑非、按位取反、绝对值、数值转换；按位取反用「负一再减」表达，避免借宿主位运算。
+evalDoUnary::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let sub: I32 = evalCOf(word = word)
+    if sub == 2:
+        let truth: Bool = evalTruthOf(value = source)
+        return evalSetSlot(machine = out, address = target, value = boolean(!truth))
+    if sub == 5:
+        ; 数值转换：按需字段定目标面，一 浮点、二 整数；其余形态原样搬运。
+        let toFloat: Bool = evalDOf(word = word) == 1
+        if toFloat:
+            return evalSetSlot(machine = out, address = target, value = EvalValue.f64(evalFloatOf(value = source)))
+        return evalSetSlot(machine = out, address = target, value = int64(evalFloatOf(value = source) as I64))
+    if evalIsFloatValue(value = source):
+        let number: F64 = evalFloatOf(value = source)
+        if sub == 1:
+            return evalSetSlot(machine = out, address = target, value = EvalValue.f64(0.0 - number))
+        if sub == 4:
+            if number < 0.0:
+                return evalSetSlot(machine = out, address = target, value = EvalValue.f64(0.0 - number))
+            return evalSetSlot(machine = out, address = target, value = EvalValue.f64(number))
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：浮点一元运算"))
+        return out
+    let number: I64 = evalIntOf(value = source)
+    match sub:
+        case 1:
+            return evalSetSlot(machine = out, address = target, value = int64(0 - number))
+        case 3:
+            return evalSetSlot(machine = out, address = target, value = int64(0 - (number + 1)))
+        case 4:
+            if number < 0:
+                return evalSetSlot(machine = out, address = target, value = int64(0 - number))
+            return evalSetSlot(machine = out, address = target, value = int64(number))
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：未知一元运算"))
+    return out
+
+; 多参打印：逐个取拼写，单空格相接后整行输出；零个实参即空行。
+evalDoPrintMulti::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let base: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let total: I32 = evalBOf(word = word)
+    var line: String = ""
+    var i: I32 = 0
+    while i < total:
+        let held: EvalValue = evalGetSlot(machine = out, address = base + i)
+        if i > 0:
+            line = line + " "
+        line = line + evalTextOf(machine = out, value = held)
+        i = i + 1
+    print(line)
+    return out
+
+; 闭包：先建空捕获表，再由逐条捕获指令装箱；函数下标取自降载期的合成函数。
+; 下标取添表的答值：另取一次长度再减一，两条线程各添一条时会互拿对方的条目。
+evalDoClosure::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let functionIndex: I32 = evalBOf(word = word)
+    if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = diagnosticsModule.textKey("值不可调用"))
+        return out
+    var entry: EvalClosure = EvalClosure()
+    entry.functionIndex = functionIndex
+    let at: I32 = evalClosuresAdd(machine = out, value = entry)
+    return evalSetSlot(machine = out, address = target, value = closure(at))
+
+; 捕获：外层槽存引用盒（已是引用就复用），并在闭包条目里记下槽号与盒下标。
+; 先装箱再记表：外层槽此后的读写都穿透到盒里，闭包与外层共享同一格，逃逸也不悬垂。
+evalDoCapture::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let holder: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let closureId: I32 = evalHeldClosureOf(value = evalGetSlot(machine = out, address = holder))
+    if closureId < 0 || closureId >= evalClosuresLen(machine = out):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：捕获的目标不是闭包"))
+        return out
+    if out.frameCount == 0:
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：捕获不在帧内"))
+        return out
+    let slot: I32 = evalBOf(word = word)
+    let address: I32 = out.frames[out.frameCount - 1].slotBase + slot
+    let current: EvalValue = evalGetSlot(machine = out, address = address)
+    var cell: I32 = evalHeldSlotRefOf(value = current)
+    if cell < 0:
+        var box: EvalCell = EvalCell()
+        box.value = current
+        cell = evalCellsAdd(machine = out, value = box)
+        out = evalSetSlot(machine = out, address = address, value = slotRef(cell))
+    var entry: EvalClosure = evalClosuresAt(machine = out, id = closureId)
+    entry.captureSlots = entry.captureSlots.append(slot)
+    entry.captureCells = entry.captureCells.append(cell)
+    evalClosuresSet(machine = out, id = closureId, value = entry)
+    return out
+
+; 间接调用：被调方是闭包值；压帧后按捕获表建立读穿，实参从 c 起连续槽。
+evalDoCallClosure::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalAOf(word = word)
+    let calleeAt: I32 = evalSlotAddress(machine = out, offset = evalBOf(word = word))
+    let argsBase: I32 = evalSlotAddress(machine = out, offset = evalCOf(word = word))
+    let argc: I32 = evalDOf(word = word)
+    let closureId: I32 = evalHeldClosureOf(value = evalGetSlot(machine = out, address = calleeAt))
+    if closureId < 0 || closureId >= evalClosuresLen(machine = out):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = diagnosticsModule.textKey("值不可调用"))
+        return out
+    let callee: I32 = evalClosuresAt(machine = out, id = closureId).functionIndex
+    if callee < 0 || callee >= len(out.shared.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = diagnosticsModule.textKey("值不可调用"))
+        return out
+    if out.frameCount >= FrameLimits.frameLimit as I32:
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out = evalEnsureTranslated(machine = out, functionIndex = callee)
+    if out.failed:
+        return out
+    let size: I32 = evalProgramCodeAt(machine = out, functionIndex = callee).frameSize
+    let baseAddress: I32 = out.slotTop
+    if baseAddress + size > FrameLimits.slotCapacity as I32:
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
+    let params: Array<IrParam> = out.shared.module.functions[callee].params
+    var i: I32 = 0
+    while i < argc && i < len(params):
+        let at: I32 = baseAddress + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = at + 1)
+        let argValue: EvalValue = evalGetSlot(machine = out, address = argsBase + i)
+        out.slots[at] = argValue
+        out = evalRetainValue(machine = out, value = argValue)
+        i = i + 1
+    out.captureStack = out.captureStack.append(evalCaptureFrameOf(machine = out, closureId = closureId, callee = callee))
+    let top: I32 = out.frameCount - 1
+    let resumeAt: I32 = out.frames[top].pc
+    var fresh: EvalFrame = evalFrame(function = callee, returnSlot = target, slotBase = baseAddress, cleanBase = 0)
+    fresh.returnPc = resumeAt
+    fresh.captureAt = len(out.captureStack) - 1
+    out = evalPushFrame(machine = out, frame = fresh)
+    return out
+
+; 惰性引用：构造只包闭包，不求值；复制共享同一条目。
+; 下标取添表的答值：另取一次长度再减一，两条线程各添一条时会互拿对方的条目。
+evalDoLazyRef::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let closureId: I32 = evalHeldClosureOf(value = source)
+    if closureId < 0 || closureId >= evalClosuresLen(machine = out):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：惰性引用的初值不是闭包"))
+        return out
+    var entry: EvalLazyRef = EvalLazyRef()
+    entry.closureId = closureId
+    let at: I32 = evalLazyRefsAdd(machine = out, value = entry)
+    return evalSetSlot(machine = out, address = target, value = lazyRef(at))
+
+; 惰性取值：首访跑闭包并缓存，此后直接交缓存；每次取值都另留一份份额给调用方。
+evalDoLazyValue::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let target: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let source: EvalValue = evalGetSlot(machine = out, address = evalSlotAddress(machine = out, offset = evalBOf(word = word)))
+    let id: I32 = evalHeldLazyOf(value = source)
+    if id < 0 || id >= evalLazyRefsLen(machine = out):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：取值的不是惰性引用"))
+        return out
+    if !evalLazyRefsAt(machine = out, id = id).ready:
+        let empty: Array<EvalValue> = []
+        let called: EvalCalled = evalCallClosureReturning(machine = out, closureId = evalLazyRefsAt(machine = out, id = id).closureId, args = empty)
+        if out.failed:
+            return out
+        var entry: EvalLazyRef = evalLazyRefsAt(machine = out, id = id)
+        entry.value = called.value
+        entry.ready = true
+        evalLazyRefsSet(machine = out, id = id, value = entry)
+    let cached: EvalValue = evalLazyRefsAt(machine = out, id = id).value
+    out = evalRetainValue(machine = out, value = cached)
+    return evalSetSlot(machine = out, address = target, value = cached)
+
+; 闭包调用取值：压帧跑完，返回值从回传位取；捕获条目由返回处按帧弹出。
+evalCallClosureReturning::func(machine: EvalMachine, closureId: I32, args: Array<EvalValue>,) -> (EvalCalled,):
+    var built: EvalCalled = EvalCalled()
+    var out: EvalMachine = machine
+    if closureId < 0 || closureId >= evalClosuresLen(machine = out):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = diagnosticsModule.textKey("值不可调用"))
+        return built
+    let callee: I32 = evalClosuresAt(machine = out, id = closureId).functionIndex
+    if callee < 0 || callee >= len(out.shared.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = diagnosticsModule.textKey("值不可调用"))
+        return built
+    out = evalEnsureTranslated(machine = out, functionIndex = callee)
+    if out.failed:
+        return built
+    let size: I32 = evalProgramCodeAt(machine = out, functionIndex = callee).frameSize
+    let baseAddress: I32 = out.slotTop
+    if out.frameCount >= (FrameLimits.frameLimit as I32) || baseAddress + size > FrameLimits.slotCapacity as I32:
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return built
+    out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
+    let params: Array<IrParam> = out.shared.module.functions[callee].params
+    var i: I32 = 0
+    while i < len(args) && i < len(params):
+        let at: I32 = baseAddress + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = at + 1)
+        out.slots[at] = args[i]
+        i = i + 1
+    out.captureStack = out.captureStack.append(evalCaptureFrameOf(machine = out, closureId = closureId, callee = callee))
+    let depth: I32 = out.frameCount
+    var fresh: EvalFrame = evalFrame(function = callee, returnSlot = -1, slotBase = baseAddress, cleanBase = 0)
+    if depth > 0:
+        fresh.returnPc = out.frames[depth - 1].pc
+    fresh.captureAt = len(out.captureStack) - 1
+    out = evalPushFrame(machine = out, frame = fresh)
+    out = evalRunUntil(machine = out, depth = depth)
+    if out.blocked:
+        ; 内联跑的那条闭包没交回值就要让出：上下文救不回来，按缺口点名，不硬续。
+        out.blocked = false
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = diagnosticsModule.textKey("让步只许发生在任务顶层：闭包内联调用里不可挂起"))
+        return built
+    built.value = out.result
+    return built
+
+; 取值调用：压帧跑到原深度，返回值从机器回传位取；调用点自己不持帧、不写返回槽。
+evalCallReturning::func(machine: EvalMachine, functionIndex: I32, args: Array<EvalValue>,) -> (EvalCalled,):
+    var built: EvalCalled = EvalCalled()
+    var out: EvalMachine = machine
+    if functionIndex < 0 || functionIndex >= len(out.shared.module.functions):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = diagnosticsModule.textKey("值不可调用"))
+        return built
+    out = evalEnsureTranslated(machine = out, functionIndex = functionIndex)
+    if out.failed:
+        return built
+    let size: I32 = evalProgramCodeAt(machine = out, functionIndex = functionIndex).frameSize
+    let base: I32 = out.slotTop
+    if out.frameCount >= (FrameLimits.frameLimit as I32) || base + size > FrameLimits.slotCapacity as I32:
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return built
+    out.slots = evalReserve(slots = out.slots, want = base + size)
+    out.slotTop = base + size
+    out = evalClearFrameSlots(machine = out, base = base, size = size)
+    let params: Array<IrParam> = out.shared.module.functions[functionIndex].params
+    var i: I32 = 0
+    while i < len(args) && i < len(params):
+        let at: I32 = base + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = at + 1)
+        out.slots[at] = args[i]
+        i = i + 1
+    let depth: I32 = out.frameCount
+    var fresh: EvalFrame = evalFrame(function = functionIndex, returnSlot = -1, slotBase = base, cleanBase = 0)
+    if depth > 0:
+        fresh.returnPc = out.frames[depth - 1].pc
+    out = evalPushFrame(machine = out, frame = fresh)
+    out = evalRunUntil(machine = out, depth = depth)
+    if out.blocked:
+        ; 给定初值要当场交出值，交不出就报缺口：这一处不是任务的顶层，无从恢复。
+        out.blocked = false
+        out.failed = true
+        out.error = evalError(code = "E5-011", message = diagnosticsModule.textKey("让步只许发生在任务顶层：给定初值里不可挂起"))
+        return built
+    built.value = out.result
+    return built
+
+; 调用：压新帧，实参按被调函数的形参槽位搬运；帧数或槽表不足报递归太深。
+evalDoCall::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let callee: I32 = evalDOf(word = word)
+    let base: I32 = evalBOf(word = word)
+    let argc: I32 = evalCOf(word = word)
+    let target: I32 = evalAOf(word = word)
+    if callee < 0 || callee >= evalProgramCodeCount(machine = out):
+        out.failed = true
+        out.error = evalError(code = "E5-008", message = diagnosticsModule.textKey("值不可调用"))
+        return out
+    if out.frameCount >= FrameLimits.frameLimit as I32:
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    out = evalEnsureTranslated(machine = out, functionIndex = callee)
+    if out.failed:
+        return out
+    let size: I32 = evalProgramCodeAt(machine = out, functionIndex = callee).frameSize
+    let baseAddress: I32 = out.slotTop
+    if baseAddress + size > FrameLimits.slotCapacity as I32:
+        out.failed = true
+        out.error = evalDepthError(offset = -1)
+        return out
+    let callerAddress: I32 = evalSlotAddress(machine = out, offset = 0)
+    out.slots = evalReserve(slots = out.slots, want = baseAddress + size)
+    out.slotTop = baseAddress + size
+    out = evalClearFrameSlots(machine = out, base = baseAddress, size = size)
+    let params: Array<IrParam> = out.shared.module.functions[callee].params
+    var i: I32 = 0
+    while i < argc && i < len(params):
+        let sourceAddress: I32 = callerAddress + base + i
+        let targetAddress: I32 = baseAddress + params[i].slot
+        out.slots = evalReserve(slots = out.slots, want = targetAddress + 1)
+        let argValue: EvalValue = evalGetSlot(machine = out, address = sourceAddress)
+        out.slots[targetAddress] = argValue
+        ; 形参各持一份份额：结构体与对象都是箱，实参借出、被调方出口归还。
+        out = evalRetainValue(machine = out, value = argValue)
+        i = i + 1
+    let top: I32 = out.frameCount - 1
+    let resumeAt: I32 = out.frames[top].pc
+    var fresh: EvalFrame = evalFrame(function = callee, returnSlot = target, slotBase = baseAddress, cleanBase = 0)
+    fresh.returnPc = resumeAt
+    out = evalPushFrame(machine = out, frame = fresh)
+    return out
+
+; 返回指令：按被调函数的返回类型决定要不要取值；空返回不带值。
+; 返回值的接收动作写在按需字段里：移交、保留或拷一份，确保帧拆掉后调用方仍握得住。
+evalDoReturnWord::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.frameCount == 0:
+        out.halted = true
+        return out
+    let function: IrFunction = out.shared.module.functions[out.frames[out.frameCount - 1].function]
+    if function.returnType < 0:
+        return evalDoReturn(machine = out, value = EvalValue.none)
+    let source: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    ; 合成函数的返回节点不带接收动作（adopt 为零），按移交兜底：本帧不再留份额，调用方接住这一份。
+    var adopt: I32 = evalBOf(word = word)
+    if adopt == 0:
+        adopt = 1
+    let adopted: EvalAdopted = evalAdoptValue(machine = out, value = evalGetSlot(machine = out, address = source), adopt = adopt, sourceAddress = source)
+    return evalDoReturn(machine = out, value = adopted.value)
+
+; 返回：先还本帧声明槽、清本帧新鲜账，再拆帧、排空析构；最后把值写回调用方返回槽。
+; 顺序不可换：析构输出要在调用方继续之前出现，返回值则已按接收动作握在调用方名下。
+evalDoReturn::func(machine: EvalMachine, value: EvalValue,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    if out.frameCount == 0:
+        out.halted = true
+        return out
+    let top: I32 = out.frameCount - 1
+    let done: EvalFrame = out.frames[top]
+    out = evalReleaseFrame(machine = out, functionIndex = done.function, base = done.slotBase)
+    out = evalFlushFresh(machine = out, base = done.slotBase)
+    out.frameCount = top
+    if top == 0:
+        out.baseNow = 0
+    else:
+        out.baseNow = out.frames[top - 1].slotBase
+    if done.captureAt >= 0:
+        var keptCap: Array<EvalCaptureFrame> = []
+        var c: I32 = 0
+        while c < done.captureAt:
+            keptCap = keptCap.append(out.captureStack[c])
+            c = c + 1
+        out.captureStack = keptCap
+    ; 收栈只改逻辑长度：物理数组留待复用，省掉每次返回搬前缀。
+    out.slotTop = done.slotBase
+    out = evalDrainDtors(machine = out)
+    if done.returnSlot < 0:
+        out.result = value
+    if out.frameCount == 0:
+        out.result = value
+        out.halted = true
+        return out
+    let callerTop: I32 = out.frameCount - 1
+    var caller: EvalFrame = out.frames[callerTop]
+    caller.pc = done.returnPc
+    out.frames[callerTop] = caller
+    if done.returnSlot >= 0:
+        let target: I32 = caller.slotBase + done.returnSlot
+        out = evalSetSlot(machine = out, address = target, value = value)
+        out = evalMarkFresh(machine = out, address = target, id = evalFreshTagOf(value = value))
+    return out
+
+; 整数面只认整数与布尔。盒引用、闭包、句柄、容器落在算术位上是不变量破了：
+; 这里报无效操作并收回，不静默取零 —— 后者会把「槽里是盒引用」伪装成算出一个数。
+evalIntOperandOk::func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .int64(_,):
+            return true
+        case .boolean(_,):
+            return true
+        case _:
+            return false
+
+; 二元求值：文本先走串面（拼接与比较），其余按算术与比较两族；未登记即缺口。
+evalCompute::func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    if evalHeldTextOf(value = left) >= 0 || evalHeldTextOf(value = right) >= 0:
+        return evalTextBinary(op = op, left = left, right = right)
+    if evalIsFloatValue(value = left) || evalIsFloatValue(value = right):
+        return evalFloatCompute(op = op, left = left, right = right)
+    if op >= 1 && op <= 5:
+        if !evalIntOperandOk(value = left) || !evalIntOperandOk(value = right):
+            return evalOperandError(op = op)
+        return evalArithmetic(op = op, left = left, right = right)
+    if op >= 6 && op <= 11:
+        return evalCompare(machine = machine, op = op, left = left, right = right)
+    if op >= 12 && op <= 16:
+        if !evalIntOperandOk(value = left) || !evalIntOperandOk(value = right):
+            return evalOperandError(op = op)
+        return evalBitwise(op = op, left = left, right = right)
+    var out: EvalComputed = EvalComputed()
+    out.failed = true
+    out.error = evalGapOperator(opCode = op, offset = -1)
+    return out
+
+; 操作数错：点名算子码，便于与「算子未登记」分开；两种错不互借措辞。
+evalOperandError::func(op: I32,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    out.failed = true
+    out.error = evalError(code = "E5-006", message = diagnosticsModule.textOf("无效操作：算术位上不是整数（算子 {0}）", [diagnosticsModule.textRaw(evalTextOfInt(value = op as I64))]))
+    return out
+
+; 位运算：与、或、异或、左移、右移，全在整数面。
+; 右移用算术右移（高位补符号位），与发射通道的 `ashr` 同一口径；位移量超界两侧同为未定义。
+evalBitwise::func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    let lhs: I64 = evalIntOf(value = left)
+    let rhs: I64 = evalIntOf(value = right)
+    if op == ir.irBinaryTag(.irBitwiseAnd):
+        out.value = int64(lhs & rhs)
+        return out
+    if op == ir.irBinaryTag(.irBitwiseOr):
+        out.value = int64(lhs | rhs)
+        return out
+    if op == ir.irBinaryTag(.irBitwiseXor):
+        out.value = int64(lhs ^ rhs)
+        return out
+    if op == ir.irBinaryTag(.irLeftShift):
+        out.value = int64(lhs << rhs)
+        return out
+    out.value = int64(lhs >> rhs)
+    return out
+
+; 浮点运算：四则按 IEEE，除零得无穷不报错；取余不在浮点面，报缺口。
+; 比较结果恒为布尔，NaN 按 IEEE 判等为假。
+evalFloatCompute::func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    let lhs: F64 = evalFloatOf(value = left)
+    let rhs: F64 = evalFloatOf(value = right)
+    match op:
+        case 1:
+            out.value = EvalValue.f64(lhs + rhs)
+            return out
+        case 2:
+            out.value = EvalValue.f64(lhs - rhs)
+            return out
+        case 3:
+            out.value = EvalValue.f64(lhs * rhs)
+            return out
+        case 4:
+            out.value = EvalValue.f64(lhs / rhs)
+            return out
+        case 5:
+            out.failed = true
+            out.error = evalGapOperator(opCode = op, offset = -1)
+            return out
+    var flag: Bool = false
+    match op:
+        case 6:
+            flag = lhs == rhs
+        case 7:
+            flag = lhs != rhs
+        case 8:
+            flag = lhs < rhs
+        case 9:
+            flag = lhs <= rhs
+        case 10:
+            flag = lhs > rhs
+        case 11:
+            flag = lhs >= rhs
+    out.value = boolean(flag)
+    return out
+
+; 文本探测：是文本答 1，不是答 -1；只用于判走哪一族，不取值。
+evalHeldTextOf::func(value: EvalValue,) -> (I32,):
+    match value:
+        case .text(_,):
+            return 1
+        case _:
+            return -1
+    return -1
+
+; 文本二元：拼接接加号，比较按字典序；两侧都要是文本，混类型即无效操作。
+evalTextBinary::func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    var first: String = ""
+    var second: String = ""
+    match left:
+        case .text(body,):
+            first = body
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：文本二元混入非文本"))
+            return out
+    match right:
+        case .text(body,):
+            second = body
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：文本二元混入非文本"))
+            return out
+    if op == 1:
+        out.value = EvalValue.text(first + second)
+        return out
+    var flag: Bool = false
+    match op:
+        case 6:
+            flag = first == second
+        case 7:
+            flag = first != second
+        case 8:
+            flag = first < second
+        case 9:
+            flag = first <= second
+        case 10:
+            flag = first > second
+        case 11:
+            flag = first >= second
+    if op < 6 || op > 11:
+        out.failed = true
+        out.error = evalGapOperator(opCode = op, offset = -1)
+        return out
+    out.value = boolean(flag)
+    return out
+
+; 算术：整数加减乘除余；除零报 E5-004，与发射通道同码。
+evalArithmetic::func(op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    let lhs: I64 = evalIntOf(value = left)
+    let rhs: I64 = evalIntOf(value = right)
+    match op:
+        case 1:
+            out.value = int64(lhs + rhs)
+            return out
+        case 2:
+            out.value = int64(lhs - rhs)
+            return out
+        case 3:
+            out.value = int64(lhs * rhs)
+            return out
+    if rhs == 0:
+        out.failed = true
+        out.error = evalError(code = "E5-004", message = diagnosticsModule.textKey("除以零"))
+        return out
+    if op == 4:
+        out.value = int64(lhs / rhs)
+        return out
+    out.value = int64(lhs % rhs)
+    return out
+
+; 比较：带标签值按用例与载荷比，元组逐分量递归，其余按整数比；结果恒为布尔。
+; 字符串面已由 evalCompute 路由到文本通道；元组相等走全等，大小按首个不等分量定。
+evalCompare::func(machine: EvalMachine, op: I32, left: EvalValue, right: EvalValue,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    match left:
+        case .collection(id,):
+            match right:
+                case .collection(other,):
+                    let leftBox: EvalBox = evalBoxOf(machine = machine, id = id)
+                    let rightBox: EvalBox = evalBoxOf(machine = machine, id = other)
+                    if leftBox.kind == (KindCodes.kindTuple as I32) && rightBox.kind == KindCodes.kindTuple as I32:
+                        return evalTupleCompare(machine = machine, op = op, leftId = id, rightId = other)
+                case _:
+                    pass
+        case _:
+            pass
+    let leftTag: I32 = evalTagOf(value = left)
+    let rightTag: I32 = evalTagOf(value = right)
+    if leftTag >= 0 || rightTag >= 0:
+        let same: Bool = evalSameValue(machine = machine, left = left, right = right)
+        if op == 6:
+            out.value = boolean(same)
+            return out
+        if op == 7:
+            out.value = boolean(!same)
+            return out
+    let lhs: I64 = evalIntOf(value = left)
+    let rhs: I64 = evalIntOf(value = right)
+    var flag: Bool = false
+    match op:
+        case 6:
+            flag = lhs == rhs
+        case 7:
+            flag = lhs != rhs
+        case 8:
+            flag = lhs < rhs
+        case 9:
+            flag = lhs <= rhs
+        case 10:
+            flag = lhs > rhs
+        case 11:
+            flag = lhs >= rhs
+    out.value = boolean(flag)
+    return out
+
+; 元组比较：逐分量递归；相等全等，大小按首个不等分量定，空元组按全等收口。
+evalTupleCompare::func(machine: EvalMachine, op: I32, leftId: I32, rightId: I32,) -> (EvalComputed,):
+    var out: EvalComputed = EvalComputed()
+    let leftItems: Array<EvalValue> = evalVisibleItems(machine = machine, id = leftId)
+    let rightItems: Array<EvalValue> = evalVisibleItems(machine = machine, id = rightId)
+    if len(leftItems) != len(rightItems):
+        out.failed = true
+        out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：元组比较长度不同"))
+        return out
+    if op == 6 || op == 7:
+        let same: Bool = evalSameItems(machine = machine, left = leftItems, right = rightItems)
+        var flag: Bool = same
+        if op == 7:
+            flag = !same
+        out.value = boolean(flag)
+        return out
+    var less: Bool = false
+    var greater: Bool = false
+    var allEqual: Bool = true
+    var i: I32 = 0
+    while i < len(leftItems):
+        let equal: EvalComputed = evalCompute(machine = machine, op = 6, left = leftItems[i], right = rightItems[i])
+        if equal.failed:
+            return equal
+        let same: Bool = evalTruthOf(value = equal.value)
+        if !same:
+            allEqual = false
+            let lower: EvalComputed = evalCompute(machine = machine, op = 8, left = leftItems[i], right = rightItems[i])
+            if lower.failed:
+                return lower
+            let higher: EvalComputed = evalCompute(machine = machine, op = 10, left = leftItems[i], right = rightItems[i])
+            if higher.failed:
+                return higher
+            less = evalTruthOf(value = lower.value)
+            greater = evalTruthOf(value = higher.value)
+            i = len(leftItems)
+        else:
+            i = i + 1
+    var flag: Bool = false
+    match op:
+        case 8:
+            flag = less
+        case 9:
+            flag = less || allEqual
+        case 10:
+            flag = greater
+        case 11:
+            flag = greater || allEqual
+    out.value = boolean(flag)
+    return out
+
+; 取整数：非整数值答零；类型在降载期已定，这里不推类型。
+evalIntOf::func(value: EvalValue,) -> (I64,):
+    match value:
+        case .int64(number,):
+            return number
+        case .boolean(flag,):
+            if flag:
+                return 1
+            return 0
+        case _:
+            return 0
+    return 0
+
+; 真值：只有布尔真算真；其余形态答假，类型在降载期已定。
+evalTruthOf::func(value: EvalValue,) -> (Bool,):
+    match value:
+        case .boolean(flag,):
+            return flag
+        case _:
+            return false
+    return false
+
+; 字节归一：取低八位后按有符号解释，槽里换回 i8 位型；非整数记缺口，不做整型兜底。
+evalDoNormalizeByte::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let held: EvalValue = evalGetSlot(machine = out, address = address)
+    match held:
+        case .int64(raw,):
+            return evalSetSlot(machine = out, address = address, value = int64(evalSignedByteOf(raw = raw)))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：字节归一"))
+            return out
+
+; 字节数组归一：逐元素取低八位按有符号解释；写前分裂，别名不被改写。
+evalDoNormalizeBytes::func(machine: EvalMachine, word: I64,) -> (EvalMachine,):
+    var out: EvalMachine = machine
+    let address: I32 = evalSlotAddress(machine = out, offset = evalAOf(word = word))
+    let held: EvalValue = evalGetSlot(machine = out, address = address)
+    match held:
+        case .collection(id,):
+            let one: I32 = evalBoxMutable(machine = out, id = id)
+            if out.shared.boxes[one].kind != KindCodes.kindList as I32:
+                return out
+            var i: I32 = 0
+            while i < out.shared.boxes[one].pairs:
+                match evalVisibleAt(machine = out, id = one, at = i):
+                    case .int64(raw,):
+                        evalBoxSetItem(machine = out, id = one, at = i, value = int64(evalSignedByteOf(raw = raw)))
+                    case _:
+                        pass
+                i = i + 1
+            return evalSetSlot(machine = out, address = address, value = collection(one))
+        case _:
+            out.failed = true
+            out.error = evalError(code = "E5-006", message = diagnosticsModule.textKey("无效操作：字节数组归一"))
+            return out
+
+; 结论换算：失败带码与消息，成功答零；输出已在执行中直出。
+evalOutcomeOf::func(machine: EvalMachine,) -> (EvalOutcome,):
+    var out: EvalOutcome = EvalOutcome()
+    if machine.failed:
+        out.exitCode = 1
+        out.failed = true
+        out.detailText = diagnosticsModule.textOf("{0} {1}", [diagnosticsModule.textRaw(machine.error.code), machine.error.message])
+        out.messageText = machine.error.message
+        return out
+    return out
