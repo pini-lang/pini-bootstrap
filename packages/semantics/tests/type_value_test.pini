@@ -1,0 +1,114 @@
+; 型值窄口：类型值、成员名表、按名取字段与模板展开的正负矩阵。
+[type_value_test::import]
+unicode = "../../unicode"
+diagnosticsModule = "../../diagnostics"
+syntax = "../../syntax"
+module_loader = "../../module-loader"
+
+; 造单元并展开：解析失败即断言，展开后的单元与诊断一并返回。
+展开类型值::func(text: String,) -> (UnitElaboration,):
+    let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = "tv.pini", text = text)
+    assert(!loaded.failed, "样例应可加载")
+    return elaborateUnit(unit = loaded.unit)
+
+; 码命中断言：诊断序列里至少有一条该码。
+应有码::func(text: String, code: String,) -> ():
+    let done: UnitElaboration = 展开类型值(text = text)
+    var found: Bool = false
+    var i: I32 = 0
+    while i < len(done.diagnostics):
+        if done.diagnostics[i].code == code:
+            found = true
+        i = i + 1
+    assert(found, "应报出 " + code + "，实得 " + 码表文本(done = done))
+    return
+
+; 诊断码拼接：断言失败时打印全部码便于定位。
+码表文本::func(done: UnitElaboration,) -> (String,):
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(done.diagnostics):
+        if i > 0:
+            out = out + ","
+        out = out + done.diagnostics[i].code
+        i = i + 1
+    return out
+
+; 顶层项名：按字节表拼出以逗号分隔的名字串，供实例名断言。
+顶层项名::func(unit: module_loader.CompilationUnit,) -> (String,):
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(unit.ast.items):
+        let decl: DeclNode = unit.ast.decls[unit.ast.items[i]]
+        if i > 0:
+            out = out + ","
+        out = out + 拼名字(bytes = unit.bytes, start = decl.nameStart, end = decl.nameEnd)
+        i = i + 1
+    return out
+
+; 字节区间拼名：按标量解码，测试内只用于读声明名。
+拼名字::func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
+    var out: String = ""
+    var at: I32 = start
+    while at < end && at < len(bytes):
+        let unit: Utf8Step = unicode.decodeScalarAt(bytes = bytes, offset = at)
+        if unit.length == 0:
+            return out
+        out = out + chr(unit.code)
+        at = at + unit.length
+    return out
+
+; 正例：双写法字段相等各生成普通实例函数，模板与 unroll 不再留在顶层项。
+双写法实例同判::test() -> ():
+    let text: String = "[点::struct]\nx: I32 = 0\ny: I32 = 0\n字段相等::func(T: Type, a: T, b: T,) -> (Bool,):\n    unroll (名,) in @members(T):\n        if @field(a, 名) != @field(b, 名):\n            return false\n    return true\n字段相等二::func<T>(a: T, b: T,) -> (Bool,):\n    unroll (名,) in @members(T):\n        if @field(a, 名) != @field(b, 名):\n            return false\n    return true\nmain::func() -> ():\n    let p: 点 = 点()\n    print(字段相等(T = 点, a = p, b = p))\n    print(字段相等二<点>(a = p, b = p))\n    return\n"
+    let done: UnitElaboration = 展开类型值(text = text)
+    assert(len(done.diagnostics) == 0, "正例不应报错，实得 " + 码表文本(done = done))
+    let names: String = 顶层项名(unit = done.unit)
+    assert(names.indexOf("字段相等__tv_点") >= 0, "应生成字段相等实例，实得 " + names)
+    assert(names.indexOf("字段相等二__tv_点") >= 0, "应生成字段相等二实例，实得 " + names)
+    assert(names.indexOf("字段相等,") < 0, "模板不应留在顶层项，实得 " + names)
+    return
+
+; 正例：枚举用例名表与类型值转发按同一调用点去重生成实例。
+枚举用例名表与转发::test() -> ():
+    let text: String = "[颜色::enum]\n红: U8 = 1\n绿: U8 = 2\n成员数::func(T: Type,) -> (I32,):\n    var 数: I32 = 0\n    unroll (名,) in @members(T):\n        数 = 数 + 1\n    return 数\n转发::func(T: Type,) -> (I32,):\n    return 成员数(T = T)\nmain::func() -> ():\n    print(转发(T = 颜色))\n    return\n"
+    let done: UnitElaboration = 展开类型值(text = text)
+    assert(len(done.diagnostics) == 0, "正例不应报错，实得 " + 码表文本(done = done))
+    let names: String = 顶层项名(unit = done.unit)
+    assert(names.indexOf("成员数__tv_颜色") >= 0 && names.indexOf("转发__tv_颜色") >= 0, "应生成两层实例，实得 " + names)
+    return
+
+; 正例：局部变量遮蔽同名类型时不按类型值判；对象字段与 @field 字面量保留。
+遮蔽与非类型值正例::test() -> ():
+    let text: String = "[点::struct]\nx: I32 = 0\n[计数器::object]\n值: I32 = 0\n读值::func(a: 计数器,) -> (I32,):\n    return @field(a, \"值\")\nmain::func() -> ():\n    let 点: I32 = 1\n    let 计: 计数器 = 计数器()\n    print(点 + 读值(a = 计))\n    return\n"
+    let done: UnitElaboration = 展开类型值(text = text)
+    assert(len(done.diagnostics) == 0, "遮蔽与 @field 正例不应报错，实得 " + 码表文本(done = done))
+    return
+
+; 负例：类型值出现在运行期位与字段标注位都报 E4-057。
+类型值运行期位::test() -> ():
+    应有码(text = "[点::struct]\nx: I32 = 0\nmain::func() -> ():\n    let t: Type = 点\n    print(t)\n    return\n", code = "E4-057")
+    应有码(text = "[点::struct]\nx: Type = 0\n", code = "E4-057")
+    应有码(text = "main::func() -> ():\n    let xs: Array<Type> = []\n    return\n", code = "E4-057")
+    return
+
+; 负例：编译期形参实参非类型值、@members 越界与实参不合法、无成员表。
+类型值与成员表负例::test() -> ():
+    应有码(text = "成员数::func(T: Type,) -> (I32,):\n    return 1\n错传::func(x: I32,) -> (I32,):\n    return 成员数(T = x)\n", code = "E4-058")
+    应有码(text = "取成员::func(T: Type,) -> (Array<String>,):\n    return @members(T)\n", code = "E4-059")
+    应有码(text = "标量成员::func(x: I32,) -> ():\n    unroll (名,) in @members(x):\n        print(名)\n    return\n", code = "E4-060")
+    应有码(text = "标量成员::func() -> ():\n    unroll (名,) in @members(I32):\n        print(名)\n    return\n", code = "E4-061")
+    应有码(text = "[空::struct]\n空遍历::func() -> ():\n    unroll (名,) in @members(空):\n        print(名)\n    return\n", code = "E4-061")
+    return
+
+; 负例：@field 名字非编译期、实参个数不符与未知 @ 名。
+按名取字段展开期负例::test() -> ():
+    应有码(text = "main::func() -> ():\n    let 名: String = \"x\"\n    let 值: I32 = @field(1, 名)\n    print(值)\n    return\n", code = "E4-062")
+    应有码(text = "[点::struct]\nx: I32 = 0\n少一参::func(a: 点,) -> (I32,):\n    return @field(a)\n", code = "E4-066")
+    return
+
+; 负例：未实例化模板形状预检报未知 @ 名与越界表位。
+模板形状预检::test() -> ():
+    应有码(text = "点::func(T: Type,) -> (Array<String>,):\n    return @members(T)\n", code = "E4-059")
+    应有码(text = "点::func(T: Type,) -> (I32,):\n    return @未知(T)\n", code = "E4-065")
+    return

@@ -1427,3 +1427,61 @@ checkUnitExprsGated::func(env: MemberEnv, unitIndex: I32, types: ExprTypes, skip
         i = i + 1
     out.failed = len(out.errors) > 0
     return out
+
+; 构造 `@` 内建诊断：消息用键控文本，主标签落在表达式区间。
+atBuiltinDiag::func(unit: module_loader.CompilationUnit, code: String, text: diagnosticsModule.Text, start: I32, end: I32,) -> (diagnosticsModule.Diagnostic,):
+    var one: Diagnostic = diagnosticsModule.makeDiagnosticText(file = unit.path, category = diagnosticsModule.typeCategory(), severity = diagnosticsModule.errorSeverity(), code = code, text = text)
+    var labels: Array<Label> = []
+    labels = labels.append(diagnosticsModule.makeLabel(start = start, end = end, message = "", primary = true))
+    one.labels = labels
+    return one
+
+; `@` 内建诊断面：`@members` 越界、`@field` 接收者与字段校验、未知内建名。
+; 位置与文案按宿主同判；字段名是否是编译期字符串由展开期已报，这里不重报。
+checkAtBuiltinDiagnostics::func(env: MemberEnv, unitIndex: I32, types: ExprTypes,) -> (Array<diagnosticsModule.Diagnostic>,):
+    var out: Array<Diagnostic> = []
+    if unitIndex < 0 || unitIndex >= len(env.units):
+        return out
+    let unit: CompilationUnit = env.units[unitIndex]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    let pool: TypePool = env.types.pool
+    var i: I32 = 0
+    while i < unit.ast.exprCount():
+        let kind: I32 = unit.ast.exprs[i].kind
+        if kind == syntax.exprKindTag(.exprAtBuiltin):
+            let expr: ExprNode = unit.ast.exprAt(i)
+            let bname: String = decodeRange(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+            if bname == "members":
+                out = out.append(atBuiltinDiag(unit = unit, code = "E4-059", text = diagnosticsModule.textKey("`@members` 只能作 `unroll` 的表"), start = expr.start, end = expr.end))
+            elif bname == "field":
+                if len(expr.kids) != 2:
+                    ; 实参个数不符已由展开期在遍历函数体时报，这里不重报。
+                    i = i + 1
+                    continue
+                else:
+                    let receiverId: I32 = atBuiltinArgValue(unit = unit, id = expr.kids[0])
+                    let nameId: I32 = atBuiltinArgValue(unit = unit, id = expr.kids[1])
+                    var nameReady: Bool = nameId >= 0 && nameId < unit.ast.exprCount() && unit.ast.exprs[nameId].kind == syntax.exprKindTag(.exprString)
+                    if nameReady:
+                        var receiverType: I32 = -1
+                        if receiverId >= 0:
+                            receiverType = exprTypeAt(table = types, unit = unitIndex, node = receiverId)
+                        if receiverType >= 0 && receiverType < len(pool.entries):
+                            let entry: TypeEntry = pool.entries[receiverType]
+                            var acceptable: Bool = isTypeClass(kind = entry.kind, expected = .typeClassStruct) || isTypeClass(kind = entry.kind, expected = .typeClassObject)
+                            if !acceptable:
+                                let message: diagnosticsModule.Text = diagnosticsModule.textOf("`@field` 的接收者必须是结构或对象，实际是 `{0}`", [diagnosticsModule.textRaw(typeText(pool = pool, id = receiverType))])
+                                out = out.append(atBuiltinDiag(unit = unit, code = "E4-064", text = message, start = expr.start, end = expr.end))
+                            else:
+                                let nameNode: ExprNode = unit.ast.exprAt(nameId)
+                                let fieldName: String = atBuiltinStringValue(bytes = bytes, start = nameNode.start, end = nameNode.end)
+                                let access: MemberAccess = memberAccess(receiver = receiverType, name = fieldName, isTypeName = false, owner = "", file = unit.path, offset = expr.start)
+                                let result: MemberResult = checkMember(env = probeEnv(env = env, pool = pool), access = access)
+                                if result.failed:
+                                    let message: diagnosticsModule.Text = diagnosticsModule.textOf("类型 `{0}` 没有字段 `{1}`", [diagnosticsModule.textRaw(entry.name), diagnosticsModule.textRaw(fieldName)])
+                                    out = out.append(atBuiltinDiag(unit = unit, code = "E4-063", text = message, start = expr.start, end = expr.end))
+            else:
+                let message: diagnosticsModule.Text = diagnosticsModule.textOf("未知的 `@` 内建 `{0}`", [diagnosticsModule.textRaw(bname)])
+                out = out.append(atBuiltinDiag(unit = unit, code = "E4-065", text = message, start = expr.start, end = expr.end))
+        i = i + 1
+    return out

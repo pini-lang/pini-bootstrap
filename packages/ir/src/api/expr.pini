@@ -3437,12 +3437,62 @@ lowerExpr::func(
         return lowerCall(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     if unit.ast.isMemberExpr(id):
         return lowerMember(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
+    if unit.ast.isAtBuiltinExpr(id):
+        return lowerAtBuiltin(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     if unit.ast.isSubscriptExpr(id):
         return lowerSubscript(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     if unit.ast.isSliceExpr(id):
         return lowerSliceExpr(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id)
     let node: ExprNode = unit.ast.exprAt(id)
     return missExpr(out = out, unit = unit, id = id, what = diagnosticsModule.textRaw(syntax.exprKindName(node.kind)))
+
+; `@` 内建降载：只认 `@field`，复用成员读的同一条 `irFieldGet` 路径；其余内建到达降载记缺口。
+lowerAtBuiltin::func(
+    out: LowerExpr,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    id: I32,
+) -> (LowerExpr,):
+    let expr: ExprNode = unit.ast.exprAt(id)
+    let bname: String = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    if bname != "field" || len(expr.kids) != 2:
+        return missExpr(out = out, unit = unit, id = id, what = diagnosticsModule.textRaw("@" + bname))
+    var receiverId: I32 = expr.kids[0]
+    var nameId: I32 = expr.kids[1]
+    if unit.ast.isLabeledArgument(receiverId):
+        receiverId = unit.ast.childOf(id = receiverId, index = 0)
+    if unit.ast.isLabeledArgument(nameId):
+        nameId = unit.ast.childOf(id = nameId, index = 0)
+    if nameId < 0 || nameId >= unit.ast.exprCount():
+        return missExpr(out = out, unit = unit, id = id, what = diagnosticsModule.textRaw("@field"))
+    let nameNode: ExprNode = unit.ast.exprAt(nameId)
+    if nameNode.kind != syntax.exprKindTag(.exprString):
+        return missExpr(out = out, unit = unit, id = id, what = diagnosticsModule.textRaw("@field"))
+    let fieldName: String = semantics.atBuiltinStringValue(bytes = bytes, start = nameNode.start, end = nameNode.end)
+    let one: LowerExpr = lowerExpr(pool = out.pool, texts = out.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = out.frame, id = receiverId)
+    var done: LowerExpr = out
+    done.pool = one.pool
+    done.texts = one.texts
+    done.frame = one.frame
+    if one.failed:
+        return takeFailure(out = done, one = one)
+    let typeId: I32 = exprIrType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id)
+    if typeId < 0:
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    let receiverType: I32 = irNodeAt(pool = done.pool, id = one.id).typeId
+    let slot: I32 = fieldSlotOf(table = done.frame.decls, typeId = receiverType, name = fieldName)
+    if slot < 0:
+        return missExpr(out = done, unit = unit, id = id, what = diagnosticsModule.textOf("字段 {0} 不在声明里", [diagnosticsModule.textRaw(fieldName)]))
+    var node: IrNode = irMakeNode(kind = irExprTag(.irFieldGet), typeId = typeId)
+    node.op = slot
+    node.kids = [one.id]
+    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
 
 ; 泛型实例调用：实参逐个降载，标签留在记账里；顺序按模板形参归位，不按源序硬塞。
 ; 缺位即缺口：默认值与取用位在降载期不补，补出来是伪实现。

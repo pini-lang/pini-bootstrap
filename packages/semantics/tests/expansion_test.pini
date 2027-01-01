@@ -1,7 +1,17 @@
+; 展开器：`unroll` 在语义层摊开，产物可执行检查面；错误码与文案沿用 E3 段。
 [expansion_test::import]
 unicode = "../../unicode"
+diagnosticsModule = "../../diagnostics"
+syntax = "../../syntax"
+module_loader = "../../module-loader"
 
-; 可达遍历：从函数体块出发数 unroll，池里的残留节点不算。
+; 造单元并展开：解析失败即断言，展开结果与诊断一起带回。
+展开文本::func(text: String,) -> (UnitElaboration,):
+    let loaded: module_loader.UnitLoad = module_loader.loadUnit(path = "t.pini", text = text)
+    assert(!loaded.failed, "样例应可加载")
+    return elaborateUnit(unit = loaded.unit)
+
+; 可达遍历：从块出发数 unroll，已退役节点不算。
 可达未展开::func(ast: Ast, blockId: I32,) -> (I32,):
     if blockId < 0 || blockId >= ast.stmtCount():
         return 0
@@ -55,56 +65,6 @@ unicode = "../../unicode"
         i = i + 1
     return total
 
-; 展开：多行多分量摊成多轮，可达语句里不再有 unroll。
-展开双分量::test() -> ():
-    let text: String = "登记::func(码: I32, 名: String,) -> ():\n    print(码)\n    return\n\nmain::func() -> ():\n    unroll (编号, 标签,) in [(2, \"甲\",), (4, \"乙\",)]:\n        登记(码 = 编号, 名 = 标签)\n    return\n"
-    let parsed: ParseResult = parseFile(text = text, file = "t.pini")
-    assert(len(parsed.diagnostics) == 0, "解析不应报错")
-    let expanded: ExpandOutcome = expandUnrolls(ast = parsed.ast, bytes = tempUtf8Bytes(text))
-    assert(len(expanded.errors) == 0, "展开不应报错")
-    var left: I32 = 0
-    var d: I32 = 0
-    while d < expanded.ast.declCount():
-        left = left + 可达未展开(ast = expanded.ast, blockId = expanded.ast.declAt(d).body)
-        d = d + 1
-    assert(left == 0, "展开后可达语句里不应留下 unroll")
-    return
-
-; 替换：可达表达式里不再出现模式名，字面量已经进了调用实参。
-; 体里用带标签的实参，覆盖「标签名不是标识符节点、值才是」的形态。
-模式名已换::test() -> ():
-    let text: String = "登记::func(码: I32, 名: String,) -> ():\n    print(码)\n    return\n\nmain::func() -> ():\n    unroll (编号, 标签,) in [(2, \"甲\",), (4, \"乙\",)]:\n        登记(码 = 编号, 名 = 标签)\n    return\n"
-    let parsed: ParseResult = parseFile(text = text, file = "t.pini")
-    let expanded: ExpandOutcome = expandUnrolls(ast = parsed.ast, bytes = tempUtf8Bytes(text))
-    assert(len(expanded.errors) == 0, "展开不应报错")
-    var reachable: Array<I32> = []
-    var d: I32 = 0
-    while d < expanded.ast.declCount():
-        reachable = 可达表达式(ast = expanded.ast, blockId = expanded.ast.declAt(d).body, out = reachable)
-        d = d + 1
-    assert(残留名字数(ast = expanded.ast, exprIds = reachable, bytes = tempUtf8Bytes(text)) == 0, "可达表达式里不应残留模式名")
-    return
-
-; 模式名读回：模式表答出两个名字，顺序与源序一致。
-模式名读回::test() -> ():
-    let text: String = "main::func() -> ():\n    unroll (编号, 标签,) in [(2, \"甲\",), (4, \"乙\",)]:\n        print(编号)\n    return\n"
-    let parsed: ParseResult = parseFile(text = text, file = "t.pini")
-    var worker: UnrollExpander = UnrollExpander()
-    worker.ast = parsed.ast
-    worker.bytes = tempUtf8Bytes(text)
-    var patternId: I32 = -1
-    var s: I32 = 0
-    while s < worker.ast.stmtCount():
-        if worker.ast.stmtAt(s).kind == stmtKindTag(.stmtUnroll):
-            patternId = worker.ast.stmtAt(s).kids[0]
-        s = s + 1
-    assert(patternId >= 0, "应找到 unroll 语句")
-    let names: Array<String> = worker.patternNames(exprId = patternId)
-    assert(len(names) == 2, "模式应有两个名字")
-    assert(names[0] == "编号", "首个模式名")
-    assert(names[1] == "标签", "次个模式名")
-    return
-
 ; 字节切片：按标量拼回文本，测试内只用于读名字。
 sliceBytes::func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
     var out: String = ""
@@ -117,24 +77,61 @@ sliceBytes::func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
         at = at + unit.length
     return out
 
+; 展开：多行多分量摊成多轮，可达语句里不再有 unroll。
+展开双分量::test() -> ():
+    let text: String = "登记::func(码: I32, 名: String,) -> ():\n    print(码)\n    return\n\nmain::func() -> ():\n    unroll (编号, 标签,) in [(2, \"甲\",), (4, \"乙\",)]:\n        登记(码 = 编号, 名 = 标签)\n    return\n"
+    let done: UnitElaboration = 展开文本(text = text)
+    assert(len(done.diagnostics) == 0, "展开不应报错")
+    var left: I32 = 0
+    var d: I32 = 0
+    while d < done.unit.ast.declCount():
+        left = left + 可达未展开(ast = done.unit.ast, blockId = done.unit.ast.declAt(d).body)
+        d = d + 1
+    assert(left == 0, "展开后可达语句里不应留下 unroll")
+    return
+
+; 替换：可达表达式里不再出现模式名，字面量已经进了调用实参。
+模式名已换::test() -> ():
+    let text: String = "登记::func(码: I32, 名: String,) -> ():\n    print(码)\n    return\n\nmain::func() -> ():\n    unroll (编号, 标签,) in [(2, \"甲\",), (4, \"乙\",)]:\n        登记(码 = 编号, 名 = 标签)\n    return\n"
+    let done: UnitElaboration = 展开文本(text = text)
+    assert(len(done.diagnostics) == 0, "展开不应报错")
+    var reachable: Array<I32> = []
+    var d: I32 = 0
+    while d < done.unit.ast.declCount():
+        reachable = 可达表达式(ast = done.unit.ast, blockId = done.unit.ast.declAt(d).body, out = reachable)
+        d = d + 1
+    assert(残留名字数(ast = done.unit.ast, exprIds = reachable, bytes = done.unit.bytes) == 0, "可达表达式里不应残留模式名")
+    return
+
 ; 退役不变量：死节点是新建的空壳，名字区间、kids 与处理器块都不带。
-; 原地清理式退役会留下这些字段，语义层全池扫描就会摸到，读成真名字。
 退役节点是空壳::test() -> ():
     let text: String = "main::func() -> ():\n    unroll (编号, 标签,) in [(2, \"甲\",), (4, \"乙\",)]:\n        print(编号)\n        print(标签)\n    return\n"
-    let expanded: ExpandOutcome = expandUnrolls(ast = parseFile(text = text, file = "t.pini").ast, bytes = tempUtf8Bytes(text))
-    assert(len(expanded.errors) == 0, "展开不应报错")
+    let done: UnitElaboration = 展开文本(text = text)
+    assert(len(done.diagnostics) == 0, "展开不应报错")
     var i: I32 = 0
-    while i < expanded.ast.exprCount():
-        let node: ExprNode = expanded.ast.exprAt(i)
+    while i < done.unit.ast.exprCount():
+        let node: ExprNode = done.unit.ast.exprAt(i)
         if node.kind == exprKindTag(.exprNil):
             assert(node.nameStart < 0 && node.nameEnd < 0, "死表达式不应带名字区间")
             assert(len(node.kids) == 0, "死表达式不应留 kids")
             assert(node.body < 0, "死表达式不应留处理器块")
         i = i + 1
     var s: I32 = 0
-    while s < expanded.ast.stmtCount():
-        let stmt: StmtNode = expanded.ast.stmtAt(s)
+    while s < done.unit.ast.stmtCount():
+        let stmt: StmtNode = done.unit.ast.stmtAt(s)
         if stmt.kind == stmtKindTag(.stmtPass):
             assert(len(stmt.kids) == 0, "死语句不应留 kids")
         s = s + 1
+    return
+
+; 错误码：非字面量、空表、超限、分量不符与重名各按原码报。
+展开错误码::test() -> ():
+    let 非字面量: String = "main::func() -> ():\n    let 表: Array<I32> = [1, 2]\n    unroll (值,) in 表:\n        print(值)\n    return\n"
+    assert(展开文本(text = 非字面量).diagnostics[0].code == "E3-014", "非字面量表应报 E3-014")
+    let 空表: String = "main::func() -> ():\n    unroll (值,) in []:\n        print(值)\n    return\n"
+    assert(展开文本(text = 空表).diagnostics[0].code == "E3-017", "空表应报 E3-017")
+    let 分量不符: String = "main::func() -> ():\n    unroll (甲, 乙,) in [(1,),]:\n        print(甲)\n    return\n"
+    assert(展开文本(text = 分量不符).diagnostics[0].code == "E3-015", "分量不符应报 E3-015")
+    let 重名: String = "main::func() -> ():\n    unroll (名,) in [1,]:\n        let 名: I32 = 2\n        print(名)\n    return\n"
+    assert(展开文本(text = 重名).diagnostics[0].code == "E3-016", "模式重名应报 E3-016")
     return
