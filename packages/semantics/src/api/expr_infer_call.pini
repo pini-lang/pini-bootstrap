@@ -127,28 +127,7 @@ inferCall::func(
     if unit.ast.isMemberExpr(callee):
         return inferMemberCall(env = env, unit = unit, unitIndex = unitIndex, node = node, callee = callee, names = names, out = done, bytes = bytes)
     if unit.ast.isCaseExpr(callee):
-        ; 前导点用例被调：`.some(v)` 的载荷即实参类型，结果 `Optional<载荷>`；枚举用例交回实参推。
-        let calleeExpr: ExprNode = unit.ast.exprAt(callee)
-        let caseName: String = decodeRange(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
-        if caseName == "ok" || caseName == "err":
-            return inferResultConstruct(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = done, bytes = bytes, expected = expected, isOk = caseName == "ok")
-        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
-        if caseName == "some" && len(expr.kids) == 2:
-            let argument: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
-            if argument >= 0:
-                let wrapped: TypeInsert = optionalType(pool = done.pool, wrapped = argument)
-                done.pool = wrapped.pool
-                done.typeId = wrapped.id
-                done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
-            return done
-        ; 其余前导点用例是枚举构造：归属按期望类型定，期望缺席退回唯一候选。
-        let owner: String = caseOwnerFor(env = env, name = caseName, expected = expected)
-        if len(owner) > 0:
-            let nominal: I32 = nominalTypeId(env = env, name = owner)
-            if nominal >= 0:
-                done.typeId = nominal
-                done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
-        return done
+        return inferCaseCallee(env = env, unit = unit, unitIndex = unitIndex, node = node, callee = callee, expr = expr, names = names, out = done, bytes = bytes, expected = expected)
     if !unit.ast.isIdentifierExpr(callee):
         return inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
     let calleeExpr: ExprNode = unit.ast.exprAt(callee)
@@ -167,34 +146,9 @@ inferCall::func(
         return done
     if name == "ok" || name == "err":
         return inferResultConstruct(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = done, bytes = bytes, expected = expected, isOk = name == "ok")
-    if name == "LazyRef":
-        ; 省略类型实参的写法：元素类型取初值闭包的返回。
-        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
-        if len(expr.kids) != 2:
-            return done
-        let argType: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
-        if argType < 0 || argType >= len(done.pool.entries):
-            return done
-        let argEntry: TypeEntry = done.pool.entries[argType]
-        if !isTypeClass(kind = argEntry.kind, expected = .typeClassFunction) || argEntry.ret < 0:
-            return done
-        let inserted: TypeInsert = intern(pool = done.pool, kind = .typeClassGeneric, name = "LazyRef", kids = [argEntry.ret], ret = -1)
-        done.pool = inserted.pool
-        done.typeId = inserted.id
-        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
-        return done
-    if name == "UnownedRef":
-        ; 省略类型实参的写法：元素类型取实参的对象类型；对象约束由检查面判。
-        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
-        if len(expr.kids) != 2:
-            return done
-        let argType: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
-        if argType < 0:
-            return done
-        let inserted: TypeInsert = intern(pool = done.pool, kind = .typeClassGeneric, name = "UnownedRef", kids = [argType], ret = -1)
-        done.pool = inserted.pool
-        done.typeId = inserted.id
-        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
+    let refOutcome = inferRefConstructCall(env = env, unit = unit, unitIndex = unitIndex, node = node, expr = expr, name = name, names = names, out = done, bytes = bytes)
+    done = refOutcome.0
+    if refOutcome.1:
         return done
     if name == "load" || name == "store":
         return inferPointerCall(env = env, unit = unit, unitIndex = unitIndex, node = node, name = name, names = names, out = done, bytes = bytes)
@@ -288,6 +242,86 @@ inferCall::func(
     done.typeId = result.typeId
     done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
     return done
+
+
+inferCaseCallee::func(
+    env: MemberEnv,
+    unit: module_loader.CompilationUnit,
+    unitIndex: I32,
+    node: I32,
+    callee: I32,
+    expr: ExprNode,
+    names: NameTable,
+    out: InferResult,
+    bytes: Array<U8>,
+    expected: Expectation,
+) -> (InferResult,):
+    var done: InferResult = out
+    ; 前导点用例被调：`.some(v)` 的载荷即实参类型，结果 `Optional<载荷>`；枚举用例交回实参推。
+    let calleeExpr: ExprNode = unit.ast.exprAt(callee)
+    let caseName: String = decodeRange(bytes = bytes, start = calleeExpr.nameStart, end = calleeExpr.nameEnd)
+    if caseName == "ok" || caseName == "err":
+        return inferResultConstruct(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = done, bytes = bytes, expected = expected, isOk = caseName == "ok")
+    done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
+    if caseName == "some" && len(expr.kids) == 2:
+        let argument: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
+        if argument >= 0:
+            let wrapped: TypeInsert = optionalType(pool = done.pool, wrapped = argument)
+            done.pool = wrapped.pool
+            done.typeId = wrapped.id
+            done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
+        return done
+    ; 其余前导点用例是枚举构造：归属按期望类型定，期望缺席退回唯一候选。
+    let owner: String = caseOwnerFor(env = env, name = caseName, expected = expected)
+    if len(owner) > 0:
+        let nominal: I32 = nominalTypeId(env = env, name = owner)
+        if nominal >= 0:
+            done.typeId = nominal
+            done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
+    return done
+
+inferRefConstructCall::func(
+    env: MemberEnv,
+    unit: module_loader.CompilationUnit,
+    unitIndex: I32,
+    node: I32,
+    expr: ExprNode,
+    name: String,
+    names: NameTable,
+    out: InferResult,
+    bytes: Array<U8>,
+) -> (InferResult, Bool,):
+    var done: InferResult = out
+    if name == "LazyRef":
+        ; 省略类型实参的写法：元素类型取初值闭包的返回。
+        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
+        if len(expr.kids) != 2:
+            return (done, true,)
+        let argType: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
+        if argType < 0 || argType >= len(done.pool.entries):
+            return (done, true,)
+        let argEntry: TypeEntry = done.pool.entries[argType]
+        if !isTypeClass(kind = argEntry.kind, expected = .typeClassFunction) || argEntry.ret < 0:
+            return (done, true,)
+        let inserted: TypeInsert = intern(pool = done.pool, kind = .typeClassGeneric, name = "LazyRef", kids = [argEntry.ret], ret = -1)
+        done.pool = inserted.pool
+        done.typeId = inserted.id
+        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
+        return (done, true,)
+    if name == "UnownedRef":
+        ; 省略类型实参的写法：元素类型取实参的对象类型；对象约束由检查面判。
+        done = inferActuals(env = env, unit = unit, unitIndex = unitIndex, node = node, params = [], names = names, out = done, bytes = bytes)
+        if len(expr.kids) != 2:
+            return (done, true,)
+        let argType: I32 = exprTypeAt(table = done.types, unit = unitIndex, node = expr.kids[1])
+        if argType < 0:
+            return (done, true,)
+        let inserted: TypeInsert = intern(pool = done.pool, kind = .typeClassGeneric, name = "UnownedRef", kids = [argType], ret = -1)
+        done.pool = inserted.pool
+        done.typeId = inserted.id
+        done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
+        return (done, true,)
+    return (done, false,)
 
 ; 指针读写：先按源序推实参，再交给指针判定取结果；`store` 无值，不写类型表。
 inferPointerCall::func(
