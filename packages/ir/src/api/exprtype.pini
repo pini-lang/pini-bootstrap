@@ -303,12 +303,54 @@ lowerPlainCall::func(
     var done: LowerExpr = out
     let expr: ExprNode = unit.ast.exprAt(id)
     ; 零参打印收成空实参的多值打印，不留按名调用：两后端据此只印一个行终止符。
+    let printOutcome = lowerPlainCallPrintAndAssert(out = done, expr = expr, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = name, actuals = actuals, leading = leading)
+    if printOutcome.1:
+        return printOutcome.0
+    let containerOutcome = lowerPlainCallContainerAndIO(out = done, expr = expr, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, id = id, name = name, actuals = actuals, leading = leading)
+    if containerOutcome.1:
+        return containerOutcome.0
+    let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
+    if typeId == -2:
+        return missType(out = done, unit = unit, id = id, bytes = bytes)
+    var kids: Array<I32> = []
+    if leading >= 0:
+        kids = kids.append(leading)
+    let rest: Array<I32> = actualIds(actuals = actuals)
+    var i: I32 = 0
+    while i < len(rest):
+        kids = kids.append(rest[i])
+        i = i + 1
+    let placed: TextInsert = internText(texts = done.texts, value = name)
+    var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = typeId)
+    node.text = placed.id
+    node.kids = kids
+    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+    done.texts = placed.texts
+    done.pool = inserted.pool
+    done.id = inserted.id
+    return done
+
+
+lowerPlainCallPrintAndAssert::func(
+    out: LowerExpr,
+    expr: ExprNode,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    id: I32,
+    name: String,
+    actuals: Array<IrActual>,
+    leading: I32,
+) -> (LowerExpr, Bool,):
+    var done: LowerExpr = out
     if name == "print" && len(actuals) == 0 && leading < 0:
         let empty: Array<I32> = []
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPrintMulti), typeId = -1, op = 0, kids = empty)
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "print" && len(actuals) == 1 && leading < 0:
         var valueId: I32 = actuals[0].id
         ; 打印错误值先经消息入口换成字串，否则印出的是枚举标签或箱句柄。
@@ -334,7 +376,7 @@ lowerPlainCall::func(
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPrintCall), typeId = -1, op = 0, kids = [valueId])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "print" && len(actuals) > 1 && leading < 0:
         var printed: Array<I32> = []
         var p: I32 = 0
@@ -351,13 +393,13 @@ lowerPlainCall::func(
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPrintMulti), typeId = -1, op = 0, kids = printed)
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "panic" && len(actuals) == 1 && leading < 0:
         ; 无条件陷阱：消息是任意表达式，故成节点而非语句；消息的份额归节点自己管。
         let trap: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPanicCall), typeId = -1, op = 0, kids = [actuals[0].id])
         done.pool = trap.pool
         done.id = trap.id
-        return done
+        return (done, true,)
     if name == "assert" && len(actuals) > 0 && leading < 0:
         var checked: Array<I32> = []
         var p: I32 = 0
@@ -367,7 +409,7 @@ lowerPlainCall::func(
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irAssertCall), typeId = -1, op = 0, kids = checked)
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     ; 软断言与硬断言共用同一节点，模式写在算符位：0 硬、2 软；后端按它分处置。
     if name == "expect" && len(actuals) > 0 && leading < 0:
         var checked: Array<I32> = []
@@ -378,11 +420,27 @@ lowerPlainCall::func(
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irAssertCall), typeId = -1, op = 2, kids = checked)
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
+    return (done, false,)
+
+lowerPlainCallContainerAndIO::func(
+    out: LowerExpr,
+    expr: ExprNode,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    id: I32,
+    name: String,
+    actuals: Array<IrActual>,
+    leading: I32,
+) -> (LowerExpr, Bool,):
+    var done: LowerExpr = out
     if name == "len" && len(actuals) == 1 && leading < 0:
         ; 长度是容器分派：结果恒为 I32，具体符号由后端按实参类型查表；名义遵循走其 len 方法。
         if map.i32Id < 0:
-            return missType(out = done, unit = unit, id = id, bytes = bytes)
+            return (missType(out = done, unit = unit, id = id, bytes = bytes), true,)
         let callNode: ExprNode = unit.ast.exprAt(id)
         var argNode: I32 = -1
         if len(callNode.kids) > 1:
@@ -411,95 +469,76 @@ lowerPlainCall::func(
             done.texts = placed.texts
             done.pool = called.pool
             done.id = called.id
-            return done
+            return (done, true,)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irLenCall), typeId = map.i32Id, op = 0, kids = [actuals[0].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "load" && len(actuals) == 1 && leading < 0:
         let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
         if typeId == -2:
-            return missType(out = done, unit = unit, id = id, bytes = bytes)
+            return (missType(out = done, unit = unit, id = id, bytes = bytes), true,)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPointerLoad), typeId = typeId, op = 0, kids = [actuals[0].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "store" && len(actuals) == 2 && leading < 0:
         ; 写无值：节点类型记 -1，槽里的旧值不归本节点归还。
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irPointerStore), typeId = -1, op = 0, kids = [actuals[0].id, actuals[1].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "writeFile" && len(actuals) == 2 && leading < 0:
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irFileWrite), typeId = -1, op = 0, kids = [actuals[0].id, actuals[1].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "appendFile" && len(actuals) == 2 && leading < 0:
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irFileAppend), typeId = -1, op = 0, kids = [actuals[0].id, actuals[1].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "readFile" && len(actuals) == 1 && leading < 0:
         let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
         if typeId == -2:
-            return missType(out = done, unit = unit, id = id, bytes = bytes)
+            return (missType(out = done, unit = unit, id = id, bytes = bytes), true,)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irFileRead), typeId = typeId, op = 0, kids = [actuals[0].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "readLine" && len(actuals) == 0 && leading < 0:
         let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
         if typeId == -2:
-            return missType(out = done, unit = unit, id = id, bytes = bytes)
+            return (missType(out = done, unit = unit, id = id, bytes = bytes), true,)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irReadLine), typeId = typeId, op = 0, kids = [])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "tryReadFile" && len(actuals) == 1 && leading < 0:
         let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
         if typeId == -2:
-            return missType(out = done, unit = unit, id = id, bytes = bytes)
+            return (missType(out = done, unit = unit, id = id, bytes = bytes), true,)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irFileTryRead), typeId = typeId, op = 0, kids = [actuals[0].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "tryWriteFile" && len(actuals) == 2 && leading < 0:
         let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
         if typeId == -2:
-            return missType(out = done, unit = unit, id = id, bytes = bytes)
+            return (missType(out = done, unit = unit, id = id, bytes = bytes), true,)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irFileTryWrite), typeId = typeId, op = 0, kids = [actuals[0].id, actuals[1].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
+        return (done, true,)
     if name == "tryAppendFile" && len(actuals) == 2 && leading < 0:
         let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
         if typeId == -2:
-            return missType(out = done, unit = unit, id = id, bytes = bytes)
+            return (missType(out = done, unit = unit, id = id, bytes = bytes), true,)
         let inserted: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irFileTryAppend), typeId = typeId, op = 0, kids = [actuals[0].id, actuals[1].id])
         done.pool = inserted.pool
         done.id = inserted.id
-        return done
-    let typeId: I32 = callResultType(map = map, types = types, unit = unit, unitIndex = unitIndex, frame = done.frame, bytes = bytes, id = id, ret = -1)
-    if typeId == -2:
-        return missType(out = done, unit = unit, id = id, bytes = bytes)
-    var kids: Array<I32> = []
-    if leading >= 0:
-        kids = kids.append(leading)
-    let rest: Array<I32> = actualIds(actuals = actuals)
-    var i: I32 = 0
-    while i < len(rest):
-        kids = kids.append(rest[i])
-        i = i + 1
-    let placed: TextInsert = internText(texts = done.texts, value = name)
-    var node: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = typeId)
-    node.text = placed.id
-    node.kids = kids
-    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
-    done.texts = placed.texts
-    done.pool = inserted.pool
-    done.id = inserted.id
-    return done
+        return (done, true,)
+    return (done, false,)
 
 ; 空容器构造：`Array<T>()`、`Dictionary<K, V>()`、`Set<T>()` 零条目，等价于同类型的空字面量；
 ; `Slice<T>()` 等价于空数组取空段，不新增构造符号。按语法类型名认，不是容器则交回 id = -1。
