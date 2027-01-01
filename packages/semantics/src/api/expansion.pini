@@ -1,0 +1,2124 @@
+; 编译期展开：`unroll`（字面量表与 `@members(类型值)`）、类型值校验与模板实例体生成都在语义层做。
+; 产物不含模板与编译期构造：`@field` 留到降载按成员读处理，运行期零表示。
+[expansion::import]
+unicode = "../../../unicode"
+diagnosticsModule = "../../../diagnostics"
+syntax = "../../../syntax"
+module_loader = "../../../module-loader"
+
+; 模式名到分量表达式的绑定：`target` 是表达式池下标。
+(UnrollBinding)
+name: String = ""
+target: I32 = -1
+
+; 表的一行：`parts` 是分量在表达式池里的下标，单分量行只有一个元素。
+(UnrollRow)
+parts: Array<I32> = []
+
+; 表求值结果：`rows` 按源序；`failed` 表示已登记错误，调用方不再往下走。
+(UnrollRows)
+rows: Array<UnrollRow> = []
+failed: Bool = false
+
+; 工作区展开结果：展开后的工作区与逐条诊断；诊断按单元序追加，位置取源内字节区间。
+(WorkspaceElaboration)
+ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+
+; 单次实例化保存的现场：切到模板单元后原样还回。
+(ElabContext)
+curU: I32 = -1
+curAst: syntax.Ast = syntax.Ast()
+curBytes: Array<U8> = []
+curPath: String = ""
+compileTime: Bool = false
+envNames: Array<String> = []
+envTypes: Array<String> = []
+envMarks: Array<I32> = []
+valueNames: Array<String> = []
+scopeMarks: Array<I32> = []
+
+; 展开器：工作区单元、当前单元视图、编译期环境与全局类型表；引用类型，递归调用共用一份状态。
+{Elaborator}
+units: Array<module_loader.CompilationUnit> = []
+bytesList: Array<Array<U8>> = []
+curU: I32 = -1
+curAst: syntax.Ast = syntax.Ast()
+curBytes: Array<U8> = []
+curPath: String = ""
+errs: Array<diagnosticsModule.Diagnostic> = []
+knownTypes: Array<String> = []
+memberOwners: Array<String> = []
+memberLists: Array<Array<String>> = []
+tplNames: Array<String> = []
+tplUnits: Array<I32> = []
+tplDecls: Array<I32> = []
+tplTypeParams: Array<Array<String>> = []
+tplGenerics: Array<Array<String>> = []
+genNames: Array<String> = []
+genUnits: Array<I32> = []
+genDecls: Array<I32> = []
+generating: Array<String> = []
+addedItems: Array<Array<I32>> = []
+envNames: Array<String> = []
+envTypes: Array<String> = []
+envMarks: Array<I32> = []
+valueNames: Array<String> = []
+scopeMarks: Array<I32> = []
+compileTime: Bool = false
+
+; 十进制文本：只处理非负数，行号与计数都落在这一侧。
+expansionDecimal::func(value: I32,) -> (String,):
+    if value <= 0:
+        return "0"
+    var digits: Array<I32> = []
+    var n: I32 = value
+    while n > 0:
+        digits = digits.append(n % 10)
+        n = n / 10
+    var out: String = ""
+    var i: I32 = len(digits) - 1
+    while i >= 0:
+        out = out + chr(48 + digits[i])
+        i = i - 1
+    return out
+
+; 名字表包含：逐个比较，线性足够。
+expansionHasName::func(names: Array<String>, name: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(names):
+        if names[i] == name:
+            return true
+        i = i + 1
+    return false
+
+; 下标表包含：线性比较，用来保护克隆产物共享的字面量。
+expansionHoldsId::func(items: Array<I32>, value: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(items):
+        if items[i] == value:
+            return true
+        i = i + 1
+    return false
+
+; 整表相等：长度与逐项都相同才答真。
+expansionSameIds::func(first: Array<I32>, second: Array<I32>,) -> (Bool,):
+    if len(first) != len(second):
+        return false
+    var i: I32 = 0
+    while i < len(first):
+        if first[i] != second[i]:
+            return false
+        i = i + 1
+    return true
+
+; 内建类型名：类型值的已知面；与宿主表同列，`Type` 本身也在内。
+expansionBuiltinType::func(name: String,) -> (Bool,):
+    if name == "I8" || name == "U8" || name == "I16" || name == "U16":
+        return true
+    if name == "I32" || name == "U32" || name == "I64" || name == "U64":
+        return true
+    if name == "F32" || name == "F64" || name == "Bool" || name == "Char":
+        return true
+    if name == "String" || name == "Array" || name == "Dictionary" || name == "Set":
+        return true
+    if name == "Slice" || name == "Optional" || name == "Result" || name == "Future":
+        return true
+    if name == "Chan" || name == "Mutex" || name == "AtomicI32" || name == "AtomicI64":
+        return true
+    if name == "AtomicBool" || name == "Condvar" || name == "UnownedRef" || name == "WeakRef":
+        return true
+    if name == "LazyRef" || name == "Any" || name == "Type" || name == "Error":
+        return true
+    if name == "ErrorValue" || name == "MessageError" || name == "CancelError":
+        return true
+    return false
+
+; 字节区间解码：多字节按标量拼接，越界即停；空区间答空串。
+expansionSpell::func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
+    var out: String = ""
+    if start < 0 || end <= start:
+        return out
+    var at: I32 = start
+    while at < end && at < len(bytes):
+        let unit: Utf8Step = unicode.decodeScalarAt(bytes = bytes, offset = at)
+        if unit.length == 0:
+            return out
+        out = out + chr(unit.code)
+        at = at + unit.length
+    return out
+
+{{Elaborator}}
+; 切单元：先落盘上一单元的树与字节，再装载目标单元视图。
+setUnit::self(u: I32,) -> ():
+    if u == self.curU:
+        return
+    self.flushCur()
+    self.curU = u
+    self.curAst = self.units[u].ast
+    self.curBytes = self.bytesList[u]
+    self.curPath = self.units[u].path
+    return
+; 落盘：树是引用类型已共享，字节数组按值写回表。
+flushCur::self() -> ():
+    if self.curU >= 0 && self.curU < len(self.units):
+        self.units[self.curU].ast = self.curAst
+        self.units[self.curU].bytes = self.curBytes
+        self.bytesList[self.curU] = self.curBytes
+    return
+; 现场快照与还回：切模板单元前调用，递归实例化后恢复调用方状态。
+saveContext::self() -> (ElabContext,):
+    var out: ElabContext = ElabContext()
+    out.curU = self.curU
+    out.curAst = self.curAst
+    out.curBytes = self.curBytes
+    out.curPath = self.curPath
+    out.compileTime = self.compileTime
+    out.envNames = self.envNames
+    out.envTypes = self.envTypes
+    out.envMarks = self.envMarks
+    out.valueNames = self.valueNames
+    out.scopeMarks = self.scopeMarks
+    return out
+restoreContext::self(c: ElabContext,) -> ():
+    self.curU = c.curU
+    if c.curU >= 0 && c.curU < len(self.units):
+        self.curAst = self.units[c.curU].ast
+        self.curBytes = self.bytesList[c.curU]
+        self.curPath = self.units[c.curU].path
+    else:
+        self.curAst = c.curAst
+        self.curBytes = c.curBytes
+        self.curPath = c.curPath
+    self.compileTime = c.compileTime
+    self.envNames = c.envNames
+    self.envTypes = c.envTypes
+    self.envMarks = c.envMarks
+    self.valueNames = c.valueNames
+    self.scopeMarks = c.scopeMarks
+    return
+; 当前单元字节区间转文本。
+spanText::self(start: I32, end: I32,) -> (String,):
+    return expansionSpell(bytes = self.curBytes, start = start, end = end)
+; 指定单元字节区间转文本；类型表预扫时尚未切单元。
+unitSpan::self(u: I32, start: I32, end: I32,) -> (String,):
+    return expansionSpell(bytes = self.bytesList[u], start = start, end = end)
+; 追加文本到当前单元字节尾，返回起点；合成名与合成字面量都从这里取偏移。
+appendText::self(text: String,) -> (I32,):
+    let part: Array<U8> = tempUtf8Bytes(text)
+    let start: I32 = len(self.curBytes)
+    var i: I32 = 0
+    while i < len(part):
+        self.curBytes = self.curBytes.append(part[i])
+        i = i + 1
+    return start
+; 合成字符串字面量节点：字节表里补一段带引号的文本，返回新节点下标。
+makeStringLiteral::self(text: String,) -> (I32,):
+    let start: I32 = len(self.curBytes)
+    let quote: I32 = self.appendText(text = "\"")
+    self.appendText(text = text)
+    self.appendText(text = "\"")
+    var node: syntax.ExprNode = syntax.ExprNode()
+    node.kind = syntax.exprKindTag(.exprString)
+    node.start = quote
+    node.end = len(self.curBytes)
+    self.curAst.exprs = self.curAst.exprs.append(node)
+    return len(self.curAst.exprs) - 1
+; 合成标识符节点：名字区间指向追加进字节表的拼写，供实例名与改名被调使用。
+makeIdentifier::self(text: String,) -> (I32,):
+    let start: I32 = self.appendText(text = text)
+    let stop: I32 = len(self.curBytes)
+    var node: syntax.ExprNode = syntax.ExprNode()
+    node.kind = syntax.exprKindTag(.exprIdentifier)
+    node.start = start
+    node.end = stop
+    node.nameStart = start
+    node.nameEnd = stop
+    self.curAst.exprs = self.curAst.exprs.append(node)
+    return len(self.curAst.exprs) - 1
+; 追加表达式节点：原样拷贝节点并落入当前池。
+appendExprCopy::self(node: syntax.ExprNode,) -> (I32,):
+    self.curAst.exprs = self.curAst.exprs.append(node)
+    return len(self.curAst.exprs) - 1
+; 追加语句节点：原样拷贝节点并落入当前池。
+appendStmtCopy::self(node: syntax.StmtNode,) -> (I32,):
+    self.curAst.stmts = self.curAst.stmts.append(node)
+    return len(self.curAst.stmts) - 1
+; 追加声明节点：原样拷贝节点并落入当前池。
+appendDeclCopy::self(node: syntax.DeclNode,) -> (I32,):
+    self.curAst.decls = self.curAst.decls.append(node)
+    return len(self.curAst.decls) - 1
+; 记类型域错误：E4 段码归类型类别，主标签落在给定字节区间。
+addTypeDiagKey::self(code: String, key: String, start: I32, end: I32,) -> ():
+    var one: Diagnostic = diagnosticsModule.makeDiagnosticText(file = self.curPath, category = diagnosticsModule.typeCategory(), severity = diagnosticsModule.errorSeverity(), code = code, text = diagnosticsModule.textKey(key))
+    var labels: Array<Label> = []
+    labels = labels.append(diagnosticsModule.makeLabel(start = start, end = end, message = "", primary = true))
+    one.labels = labels
+    self.errs = self.errs.append(one)
+    return
+addTypeDiagText::self(code: String, text: diagnosticsModule.Text, start: I32, end: I32,) -> ():
+    var one: Diagnostic = diagnosticsModule.makeDiagnosticText(file = self.curPath, category = diagnosticsModule.typeCategory(), severity = diagnosticsModule.errorSeverity(), code = code, text = text)
+    var labels: Array<Label> = []
+    labels = labels.append(diagnosticsModule.makeLabel(start = start, end = end, message = "", primary = true))
+    one.labels = labels
+    self.errs = self.errs.append(one)
+    return
+; 记语义域错误：E3 段展开码归语义类别，与既有 unroll 诊断同口径。
+addSemDiagText::self(code: String, text: diagnosticsModule.Text, start: I32, end: I32,) -> ():
+    var one: Diagnostic = diagnosticsModule.makeDiagnosticText(file = self.curPath, category = diagnosticsModule.semanticCategory(), severity = diagnosticsModule.errorSeverity(), code = code, text = text)
+    var labels: Array<Label> = []
+    labels = labels.append(diagnosticsModule.makeLabel(start = start, end = end, message = "", primary = true))
+    one.labels = labels
+    self.errs = self.errs.append(one)
+    return
+; 编译期类型值名查环境：由近到远，未命中答空串。
+envLookup::self(name: String,) -> (String,):
+    var i: I32 = len(self.envNames) - 1
+    while i >= 0:
+        if self.envNames[i] == name:
+            return self.envTypes[i]
+        i = i - 1
+    return ""
+; 绑一条编译期名字：转发用的 `let` 与实例实参都走这里。
+bindEnv::self(name: String, typeName: String,) -> ():
+    self.envNames = self.envNames.append(name)
+    self.envTypes = self.envTypes.append(typeName)
+    return
+pushEnv::self() -> ():
+    self.envMarks = self.envMarks.append(len(self.envNames))
+    return
+popEnv::self() -> ():
+    if len(self.envMarks) == 0:
+        return
+    let mark: I32 = self.envMarks[len(self.envMarks) - 1]
+    self.envMarks = self.envMarks.slice(0, len(self.envMarks) - 1).toArray()
+    self.envNames = self.envNames.slice(0, mark).toArray()
+    self.envTypes = self.envTypes.slice(0, mark).toArray()
+    return
+; 值名遮蔽：参数、局部与模式名入表，标识符判类型值前先问它。
+bindValue::self(name: String,) -> ():
+    if len(name) > 0 && name != "_":
+        self.valueNames = self.valueNames.append(name)
+    return
+isShadowed::self(name: String,) -> (Bool,):
+    return expansionHasName(names = self.valueNames, name = name)
+pushScope::self() -> ():
+    self.scopeMarks = self.scopeMarks.append(len(self.valueNames))
+    return
+popScope::self() -> ():
+    if len(self.scopeMarks) == 0:
+        return
+    let mark: I32 = self.scopeMarks[len(self.scopeMarks) - 1]
+    self.scopeMarks = self.scopeMarks.slice(0, len(self.scopeMarks) - 1).toArray()
+    self.valueNames = self.valueNames.slice(0, mark).toArray()
+    return
+; 已知类型名判定：内建表与工作区声明类型。
+isKnownType::self(name: String,) -> (Bool,):
+    return expansionHasName(names = self.knownTypes, name = name)
+addKnownType::self(name: String,) -> ():
+    if len(name) > 0 && !expansionHasName(names = self.knownTypes, name = name):
+        self.knownTypes = self.knownTypes.append(name)
+    return
+; 预扫类型表与模板表：声明类型、成员名表与模板登记一次，展开全程只读。
+prepareTables::self() -> ():
+    var builtins: Array<String> = ["I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "F32", "F64"]
+    var extra: Array<String> = ["Bool", "Char", "String", "Array", "Dictionary", "Set", "Slice"]
+    var extra2: Array<String> = ["Optional", "Result", "Future", "Chan", "Mutex", "AtomicI32", "AtomicI64"]
+    var extra3: Array<String> = ["AtomicBool", "Condvar", "UnownedRef", "WeakRef", "LazyRef", "Any", "Type"]
+    var extra4: Array<String> = ["Error", "ErrorValue", "MessageError", "CancelError"]
+    var bi: I32 = 0
+    while bi < len(builtins):
+        self.knownTypes = self.knownTypes.append(builtins[bi])
+        bi = bi + 1
+    bi = 0
+    while bi < len(extra):
+        self.knownTypes = self.knownTypes.append(extra[bi])
+        bi = bi + 1
+    bi = 0
+    while bi < len(extra2):
+        self.knownTypes = self.knownTypes.append(extra2[bi])
+        bi = bi + 1
+    bi = 0
+    while bi < len(extra3):
+        self.knownTypes = self.knownTypes.append(extra3[bi])
+        bi = bi + 1
+    bi = 0
+    while bi < len(extra4):
+        self.knownTypes = self.knownTypes.append(extra4[bi])
+        bi = bi + 1
+    var u: I32 = 0
+    while u < len(self.units):
+        self.bytesList = self.bytesList.append(module_loader.unitBytes(self.units[u]))
+        var emptyItems: Array<I32> = []
+        self.addedItems = self.addedItems.append(emptyItems)
+        let ast: syntax.Ast = self.units[u].ast
+        var k: I32 = 0
+        while k < len(ast.items):
+            let declId: I32 = ast.items[k]
+            let decl: syntax.DeclNode = ast.decls[declId]
+            let name: String = self.unitSpan(u = u, start = decl.nameStart, end = decl.nameEnd)
+            if syntax.isStructDeclCode(decl.kind) || syntax.isObjectDeclCode(decl.kind):
+                self.addKnownType(name = name)
+                var fields: Array<String> = []
+                var j: I32 = 0
+                while j < len(decl.kids):
+                    let kid: syntax.DeclNode = ast.decls[decl.kids[j]]
+                    if syntax.isFieldDeclCode(kid.kind):
+                        let fieldName: String = self.unitSpan(u = u, start = kid.nameStart, end = kid.nameEnd)
+                        var hidden: Bool = len(fieldName) > 0 && fieldName.substring(0, 1) == "_"
+                        if !hidden:
+                            fields = fields.append(fieldName)
+                    j = j + 1
+                self.memberOwners = self.memberOwners.append(name)
+                self.memberLists = self.memberLists.append(fields)
+            elif syntax.isEnumDeclCode(decl.kind):
+                self.addKnownType(name = name)
+                var cases: Array<String> = []
+                var j: I32 = 0
+                while j < len(decl.kids):
+                    let kid: syntax.DeclNode = ast.decls[decl.kids[j]]
+                    if syntax.isVariantDeclCode(kid.kind):
+                        cases = cases.append(self.unitSpan(u = u, start = kid.nameStart, end = kid.nameEnd))
+                    j = j + 1
+                self.memberOwners = self.memberOwners.append(name)
+                self.memberLists = self.memberLists.append(cases)
+            elif syntax.isGivenDeclCode(decl.kind):
+                self.addKnownType(name = name)
+            elif syntax.isFunctionDeclCode(decl.kind):
+                if self.isTemplateAt(u = u, declId = declId):
+                    self.tplNames = self.tplNames.append(name)
+                    self.tplUnits = self.tplUnits.append(u)
+                    self.tplDecls = self.tplDecls.append(declId)
+                    self.tplTypeParams = self.tplTypeParams.append(self.typeParamNamesAt(u = u, declId = declId))
+                    self.tplGenerics = self.tplGenerics.append(self.genericNamesAt(u = u, declId = declId))
+            k = k + 1
+        u = u + 1
+    return
+; 模板形参名：标 `Type` 的普通形参，按声明序。
+typeParamNamesAt::self(u: I32, declId: I32,) -> (Array<String>,):
+    var out: Array<String> = []
+    let ast: syntax.Ast = self.units[u].ast
+    let decl: syntax.DeclNode = ast.decls[declId]
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let param: syntax.DeclNode = ast.decls[decl.kids[i]]
+        if syntax.isParamDeclCode(param.kind) && self.isTypeAnnotationAt(u = u, typeId = param.typeId):
+            out = out.append(self.unitSpan(u = u, start = param.nameStart, end = param.nameEnd))
+        i = i + 1
+    return out
+; 泛型形参名：`<T>` 形参表登记的拼写，按声明序。
+genericNamesAt::self(u: I32, declId: I32,) -> (Array<String>,):
+    var out: Array<String> = []
+    let ast: syntax.Ast = self.units[u].ast
+    let decl: syntax.DeclNode = ast.decls[declId]
+    var i: I32 = 0
+    while i < len(decl.generic):
+        let param: syntax.DeclNode = ast.decls[decl.generic[i]]
+        out = out.append(self.unitSpan(u = u, start = param.nameStart, end = param.nameEnd))
+        i = i + 1
+    return out
+; 标注是不是 `Type`：只认具名 `Type`，限定名与泛型不算。
+isTypeAnnotationAt::self(u: I32, typeId: I32,) -> (Bool,):
+    if typeId < 0:
+        return false
+    let ast: syntax.Ast = self.units[u].ast
+    if typeId >= ast.typeCount():
+        return false
+    let node: syntax.TypeNode = ast.types[typeId]
+    if !syntax.isNamedTypeCode(node.kind):
+        return false
+    return self.unitSpan(u = u, start = node.nameStart, end = node.nameEnd) == "Type"
+; 模板判定：带 `T: Type` 形参，或 `<T>` 泛型函数体内出现 `@` 构造。
+isTemplateAt::self(u: I32, declId: I32,) -> (Bool,):
+    let ast: syntax.Ast = self.units[u].ast
+    let decl: syntax.DeclNode = ast.decls[declId]
+    if !syntax.isFunctionDeclCode(decl.kind):
+        return false
+    if len(self.typeParamNamesAt(u = u, declId = declId)) > 0:
+        return true
+    if len(decl.generic) == 0:
+        return false
+    return decl.body >= 0 && self.stmtHasAtUnit(u = u, id = decl.body)
+; 单元内语句树扫 `@`：只看可达节点。
+stmtHasAtUnit::self(u: I32, id: I32,) -> (Bool,):
+    let ast: syntax.Ast = self.units[u].ast
+    if id < 0 || id >= ast.stmtCount():
+        return false
+    let stmt: syntax.StmtNode = ast.stmts[id]
+    let kind: I32 = stmt.kind
+    let total: I32 = len(stmt.kids)
+    if kind == syntax.stmtKindTag(.stmtUnroll):
+        if total >= 2 && self.exprHasAtUnit(u = u, id = stmt.kids[1]):
+            return true
+        if total >= 3:
+            return self.stmtHasAtUnit(u = u, id = stmt.kids[2])
+        return false
+    var i: I32 = 0
+    while i < total:
+        let kid: I32 = stmt.kids[i]
+        if self.kidIsStmt(kind = kind, index = i, total = total):
+            if self.stmtHasAtUnit(u = u, id = kid):
+                return true
+        else:
+            if self.exprHasAtUnit(u = u, id = kid):
+                return true
+        i = i + 1
+    return false
+; 单元内表达式树扫 `@`：字面量与标识符直判，容器与处理器递归。
+exprHasAtUnit::self(u: I32, id: I32,) -> (Bool,):
+    let ast: syntax.Ast = self.units[u].ast
+    if id < 0 || id >= ast.exprCount():
+        return false
+    let node: syntax.ExprNode = ast.exprs[id]
+    if node.kind == syntax.exprKindTag(.exprAtBuiltin):
+        return true
+    if node.kind == syntax.exprKindTag(.exprTry):
+        if node.body >= 0 && self.stmtHasAtUnit(u = u, id = node.body):
+            return true
+    var i: I32 = 0
+    while i < len(node.kids):
+        let kid: I32 = node.kids[i]
+        if node.kind == syntax.exprKindTag(.exprFunction):
+            if i == len(node.kids) - 1 && kid >= 0 && kid < ast.stmtCount() && ast.isBlockStmt(kid):
+                if self.stmtHasAtUnit(u = u, id = kid):
+                    return true
+            elif self.exprHasAtUnit(u = u, id = kid):
+                return true
+        else:
+            if self.exprHasAtUnit(u = u, id = kid):
+                return true
+        i = i + 1
+    return false
+; 语句 kids 的池归属：真表示语句池，假表示表达式池；位置按类别码的排布定。
+kidIsStmt::self(kind: I32, index: I32, total: I32,) -> (Bool,):
+    if kind == syntax.stmtKindTag(.stmtBlock):
+        return true
+    if kind == syntax.stmtKindTag(.stmtDefer):
+        return true
+    if kind == syntax.stmtKindTag(.stmtWhile):
+        return index >= 1
+    if kind == syntax.stmtKindTag(.stmtFor):
+        return index >= 2
+    if kind == syntax.stmtKindTag(.stmtIf):
+        if index == 1:
+            return true
+        if index % 2 == 1:
+            return true
+        if index == total - 1 && index >= 2:
+            return true
+        return false
+    if kind == syntax.stmtKindTag(.stmtMatch):
+        if index == 0:
+            return false
+        return index % 2 == 0
+    if kind == syntax.stmtKindTag(.stmtUnroll):
+        return index == 2
+    return false
+; 模板查名：同名模板首条，未命中答负一。
+findTemplate::self(name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(self.tplNames):
+        if self.tplNames[i] == name:
+            return i
+        i = i + 1
+    return -1
+; 参数值节点：带标签实参取标签下的值，其余取自身。
+argValue::self(id: I32,) -> (I32,):
+    if id < 0 || id >= self.curAst.exprCount():
+        return -1
+    if self.curAst.isLabeledArgument(id):
+        return self.curAst.childOf(id = id, index = 0)
+    return id
+; 实参标签名：带标签实参答标签拼写，其余答空串。
+argLabel::self(id: I32,) -> (String,):
+    if id < 0 || id >= self.curAst.exprCount() || !self.curAst.isLabeledArgument(id):
+        return ""
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    return self.spanText(start = node.nameStart, end = node.nameEnd)
+; 类型值解析：作用域内类型值绑定或已知类型名；其它答空串。
+resolveTypeValue::self(exprId: I32,) -> (String,):
+    if exprId < 0 || exprId >= self.curAst.exprCount() || !self.curAst.isIdentifierExpr(exprId):
+        return ""
+    let node: syntax.ExprNode = self.curAst.exprs[exprId]
+    let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+    let bound: String = self.envLookup(name = name)
+    if len(bound) > 0:
+        return bound
+    if self.isKnownType(name = name):
+        return name
+    return ""
+; 类型节点是否含 `Type`：递归分量、返回与实参。
+containsTypeCur::self(typeId: I32,) -> (Bool,):
+    if typeId < 0 || typeId >= self.curAst.typeCount():
+        return false
+    let node: syntax.TypeNode = self.curAst.types[typeId]
+    if syntax.isNamedTypeCode(node.kind):
+        return self.spanText(start = node.nameStart, end = node.nameEnd) == "Type"
+    var i: I32 = 0
+    while i < len(node.kids):
+        if self.containsTypeCur(typeId = node.kids[i]):
+            return true
+        i = i + 1
+    if node.ret >= 0:
+        return self.containsTypeCur(typeId = node.ret)
+    return false
+; 类型标注代入：命中当前环境的编译期名字就换成具体类型名；未命中返回原下标。
+substTypeNode::self(typeId: I32,) -> (I32,):
+    if typeId < 0 || typeId >= self.curAst.typeCount():
+        return typeId
+    let node: syntax.TypeNode = self.curAst.types[typeId]
+    if syntax.isNamedTypeCode(node.kind):
+        let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+        let mapped: String = self.envLookup(name = name)
+        if len(mapped) == 0:
+            return typeId
+        let ns: I32 = self.appendText(text = mapped)
+        var copy: syntax.TypeNode = syntax.TypeNode()
+        copy.kind = node.kind
+        copy.start = node.start
+        copy.end = node.end
+        copy.nameStart = ns
+        copy.nameEnd = len(self.curBytes)
+        copy.kids = node.kids
+        copy.ret = node.ret
+        copy.labels = node.labels
+        self.curAst.types = self.curAst.types.append(copy)
+        return len(self.curAst.types) - 1
+    var kids: Array<I32> = []
+    var changed: Bool = false
+    var i: I32 = 0
+    while i < len(node.kids):
+        let nid: I32 = self.substTypeNode(typeId = node.kids[i])
+        if nid != node.kids[i]:
+            changed = true
+        kids = kids.append(nid)
+        i = i + 1
+    var ret: I32 = node.ret
+    if node.ret >= 0:
+        ret = self.substTypeNode(typeId = node.ret)
+        if ret != node.ret:
+            changed = true
+    if !changed:
+        return typeId
+    var copy: syntax.TypeNode = syntax.TypeNode()
+    copy.kind = node.kind
+    copy.start = node.start
+    copy.end = node.end
+    copy.nameStart = node.nameStart
+    copy.nameEnd = node.nameEnd
+    copy.kids = kids
+    copy.ret = ret
+    copy.labels = node.labels
+    self.curAst.types = self.curAst.types.append(copy)
+    return len(self.curAst.types) - 1
+; 模式绑定名：标识符取自身，其余按键收子节点；`_` 不算绑定。
+patternNamesCur::self(exprId: I32,) -> (Array<String>,):
+    var out: Array<String> = []
+    if exprId < 0 || exprId >= self.curAst.exprCount():
+        return out
+    if self.curAst.isIdentifierExpr(exprId):
+        let node: syntax.ExprNode = self.curAst.exprs[exprId]
+        let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+        if len(name) > 0 && name != "_":
+            out = out.append(name)
+        return out
+    let kids: Array<I32> = self.curAst.exprs[exprId].kids
+    var i: I32 = 0
+    while i < len(kids):
+        var inner: Array<String> = self.patternNamesCur(exprId = kids[i])
+        var j: I32 = 0
+        while j < len(inner):
+            out = out.append(inner[j])
+            j = j + 1
+        i = i + 1
+    return out
+; 类型节点规范名：实例名与类型实参去重用；具名取拼写，泛型按 `名_实参` 拼。
+canonicalTypeName::self(nodeId: I32,) -> (String,):
+    if nodeId < 0 || nodeId >= self.curAst.typeCount():
+        return "type"
+    let node: syntax.TypeNode = self.curAst.types[nodeId]
+    if syntax.isNamedTypeCode(node.kind):
+        return self.spanText(start = node.nameStart, end = node.nameEnd)
+    if syntax.isGenericTypeCode(node.kind):
+        var out: String = self.spanText(start = node.nameStart, end = node.nameEnd) + "_"
+        var i: I32 = 0
+        while i < len(node.kids):
+            if i > 0:
+                out = out + "_"
+            out = out + self.canonicalTypeName(nodeId = node.kids[i])
+            i = i + 1
+        return out
+    if syntax.isTupleTypeCode(node.kind):
+        var out: String = "tuple_" + node.labels + "_"
+        var i: I32 = 0
+        while i < len(node.kids):
+            if i > 0:
+                out = out + "_"
+            out = out + self.canonicalTypeName(nodeId = node.kids[i])
+            i = i + 1
+        return out
+    return "type" + expansionDecimal(value = nodeId)
+; 清空表达式节点及其子树：摘掉的节点记为空字面量，全池扫描读不到它的名字。
+neutralizeExprTree::self(id: I32,) -> ():
+    if id < 0 || id >= self.curAst.exprCount():
+        return
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    var i: I32 = 0
+    while i < len(node.kids):
+        self.neutralizeExprTree(id = node.kids[i])
+        i = i + 1
+    if node.body >= 0:
+        self.retireStmtFull(id = node.body)
+    var dead: syntax.ExprNode = syntax.ExprNode()
+    dead.kind = syntax.exprKindTag(.exprNil)
+    dead.start = node.start
+    dead.end = node.end
+    self.curAst.exprs[id] = dead
+    return
+; 清空语句节点及其子树：块与普通语句都记为空语句，子树按池归属递归。
+retireStmtFull::self(id: I32,) -> ():
+    if id < 0 || id >= self.curAst.stmtCount():
+        return
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    var i: I32 = 0
+    while i < len(stmt.kids):
+        let kid: I32 = stmt.kids[i]
+        if self.kidIsStmt(kind = stmt.kind, index = i, total = len(stmt.kids)):
+            self.retireStmtFull(id = kid)
+        else:
+            self.neutralizeExprTree(id = kid)
+        i = i + 1
+    var dead: syntax.StmtNode = syntax.StmtNode()
+    dead.kind = syntax.stmtKindTag(.stmtPass)
+    dead.start = stmt.start
+    dead.end = stmt.end
+    self.curAst.stmts[id] = dead
+    return
+; 表达式展开：就地改节点；返回同一节点下标，被摘节点当场清空。
+elabExpr::self(id: I32,) -> (I32,):
+    if id < 0 || id >= self.curAst.exprCount():
+        return id
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    let kind: I32 = node.kind
+    if kind == syntax.exprKindTag(.exprIdentifier):
+        let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+        if len(name) > 0:
+            if len(self.envLookup(name = name)) > 0 || self.isKnownType(name = name) && !self.isShadowed(name = name):
+                self.addTypeDiagKey(code = "E4-057", key = "类型值只存在于编译期：不能用在这里（运行期位）", start = node.start, end = node.end)
+        return id
+    if kind == syntax.exprKindTag(.exprString) || kind == syntax.exprKindTag(.exprInteger) || kind == syntax.exprKindTag(.exprFloat):
+        return id
+    if kind == syntax.exprKindTag(.exprTrue) || kind == syntax.exprKindTag(.exprFalse) || kind == syntax.exprKindTag(.exprNil) || kind == syntax.exprKindTag(.exprCase):
+        return id
+    if kind == syntax.exprKindTag(.exprMember):
+        let recv: I32 = self.curAst.childOf(id = id, index = 0)
+        if recv >= 0 && self.curAst.isIdentifierExpr(recv):
+            let rn: String = self.spanText(start = self.curAst.exprs[recv].nameStart, end = self.curAst.exprs[recv].nameEnd)
+            if self.isKnownType(name = rn):
+                return id
+        if recv >= 0:
+            self.elabExpr(id = recv)
+        return id
+    if kind == syntax.exprKindTag(.exprCall):
+        self.elabCall(id = id)
+        return id
+    if kind == syntax.exprKindTag(.exprGeneric):
+        self.elabGeneric(id = id)
+        return id
+    if kind == syntax.exprKindTag(.exprAtBuiltin):
+        self.elabAtBuiltin(id = id)
+        return id
+    if kind == syntax.exprKindTag(.exprBinary):
+        if self.curAst.isLabeledArgument(id):
+            let value: I32 = self.curAst.childOf(id = id, index = 0)
+            if value >= 0:
+                self.elabExpr(id = value)
+            return id
+        var i: I32 = 0
+        while i < len(node.kids):
+            self.elabExpr(id = node.kids[i])
+            i = i + 1
+        return id
+    if kind == syntax.exprKindTag(.exprUnary) || kind == syntax.exprKindTag(.exprJoin) || kind == syntax.exprKindTag(.exprUnsafe) || kind == syntax.exprKindTag(.exprWeakRef):
+        var i: I32 = 0
+        while i < len(node.kids):
+            self.elabExpr(id = node.kids[i])
+            i = i + 1
+        return id
+    if kind == syntax.exprKindTag(.exprTuple) || kind == syntax.exprKindTag(.exprArray) || kind == syntax.exprKindTag(.exprSet):
+        var i: I32 = 0
+        while i < len(node.kids):
+            self.elabExpr(id = node.kids[i])
+            i = i + 1
+        return id
+    if kind == syntax.exprKindTag(.exprDictionary) || kind == syntax.exprKindTag(.exprSubscript) || kind == syntax.exprKindTag(.exprSlice) || kind == syntax.exprKindTag(.exprInterpolated):
+        var i: I32 = 0
+        while i < len(node.kids):
+            if node.kids[i] >= 0:
+                self.elabExpr(id = node.kids[i])
+            i = i + 1
+        return id
+    if kind == syntax.exprKindTag(.exprDictEntry):
+        var i: I32 = 0
+        while i < len(node.kids):
+            self.elabExpr(id = node.kids[i])
+            i = i + 1
+        var updated: syntax.ExprNode = node
+        updated.typeId = self.substTypeNode(typeId = node.typeId)
+        self.curAst.exprs[id] = updated
+        return id
+    if kind == syntax.exprKindTag(.exprCast):
+        let operand: I32 = self.curAst.childOf(id = id, index = 0)
+        if operand >= 0:
+            self.elabExpr(id = operand)
+        var updated: syntax.ExprNode = node
+        updated.typeId = self.substTypeNode(typeId = node.typeId)
+        self.curAst.exprs[id] = updated
+        return id
+    if kind == syntax.exprKindTag(.exprTry):
+        let operand: I32 = self.curAst.childOf(id = id, index = 0)
+        if operand >= 0:
+            self.elabExpr(id = operand)
+        if node.body >= 0:
+            self.pushScope()
+            if node.nameEnd > node.nameStart:
+                self.bindValue(name = self.spanText(start = node.nameStart, end = node.nameEnd))
+            self.elabBlock(id = node.body)
+            self.popScope()
+        return id
+    if kind == syntax.exprKindTag(.exprFunction):
+        self.elabLambda(id = id)
+        return id
+    return id
+; 块判定：下标合法且类别是块。
+isBlockStmtAt::self(id: I32,) -> (Bool,):
+    if id < 0 || id >= self.curAst.stmtCount():
+        return false
+    return self.curAst.isBlockStmt(id)
+; 参数名是否下划线开头：位置实参只对它成立。
+startsUnderscore::self(name: String,) -> (Bool,):
+    return len(name) > 0 && name.substring(0, 1) == "_"
+; 模板调用实参定位：带标签按名字，下划线开头的形参收首个无标签实参；未命中答负一。
+templateArgIndex::self(args: Array<I32>, pname: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(args):
+        if args[i] >= 0 && self.curAst.isLabeledArgument(args[i]):
+            if self.argLabel(id = args[i]) == pname:
+                return i
+        i = i + 1
+    if !self.startsUnderscore(name = pname):
+        return -1
+    i = 0
+    while i < len(args):
+        if args[i] >= 0 && !self.curAst.isLabeledArgument(args[i]):
+            return i
+        i = i + 1
+    return -1
+; 实参表达式：带标签实参只展开其值，位置实参展开自身。
+elabExprArg::self(id: I32,) -> ():
+    if id < 0 || id >= self.curAst.exprCount():
+        return
+    if self.curAst.isLabeledArgument(id):
+        let value: I32 = self.curAst.childOf(id = id, index = 0)
+        if value >= 0:
+            self.elabExpr(id = value)
+        return
+    self.elabExpr(id = id)
+    return
+; 调用：先认编译期模板调用；否则展开被调与实参。
+elabCall::self(id: I32,) -> ():
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    if len(node.kids) == 0:
+        return
+    let callee: I32 = node.kids[0]
+    if callee >= 0 && self.curAst.isIdentifierExpr(callee):
+        let calleeNode: syntax.ExprNode = self.curAst.exprs[callee]
+        let cname: String = self.spanText(start = calleeNode.nameStart, end = calleeNode.nameEnd)
+        let ti: I32 = self.findTemplate(name = cname)
+        if ti >= 0 && len(self.tplTypeParams[ti]) > 0:
+            if self.elabTemplateCall(id = id, ti = ti):
+                return
+    if callee >= 0:
+        if self.curAst.isIdentifierExpr(callee):
+            let calleeNode: syntax.ExprNode = self.curAst.exprs[callee]
+            let cname: String = self.spanText(start = calleeNode.nameStart, end = calleeNode.nameEnd)
+            if !self.isKnownType(name = cname):
+                self.elabExpr(id = callee)
+        else:
+            self.elabExpr(id = callee)
+    var i: I32 = 1
+    while i < len(node.kids):
+        self.elabExprArg(id = node.kids[i])
+        i = i + 1
+    return
+; 模板调用原位改写：解析类型值实参、生成实例、去掉类型实参；失败时留诊断并静音被调。
+elabTemplateCall::self(id: I32, ti: I32,) -> (Bool,):
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    var args: Array<I32> = []
+    var ai: I32 = 1
+    while ai < len(node.kids):
+        args = args.append(node.kids[ai])
+        ai = ai + 1
+    let tplU: I32 = self.tplUnits[ti]
+    let tplDeclId: I32 = self.tplDecls[ti]
+    let tast: syntax.Ast = self.units[tplU].ast
+    var tbytes: Array<U8> = self.bytesList[tplU]
+    if tplU == self.curU:
+        tbytes = self.curBytes
+    let tdecl: syntax.DeclNode = tast.decls[tplDeclId]
+    let params: Array<I32> = tdecl.kids
+    if len(args) != len(params):
+        return false
+    var bindNames: Array<String> = []
+    var bindTypes: Array<String> = []
+    var consumed: Array<I32> = []
+    var failed: Bool = false
+    var pi: I32 = 0
+    while pi < len(params):
+        let param: syntax.DeclNode = tast.decls[params[pi]]
+        let pname: String = expansionSpell(bytes = tbytes, start = param.nameStart, end = param.nameEnd)
+        var isTypeParam: Bool = false
+        if param.typeId >= 0 && param.typeId < tast.typeCount() && syntax.isNamedTypeCode(tast.types[param.typeId].kind):
+            let tn: syntax.TypeNode = tast.types[param.typeId]
+            isTypeParam = expansionSpell(bytes = tbytes, start = tn.nameStart, end = tn.nameEnd) == "Type"
+        if isTypeParam:
+            let argIdx: I32 = self.templateArgIndex(args = args, pname = pname)
+            if argIdx < 0:
+                failed = true
+                let counts: diagnosticsModule.Text = diagnosticsModule.textOf("`@{0}` 需要 {1} 个实参，实际给出 {2} 个", [diagnosticsModule.textRaw(pname), diagnosticsModule.textRaw("1"), diagnosticsModule.textRaw(expansionDecimal(value = len(args)))])
+                self.addTypeDiagText(code = "E4-066", text = counts, start = node.start, end = node.end)
+            else:
+                let valueId: I32 = self.argValue(id = args[argIdx])
+                let tname: String = self.resolveTypeValue(exprId = valueId)
+                if len(tname) == 0:
+                    failed = true
+                    var at: I32 = node.start
+                    var stop: I32 = node.end
+                    if valueId >= 0 && valueId < self.curAst.exprCount():
+                        at = self.curAst.exprs[valueId].start
+                        stop = self.curAst.exprs[valueId].end
+                    let message: diagnosticsModule.Text = diagnosticsModule.textOf("类型值实参无效：`{0}` 是编译期形参，实参必须是类型名或 `Type` 值", [diagnosticsModule.textRaw(pname)])
+                    self.addTypeDiagText(code = "E4-058", text = message, start = at, end = stop)
+                else:
+                    bindNames = bindNames.append(pname)
+                    bindTypes = bindTypes.append(tname)
+                    consumed = consumed.append(argIdx)
+        pi = pi + 1
+    if failed:
+        let nilId: I32 = self.makeNilExpr(start = node.start, end = node.end)
+        let callee: I32 = node.kids[0]
+        if callee >= 0:
+            self.neutralizeExprTree(id = callee)
+        var i: I32 = 1
+        while i < len(node.kids):
+            self.elabExprArg(id = node.kids[i])
+            i = i + 1
+        var updated: syntax.ExprNode = node
+        updated.kids = [nilId]
+        self.curAst.exprs[id] = updated
+        return true
+    let concrete: String = self.ensureInstance(ti = ti, bindings = bindNames, typeNames = bindTypes)
+    let callee: I32 = node.kids[0]
+    let ns: I32 = self.appendText(text = concrete)
+    let ne: I32 = len(self.curBytes)
+    var calleeNode: syntax.ExprNode = self.curAst.exprs[callee]
+    calleeNode.nameStart = ns
+    calleeNode.nameEnd = ne
+    self.curAst.exprs[callee] = calleeNode
+    var newKids: Array<I32> = [callee]
+    var idx: I32 = 0
+    while idx < len(args):
+        if expansionHoldsId(items = consumed, value = idx):
+            let removed: I32 = args[idx]
+            if removed >= 0:
+                if self.curAst.isLabeledArgument(removed):
+                    let inner: I32 = self.curAst.childOf(id = removed, index = 0)
+                    if inner >= 0:
+                        self.neutralizeExprTree(id = inner)
+                self.neutralizeExprTree(id = removed)
+        else:
+            self.elabExprArg(id = args[idx])
+            newKids = newKids.append(args[idx])
+        idx = idx + 1
+    var updated: syntax.ExprNode = self.curAst.exprs[id]
+    updated.kids = newKids
+    self.curAst.exprs[id] = updated
+    return true
+; 合成空字面量：失败调用把被调换成它，语义层不再把模板名读成未定义函数。
+makeNilExpr::self(start: I32, end: I32,) -> (I32,):
+    var node: syntax.ExprNode = syntax.ExprNode()
+    node.kind = syntax.exprKindTag(.exprNil)
+    node.start = start
+    node.end = end
+    self.curAst.exprs = self.curAst.exprs.append(node)
+    return len(self.curAst.exprs) - 1
+; 泛型应用：命中 `<T>` 模板就生成实例并改写成普通调用，其余照常展开。
+elabGeneric::self(id: I32,) -> ():
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    let typeId: I32 = node.typeId
+    if typeId >= 0 && typeId < self.curAst.typeCount():
+        let tnode: syntax.TypeNode = self.curAst.types[typeId]
+        if syntax.isGenericTypeCode(tnode.kind):
+            let tname: String = self.spanText(start = tnode.nameStart, end = tnode.nameEnd)
+            let ti: I32 = self.findTemplate(name = tname)
+            if ti >= 0 && len(self.tplGenerics[ti]) > 0:
+                let gnames: Array<String> = self.tplGenerics[ti]
+                if len(tnode.kids) == len(gnames):
+                    var names: Array<String> = []
+                    var bindNames: Array<String> = []
+                    var k: I32 = 0
+                    while k < len(gnames):
+                        names = names.append(self.canonicalTypeName(nodeId = tnode.kids[k]))
+                        bindNames = bindNames.append(gnames[k])
+                        k = k + 1
+                    let concrete: String = self.ensureInstance(ti = ti, bindings = bindNames, typeNames = names)
+                    let callee: I32 = self.makeIdentifier(text = concrete)
+                    var args: Array<I32> = node.kids
+                    var i: I32 = 0
+                    while i < len(args):
+                        self.elabExprArg(id = args[i])
+                        i = i + 1
+                    var newKids: Array<I32> = [callee]
+                    i = 0
+                    while i < len(args):
+                        newKids = newKids.append(args[i])
+                        i = i + 1
+                    var updated: syntax.ExprNode = self.curAst.exprs[id]
+                    updated.kind = syntax.exprKindTag(.exprCall)
+                    updated.typeId = -1
+                    updated.op = 0
+                    updated.kids = newKids
+                    self.curAst.exprs[id] = updated
+                    return
+    var updated: syntax.ExprNode = node
+    updated.typeId = self.substTypeNode(typeId = node.typeId)
+    self.curAst.exprs[id] = updated
+    var i: I32 = 0
+    while i < len(node.kids):
+        self.elabExprArg(id = node.kids[i])
+        i = i + 1
+    return
+; `@` 内建表达式：`@field` 名须编译期字符串；`@members` 留到检查面报位置错误。
+elabAtBuiltin::self(id: I32,) -> ():
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+    if name == "field":
+        if len(node.kids) != 2:
+            let message: diagnosticsModule.Text = diagnosticsModule.textOf("`@{0}` 需要 {1} 个实参，实际给出 {2} 个", [diagnosticsModule.textRaw(name), diagnosticsModule.textRaw("2"), diagnosticsModule.textRaw(expansionDecimal(value = len(node.kids)))])
+            self.addTypeDiagText(code = "E4-066", text = message, start = node.start, end = node.end)
+            var i: I32 = 0
+            while i < len(node.kids):
+                self.elabExprArg(id = node.kids[i])
+                i = i + 1
+            return
+        let receiver: I32 = self.argValue(id = node.kids[0])
+        if receiver >= 0:
+            self.elabExpr(id = receiver)
+        let fieldArg: I32 = self.argValue(id = node.kids[1])
+        if fieldArg >= 0 && fieldArg < self.curAst.exprCount():
+            let fnode: syntax.ExprNode = self.curAst.exprs[fieldArg]
+            if fnode.kind != syntax.exprKindTag(.exprString):
+                self.addTypeDiagKey(code = "E4-062", key = "`@field` 的字段名必须是编译期已知字符串", start = fnode.start, end = fnode.end)
+        return
+    var i: I32 = 0
+    while i < len(node.kids):
+        self.elabExprArg(id = node.kids[i])
+        i = i + 1
+    return
+; 函数字面量：参数入值作用域并代入标注，体按块展开。
+elabLambda::self(id: I32,) -> ():
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    self.pushScope()
+    var i: I32 = 0
+    while i < len(node.kids):
+        let kid: I32 = node.kids[i]
+        if i == len(node.kids) - 1 && self.isBlockStmtAt(id = kid):
+            self.elabBlock(id = kid)
+        elif kid >= 0 && kid < self.curAst.declCount():
+            let d: syntax.DeclNode = self.curAst.decls[kid]
+            if syntax.isParamDeclCode(d.kind):
+                self.bindValue(name = self.spanText(start = d.nameStart, end = d.nameEnd))
+                let nt: I32 = self.substTypeNode(typeId = d.typeId)
+                if nt != d.typeId:
+                    var nd: syntax.DeclNode = d
+                    nd.typeId = nt
+                    self.curAst.decls[kid] = nd
+                if len(d.kids) > 0 && d.kids[0] >= 0:
+                    self.elabExpr(id = d.kids[0])
+        i = i + 1
+    self.popScope()
+    if node.op >= 0 && node.op < self.curAst.typeCount():
+        let nt: I32 = self.substTypeNode(typeId = node.op)
+        if nt != node.op:
+            var updated: syntax.ExprNode = self.curAst.exprs[id]
+            updated.op = nt
+            self.curAst.exprs[id] = updated
+    return
+; 块展开：顺序展开子语句，块节点原地换子表；块内进出值作用域与编译期环境。
+elabBlock::self(id: I32,) -> ():
+    if id < 0 || id >= self.curAst.stmtCount():
+        return
+    let block: syntax.StmtNode = self.curAst.stmts[id]
+    if block.kind != syntax.stmtKindTag(.stmtBlock):
+        return
+    self.pushScope()
+    self.pushEnv()
+    var newKids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(block.kids):
+        var produced: Array<I32> = self.elabStmt(id = block.kids[i])
+        var j: I32 = 0
+        while j < len(produced):
+            newKids = newKids.append(produced[j])
+            j = j + 1
+        i = i + 1
+    self.popEnv()
+    self.popScope()
+    if !expansionSameIds(first = block.kids, second = newKids):
+        var updated: syntax.StmtNode = self.curAst.stmts[id]
+        updated.kids = newKids
+        self.curAst.stmts[id] = updated
+    return
+; 单条语句展开：`unroll` 摊开成多轮，类型值声明判位或改写成编译期绑定；其余就地展开子项。
+elabStmt::self(id: I32,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    if id < 0 || id >= self.curAst.stmtCount():
+        return out
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    let kind: I32 = stmt.kind
+    if kind == syntax.stmtKindTag(.stmtBlock):
+        self.elabBlock(id = id)
+        out = out.append(id)
+        return out
+    if kind == syntax.stmtKindTag(.stmtUnroll):
+        return self.elabUnroll(id = id)
+    if kind == syntax.stmtKindTag(.stmtVariable):
+        let pattern: I32 = self.curAst.stmtChild(id = id, index = 0)
+        let initId: I32 = self.curAst.stmtChild(id = id, index = 1)
+        let typeId: I32 = stmt.typeId
+        if pattern >= 0 && !self.curAst.isIdentifierExpr(pattern):
+            if typeId >= 0 && self.containsTypeCur(typeId = typeId):
+                self.addTypeDiagKey(code = "E4-057", key = "类型值只存在于编译期：不能用在这里（运行期位）", start = stmt.start, end = stmt.end)
+                self.retireStmtFull(id = id)
+                return out
+            if initId >= 0:
+                self.elabExpr(id = initId)
+            let nt: I32 = self.substTypeNode(typeId = typeId)
+            if nt != typeId:
+                var updated: syntax.StmtNode = self.curAst.stmts[id]
+                updated.typeId = nt
+                self.curAst.stmts[id] = updated
+            var names: Array<String> = self.patternNamesCur(exprId = pattern)
+            var ni: I32 = 0
+            while ni < len(names):
+                self.bindValue(name = names[ni])
+                ni = ni + 1
+            out = out.append(id)
+            return out
+        var pname: String = ""
+        if pattern >= 0 && self.curAst.isIdentifierExpr(pattern):
+            let pe: syntax.ExprNode = self.curAst.exprs[pattern]
+            pname = self.spanText(start = pe.nameStart, end = pe.nameEnd)
+        let isMutable: Bool = self.curAst.isMutableVariableStmt(id)
+        let annType: Bool = typeId >= 0 && self.containsTypeCur(typeId = typeId)
+        var initType: String = ""
+        if initId >= 0:
+            initType = self.resolveTypeValue(exprId = initId)
+        if isMutable && annType:
+            self.addTypeDiagKey(code = "E4-057", key = "类型值只存在于编译期：不能用在这里（运行期位）", start = stmt.start, end = stmt.end)
+            self.retireStmtFull(id = id)
+            return out
+        if !isMutable && self.compileTime && (annType || len(initType) > 0):
+            if len(initType) > 0:
+                self.bindEnv(name = pname, typeName = initType)
+                self.retireStmtFull(id = id)
+                return out
+            if annType && typeId >= 0 && typeId < self.curAst.typeCount():
+                let tn: syntax.TypeNode = self.curAst.types[typeId]
+                self.addTypeDiagKey(code = "E4-057", key = "类型值只存在于编译期：不能用在这里（运行期位）", start = tn.start, end = tn.end)
+                self.retireStmtFull(id = id)
+                return out
+        if annType || len(initType) > 0:
+            self.addTypeDiagKey(code = "E4-057", key = "类型值只存在于编译期：不能用在这里（运行期位）", start = stmt.start, end = stmt.end)
+            self.retireStmtFull(id = id)
+            return out
+        if initId >= 0:
+            self.elabExpr(id = initId)
+        let nt: I32 = self.substTypeNode(typeId = typeId)
+        if nt != typeId:
+            var updated: syntax.StmtNode = self.curAst.stmts[id]
+            updated.typeId = nt
+            self.curAst.stmts[id] = updated
+        self.bindValue(name = pname)
+        out = out.append(id)
+        return out
+    if kind == syntax.stmtKindTag(.stmtAssign):
+        let target: I32 = self.curAst.stmtChild(id = id, index = 0)
+        let value: I32 = self.curAst.stmtChild(id = id, index = 1)
+        if target >= 0 && self.curAst.isIdentifierExpr(target):
+            let te: syntax.ExprNode = self.curAst.exprs[target]
+            let tname: String = self.spanText(start = te.nameStart, end = te.nameEnd)
+            if len(self.envLookup(name = tname)) > 0:
+                self.addTypeDiagKey(code = "E4-057", key = "类型值只存在于编译期：不能用在这里（运行期位）", start = stmt.start, end = stmt.end)
+                self.retireStmtFull(id = id)
+                return out
+        elif target >= 0:
+            self.elabExpr(id = target)
+        if value >= 0:
+            self.elabExpr(id = value)
+        out = out.append(id)
+        return out
+    if kind == syntax.stmtKindTag(.stmtReturn) || kind == syntax.stmtKindTag(.stmtExpression) || kind == syntax.stmtKindTag(.stmtDetach):
+        let kid: I32 = self.curAst.stmtChild(id = id, index = 0)
+        if kid >= 0:
+            self.elabExpr(id = kid)
+        out = out.append(id)
+        return out
+    if kind == syntax.stmtKindTag(.stmtDefer):
+        let kid: I32 = self.curAst.stmtChild(id = id, index = 0)
+        if self.isBlockStmtAt(id = kid):
+            self.elabBlock(id = kid)
+        out = out.append(id)
+        return out
+    if kind == syntax.stmtKindTag(.stmtIf) || kind == syntax.stmtKindTag(.stmtWhile):
+        let total: I32 = len(stmt.kids)
+        var i: I32 = 0
+        while i < total:
+            let kid: I32 = stmt.kids[i]
+            if self.kidIsStmt(kind = kind, index = i, total = total):
+                if self.isBlockStmtAt(id = kid):
+                    self.elabBlock(id = kid)
+            elif kid >= 0:
+                self.elabExpr(id = kid)
+            i = i + 1
+        out = out.append(id)
+        return out
+    if kind == syntax.stmtKindTag(.stmtFor):
+        let pattern: I32 = self.curAst.stmtChild(id = id, index = 0)
+        let iterable: I32 = self.curAst.stmtChild(id = id, index = 1)
+        let body: I32 = self.curAst.stmtChild(id = id, index = 2)
+        let stepId: I32 = self.curAst.stmtChild(id = id, index = 3)
+        self.pushScope()
+        var names: Array<String> = self.patternNamesCur(exprId = pattern)
+        var ni: I32 = 0
+        while ni < len(names):
+            self.bindValue(name = names[ni])
+            ni = ni + 1
+        if iterable >= 0:
+            self.elabExpr(id = iterable)
+        if self.isBlockStmtAt(id = body):
+            self.elabBlock(id = body)
+        if self.isBlockStmtAt(id = stepId):
+            self.elabBlock(id = stepId)
+        self.popScope()
+        out = out.append(id)
+        return out
+    if kind == syntax.stmtKindTag(.stmtMatch):
+        let subject: I32 = self.curAst.stmtChild(id = id, index = 0)
+        if subject >= 0:
+            self.elabExpr(id = subject)
+        var i: I32 = 1
+        while i + 1 < len(stmt.kids):
+            let pattern: I32 = stmt.kids[i]
+            let block: I32 = stmt.kids[i + 1]
+            self.pushScope()
+            var names: Array<String> = self.patternNamesCur(exprId = pattern)
+            var ni: I32 = 0
+            while ni < len(names):
+                self.bindValue(name = names[ni])
+                ni = ni + 1
+            if self.isBlockStmtAt(id = block):
+                self.elabBlock(id = block)
+            self.popScope()
+            i = i + 2
+        out = out.append(id)
+        return out
+    out = out.append(id)
+    return out
+; 标量字面量：整数、浮点、字符串、布尔，以及负号加数字；其余一律不算。
+isScalarCur::self(id: I32,) -> (Bool,):
+    if id < 0 || id >= self.curAst.exprCount():
+        return false
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    if node.kind == syntax.exprKindTag(.exprInteger) || node.kind == syntax.exprKindTag(.exprFloat):
+        return true
+    if node.kind == syntax.exprKindTag(.exprString):
+        return true
+    if node.kind == syntax.exprKindTag(.exprTrue) || node.kind == syntax.exprKindTag(.exprFalse):
+        return true
+    if node.kind == syntax.exprKindTag(.exprUnary) && node.op == syntax.kindTag(.opSub) && len(node.kids) == 1:
+        let inner: syntax.ExprNode = self.curAst.exprs[node.kids[0]]
+        if inner.kind == syntax.exprKindTag(.exprInteger) || inner.kind == syntax.exprKindTag(.exprFloat):
+            return true
+    return false
+; 成员名表查找：未登记类型答未命中；登记了但为空答空表。
+hasMemberList::self(typeName: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(self.memberOwners):
+        if self.memberOwners[i] == typeName:
+            return true
+        i = i + 1
+    return false
+memberListOf::self(typeName: String,) -> (Array<String>,):
+    var i: I32 = 0
+    while i < len(self.memberOwners):
+        if self.memberOwners[i] == typeName:
+            return self.memberLists[i]
+        i = i + 1
+    var none: Array<String> = []
+    return none
+; 表求值：就地字面量数组或 `@members(类型值)`；不合规时登记错误并返回失败标记。
+tableRowsCur::self(tableId: I32, fallbackStart: I32, fallbackEnd: I32,) -> (UnrollRows,):
+    var out: UnrollRows = UnrollRows()
+    if tableId < 0 || tableId >= self.curAst.exprCount():
+        self.addSemDiagText(code = "E3-014", text = diagnosticsModule.textKey("unroll 的表必须是写在原地的字面量集合，或 `@members(类型值)`"), start = fallbackStart, end = fallbackEnd)
+        out.failed = true
+        return out
+    let table: syntax.ExprNode = self.curAst.exprs[tableId]
+    if table.kind == syntax.exprKindTag(.exprArray):
+        if len(table.kids) == 0:
+            self.addSemDiagText(code = "E3-017", text = diagnosticsModule.textKey("unroll 的表是空的，展开零轮"), start = table.start, end = table.end)
+            out.failed = true
+            return out
+        if len(table.kids) > 256:
+            let rounds: String = expansionDecimal(value = len(table.kids))
+            let message: diagnosticsModule.Text = diagnosticsModule.textOf("unroll 展开 {0} 轮，超过上限 256", [diagnosticsModule.textRaw(rounds)])
+            self.addSemDiagText(code = "E3-018", text = message, start = table.start, end = table.end)
+            out.failed = true
+            return out
+        var i: I32 = 0
+        while i < len(table.kids):
+            let element: I32 = table.kids[i]
+            if element < 0 || element >= self.curAst.exprCount():
+                out.failed = true
+                return out
+            let item: syntax.ExprNode = self.curAst.exprs[element]
+            var row: UnrollRow = UnrollRow()
+            if item.kind == syntax.exprKindTag(.exprTuple):
+                var j: I32 = 0
+                while j < len(item.kids):
+                    if !self.isScalarCur(id = item.kids[j]):
+                        self.addSemDiagText(code = "E3-014", text = diagnosticsModule.textKey("unroll 的表必须是写在原地的字面量集合，或 `@members(类型值)`"), start = item.start, end = item.end)
+                        out.failed = true
+                        return out
+                    row.parts = row.parts.append(item.kids[j])
+                    j = j + 1
+            else:
+                if !self.isScalarCur(id = element):
+                    self.addSemDiagText(code = "E3-014", text = diagnosticsModule.textKey("unroll 的表必须是写在原地的字面量集合，或 `@members(类型值)`"), start = item.start, end = item.end)
+                    out.failed = true
+                    return out
+                row.parts = row.parts.append(element)
+            out.rows = out.rows.append(row)
+            i = i + 1
+        return out
+    if table.kind == syntax.exprKindTag(.exprAtBuiltin):
+        let bname: String = self.spanText(start = table.nameStart, end = table.nameEnd)
+        if bname != "members":
+            self.addSemDiagText(code = "E3-014", text = diagnosticsModule.textKey("unroll 的表必须是写在原地的字面量集合，或 `@members(类型值)`"), start = table.start, end = table.end)
+            out.failed = true
+            return out
+        if len(table.kids) != 1:
+            let message: diagnosticsModule.Text = diagnosticsModule.textOf("`@{0}` 需要 {1} 个实参，实际给出 {2} 个", [diagnosticsModule.textRaw(bname), diagnosticsModule.textRaw("1"), diagnosticsModule.textRaw(expansionDecimal(value = len(table.kids)))])
+            self.addTypeDiagText(code = "E4-066", text = message, start = table.start, end = table.end)
+            out.failed = true
+            return out
+        let argId: I32 = self.argValue(id = table.kids[0])
+        let typeName: String = self.resolveTypeValue(exprId = argId)
+        if len(typeName) == 0:
+            var at: I32 = table.start
+            var stop: I32 = table.end
+            if argId >= 0 && argId < self.curAst.exprCount():
+                at = self.curAst.exprs[argId].start
+                stop = self.curAst.exprs[argId].end
+            self.addTypeDiagKey(code = "E4-060", key = "`@members` 的实参必须是类型值", start = at, end = stop)
+            out.failed = true
+            return out
+        if !self.hasMemberList(typeName = typeName):
+            let message: diagnosticsModule.Text = diagnosticsModule.textOf("类型 `{0}` 没有成员表", [diagnosticsModule.textRaw(typeName)])
+            self.addTypeDiagText(code = "E4-061", text = message, start = table.start, end = table.end)
+            out.failed = true
+            return out
+        let members: Array<String> = self.memberListOf(typeName = typeName)
+        if len(members) == 0:
+            let message: diagnosticsModule.Text = diagnosticsModule.textOf("类型 `{0}` 没有成员表", [diagnosticsModule.textRaw(typeName)])
+            self.addTypeDiagText(code = "E4-061", text = message, start = table.start, end = table.end)
+            out.failed = true
+            return out
+        if len(members) > 256:
+            let rounds: String = expansionDecimal(value = len(members))
+            let message: diagnosticsModule.Text = diagnosticsModule.textOf("unroll 展开 {0} 轮，超过上限 256", [diagnosticsModule.textRaw(rounds)])
+            self.addSemDiagText(code = "E3-018", text = message, start = table.start, end = table.end)
+            out.failed = true
+            return out
+        var i: I32 = 0
+        while i < len(members):
+            let lit: I32 = self.makeStringLiteral(text = members[i])
+            var row: UnrollRow = UnrollRow()
+            row.parts = row.parts.append(lit)
+            out.rows = out.rows.append(row)
+            i = i + 1
+        return out
+    self.addSemDiagText(code = "E3-014", text = diagnosticsModule.textKey("unroll 的表必须是写在原地的字面量集合，或 `@members(类型值)`"), start = table.start, end = table.end)
+    out.failed = true
+    return out
+; 展开一条 `unroll`：表求值、体预检、逐行克隆并展开；出错时整条消失，原节点当场清空。
+elabUnroll::self(id: I32,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    if len(stmt.kids) < 3:
+        self.retireUnroll(id = id)
+        return out
+    let names: Array<String> = self.patternNamesCur(exprId = stmt.kids[0])
+    let before: I32 = len(self.errs)
+    let table: UnrollRows = self.tableRowsCur(tableId = stmt.kids[1], fallbackStart = stmt.start, fallbackEnd = stmt.end)
+    if !table.failed:
+        self.checkBody(blockId = stmt.kids[2], names = names)
+        if len(self.errs) == before && self.isBlockStmtAt(id = stmt.kids[2]):
+            var row: I32 = 0
+            while row < len(table.rows):
+                let parts: Array<I32> = table.rows[row].parts
+                if len(parts) != len(names):
+                    var at: I32 = stmt.start
+                    var stop: I32 = stmt.end
+                    if len(parts) > 0 && parts[0] >= 0 && parts[0] < self.curAst.exprCount():
+                        at = self.curAst.exprs[parts[0]].start
+                        stop = self.curAst.exprs[parts[0]].end
+                    let rowText: String = expansionDecimal(value = row + 1)
+                    let actualText: String = expansionDecimal(value = len(parts))
+                    let expectedText: String = expansionDecimal(value = len(names))
+                    let message: diagnosticsModule.Text = diagnosticsModule.textOf("unroll 第 {0} 行有 {1} 个分量，模式要 {2} 个", [diagnosticsModule.textRaw(rowText), diagnosticsModule.textRaw(actualText), diagnosticsModule.textRaw(expectedText)])
+                    self.addSemDiagText(code = "E3-015", text = message, start = at, end = stop)
+                    row = row + 1
+                    continue
+                var map: Array<UnrollBinding> = []
+                var slot: I32 = 0
+                while slot < len(names):
+                    if names[slot] != "_":
+                        var one: UnrollBinding = UnrollBinding()
+                        one.name = names[slot]
+                        one.target = parts[slot]
+                        map = map.append(one)
+                    slot = slot + 1
+                let cloned: I32 = self.cloneStmtMap(id = stmt.kids[2], map = map)
+                self.elabBlock(id = cloned)
+                let produced: Array<I32> = self.curAst.stmts[cloned].kids
+                var j: I32 = 0
+                while j < len(produced):
+                    out = out.append(produced[j])
+                    j = j + 1
+                row = row + 1
+    self.retireUnroll(id = id)
+    return out
+; 克隆语句：复制节点并按模式映射替换表达式；新节点追加后返回下标。
+cloneStmtMap::self(id: I32, map: Array<UnrollBinding>,) -> (I32,):
+    if id < 0 || id >= self.curAst.stmtCount():
+        return id
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    var kids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(stmt.kids):
+        let kid: I32 = stmt.kids[i]
+        if self.kidIsStmt(kind = stmt.kind, index = i, total = len(stmt.kids)):
+            kids = kids.append(self.cloneStmtMap(id = kid, map = map))
+        else:
+            kids = kids.append(self.cloneExprMap(id = kid, map = map))
+        i = i + 1
+    var node: syntax.StmtNode = syntax.StmtNode()
+    node.kind = stmt.kind
+    node.start = stmt.start
+    node.end = stmt.end
+    node.op = stmt.op
+    node.typeId = stmt.typeId
+    node.nameStart = stmt.nameStart
+    node.nameEnd = stmt.nameEnd
+    node.kids = kids
+    self.curAst.stmts = self.curAst.stmts.append(node)
+    return len(self.curAst.stmts) - 1
+; 克隆表达式：模式名换成表里的分量节点，其余复制标量字段并递归 kids 与处理器块。
+cloneExprMap::self(id: I32, map: Array<UnrollBinding>,) -> (I32,):
+    if id < 0 || id >= self.curAst.exprCount():
+        return id
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    if node.kind == syntax.exprKindTag(.exprIdentifier):
+        let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+        let at: I32 = expansionBindingIndex(map = map, name = name)
+        if at >= 0:
+            return map[at].target
+    var kids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(node.kids):
+        let kid: I32 = node.kids[i]
+        if node.kind == syntax.exprKindTag(.exprFunction):
+            if i == len(node.kids) - 1 && self.isBlockStmtAt(id = kid):
+                kids = kids.append(self.cloneStmtMap(id = kid, map = map))
+            elif kid >= 0 && kid < self.curAst.declCount() && syntax.isParamDeclCode(self.curAst.decls[kid].kind):
+                kids = kids.append(self.cloneDeclShallow(id = kid))
+            else:
+                kids = kids.append(self.cloneExprMap(id = kid, map = map))
+        else:
+            kids = kids.append(self.cloneExprMap(id = kid, map = map))
+        i = i + 1
+    var copy: syntax.ExprNode = syntax.ExprNode()
+    copy.kind = node.kind
+    copy.start = node.start
+    copy.end = node.end
+    copy.nameStart = node.nameStart
+    copy.nameEnd = node.nameEnd
+    copy.op = node.op
+    copy.typeId = node.typeId
+    copy.body = node.body
+    copy.isAsync = node.isAsync
+    copy.returnOmitted = node.returnOmitted
+    copy.labelStart = node.labelStart
+    copy.labelEnd = node.labelEnd
+    copy.kids = kids
+    if node.body >= 0:
+        copy.body = self.cloneStmtMap(id = node.body, map = map)
+    self.curAst.exprs = self.curAst.exprs.append(copy)
+    return len(self.curAst.exprs) - 1
+; 浅克隆声明：体与默认值共享原节点，供函数字面量形参与类型参数复用。
+cloneDeclShallow::self(id: I32,) -> (I32,):
+    if id < 0 || id >= self.curAst.declCount():
+        return id
+    let node: syntax.DeclNode = self.curAst.decls[id]
+    self.curAst.decls = self.curAst.decls.append(node)
+    return len(self.curAst.decls) - 1
+; 体预检：顶层任何局部声明与任何位置的模式名同名都算错，各轮铺在同一条语句列表里。
+checkBody::self(blockId: I32, names: Array<String>,) -> ():
+    if blockId < 0 || blockId >= self.curAst.stmtCount():
+        return
+    let block: syntax.StmtNode = self.curAst.stmts[blockId]
+    var i: I32 = 0
+    while i < len(block.kids):
+        self.checkStmt(id = block.kids[i], names = names, topLevel = true)
+        i = i + 1
+    return
+; 语句侧预检：变量与 for 的模式、capture 名、match 绑定、赋值目标各按自己的规则判。
+checkStmt::self(id: I32, names: Array<String>, topLevel: Bool,) -> ():
+    if id < 0 || id >= self.curAst.stmtCount():
+        return
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    let kind: I32 = stmt.kind
+    if kind == syntax.stmtKindTag(.stmtVariable):
+        if len(stmt.kids) > 0:
+            self.checkPatternBinding(exprId = stmt.kids[0], names = names, topLevel = topLevel, at = stmt.start, stop = stmt.end)
+        if len(stmt.kids) > 1 && stmt.kids[1] >= 0:
+            self.scanExpr(id = stmt.kids[1], names = names)
+        return
+    if kind == syntax.stmtKindTag(.stmtFor):
+        if len(stmt.kids) > 0:
+            self.checkPatternBinding(exprId = stmt.kids[0], names = names, topLevel = false, at = stmt.start, stop = stmt.end)
+        if len(stmt.kids) > 1 && stmt.kids[1] >= 0:
+            self.scanExpr(id = stmt.kids[1], names = names)
+        var f: I32 = 2
+        while f < len(stmt.kids):
+            self.checkStmt(id = stmt.kids[f], names = names, topLevel = false)
+            f = f + 1
+        return
+    if kind == syntax.stmtKindTag(.stmtCapture):
+        let name: String = self.spanText(start = stmt.nameStart, end = stmt.nameEnd)
+        self.reportName(name = name, names = names, topLevel = topLevel, at = stmt.start, stop = stmt.end)
+        return
+    if kind == syntax.stmtKindTag(.stmtAssign):
+        if len(stmt.kids) > 1:
+            let target: I32 = stmt.kids[0]
+            if target >= 0 && target < self.curAst.exprCount():
+                let node: syntax.ExprNode = self.curAst.exprs[target]
+                if node.kind == syntax.exprKindTag(.exprIdentifier):
+                    let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+                    if expansionHasName(names = names, name = name):
+                        let message: diagnosticsModule.Text = diagnosticsModule.textOf("展开体里不能用 '{0}'：模式名会被替换成字面量，不能作赋值目标", [diagnosticsModule.textRaw(name)])
+                        self.addSemDiagText(code = "E3-016", text = message, start = stmt.start, end = stmt.end)
+            if stmt.kids[1] >= 0:
+                self.scanExpr(id = stmt.kids[1], names = names)
+        return
+    var i: I32 = 0
+    while i < len(stmt.kids):
+        if self.kidIsStmt(kind = kind, index = i, total = len(stmt.kids)):
+            self.checkStmt(id = stmt.kids[i], names = names, topLevel = false)
+        elif stmt.kids[i] >= 0:
+            self.scanExpr(id = stmt.kids[i], names = names)
+        i = i + 1
+    return
+; 表达式侧预检：只找会引入绑定的位置；普通标识符用到模式名是合法的，不在此判。
+scanExpr::self(id: I32, names: Array<String>,) -> ():
+    if id < 0 || id >= self.curAst.exprCount():
+        return
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    if node.kind == syntax.exprKindTag(.exprCase):
+        var i: I32 = 0
+        while i < len(node.kids):
+            let kid: I32 = node.kids[i]
+            if kid >= 0 && kid < self.curAst.exprCount():
+                let bind: syntax.ExprNode = self.curAst.exprs[kid]
+                let name: String = self.spanText(start = bind.nameStart, end = bind.nameEnd)
+                self.reportName(name = name, names = names, topLevel = false, at = node.start, stop = node.end)
+            i = i + 1
+        return
+    if node.kind == syntax.exprKindTag(.exprFunction):
+        var p: I32 = 0
+        while p < len(node.kids):
+            let kid: I32 = node.kids[p]
+            if self.isBlockStmtAt(id = kid):
+                self.checkBody(blockId = kid, names = names)
+            elif kid >= 0 && kid < self.curAst.declCount():
+                let param: syntax.DeclNode = self.curAst.decls[kid]
+                let name: String = self.spanText(start = param.nameStart, end = param.nameEnd)
+                self.reportName(name = name, names = names, topLevel = false, at = param.start, stop = param.end)
+            p = p + 1
+        return
+    if node.kind == syntax.exprKindTag(.exprTry):
+        if node.nameEnd > node.nameStart:
+            let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+            self.reportName(name = name, names = names, topLevel = false, at = node.start, stop = node.end)
+        var t: I32 = 0
+        while t < len(node.kids):
+            self.scanExpr(id = node.kids[t], names = names)
+            t = t + 1
+        if node.body >= 0:
+            self.checkStmt(id = node.body, names = names, topLevel = false)
+        return
+    var i: I32 = 0
+    while i < len(node.kids):
+        self.scanExpr(id = node.kids[i], names = names)
+        i = i + 1
+    return
+; 声明模式：元组逐分量递归，标识符按名字判；其余模式不引入绑定。
+checkPatternBinding::self(exprId: I32, names: Array<String>, topLevel: Bool, at: I32, stop: I32,) -> ():
+    if exprId < 0 || exprId >= self.curAst.exprCount():
+        return
+    let node: syntax.ExprNode = self.curAst.exprs[exprId]
+    if node.kind == syntax.exprKindTag(.exprTuple):
+        var i: I32 = 0
+        while i < len(node.kids):
+            self.checkPatternBinding(exprId = node.kids[i], names = names, topLevel = topLevel, at = at, stop = stop)
+            i = i + 1
+        return
+    if node.kind != syntax.exprKindTag(.exprIdentifier):
+        return
+    let name: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+    self.reportName(name = name, names = names, topLevel = topLevel, at = at, stop = stop)
+    return
+; 名字冲突：与模式同名优先报替换走样，顶层再报跨轮重名；两者文案与宿主一致。
+reportName::self(name: String, names: Array<String>, topLevel: Bool, at: I32, stop: I32,) -> ():
+    if expansionHasName(names = names, name = name):
+        let message: diagnosticsModule.Text = diagnosticsModule.textOf("展开体里不能用 '{0}'：与模式同名，替换后会被静默覆盖", [diagnosticsModule.textRaw(name)])
+        self.addSemDiagText(code = "E3-016", text = message, start = at, end = stop)
+        return
+    if topLevel:
+        let message: diagnosticsModule.Text = diagnosticsModule.textOf("展开体里不能用 '{0}'：各轮铺在同一条语句列表里，局部声明会跨轮重名", [diagnosticsModule.textRaw(name)])
+        self.addSemDiagText(code = "E3-016", text = message, start = at, end = stop)
+    return
+; 表分量：逐行取分量下标，单分量行取元素自身；表不是数组时答空表。
+tableParts::self(tableId: I32,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    if tableId < 0 || tableId >= self.curAst.exprCount():
+        return out
+    let table: syntax.ExprNode = self.curAst.exprs[tableId]
+    if table.kind != syntax.exprKindTag(.exprArray):
+        return out
+    var i: I32 = 0
+    while i < len(table.kids):
+        let element: I32 = table.kids[i]
+        if element >= 0 && element < self.curAst.exprCount():
+            let item: syntax.ExprNode = self.curAst.exprs[element]
+            if item.kind == syntax.exprKindTag(.exprTuple):
+                var j: I32 = 0
+                while j < len(item.kids):
+                    out = out.append(item.kids[j])
+                    j = j + 1
+            else:
+                out = out.append(element)
+        i = i + 1
+    return out
+; 退役一条 unroll：被换掉的子树记为中立节点；表里的字面量分量被克隆共享，退役时跳过。
+retireUnroll::self(id: I32,) -> ():
+    if id < 0 || id >= self.curAst.stmtCount():
+        return
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    var keep: Array<I32> = []
+    if len(stmt.kids) >= 2:
+        keep = self.tableParts(tableId = stmt.kids[1])
+    self.retireStmt(id = id, keep = keep)
+    return
+; 语句退役：先递归子节点，再把自身换成空语句；被共享的字面量跳过。
+retireStmt::self(id: I32, keep: Array<I32>,) -> ():
+    if id < 0 || id >= self.curAst.stmtCount():
+        return
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    var i: I32 = 0
+    while i < len(stmt.kids):
+        let kid: I32 = stmt.kids[i]
+        if self.kidIsStmt(kind = stmt.kind, index = i, total = len(stmt.kids)):
+            self.retireStmt(id = kid, keep = keep)
+        else:
+            self.retireExpr(id = kid, keep = keep)
+        i = i + 1
+    var dead: syntax.StmtNode = syntax.StmtNode()
+    dead.kind = syntax.stmtKindTag(.stmtPass)
+    dead.start = stmt.start
+    dead.end = stmt.end
+    self.curAst.stmts[id] = dead
+    return
+; 表达式退役：被共享的字面量跳过，其余递归后换成空字面量。
+retireExpr::self(id: I32, keep: Array<I32>,) -> ():
+    if id < 0 || id >= self.curAst.exprCount():
+        return
+    if expansionHoldsId(items = keep, value = id):
+        return
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    var i: I32 = 0
+    while i < len(node.kids):
+        self.retireExpr(id = node.kids[i], keep = keep)
+        i = i + 1
+    if node.body >= 0:
+        self.retireStmt(id = node.body, keep = keep)
+    var dead: syntax.ExprNode = syntax.ExprNode()
+    dead.kind = syntax.exprKindTag(.exprNil)
+    dead.start = node.start
+    dead.end = node.end
+    self.curAst.exprs[id] = dead
+    return
+; 深克隆语句树：实例体专用；标注代入当前环境，子块与处理器块一并复制。
+cloneStmtTree::self(id: I32,) -> (I32,):
+    if id < 0 || id >= self.curAst.stmtCount():
+        return id
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    var kids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(stmt.kids):
+        let kid: I32 = stmt.kids[i]
+        if self.kidIsStmt(kind = stmt.kind, index = i, total = len(stmt.kids)):
+            kids = kids.append(self.cloneStmtTree(id = kid))
+        else:
+            kids = kids.append(self.cloneExprTree(id = kid))
+        i = i + 1
+    var node: syntax.StmtNode = stmt
+    node.kids = kids
+    node.typeId = self.substTypeNode(typeId = stmt.typeId)
+    self.curAst.stmts = self.curAst.stmts.append(node)
+    return len(self.curAst.stmts) - 1
+; 深克隆表达式树：类型标注代入当前环境，函数字面量的形参与返回类型一并替换。
+cloneExprTree::self(id: I32,) -> (I32,):
+    if id < 0 || id >= self.curAst.exprCount():
+        return id
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    var kids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(node.kids):
+        let kid: I32 = node.kids[i]
+        if node.kind == syntax.exprKindTag(.exprFunction):
+            if i == len(node.kids) - 1 && self.isBlockStmtAt(id = kid):
+                kids = kids.append(self.cloneStmtTree(id = kid))
+            elif kid >= 0 && kid < self.curAst.declCount() && syntax.isParamDeclCode(self.curAst.decls[kid].kind):
+                kids = kids.append(self.cloneParamTree(id = kid))
+            else:
+                kids = kids.append(self.cloneExprTree(id = kid))
+        else:
+            kids = kids.append(self.cloneExprTree(id = kid))
+        i = i + 1
+    var copy: syntax.ExprNode = node
+    copy.kids = kids
+    copy.typeId = self.substTypeNode(typeId = node.typeId)
+    if node.kind == syntax.exprKindTag(.exprFunction) && node.op >= 0 && node.op < self.curAst.typeCount():
+        copy.op = self.substTypeNode(typeId = node.op)
+    if node.body >= 0:
+        copy.body = self.cloneStmtTree(id = node.body)
+    self.curAst.exprs = self.curAst.exprs.append(copy)
+    return len(self.curAst.exprs) - 1
+; 克隆形参：标注代入环境，默认值表达式按新池复制。
+cloneParamTree::self(id: I32,) -> (I32,):
+    if id < 0 || id >= self.curAst.declCount():
+        return id
+    let d: syntax.DeclNode = self.curAst.decls[id]
+    var kids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(d.kids):
+        if d.kids[i] >= 0 && d.kids[i] < self.curAst.exprCount():
+            kids = kids.append(self.cloneExprTree(id = d.kids[i]))
+        else:
+            kids = kids.append(d.kids[i])
+        i = i + 1
+    var nd: syntax.DeclNode = d
+    nd.kids = kids
+    nd.typeId = self.substTypeNode(typeId = d.typeId)
+    self.curAst.decls = self.curAst.decls.append(nd)
+    return len(self.curAst.decls) - 1
+; 实例生成：按模板与类型实参拼名，切到模板单元在绑定环境下展开模板体，追加普通顶层函数。
+ensureInstance::self(ti: I32, bindings: Array<String>, typeNames: Array<String>,) -> (String,):
+    var name: String = self.tplNames[ti] + "__tv_"
+    var ni: I32 = 0
+    while ni < len(typeNames):
+        if ni > 0:
+            name = name + "_"
+        name = name + typeNames[ni]
+        ni = ni + 1
+    if expansionHasName(names = self.genNames, name = name) || expansionHasName(names = self.generating, name = name):
+        return name
+    self.generating = self.generating.append(name)
+    self.flushCur()
+    let saved: ElabContext = self.saveContext()
+    let tplU: I32 = self.tplUnits[ti]
+    let declId: I32 = self.tplDecls[ti]
+    self.curU = -1
+    self.setUnit(u = tplU)
+    var envCopy: Array<String> = []
+    var typeCopy: Array<String> = []
+    var bi: I32 = 0
+    while bi < len(bindings):
+        envCopy = envCopy.append(bindings[bi])
+        typeCopy = typeCopy.append(typeNames[bi])
+        bi = bi + 1
+    self.envNames = envCopy
+    self.envTypes = typeCopy
+    self.envMarks = []
+    self.valueNames = []
+    self.scopeMarks = []
+    self.compileTime = true
+    let tdecl: syntax.DeclNode = self.curAst.decls[declId]
+    let tparams: Array<String> = self.tplTypeParams[ti]
+    var newParams: Array<I32> = []
+    self.pushScope()
+    var pi: I32 = 0
+    while pi < len(tdecl.kids):
+        let param: syntax.DeclNode = self.curAst.decls[tdecl.kids[pi]]
+        if syntax.isParamDeclCode(param.kind):
+            let pname: String = self.spanText(start = param.nameStart, end = param.nameEnd)
+            if !expansionHasName(names = tparams, name = pname):
+                self.bindValue(name = pname)
+                newParams = newParams.append(self.cloneParamTree(id = tdecl.kids[pi]))
+        pi = pi + 1
+    var newBody: I32 = -1
+    if tdecl.body >= 0:
+        let cloned: I32 = self.cloneStmtTree(id = tdecl.body)
+        self.elabBlock(id = cloned)
+        newBody = cloned
+    let newType: I32 = self.substTypeNode(typeId = tdecl.typeId)
+    self.popScope()
+    let ns: I32 = self.appendText(text = name)
+    let ne: I32 = len(self.curBytes)
+    var newDecl: syntax.DeclNode = tdecl
+    newDecl.nameStart = ns
+    newDecl.nameEnd = ne
+    newDecl.start = ns
+    newDecl.end = ne
+    var emptyGeneric: Array<I32> = []
+    newDecl.generic = emptyGeneric
+    newDecl.kids = newParams
+    newDecl.typeId = newType
+    newDecl.body = newBody
+    self.curAst.decls = self.curAst.decls.append(newDecl)
+    let newId: I32 = len(self.curAst.decls) - 1
+    self.genNames = self.genNames.append(name)
+    self.genUnits = self.genUnits.append(tplU)
+    self.genDecls = self.genDecls.append(newId)
+    var add: Array<I32> = self.addedItems[tplU]
+    add = add.append(newId)
+    self.addedItems[tplU] = add
+    self.flushCur()
+    self.restoreContext(c = saved)
+    var remaining: Array<String> = []
+    var gi: I32 = 0
+    while gi < len(self.generating):
+        if self.generating[gi] != name:
+            remaining = remaining.append(self.generating[gi])
+        gi = gi + 1
+    self.generating = remaining
+    return name
+; 模板形状预检：未知 `@` 名、位置与实参个数在实例化前就报；字段名与接收者留待逐实例判定。
+validateTemplates::self() -> ():
+    var ti: I32 = 0
+    while ti < len(self.tplNames):
+        let u: I32 = self.tplUnits[ti]
+        let declId: I32 = self.tplDecls[ti]
+        self.setUnit(u = u)
+        let decl: syntax.DeclNode = self.curAst.decls[declId]
+        if decl.body >= 0 && self.isBlockStmtAt(id = decl.body):
+            self.validateTplBlock(blockId = decl.body)
+        ti = ti + 1
+    self.flushCur()
+    return
+validateTplBlock::self(blockId: I32,) -> ():
+    if blockId < 0 || blockId >= self.curAst.stmtCount():
+        return
+    let block: syntax.StmtNode = self.curAst.stmts[blockId]
+    var i: I32 = 0
+    while i < len(block.kids):
+        self.validateTplStmt(id = block.kids[i])
+        i = i + 1
+    return
+validateTplStmt::self(id: I32,) -> ():
+    if id < 0 || id >= self.curAst.stmtCount():
+        return
+    let stmt: syntax.StmtNode = self.curAst.stmts[id]
+    let kind: I32 = stmt.kind
+    if kind == syntax.stmtKindTag(.stmtBlock):
+        self.validateTplBlock(blockId = id)
+        return
+    if kind == syntax.stmtKindTag(.stmtDefer):
+        if len(stmt.kids) > 0:
+            self.validateTplStmt(id = stmt.kids[0])
+        return
+    if kind == syntax.stmtKindTag(.stmtUnroll):
+        if len(stmt.kids) >= 2:
+            let table: I32 = stmt.kids[1]
+            if table >= 0 && table < self.curAst.exprCount() && self.curAst.exprs[table].kind == syntax.exprKindTag(.exprAtBuiltin):
+                let tn: syntax.ExprNode = self.curAst.exprs[table]
+                let bname: String = self.spanText(start = tn.nameStart, end = tn.nameEnd)
+                if bname == "members":
+                    if len(tn.kids) != 1:
+                        let message: diagnosticsModule.Text = diagnosticsModule.textOf("`@{0}` 需要 {1} 个实参，实际给出 {2} 个", [diagnosticsModule.textRaw(bname), diagnosticsModule.textRaw("1"), diagnosticsModule.textRaw(expansionDecimal(value = len(tn.kids)))])
+                        self.addTypeDiagText(code = "E4-066", text = message, start = tn.start, end = tn.end)
+                else:
+                    self.validateTplExpr(id = table, tablePosition = true)
+            else:
+                self.validateTplExpr(id = table, tablePosition = true)
+        if len(stmt.kids) >= 3:
+            self.validateTplBlock(blockId = stmt.kids[2])
+        return
+    let total: I32 = len(stmt.kids)
+    var i: I32 = 0
+    while i < total:
+        let kid: I32 = stmt.kids[i]
+        if self.kidIsStmt(kind = kind, index = i, total = total):
+            if self.isBlockStmtAt(id = kid):
+                self.validateTplBlock(blockId = kid)
+        else:
+            if kid >= 0:
+                self.validateTplExpr(id = kid, tablePosition = false)
+        i = i + 1
+    return
+validateTplExpr::self(id: I32, tablePosition: Bool,) -> ():
+    if id < 0 || id >= self.curAst.exprCount():
+        return
+    let node: syntax.ExprNode = self.curAst.exprs[id]
+    let kind: I32 = node.kind
+    if kind == syntax.exprKindTag(.exprAtBuiltin):
+        let bname: String = self.spanText(start = node.nameStart, end = node.nameEnd)
+        if bname == "members":
+            if !tablePosition:
+                self.addTypeDiagKey(code = "E4-059", key = "`@members` 只能作 `unroll` 的表", start = node.start, end = node.end)
+            return
+        if bname == "field":
+            if len(node.kids) != 2:
+                let message: diagnosticsModule.Text = diagnosticsModule.textOf("`@{0}` 需要 {1} 个实参，实际给出 {2} 个", [diagnosticsModule.textRaw(bname), diagnosticsModule.textRaw("2"), diagnosticsModule.textRaw(expansionDecimal(value = len(node.kids)))])
+                self.addTypeDiagText(code = "E4-066", text = message, start = node.start, end = node.end)
+            if len(node.kids) > 0:
+                let receiver: I32 = self.argValue(id = node.kids[0])
+                if receiver >= 0:
+                    self.validateTplExpr(id = receiver, tablePosition = false)
+            return
+        let message: diagnosticsModule.Text = diagnosticsModule.textOf("未知的 `@` 内建 `{0}`", [diagnosticsModule.textRaw(bname)])
+        self.addTypeDiagText(code = "E4-065", text = message, start = node.start, end = node.end)
+        var i: I32 = 0
+        while i < len(node.kids):
+            let kid: I32 = self.argValue(id = node.kids[i])
+            if kid >= 0:
+                self.validateTplExpr(id = kid, tablePosition = false)
+            i = i + 1
+        return
+    if kind == syntax.exprKindTag(.exprFunction):
+        var i: I32 = 0
+        while i < len(node.kids):
+            let kid: I32 = node.kids[i]
+            if i == len(node.kids) - 1 && self.isBlockStmtAt(id = kid):
+                self.validateTplBlock(blockId = kid)
+            else:
+                self.validateTplExpr(id = kid, tablePosition = false)
+            i = i + 1
+        if node.body >= 0:
+            self.validateTplBlock(blockId = node.body)
+        return
+    if kind == syntax.exprKindTag(.exprTry):
+        if node.body >= 0:
+            self.validateTplBlock(blockId = node.body)
+    var i: I32 = 0
+    while i < len(node.kids):
+        self.validateTplExpr(id = node.kids[i], tablePosition = false)
+        i = i + 1
+    return
+; 实例函数展开：普通函数体按值作用域与编译期环境展开。
+elaborateFunction::self(declId: I32,) -> ():
+    let decl: syntax.DeclNode = self.curAst.decls[declId]
+    if decl.body < 0 || !self.isBlockStmtAt(id = decl.body):
+        return
+    self.compileTime = false
+    var emptyNames: Array<String> = []
+    var emptyTypes: Array<String> = []
+    var emptyMarks: Array<I32> = []
+    var emptyValues: Array<String> = []
+    var emptyScopes: Array<I32> = []
+    self.envNames = emptyNames
+    self.envTypes = emptyTypes
+    self.envMarks = emptyMarks
+    self.valueNames = emptyValues
+    self.scopeMarks = emptyScopes
+    self.pushScope()
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let param: syntax.DeclNode = self.curAst.decls[decl.kids[i]]
+        if syntax.isParamDeclCode(param.kind):
+            self.bindValue(name = self.spanText(start = param.nameStart, end = param.nameEnd))
+        i = i + 1
+    self.elabBlock(id = decl.body)
+    self.popScope()
+    return
+; 单元体处理：模板移出顶层项，普通函数展开，字段与常量值判类型值位。
+elaborateUnitItems::self(u: I32,) -> ():
+    let ast: syntax.Ast = self.curAst
+    var orig: Array<I32> = ast.items
+    var kept: Array<I32> = []
+    var i: I32 = 0
+    while i < len(orig):
+        let declId: I32 = orig[i]
+        let decl: syntax.DeclNode = self.curAst.decls[declId]
+        let kind: I32 = decl.kind
+        if syntax.isFunctionDeclCode(kind):
+            if !self.isTemplateAt(u = u, declId = declId):
+                self.elaborateFunction(declId = declId)
+                kept = kept.append(declId)
+        elif syntax.isImplDeclCode(kind) || syntax.isTraitImplCode(kind):
+            var m: I32 = 0
+            while m < len(decl.kids):
+                let member: syntax.DeclNode = self.curAst.decls[decl.kids[m]]
+                if syntax.isFunctionDeclCode(member.kind):
+                    self.elaborateFunction(declId = decl.kids[m])
+                m = m + 1
+            kept = kept.append(declId)
+        elif syntax.isStructDeclCode(kind) || syntax.isObjectDeclCode(kind) || syntax.isGivenDeclCode(kind):
+            var m: I32 = 0
+            while m < len(decl.kids):
+                let member: syntax.DeclNode = self.curAst.decls[decl.kids[m]]
+                if syntax.isFunctionDeclCode(member.kind):
+                    self.elaborateFunction(declId = decl.kids[m])
+                if syntax.isFieldDeclCode(member.kind) && member.typeId >= 0 && self.containsTypeCur(typeId = member.typeId):
+                    self.addTypeDiagKey(code = "E4-057", key = "类型值只存在于编译期：不能用在这里（运行期位）", start = member.start, end = member.end)
+                m = m + 1
+            kept = kept.append(declId)
+        elif syntax.isEnumDeclCode(kind):
+            var m: I32 = 0
+            while m < len(decl.kids):
+                let member: syntax.DeclNode = self.curAst.decls[decl.kids[m]]
+                if syntax.isVariantDeclCode(member.kind) && member.constantValue >= 0 && member.constantValue < self.curAst.exprCount():
+                    self.elabExpr(id = member.constantValue)
+                if syntax.isFunctionDeclCode(member.kind):
+                    self.elaborateFunction(declId = decl.kids[m])
+                m = m + 1
+            kept = kept.append(declId)
+        elif syntax.isTraitDeclCode(kind):
+            var m: I32 = 0
+            while m < len(decl.kids):
+                let member: syntax.DeclNode = self.curAst.decls[decl.kids[m]]
+                if syntax.isFunctionDeclCode(member.kind):
+                    self.elaborateFunction(declId = decl.kids[m])
+                m = m + 1
+            kept = kept.append(declId)
+        else:
+            kept = kept.append(declId)
+        i = i + 1
+    self.curAst.items = kept
+    return
+; 工作区展开：先验模板形状，再逐单元展开，最后退役模板体并把实例函数挂进顶层项。
+runWorkspace::self() -> ():
+    self.validateTemplates()
+    var u: I32 = 0
+    while u < len(self.units):
+        let unit: module_loader.CompilationUnit = self.units[u]
+        if len(unit.issues) == 0 && !diagnosticsModule.hasError(items = unit.diagnostics):
+            self.setUnit(u = u)
+            self.elaborateUnitItems(u = u)
+        u = u + 1
+    self.flushCur()
+    var ti: I32 = 0
+    while ti < len(self.tplNames):
+        self.setUnit(u = self.tplUnits[ti])
+        let decl: syntax.DeclNode = self.curAst.decls[self.tplDecls[ti]]
+        if decl.body >= 0:
+            self.retireStmtFull(id = decl.body)
+        ti = ti + 1
+    self.flushCur()
+    u = 0
+    while u < len(self.units):
+        self.setUnit(u = u)
+        let ast: syntax.Ast = self.curAst
+        var items: Array<I32> = ast.items
+        var k: I32 = 0
+        while k < len(self.addedItems[u]):
+            items = items.append(self.addedItems[u][k])
+            k = k + 1
+        ast.items = items
+        u = u + 1
+    self.flushCur()
+    return
+
+; 展开入口：整工作区逐单元展开与实例化；结果带展开后的单元与诊断。
+elaborateWorkspace::func(ws: module_loader.WorkspaceUnits,) -> (WorkspaceElaboration,):
+    var flat: Array<module_loader.CompilationUnit> = []
+    var p: I32 = 0
+    while p < len(ws.packages):
+        var u: I32 = 0
+        while u < len(ws.packages[p].units):
+            flat = flat.append(ws.packages[p].units[u])
+            u = u + 1
+        p = p + 1
+    var worker: Elaborator = Elaborator()
+    worker.units = flat
+    worker.prepareTables()
+    worker.runWorkspace()
+    var out: WorkspaceElaboration = WorkspaceElaboration()
+    out.ws.errors = ws.errors
+    out.ws.macros = ws.macros
+    out.ws.skips = ws.skips
+    out.ws.cachedUnits = ws.cachedUnits
+    out.ws.parseMs = ws.parseMs
+    out.ws.cacheReadMs = ws.cacheReadMs
+    out.ws.cacheWriteMs = ws.cacheWriteMs
+    var cursor: I32 = 0
+    p = 0
+    while p < len(ws.packages):
+        var pack: module_loader.PackageUnits = ws.packages[p]
+        var units: Array<CompilationUnit> = []
+        var u: I32 = 0
+        while u < len(ws.packages[p].units) && cursor < len(worker.units):
+            units = units.append(worker.units[cursor])
+            cursor = cursor + 1
+            u = u + 1
+        pack.units = units
+        out.ws.packages = out.ws.packages.append(pack)
+        p = p + 1
+    out.diagnostics = worker.errs
+    return out
+
+; 单元展开结果：展开后的单元与本次诊断。
+(UnitElaboration)
+unit: module_loader.CompilationUnit = module_loader.CompilationUnit()
+diagnostics: Array<diagnosticsModule.Diagnostic> = []
+
+; 单单元展开：语法有错的单元原样返回，其余展开并带回诊断。
+elaborateUnit::func(unit: module_loader.CompilationUnit,) -> (UnitElaboration,):
+    var out: UnitElaboration = UnitElaboration()
+    out.unit = unit
+    if len(unit.issues) > 0 || diagnosticsModule.hasError(items = unit.diagnostics):
+        return out
+    if len(unit.ast.items) == 0 && unit.ast.declCount() == 0:
+        return out
+    var ws: module_loader.WorkspaceUnits = module_loader.WorkspaceUnits()
+    var pack: module_loader.PackageUnits = module_loader.PackageUnits()
+    pack.name = "unit"
+    pack.rootPath = "."
+    pack.units = [unit]
+    ws.packages = [pack]
+    let done: WorkspaceElaboration = elaborateWorkspace(ws = ws)
+    out.unit = done.ws.packages[0].units[0]
+    out.diagnostics = done.diagnostics
+    return out
+
+; 绑定查找：名字逐字相同即命中，答表内下标；未命中答负一。
+expansionBindingIndex::func(map: Array<UnrollBinding>, name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(map):
+        if map[i].name == name:
+            return i
+        i = i + 1
+    return -1

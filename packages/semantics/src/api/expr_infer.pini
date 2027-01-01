@@ -717,6 +717,8 @@ inferNode::func(
         return inferContainer(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = out, bytes = bytes, expected = expected)
     if unit.ast.isSubscriptExpr(node) || unit.ast.isSliceExpr(node):
         return inferIndex(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = out, bytes = bytes)
+    if unit.ast.exprs[node].kind == syntax.exprKindTag(.exprAtBuiltin):
+        return inferAtBuiltin(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, out = out, bytes = bytes)
     if unit.ast.isCastExpr(node):
         ; 转换只改结果类型，操作数的类型仍要落表，否则下游降载查不到。
         let operand: InferResult = inferKids(env = env, unit = unit, unitIndex = unitIndex, node = node, names = names, pool = out.pool, types = out.types, bytes = bytes)
@@ -1696,3 +1698,60 @@ fillExprTypes::func(env: MemberEnv, units: Array<module_loader.CompilationUnit>,
         out.unitMs[declaredAt] = out.unitMs[declaredAt] + declared.unitMs[declaredAt]
         declaredAt = declaredAt + 1
     return out
+
+; `@` 内建实参值：带标签实参取标签下的值，其余取自身。
+atBuiltinArgValue::func(unit: module_loader.CompilationUnit, id: I32,) -> (I32,):
+    if id < 0 || id >= unit.ast.exprCount():
+        return -1
+    if unit.ast.isLabeledArgument(id):
+        return unit.ast.childOf(id = id, index = 0)
+    return id
+
+; 字符串字面量取值：去两端引号后按 UTF-8 解码；未闭合答空串。
+atBuiltinStringValue::func(bytes: Array<U8>, start: I32, end: I32,) -> (String,):
+    if start < 0 || end <= start + 1:
+        return ""
+    var at: I32 = start
+    var stop: I32 = end
+    if at < len(bytes) && (bytes[at] as I32) == 34:
+        at = at + 1
+    if stop > at && stop <= len(bytes) && (bytes[stop - 1] as I32) == 34:
+        stop = stop - 1
+    return decodeRange(bytes = bytes, start = at, end = stop)
+
+; `@field(值, 名)` 推断：结果类型即该字段类型；接收者或名字不成立时留未定。
+inferAtBuiltin::func(
+    env: MemberEnv,
+    unit: module_loader.CompilationUnit,
+    unitIndex: I32,
+    node: I32,
+    names: NameTable,
+    out: InferResult,
+    bytes: Array<U8>,
+) -> (InferResult,):
+    var done: InferResult = out
+    let expr: ExprNode = unit.ast.exprAt(node)
+    let bname: String = decodeRange(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    if bname != "field" || len(expr.kids) != 2:
+        return done
+    let receiverId: I32 = atBuiltinArgValue(unit = unit, id = expr.kids[0])
+    let inner: InferResult = inferNode(env = env, unit = unit, unitIndex = unitIndex, node = receiverId, names = names, pool = done.pool, types = done.types, bytes = bytes, expected = noExpectation())
+    done.pool = inner.pool
+    done.types = inner.types
+    if inner.typeId < 0:
+        return done
+    let nameId: I32 = atBuiltinArgValue(unit = unit, id = expr.kids[1])
+    if nameId < 0:
+        return done
+    let nameNode: ExprNode = unit.ast.exprAt(nameId)
+    if nameNode.kind != syntax.exprKindTag(.exprString):
+        return done
+    let fieldName: String = atBuiltinStringValue(bytes = bytes, start = nameNode.start, end = nameNode.end)
+    let access: MemberAccess = memberAccess(receiver = inner.typeId, name = fieldName, isTypeName = false, owner = names.owner, file = unit.path, offset = expr.start)
+    let result: MemberResult = checkMember(env = probeEnv(env = env, pool = done.pool), access = access)
+    done.pool = result.pool
+    if result.failed:
+        return done
+    done.typeId = result.typeId
+    done.types = writeExprType(table = done.types, unit = unitIndex, node = node, typeId = done.typeId)
+    return done

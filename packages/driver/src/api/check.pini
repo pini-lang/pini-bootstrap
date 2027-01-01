@@ -402,6 +402,11 @@ exprBundleWith::func(
         while i < len(one):
             out.diagnostics = out.diagnostics.append(one[i])
             i = i + 1
+        let builtins: Array<Diagnostic> = semantics.checkAtBuiltinDiagnostics(env = env, unitIndex = u, types = types)
+        i = 0
+        while i < len(builtins):
+            out.diagnostics = out.diagnostics.append(builtins[i])
+            i = i + 1
         i = 0
         while i < len(check.gaps):
             out.gaps = out.gaps.append(check.gaps[i])
@@ -942,6 +947,7 @@ plan: package.BuildPlan = BuildPlan()
 units: module_loader.WorkspaceUnits = WorkspaceUnits()
 packages: I32 = 0
 ok: Bool = false
+faults: Array<diagnosticsModule.Diagnostic> = []
 
 ; 入口装载：目录走计划与工作区装载，单文件走单文件通道；两路都在这里定包数。
 loadEntry::func(root: String, stdlib: module_loader.StdlibOption, includeTests: Bool,) -> (EntryUnits,):
@@ -955,10 +961,17 @@ loadEntry::func(root: String, stdlib: module_loader.StdlibOption, includeTests: 
         out.units = module_loader.loadWorkspaceGroupedSemantic(plan, stdlib = stdlib)
         out.packages = plan.packageCount()
         out.ok = true
+        let done: semantics.WorkspaceElaboration = semantics.elaborateWorkspace(ws = out.units)
+        out.units = done.ws
+        out.faults = done.diagnostics
         return out
     out.units = module_loader.loadFileGrouped(path = root, stdlib = stdlib)
     out.packages = len(out.units.packages)
     out.ok = out.packages > 0
+    if out.ok:
+        let done: semantics.WorkspaceElaboration = semantics.elaborateWorkspace(ws = out.units)
+        out.units = done.ws
+        out.faults = done.diagnostics
     return out
 
 ; 带目标的入口装载：入口是工作区根且目标命中成员包时，只装该包的依赖闭包。
@@ -983,6 +996,9 @@ loadEntryTargetedMany::func(root: String, targets: Array<String>, stdlib: module
     out.units = module_loader.loadWorkspaceGroupedSemantic(closure, stdlib = stdlib)
     out.packages = closure.packageCount()
     out.ok = true
+    let done: semantics.WorkspaceElaboration = semantics.elaborateWorkspace(ws = out.units)
+    out.units = done.ws
+    out.faults = done.diagnostics
     return out
 
 ; 画像落盘：环境变量 PINI_CHECK_PROFILE 非空时写构建目录，仅调试读数，不参与判定。
@@ -1030,7 +1046,7 @@ checkWorkspace::func(root: String, stdlib: module_loader.StdlibOption, strict: B
         return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [], language = language)
     if !entry.ok:
         return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [], language = language)
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, withDrift = true, stdlib = stdlib, loadMs = loadMs, language = language)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = strict, withDrift = true, stdlib = stdlib, loadMs = loadMs, language = language, faults = entry.faults)
 
 ; 构建与测试门禁：按同一套检查链判语义和类型，不判接口台账漂移；台账由构建自己改写。
 ; 目标非空时只装这些包的依赖闭包，与测试装配的收窄范围一致。
@@ -1042,7 +1058,7 @@ checkWorkspaceForGate::func(root: String, stdlib: module_loader.StdlibOption, in
         return finishReport(root = root, packages = 0, diagnostics = planDiagnostics(entry.plan), units = [], language = language)
     if !entry.ok:
         return finishReport(root = root, packages = 0, diagnostics = loadDiagnostics(entry.units), units = [], language = language)
-    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = false, withDrift = false, stdlib = stdlib, loadMs = loadMs, language = language)
+    return checkUnits(root = root, ws = entry.units, packages = entry.packages, plan = entry.plan, strict = false, withDrift = false, stdlib = stdlib, loadMs = loadMs, language = language, faults = entry.faults)
 
 ; 检查主体：装载之后的全部阶段；包图由调用方给，单文件与工作区共用这一条链。
 ; `strict` 只加严格类型的缺口，其余阶段的判据与默认模式逐条相同。
@@ -1056,6 +1072,7 @@ checkUnits::func(
     stdlib: module_loader.StdlibOption,
     loadMs: I32,
     language: diagnosticsModule.Language,
+    faults: Array<diagnosticsModule.Diagnostic>,
 ) -> (WorkspaceReport,):
     let totalStart: I64 = module_loader.loadClockMillis()
     let units: Array<CompilationUnit> = collectWorkspaceUnits(ws)
@@ -1090,6 +1107,12 @@ checkUnits::func(
         i = i + 1
     if errorCountOf(items = diagnostics) > 0:
         return finishReport(root = root, packages = packages, diagnostics = diagnostics, units = units, language = language)
+    var faultRows: Array<Diagnostic> = faults
+    sliceable = appendDiags(items = sliceable, extra = faultRows)
+    i = 0
+    while i < len(faultRows):
+        diagnostics = diagnostics.append(faultRows[i])
+        i = i + 1
     let envStart: I64 = module_loader.loadClockMillis()
     let build: EnvBuild = buildEnv(units = units, packages = ws.packages)
     let envMs: I32 = (module_loader.loadClockMillis() - envStart) as I32

@@ -229,24 +229,27 @@ printDiagnosticList::func(items: Array<diagnosticsModule.Diagnostic>, text: supp
         i = i + 1
     return
 
-; 展开打印：解析通过后跑 unroll 展开再按树打印，注释不进产物；错误按码与位置报出。
+; 展开打印：先跑完整检查，检查通过再按展开后的树打印，注释不进产物。
 runExpand::func(path: String, language: diagnosticsModule.Language,) -> ():
     if !exists(path) || isDir(path):
         print("Error: 源文件不存在：" + path)
         assert(false, "展开未生成")
         return
-    let normalized: String = syntaxModule.printFoldNewlines(readFile(path))
-    let source: SourceText = support.makeSourceText(normalized)
-    let parsed: ParseResult = syntaxModule.parseFile(text = normalized, file = path)
-    if diagnosticsModule.hasError(items = parsed.diagnostics):
-        printDiagnosticList(items = parsed.diagnostics, text = source, language = language)
-        assert(false, "展开前的解析未通过")
+    let noStdlib: module_loader.StdlibOption = module_loader.stdlibOff()
+    let report: WorkspaceReport = checkWorkspace(root = path, stdlib = noStdlib, strict = false, language = language)
+    if report.errorCount > 0 || report.exitCode != 0:
+        if len(report.text) > 0:
+            print(report.text)
+        assert(false, "展开前检查未通过")
         return
-    let bytes: Array<U8> = tempUtf8Bytes(normalized)
-    let expanded: ExpandOutcome = syntaxModule.expandUnrolls(ast = parsed.ast, bytes = bytes)
-    if len(expanded.errors) > 0:
-        printDiagnosticList(items = syntaxModule.unrollFaultDiagnostics(errors = expanded.errors, path = path), text = source, language = language)
-        assert(false, "展开未通过")
+    let loaded: module_loader.WorkspaceUnits = module_loader.loadFileGrouped(path = path, stdlib = noStdlib)
+    let done: semantics.WorkspaceElaboration = semantics.elaborateWorkspace(ws = loaded)
+    if len(done.ws.packages) == 0 || len(done.ws.packages[0].units) == 0:
+        print("Error: 源文件装载失败：" + path)
+        assert(false, "展开未生成")
         return
-    printWithoutTrailingNewline(text = syntaxModule.printExpandedModule(ast = expanded.ast, bytes = bytes, source = source))
+    let unit: CompilationUnit = done.ws.packages[0].units[0]
+    let source: SourceText = support.makeSourceText(unit.text)
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    printWithoutTrailingNewline(text = syntaxModule.printExpandedModule(ast = unit.ast, bytes = bytes, source = source))
     return
