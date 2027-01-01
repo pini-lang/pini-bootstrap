@@ -104,6 +104,14 @@ local hover = request(app_buf, "textDocument/hover", {
 })
 check("hover", hover and vim.inspect(hover):find("距离：库侧函数", 1, true) ~= nil, vim.inspect(hover))
 
+local alias_pos = find_pos(app_lines, "辅助.距离", 3)
+local alias_hover = request(app_buf, "textDocument/hover", {
+  textDocument = { uri = vim.uri_from_bufnr(app_buf) },
+  position = alias_pos,
+})
+check("alias-doc", alias_hover and vim.inspect(alias_hover):find("辅助：跨包距离函数所在模块。", 1, true) ~= nil,
+  vim.inspect(alias_hover))
+
 local def = request(app_buf, "textDocument/definition", {
   textDocument = { uri = vim.uri_from_bufnr(app_buf) },
   position = usage,
