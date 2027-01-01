@@ -1,5 +1,5 @@
 -- tools/lsp-nvim-smoke.lua — Neovim 内置 LSP 客户端的全链路冒烟驱动。
--- 用例：打开夹具工作区，跑诊断、悬停、补全、签名、跳转、格式化与重命名；任一判据不符非零退出。
+-- 用例：打开夹具工作区，跑诊断、悬停、补全、签名（含文档注释）、语义记号、跳转、格式化与重命名；任一判据不符非零退出。
 
 local root = vim.env.PINI_LSP_WORKSPACE
 local bin = vim.env.PINI_LSP_BIN
@@ -127,6 +127,24 @@ local sig = request(app_buf, "textDocument/signatureHelp", {
 })
 local sig_text = vim.inspect(sig)
 check("signature", sig_text:find("距离(a: I32, b: I32)", 1, true) ~= nil, sig_text:sub(1, 300))
+check("signature-doc", sig_text:find("documentation", 1, true) ~= nil
+  and sig_text:find("距离：库侧函数", 1, true) ~= nil, sig_text:sub(1, 400))
+
+-- 语义记号五元组：类型 14 为 comment，修饰位 32 为 documentation。
+local tokens = request(app_buf, "textDocument/semanticTokens/full", {
+  textDocument = { uri = vim.uri_from_bufnr(app_buf) },
+})
+local data = tokens and tokens.data or {}
+local has_doc_token, has_plain_comment = false, false
+for i = 1, #data - 4, 5 do
+  if data[i + 3] == 14 and data[i + 4] == 32 then
+    has_doc_token = true
+  end
+  if data[i + 3] == 14 and data[i + 4] == 0 then
+    has_plain_comment = true
+  end
+end
+check("semantic-doc-modifier", has_doc_token and has_plain_comment, vim.inspect(tokens):sub(1, 300))
 
 local symbols = request(app_buf, "textDocument/documentSymbol", {
   textDocument = { uri = vim.uri_from_bufnr(app_buf) },
