@@ -423,6 +423,67 @@ pTestRequest::func(_id: I32, _method: String, _uri: String, _positionJson: Strin
     assert(lenses.contains("处引用"), "代码透镜应带引用计数，实得：" + lenses)
     return
 
+; 语义数据解码：取响应里 data 数组的数字串，按逗号切成整数表。
+pTestSemanticData::func(_response: String,) -> (Array<I32>,):
+    var out: Array<I32> = []
+    let at: I32 = _response.indexOf("\"data\":[")
+    if at < 0:
+        return out
+    let rest: String = _response.substring(at + 8, len(_response))
+    let close: I32 = rest.indexOf("]")
+    if close < 0:
+        return out
+    let body: String = rest.slice(0, close)
+    var cur: String = ""
+    var i: I32 = 0
+    while i < len(body):
+        let ch: String = body.slice(i, i + 1)
+        if ch == ",":
+            out = out.append(parseDecimal(cur))
+            cur = ""
+        else:
+            cur = cur + ch
+        i = i + 1
+    if len(cur) > 0:
+        out = out.append(parseDecimal(cur))
+    return out
+
+; 语义记号判定：五元组按固定步长扫，命中同一类型与修饰位答真。
+pTestHasSemanticMods::func(_data: Array<I32>, _tokenType: I32, _mods: I32,) -> (Bool,):
+    var i: I32 = 0
+    while i + 4 < len(_data):
+        if _data[i + 3] == _tokenType && _data[i + 4] == _mods:
+            return true
+        i = i + 5
+    return false
+
+; 文档注释矩阵：字段、方法与类型悬停带文档，签名帮助带文档，语义记号区分文档注释。
+文档注释矩阵::test() -> ():
+    let root: String = semRootDir()
+    let server: LspServer = pTestOpenSemantic(root)
+    let appText: String = normalizeLineEndings(readFile(root + "/app/src/api/main.pini"))
+    let libText: String = normalizeLineEndings(readFile(root + "/lib/src/api/main.pini"))
+    let appUri: String = semDocUri("app/src/api/main.pini")
+    let libUri: String = semDocUri("lib/src/api/main.pini")
+    let fieldPos: String = pTestPosJson(appText, "点值.", 7)
+    let fieldHover: String = firstOutput(handleIncomingBody(server, pTestRequest(40, "textDocument/hover", appUri, fieldPos)))
+    assert(fieldHover.contains("横坐标：只属应用侧点。"), "字段悬停应带文档注释，实得：" + fieldHover)
+    let methodPos: String = pTestPosJson(appText, "取横::self", 0)
+    let methodHover: String = firstOutput(handleIncomingBody(server, pTestRequest(41, "textDocument/hover", appUri, methodPos)))
+    assert(methodHover.contains("取横：应用侧方法引用同名成员。"), "方法悬停应带文档注释，实得：" + methodHover)
+    let typePos: String = pTestPosJson(libText, "(库点)", 1)
+    let typeHover: String = firstOutput(handleIncomingBody(server, pTestRequest(42, "textDocument/hover", libUri, typePos)))
+    assert(typeHover.contains("库点：携带横坐标字段。"), "类型悬停应带文档注释，实得：" + typeHover)
+    let callPos: String = pTestPosJson(appText, "辅助.距离(", 14)
+    let sig: String = firstOutput(handleIncomingBody(server, pTestRequest(44, "textDocument/signatureHelp", appUri, callPos)))
+    assert(sig.contains("\"documentation\"") && sig.contains("距离：库侧函数"), "签名帮助应带文档注释，实得：" + sig)
+    let tokenReq: String = "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"" + appUri + "\"}}}"
+    let tokens: String = firstOutput(handleIncomingBody(server, tokenReq))
+    let data: Array<I32> = pTestSemanticData(tokens)
+    assert(pTestHasSemanticMods(data, 14, 32), "文档注释应带 documentation 修饰位，实得：" + tokens)
+    assert(pTestHasSemanticMods(data, 14, 0), "行注释不应带修饰位，实得：" + tokens)
+    return
+
 ; 降级与显式索引：打开只标脏、语义请求快速降级，显式索引后才给语义结果与诊断。
 降级与显式索引::test() -> ():
     let root: String = semRootDir()

@@ -11,7 +11,7 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | 生命周期 | `initialize`、`initialized`、`shutdown`、`exit`、`$/cancelRequest`（命中在途索引命令时在检查点取消） |
 | 文档同步 | `textDocument/didOpen`、`textDocument/didChange`（增量与全量）、`textDocument/didSave`、`textDocument/didClose` |
 | 符号 | `textDocument/documentSymbol` |
-| 语义高亮 | `textDocument/semanticTokens/full`、`textDocument/semanticTokens/range` |
+| 语义高亮 | `textDocument/semanticTokens/full`、`textDocument/semanticTokens/range`（注释记 comment，文档注释带 `documentation` 修饰位） |
 | 代码折叠 | `textDocument/foldingRange` |
 | 选区范围 | `textDocument/selectionRange` |
 | 文档链接 | `textDocument/documentLink` |
@@ -22,7 +22,7 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | 符号 | `workspace/symbol`（工作区符号模糊子串检索） |
 | 重命名 | `textDocument/prepareRename`、`textDocument/rename`（跨文件编辑构造，区分同名不同符号） |
 | 补全 | `textDocument/completion`（成员、局部、导入、顶层、内建与关键字）、`completionItem/resolve` |
-| 签名帮助 | `textDocument/signatureHelp`（形参标签与活动实参） |
+| 签名帮助 | `textDocument/signatureHelp`（形参标签、活动实参与声明文档） |
 | 内联提示 | `textDocument/inlayHint`（未标注局部类型与位置实参形参名） |
 | 代码透镜 | `textDocument/codeLens`（顶层声明引用计数） |
 | 代码操作 | `textDocument/codeAction`（补类型标注快速修复与重建索引源码动作） |
@@ -51,6 +51,10 @@ Pini 语言服务可执行，源码为与 `stdlib/` 平级的顶层包 `lsp/`，
 | `inlayHints`、`snippetSupport`、`diagnosticMode` | 各自缺省 | 内联提示、补全片段与拉取诊断模式开关 |
 
 快照未就绪或脏期间，语义请求（悬停、跳转、引用、重命名、补全、签名、内联提示、代码透镜、代码操作修复、工作区符号、命令补标注与测试扫描）快速降级为空结果，不阻塞消息循环；补全在未就绪时回退文档记号与关键字；脏期间只读语义读上一份已发布快照；拉取式诊断在此时只回语法快照结果并更新结果编号，`workspace/diagnostic` 带 `partialResultToken` 时按批经 `$/progress` 流式回报部分结果；语法层能力（文档符号、折叠、选区、文档链接、语义记号、格式化）与打开文档的语法诊断不依赖快照。
+
+### 文档注释
+
+行首（允许缩进）独占一行的 `#` 注释是文档注释：紧邻声明上方连续若干行归属该声明，空行、`;` 行注释或其他内容行断开。每行去掉行首空白、`#` 与紧随的一个可选空格后为正文，行尾空白不计，多行按原序以换行拼接；正文按 Markdown 解释。悬停、补全与签名帮助都带该正文，语义记号对文档注释加 `documentation` 修饰位；`;` 行注释与行中 `#` 不算文档注释。
 
 ### 磁盘索引缓存
 
