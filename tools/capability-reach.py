@@ -55,7 +55,10 @@ def produced_kinds():
 
 
 def emitted_tags():
-    text = BODIES.read_text(encoding="utf-8")
+    text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(BODIES.parent.glob("bodies*.pini"))
+    )
     tags = {int(tag) for tag in re.findall(r"node\.kind == (\d+)", text)}
     by_name = {name.lower(): tag for tag, name, _ in contract_entries()}
     for kind in re.findall(r"ir(?:Expr|Stmt)Tag\(\.(ir[A-Z]\w+)\)", text):

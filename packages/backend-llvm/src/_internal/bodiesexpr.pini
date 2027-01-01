@@ -1,0 +1,812 @@
+; 表达式内核与比较分派：先发子节点再发本节点，二元与枚举/元组比较在此成形。
+[bodiesexpr::import]
+semantics = "../../../semantics"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
+diagnosticsModule = "../../../diagnostics"
+
+; 表达式内核：先发子节点，再发本节点；值串交给上层拼指令。
+emitExprCore::func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    out.text = "0"
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("悬空表达式"))
+        return out
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    if node.kind == ir.irExprTag(.irIntConst):
+        out.text = int64Text(node.intValue)
+        return out
+    if node.kind == ir.irExprTag(.irFloatConst):
+        out.text = ir.floatConstantText(node.floatValue)
+        return out
+    if node.kind == ir.irExprTag(.irBoolConst):
+        let flag: I32 = node.intValue as I32
+        if flag != 0:
+            out.text = "true"
+        else:
+            out.text = "false"
+        return out
+    if node.kind == ir.irExprTag(.irLoad):
+        let slot: I32 = node.intValue as I32
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        var addr: String = slotNameOf(ctx = out.ctx, slot = slot)
+        if capturedFormedSlot(ctx = out.ctx, slot = slot):
+            let cellAt: I32 = out.ctx.temp
+            out.ctx.temp = cellAt + 1
+            let cell: String = tempName(index = cellAt)
+            appendLine(sink = out.ctx.lines, text = "  " + cell + " = load ptr, ptr " + addr)
+            addr = cell
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = load " + typeName + ", ptr " + addr)
+        out.text = name
+        return out
+    if node.kind == ir.irExprTag(.irBinary):
+        return emitBinary(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irUnary):
+        return emitUnary(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irStringConst):
+        let value: String = ir.textAt(module = module, id = node.text)
+        let at: I32 = internString(pool = out.ctx.strings, value = value)
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        out.text = stringValue(lines = out.ctx.lines, pool = out.ctx.strings, index = at, temp = id)
+        return out
+    if node.kind == ir.irExprTag(.irCall):
+        let callee: String = ir.textAt(module = module, id = node.text)
+        match callee:
+            case "Dictionary.toArray":
+                return emitDictToArray(out = out, module = module, node = node)
+            case "Set.toArray":
+                return emitSetToArray(out = out, module = module, node = node)
+            case "Slice.toArray":
+                return emitSliceToArray(out = out, module = module, node = node)
+            ; 通道构造与多路等待按节点类型整体装配，不走接收者类别查表。
+            case "Chan":
+                return emitChanNew(ctx = out.ctx, module = module, node = node)
+            case "select":
+                return emitChanSelect(ctx = out.ctx, module = module, node = node)
+        let row: BuiltinEntry = builtinLookup(table = out.ctx.builtins, name = callee, receiver = receiverTagOf(module = module, node = node))
+        if len(row.symbol) > 0:
+            return emitBuiltinCall(out = out, module = module, node = node, row = row)
+        var symbol: String = ir.mangleName(name = callee)
+        let target: I32 = findIrFunctionIndex(module = module, name = callee)
+        if target >= 0:
+            symbol = ir.mangleName(name = module.functions[target].name)
+        if target >= 0 && typeTagAt(module = module, typeId = node.typeId) == ir.irFutureTypeTag():
+            ; 站点类型是任务句柄：这条调用是派发，不是直呼。
+            return emitTaskSpawn(out = out, module = module, node = node, target = target)
+        var declaredAt: I32 = -1
+        if target < 0:
+            declaredAt = ir.findExternFunction(module = module, name = callee)
+            ; 数学内建的落点：模块没显式声明同名外部函数时改走 LLVM 内建，目标不连数学库。
+            if declaredAt < 0:
+                match callee:
+                    case "abs":
+                        return emitAbsCall(ctx = out.ctx, module = module, node = node)
+                    case "sqrt":
+                        return emitDirectCall(ctx = out.ctx, module = module, node = node, symbol = "llvm.sqrt.f64")
+                    case "sin":
+                        return emitDirectCall(ctx = out.ctx, module = module, node = node, symbol = "llvm.sin.f64")
+                    case "cos":
+                        return emitDirectCall(ctx = out.ctx, module = module, node = node, symbol = "llvm.cos.f64")
+                    case "tan":
+                        return emitTanCall(ctx = out.ctx, module = module, node = node)
+                    case "min":
+                        return emitMinMaxCall(ctx = out.ctx, module = module, node = node, isMin = true)
+                    case "max":
+                        return emitMinMaxCall(ctx = out.ctx, module = module, node = node, isMin = false)
+            ; 数组末位两名成员：运行时只给长度与取元素，两段在此拼成。
+            if callee == "Array.last":
+                return emitArrayLastCall(ctx = out.ctx, module = module, node = node)
+            if callee == "Array.pop":
+                return emitArrayPopCall(ctx = out.ctx, module = module, node = node)
+            declaredAt = ir.findExternFunction(module = module, name = callee)
+            if declaredAt < 0 && len(externSignature(name = callee)) == 0:
+                out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("外部调用 {0}", [diagnosticsModule.textRaw(callee)]))
+                return out
+            symbol = runtimeSymbolOf(name = callee)
+            useExtern(use = out.ctx.externs, name = symbol)
+        var args: String = ""
+        var i: I32 = 0
+        while i < len(node.kids):
+            let one: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[i])
+            out.ctx = one.ctx
+            let fromType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId
+            var argType: I32 = fromType
+            if target >= 0 && i < len(module.functions[target].params):
+                argType = module.functions[target].params[i].typeId
+            elif declaredAt >= 0 && i < len(module.externs[declaredAt].params):
+                ; 外部签名是实参形状的唯一出处：C 函数指针位要的是裸指针，不是闭包聚合。
+                argType = module.externs[declaredAt].params[i]
+            if i > 0:
+                args = args + ", "
+            if declaredAt >= 0 && i < len(module.externs[declaredAt].params) && typeTagAt(module = module, typeId = argType) == ir.irTypeTag(.irTypeFunction):
+                ; C 函数指针位：直接交具名函数的代码符号，闭包协议在 C 侧不存在。
+                let argNode: IrNode = ir.irNodeAt(pool = module.nodes, id = node.kids[i])
+                var handed: String = ""
+                if argNode.kind == ir.irExprTag(.irFunctionValue):
+                    let adapterName: String = ir.textAt(module = module, id = argNode.text)
+                    let adapterAt: I32 = findIrFunctionIndex(module = module, name = adapterName)
+                    if adapterAt >= 0 && len(module.functions[adapterAt].adapterTarget) > 0:
+                        handed = "ptr @" + ir.mangleName(name = module.functions[adapterAt].adapterTarget)
+                if len(handed) == 0:
+                    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("C 函数指针位只收具名函数"))
+                    out.text = ""
+                    return out
+                args = args + handed
+            else:
+                let shaped: ExprOut = storeValue(ctx = out.ctx, module = module, text = one.text, fromType = fromType, toType = argType)
+                out.ctx = shaped.ctx
+                if target >= 0 && isDeinitFunction(name = symbol):
+                    ; 析构的 self 是借出：调用方不交份额，方法出口也不还，两端成对。
+                    out.ctx = adoptValue(ctx = out.ctx, module = module, name = shaped.text, typeId = argType, adopt = 0)
+                elif target >= 0:
+                    ; 形参归被调方所有：账上有就交出去，没有就另留一份，否则返回后被调方读到的是空壳。
+                    out.ctx = adoptValue(ctx = out.ctx, module = module, name = shaped.text, typeId = argType, adopt = 1)
+                args = args + llvmTypeName(pool = module.types, typeId = argType) + " " + shaped.text
+            i = i + 1
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        let retType: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+        var callType: String = ""
+        if declaredAt >= 0 && module.externs[declaredAt].isVarargs:
+            callType = "("
+            var pi: I32 = 0
+            let fixed: Array<I32> = module.externs[declaredAt].params
+            while pi < len(fixed):
+                if pi > 0:
+                    callType = callType + ", "
+                callType = callType + llvmTypeName(pool = module.types, typeId = fixed[pi])
+                pi = pi + 1
+            if len(fixed) > 0:
+                callType = callType + ", "
+            callType = callType + "...)"
+        var head: String = "  call void "
+        if retType != "void":
+            head = "  " + name + " = call " + retType + " "
+        if len(callType) > 0:
+            appendLine(sink = out.ctx.lines, text = head + callType + " @" + symbol + "(" + args + ")")
+        else:
+            appendLine(sink = out.ctx.lines, text = head + "@" + symbol + "(" + args + ")")
+        if retType == "void":
+            out.text = ""
+        else:
+            out.text = name
+        return out
+    if node.kind == ir.irExprTag(.irPrintCall):
+        out.ctx = emitPrintArgs(ctx = out.ctx, module = module, ids = node.kids, spaced = false)
+        out.text = ""
+        return out
+    if node.kind == ir.irExprTag(.irPrintMulti):
+        out.ctx = emitPrintArgs(ctx = out.ctx, module = module, ids = node.kids, spaced = true)
+        out.text = ""
+        return out
+    if node.kind == ir.irExprTag(.irAssertCall):
+        out.ctx = emitAssert(ctx = out.ctx, module = module, node = node, nodeId = nodeId)
+        out.text = ""
+        return out
+    if node.kind == ir.irExprTag(.irPanicCall):
+        out.ctx = emitPanicValue(ctx = out.ctx, module = module, node = node, nodeId = nodeId)
+        out.text = ""
+        return out
+    if node.kind == ir.irExprTag(.irConstantEnumText):
+        return emitConstantEnumText(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irResultConstruct):
+        return emitResultConstruct(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irOptionalConstruct):
+        return emitOptionalConstruct(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irOptionalGet):
+        return emitOptionalGet(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irJoin):
+        return emitTaskJoin(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irGivenInstance):
+        return emitGivenInstance(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irArrayLiteral):
+        return emitArrayLiteral(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irDictLiteral):
+        return emitDictLiteral(out = out, module = module, node = node, el = EmitLiterals())
+    if node.kind == ir.irExprTag(.irSetLiteral):
+        return emitSetLiteral(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irSubscriptGet):
+        return emitSubscriptGet(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irLenCall):
+        if len(node.kids) == 0:
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("长度缺实参"))
+            return out
+        let tag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+        let row: BuiltinEntry = builtinLookup(table = out.ctx.builtins, name = "len", receiver = tag)
+        if len(row.symbol) == 0:
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("长度不支持 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
+            return out
+        return emitHandleCount(ctx = out.ctx, module = module, argId = node.kids[0], symbol = row.symbol)
+    if node.kind == ir.irExprTag(.irSliceCall):
+        return emitSliceCall(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irTupleConstruct):
+        return emitTupleConstruct(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irTupleIndexGet):
+        return emitTupleIndexGet(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irConstruct):
+        return emitConstruct(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irEnumConstruct):
+        return emitEnumConstruct(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irFieldGet):
+        return emitFieldGet(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irStringCase):
+        if node.op == 1:
+            return emitStringUnaryCall(out = out, module = module, node = node, symbol = "pini_string_upper")
+        return emitStringUnaryCall(out = out, module = module, node = node, symbol = "pini_string_lower")
+    if node.kind == ir.irExprTag(.irStringContains):
+        return emitStringPairCall(out = out, module = module, node = node, symbol = "pini_string_contains", asBool = true)
+    if node.kind == ir.irExprTag(.irStringSubstring):
+        return emitStringSubstring(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irStringSplit):
+        return emitStringPairCall(out = out, module = module, node = node, symbol = "pini_string_split", asBool = false)
+    if node.kind == ir.irExprTag(.irArrayJoin):
+        return emitArrayJoin(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irInterpString):
+        return emitInterp(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irStringTrimLeft):
+        return emitStringUnaryCall(out = out, module = module, node = node, symbol = "pini_string_trim_left")
+    if node.kind == ir.irExprTag(.irStringTrimRight):
+        return emitStringUnaryCall(out = out, module = module, node = node, symbol = "pini_string_trim_right")
+    if node.kind == ir.irExprTag(.irStringIndexOf):
+        return emitStringPairCall(out = out, module = module, node = node, symbol = "pini_string_index_of", asBool = false)
+    if node.kind == ir.irExprTag(.irShortCircuit):
+        return emitShortCircuit(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irEnumTagGet):
+        return emitEnumTagGet(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irEnumPayloadGet):
+        return emitEnumPayloadGet(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irPointerLoad):
+        return emitPointerLoad(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irPointerStore):
+        return emitPointerStore(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irFunctionValue):
+        return emitFunctionValue(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irIndirectCall):
+        return emitIndirectCall(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irClosureLiteral):
+        return emitClosureLiteral(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irLazyRefConstruct):
+        return emitLazyRefConstruct(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irLazyRefValue):
+        return emitLazyRefValue(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irWeakRefConstruct):
+        return emitWeakRefConstruct(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irWeakRefValue):
+        return emitWeakRefValue(out = out, module = module, node = node)
+    if node.kind == ir.irExprTag(.irUnownedRefConstruct) || node.kind == ir.irExprTag(.irUnownedRefValue):
+        ; 无主引用不产生指令：构造与解引用都只是同一个对象指针的搬运。
+        return emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+    match node.kind:
+        case 31:
+            return emitAddressOfVar(out = out, node = node)
+        case 32:
+            return emitFileWrite(out = out, module = module, node = node, symbol = "pini_write_file")
+        case 33:
+            return emitFileRead(out = out, module = module, node = node)
+        case 34:
+            return emitReadLine(out = out, module = module)
+        case 35:
+            return emitFileWrite(out = out, module = module, node = node, symbol = "pini_append_file")
+        case 36:
+            return emitTryReadCall(ctx = out.ctx, module = module, node = node, symbol = "pini_try_read_file")
+        case 37:
+            return emitTryUnitWrite(out = out, module = module, node = node, symbol = "pini_try_write_file")
+        case 38:
+            return emitTryUnitWrite(out = out, module = module, node = node, symbol = "pini_try_append_file")
+        case 54:
+            return emitForeignDataAddress(out = out, module = module, node = node)
+        case 65:
+            useExtern(use = out.ctx.externs, name = "pini_task_is_cancelled")
+            let rawAt: I32 = out.ctx.temp
+            out.ctx.temp = rawAt + 1
+            let raw: String = tempName(index = rawAt)
+            appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i32 @pini_task_is_cancelled()")
+            let flagAt: I32 = out.ctx.temp
+            out.ctx.temp = flagAt + 1
+            let flag: String = tempName(index = flagAt)
+            appendLine(sink = out.ctx.lines, text = "  " + flag + " = icmp ne i32 " + raw + ", 0")
+            out.text = flag
+            return out
+    out.ctx = addGap(ctx = out.ctx, gap = nodeGap(ctx = out.ctx, kind = node.kind))
+    return out
+
+; 操作数类型：比较取两侧较宽的一方（结果本身是布尔，不能拿节点类型）；其余取节点类型。
+; 窄的一侧到这里补成显式扩展，指令两侧与声明宽度才一致。
+binaryOperandType::func(module: ir.IrModule, node: ir.IrNode,) -> (I32,):
+    if node.op < 6 || node.op > 11:
+        return node.typeId
+    let leftType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let rightType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+    let leftWidth: I32 = intWidthOf(tag = typeTagAt(module = module, typeId = leftType))
+    let rightWidth: I32 = intWidthOf(tag = typeTagAt(module = module, typeId = rightType))
+    if rightWidth > leftWidth:
+        return rightType
+    return leftType
+
+; 枚举比较：先比用例标签，再按标签分派到「只比该用例载荷格」的块。
+;  行不通  拿 icmp eq 比两只箱指针：两次独立构造必然不同址，值相同也判不等。
+; 分派必须是基本块：未命中用例的载荷格是无效值，提前读会按指针解一次垃圾。
+emitEnumCompare::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, left: String, right: String,) -> (ExprOut,):
+    var done: ExprOut = out
+    let typeId: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let result: ExprOut = emitEnumCompareTyped(ctx = done.ctx, module = module, typeId = typeId, op = node.op, left = left, right = right)
+    done.ctx = result.ctx
+    done.text = result.text
+    return done
+
+; 枚举比较内核：类型下标与操作码显式给，供元组分量比较复用。
+emitEnumCompareTyped::func(
+    ctx: BodyCtx,
+    module: ir.IrModule,
+    typeId: I32,
+    op: I32,
+    left: String,
+    right: String,
+) -> (ExprOut,):
+    var done: ExprOut = ExprOut()
+    done.ctx = ctx
+    let agg: String = llvmAggregateName(pool = module.types, typeId = typeId)
+    if len(agg) == 0:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("枚举比较的操作数没有聚合名"))
+        return done
+    let decl: IrDecl = ir.declAt(table = module.decls, typeId = typeId)
+    let result: ExprOut = allocSlot(ctx = done.ctx, typeName = "i1")
+    done.ctx = result.ctx
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let noLabel: String = labelName(prefix = "enum.eq.no.", index = at)
+    let checkLabel: String = labelName(prefix = "enum.eq.check.", index = at)
+    let defaultLabel: String = labelName(prefix = "enum.eq.default.", index = at)
+    let doneLabel: String = labelName(prefix = "enum.eq.done.", index = at)
+    let lhs: ExprOut = loadEnumTag(ctx = done.ctx, module = module, agg = agg, base = left)
+    done.ctx = lhs.ctx
+    let rhs: ExprOut = loadEnumTag(ctx = done.ctx, module = module, agg = agg, base = right)
+    done.ctx = rhs.ctx
+    let sameId: I32 = done.ctx.temp
+    done.ctx.temp = sameId + 1
+    let same: String = tempName(index = sameId)
+    appendLine(sink = done.ctx.lines, text = "  " + same + " = icmp eq i32 " + lhs.text + ", " + rhs.text)
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + same + ", label %" + checkLabel + ", label %" + noLabel)
+    appendLine(sink = done.ctx.lines, text = noLabel + ":")
+    appendLine(sink = done.ctx.lines, text = "  store i1 0, ptr " + result.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + doneLabel)
+    appendLine(sink = done.ctx.lines, text = checkLabel + ":")
+    var k: I32 = 0
+    while k < len(decl.cases):
+        let hitId: I32 = done.ctx.temp
+        done.ctx.temp = hitId + 1
+        let hit: String = tempName(index = hitId)
+        let tagText: String = semantics.countText(decl.cases[k].tag)
+        appendLine(sink = done.ctx.lines, text = "  " + hit + " = icmp eq i32 " + lhs.text + ", " + tagText)
+        let caseLabel: String = labelName(prefix = "enum.eq.case.", index = at) + "." + semantics.countText(k)
+        let nextLabel: String = labelName(prefix = "enum.eq.next.", index = at) + "." + semantics.countText(k)
+        appendLine(sink = done.ctx.lines, text = "  br i1 " + hit + ", label %" + caseLabel + ", label %" + nextLabel)
+        appendLine(sink = done.ctx.lines, text = caseLabel + ":")
+        let verdict: ExprOut = enumPayloadVerdict(ctx = done.ctx, module = module, decl = decl, agg = agg, caseIndex = k, left = left, right = right)
+        done.ctx = verdict.ctx
+        appendLine(sink = done.ctx.lines, text = "  store i1 " + verdict.text + ", ptr " + result.text)
+        appendLine(sink = done.ctx.lines, text = "  br label %" + doneLabel)
+        appendLine(sink = done.ctx.lines, text = nextLabel + ":")
+        k = k + 1
+    appendLine(sink = done.ctx.lines, text = "  br label %" + defaultLabel)
+    appendLine(sink = done.ctx.lines, text = defaultLabel + ":")
+    appendLine(sink = done.ctx.lines, text = "  store i1 1, ptr " + result.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + doneLabel)
+    appendLine(sink = done.ctx.lines, text = doneLabel + ":")
+    let loadId: I32 = done.ctx.temp
+    done.ctx.temp = loadId + 1
+    let loaded: String = tempName(index = loadId)
+    appendLine(sink = done.ctx.lines, text = "  " + loaded + " = load i1, ptr " + result.text)
+    done.text = loaded
+    if op == 7:
+        let negId: I32 = done.ctx.temp
+        done.ctx.temp = negId + 1
+        let negated: String = tempName(index = negId)
+        appendLine(sink = done.ctx.lines, text = "  " + negated + " = xor i1 " + loaded + ", true")
+        done.text = negated
+    done.ctx.closed = false
+    return done
+
+; 取用例标签：标签紧随四格头，按 i32 读；读到的就是用例的声明序索引。
+loadEnumTag::func(ctx: BodyCtx, module: ir.IrModule, agg: String, base: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let at: ExprOut = slotPtr(ctx = ctx, agg = agg, base = base, slot = module.slots.headSlots)
+    out.ctx = at.ctx
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = load i32, ptr " + at.text)
+    out.text = name
+    return out
+
+; 用例载荷逐格比较：串走 strcmp、浮点走 fcmp、字符走字符判等，其余按拼写 icmp eq。
+; 空载荷用例答常量 1；只读命中用例的格，别处的格是无效值。
+enumPayloadVerdict::func(
+    ctx: BodyCtx,
+    module: ir.IrModule,
+    decl: IrDecl,
+    agg: String,
+    caseIndex: I32,
+    left: String,
+    right: String,
+) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let payload: Array<I32> = decl.cases[caseIndex].payload
+    var verdict: String = "1"
+    var i: I32 = 0
+    while i < len(payload):
+        let ty: I32 = payload[i]
+        let spelling: String = llvmTypeName(pool = module.types, typeId = ty)
+        let tag: I32 = typeTagAt(module = module, typeId = ty)
+        let leftVal: ExprOut = loadPayloadSlot(ctx = out.ctx, module = module, agg = agg, base = left, index = i, spelling = spelling)
+        out.ctx = leftVal.ctx
+        let rightVal: ExprOut = loadPayloadSlot(ctx = out.ctx, module = module, agg = agg, base = right, index = i, spelling = spelling)
+        out.ctx = rightVal.ctx
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let term: String = tempName(index = id)
+        match tag:
+            case 6:
+                appendLine(sink = out.ctx.lines, text = "  " + term + " = fcmp oeq " + spelling + " " + leftVal.text + ", " + rightVal.text)
+            case 9:
+                useExtern(use = out.ctx.externs, name = "pini_char_equal")
+                let callId: I32 = out.ctx.temp
+                out.ctx.temp = callId + 1
+                let called: String = tempName(index = callId)
+                appendLine(sink = out.ctx.lines, text = "  " + called + " = call i32 @pini_char_equal(i64 " + leftVal.text + ", i64 " + rightVal.text + ")")
+                appendLine(sink = out.ctx.lines, text = "  " + term + " = icmp eq i32 " + called + ", 1")
+            case 8:
+                useExtern(use = out.ctx.externs, name = "strcmp")
+                let cmpId: I32 = out.ctx.temp
+                out.ctx.temp = cmpId + 1
+                let compared: String = tempName(index = cmpId)
+                appendLine(sink = out.ctx.lines, text = "  " + compared + " = call i32 @strcmp(ptr " + leftVal.text + ", ptr " + rightVal.text + ")")
+                appendLine(sink = out.ctx.lines, text = "  " + term + " = icmp eq i32 " + compared + ", 0")
+            case _:
+                appendLine(sink = out.ctx.lines, text = "  " + term + " = icmp eq " + spelling + " " + leftVal.text + ", " + rightVal.text)
+        if verdict == "1":
+            verdict = term
+        else:
+            let andId: I32 = out.ctx.temp
+            out.ctx.temp = andId + 1
+            let merged: String = tempName(index = andId)
+            appendLine(sink = out.ctx.lines, text = "  " + merged + " = and i1 " + verdict + ", " + term)
+            verdict = merged
+        i = i + 1
+    out.text = verdict
+    return out
+
+; 载荷格读取：格址按载荷基址加下标，类型取该用例自己的声明类型。
+loadPayloadSlot::func(
+    ctx: BodyCtx,
+    module: ir.IrModule,
+    agg: String,
+    base: String,
+    index: I32,
+    spelling: String,
+) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let at: ExprOut = slotPtr(ctx = ctx, agg = agg, base = base, slot = module.slots.payloadBase + index)
+    out.ctx = at.ctx
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = load " + spelling + ", ptr " + at.text)
+    out.text = name
+    return out
+
+; 元组成员比较：标量与文本直出 i1，嵌套元组递归，字符大小先落堆串走字节序。
+tupleComponentCompare::func(
+    ctx: BodyCtx,
+    module: ir.IrModule,
+    typeId: I32,
+    op: I32,
+    left: String,
+    right: String,
+) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let tag: I32 = typeTagAt(module = module, typeId = typeId)
+    if tag == 19:
+        return tupleCompareValues(ctx = ctx, module = module, typeId = typeId, op = op, left = left, right = right)
+    let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
+    if tag == 8:
+        useExtern(use = out.ctx.externs, name = "strcmp")
+        let cmpId: I32 = out.ctx.temp
+        out.ctx.temp = cmpId + 1
+        let compared: String = tempName(index = cmpId)
+        appendLine(sink = out.ctx.lines, text = "  " + compared + " = call i32 @strcmp(ptr " + left + ", ptr " + right + ")")
+        let pred: String = stringComparePredicate(op = op)
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i32 " + compared + ", 0")
+        out.text = name
+        return out
+    if tag == 9:
+        if op == 6 || op == 7:
+            let id: I32 = out.ctx.temp
+            out.ctx.temp = id + 1
+            let name: String = tempName(index = id)
+            var pred: String = "icmp eq"
+            if op == 7:
+                pred = "icmp ne"
+            appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i64 " + left + ", " + right)
+            out.text = name
+            return out
+        let leftPtrOut: ExprOut = stringFacePointer(ctx = out.ctx, text = left, tag = 9)
+        out.ctx = leftPtrOut.ctx
+        let rightPtrOut: ExprOut = stringFacePointer(ctx = out.ctx, text = right, tag = 9)
+        out.ctx = rightPtrOut.ctx
+        useExtern(use = out.ctx.externs, name = "strcmp")
+        let cmpId: I32 = out.ctx.temp
+        out.ctx.temp = cmpId + 1
+        let compared: String = tempName(index = cmpId)
+        appendLine(sink = out.ctx.lines, text = "  " + compared + " = call i32 @strcmp(ptr " + leftPtrOut.text + ", ptr " + rightPtrOut.text + ")")
+        let pred: String = stringComparePredicate(op = op)
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i32 " + compared + ", 0")
+        useExtern(use = out.ctx.externs, name = "pini_str_release")
+        appendLine(sink = out.ctx.lines, text = "  call void @pini_str_release(ptr " + leftPtrOut.text + ")")
+        appendLine(sink = out.ctx.lines, text = "  call void @pini_str_release(ptr " + rightPtrOut.text + ")")
+        out.text = name
+        return out
+    if tag == 6:
+        var fpred: String = "fcmp oeq"
+        match op:
+            case 8:
+                fpred = "fcmp olt"
+            case 9:
+                fpred = "fcmp ole"
+            case 10:
+                fpred = "fcmp ogt"
+            case 11:
+                fpred = "fcmp oge"
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + fpred + " double " + left + ", " + right)
+        out.text = name
+        return out
+    if tag == 7:
+        if op != 6 && op != 7:
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("布尔分量只支持相等比较"))
+            return out
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        var pred: String = "icmp eq"
+        if op == 7:
+            pred = "icmp ne"
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " i1 " + left + ", " + right)
+        out.text = name
+        return out
+    if tag == 15:
+        if op != 6 && op != 7:
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("枚举分量只支持相等比较"))
+            return out
+        return emitEnumCompareTyped(ctx = out.ctx, module = module, typeId = typeId, op = op, left = left, right = right)
+    if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 5:
+        let signed: Bool = tag == 1 || tag == 2 || tag == 5
+        var pred: String = "icmp eq"
+        match op:
+            case 7:
+                pred = "icmp ne"
+            case 8:
+                if signed:
+                    pred = "icmp slt"
+                else:
+                    pred = "icmp ult"
+            case 9:
+                if signed:
+                    pred = "icmp sle"
+                else:
+                    pred = "icmp ule"
+            case 10:
+                if signed:
+                    pred = "icmp sgt"
+                else:
+                    pred = "icmp ugt"
+            case 11:
+                if signed:
+                    pred = "icmp sge"
+                else:
+                    pred = "icmp uge"
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = " + pred + " " + spelling + " " + left + ", " + right)
+        out.text = name
+        return out
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("元组分量不支持比较 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
+    return out
+
+; 元组比较：逐成员提取后递归；相等逐位与，大小按首个不等分量定，空元组按全等收口。
+tupleCompareValues::func(
+    ctx: BodyCtx,
+    module: ir.IrModule,
+    typeId: I32,
+    op: I32,
+    left: String,
+    right: String,
+) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let spelling: String = llvmTypeName(pool = module.types, typeId = typeId)
+    let entry: ir.IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
+    let kids: Array<I32> = entry.kids
+    let isEquality: Bool = op == 6 || op == 7
+    var orderOp: I32 = 8
+    if op == 10 || op == 11:
+        orderOp = 10
+    var equalityTerms: Array<String> = []
+    var orderTerms: Array<String> = []
+    var i: I32 = 0
+    while i < len(kids):
+        let leftId: I32 = out.ctx.temp
+        out.ctx.temp = leftId + 1
+        let leftName: String = tempName(index = leftId)
+        appendLine(sink = out.ctx.lines, text = "  " + leftName + " = extractvalue " + spelling + " " + left + ", " + semantics.countText(i))
+        let rightId: I32 = out.ctx.temp
+        out.ctx.temp = rightId + 1
+        let rightName: String = tempName(index = rightId)
+        appendLine(sink = out.ctx.lines, text = "  " + rightName + " = extractvalue " + spelling + " " + right + ", " + semantics.countText(i))
+        let equalOut: ExprOut = tupleComponentCompare(ctx = out.ctx, module = module, typeId = kids[i], op = 6, left = leftName, right = rightName)
+        out.ctx = equalOut.ctx
+        if len(equalOut.text) == 0:
+            return out
+        equalityTerms = equalityTerms.append(equalOut.text)
+        if !isEquality:
+            let orderOut: ExprOut = tupleComponentCompare(ctx = out.ctx, module = module, typeId = kids[i], op = orderOp, left = leftName, right = rightName)
+            out.ctx = orderOut.ctx
+            if len(orderOut.text) == 0:
+                return out
+            orderTerms = orderTerms.append(orderOut.text)
+        i = i + 1
+    if isEquality:
+        var allEqual: String = "true"
+        var k: I32 = 0
+        while k < len(equalityTerms):
+            let nextId: I32 = out.ctx.temp
+            out.ctx.temp = nextId + 1
+            let next: String = tempName(index = nextId)
+            appendLine(sink = out.ctx.lines, text = "  " + next + " = and i1 " + allEqual + ", " + equalityTerms[k])
+            allEqual = next
+            k = k + 1
+        if op == 7:
+            let invId: I32 = out.ctx.temp
+            out.ctx.temp = invId + 1
+            let inverted: String = tempName(index = invId)
+            appendLine(sink = out.ctx.lines, text = "  " + inverted + " = xor i1 " + allEqual + ", true")
+            out.text = inverted
+            return out
+        if allEqual == "true" || allEqual == "false":
+            let matId: I32 = out.ctx.temp
+            out.ctx.temp = matId + 1
+            let materialized: String = tempName(index = matId)
+            appendLine(sink = out.ctx.lines, text = "  " + materialized + " = and i1 " + allEqual + ", true")
+            allEqual = materialized
+        out.text = allEqual
+        return out
+    var decided: String = "false"
+    var allEqual: String = "true"
+    var k: I32 = len(equalityTerms) - 1
+    while k >= 0:
+        let selId: I32 = out.ctx.temp
+        out.ctx.temp = selId + 1
+        let selected: String = tempName(index = selId)
+        appendLine(sink = out.ctx.lines, text = "  " + selected + " = select i1 " + equalityTerms[k] + ", i1 " + decided + ", i1 " + orderTerms[k])
+        decided = selected
+        let nextId: I32 = out.ctx.temp
+        out.ctx.temp = nextId + 1
+        let next: String = tempName(index = nextId)
+        appendLine(sink = out.ctx.lines, text = "  " + next + " = and i1 " + allEqual + ", " + equalityTerms[k])
+        allEqual = next
+        k = k - 1
+    let resId: I32 = out.ctx.temp
+    out.ctx.temp = resId + 1
+    let result: String = tempName(index = resId)
+    if op == 8 || op == 10:
+        appendLine(sink = out.ctx.lines, text = "  " + result + " = and i1 " + decided + ", true")
+    else:
+        appendLine(sink = out.ctx.lines, text = "  " + result + " = or i1 " + decided + ", " + allEqual)
+    out.text = result
+    return out
+
+; 二元运算：整数一套、浮点一套；min/max 用比较加选择，其余按码出指令。
+; 两侧先按操作数类型成形，混合宽度的操作数不会把不同宽度的值塞进同一条指令。
+emitBinary::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let left: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = left.ctx
+    let right: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = right.ctx
+    let isFloat: Bool = isFloatNode(module = module, nodeId = node.kids[0])
+    let leftType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    let rightType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+    let lhsTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+    let rhsTag: I32 = typeTagOf(module = module, nodeId = node.kids[1])
+    if lhsTag == 19 || rhsTag == 19:
+        if lhsTag != 19 || rhsTag != 19 || node.op < 6 || node.op > 11:
+            done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("元组二元只支持两侧同型比较 码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
+            return done
+        return tupleCompareValues(ctx = done.ctx, module = module, typeId = leftType, op = node.op, left = left.text, right = right.text)
+    if lhsTag == 9 || rhsTag == 9 || lhsTag == 8 || rhsTag == 8:
+        return emitStringFaceBinary(out = done, module = module, node = node, left = left.text, right = right.text, lhsTag = lhsTag, rhsTag = rhsTag)
+    if lhsTag == 15 || rhsTag == 15:
+        if node.op == 6 || node.op == 7:
+            return emitEnumCompare(out = done, module = module, node = node, left = left.text, right = right.text)
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("枚举比较只支持等与不等 码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
+        return done
+    let operandType: I32 = binaryOperandType(module = module, node = node)
+    let opType: String = llvmTypeName(pool = module.types, typeId = operandType)
+    let shapedLeft: ExprOut = storeValue(ctx = done.ctx, module = module, text = left.text, fromType = leftType, toType = operandType)
+    done.ctx = shapedLeft.ctx
+    let shapedRight: ExprOut = storeValue(ctx = done.ctx, module = module, text = right.text, fromType = rightType, toType = operandType)
+    done.ctx = shapedRight.ctx
+    let leftText: String = shapedLeft.text
+    let rightText: String = shapedRight.text
+    if node.op == 17 || node.op == 18:
+        if opType == "double" || opType == "i1":
+            done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("二元运算码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
+            return done
+        let id: I32 = done.ctx.temp
+        done.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        var cmp: String = "icmp slt"
+        if node.op == 18:
+            cmp = "icmp sgt"
+        appendLine(sink = done.ctx.lines, text = "  " + name + " = " + cmp + " " + opType + " " + leftText + ", " + rightText)
+        let pickId: I32 = done.ctx.temp
+        done.ctx.temp = pickId + 1
+        let pick: String = tempName(index = pickId)
+        appendLine(sink = done.ctx.lines, text = "  " + pick + " = select i1 " + name + ", " + opType + " " + leftText + ", " + opType + " " + rightText)
+        done.text = pick
+        return done
+    ; 整数除法与取模先过零检查：目标架构上除零可能静默给零，落成答案就是静默分歧。
+    if !isFloat && (node.op == 4 || node.op == 5):
+        done.ctx = ensureDivHelper(ctx = done.ctx, typeName = opType, isRemainder = node.op == 5)
+        let helper: String = divHelperName(typeName = opType, isRemainder = node.op == 5)
+        let divId: I32 = done.ctx.temp
+        done.ctx.temp = divId + 1
+        let divName: String = tempName(index = divId)
+        let call: String = "  " + divName + " = call " + opType + " " + helper + "(" + opType + " " + leftText + ", " + opType + " " + rightText + ")"
+        appendLine(sink = done.ctx.lines, text = call)
+        done.text = divName
+        return done
+    let opText: String = binaryOpText(op = node.op, isFloat = isFloat)
+    if len(opText) == 0:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("二元运算码 {0}", [diagnosticsModule.textRaw(semantics.countText(node.op))]))
+        return done
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = " + opText + " " + opType + " " + leftText + ", " + rightText)
+    done.text = name
+    return done
+
+; 字符串比较谓词：六码到 icmp 谓词；未登记答空串。
+stringComparePredicate::func(op: I32,) -> (String,):
+    match op:
+        case 6:
+            return "icmp eq"
+        case 7:
+            return "icmp ne"
+        case 8:
+            return "icmp slt"
+        case 9:
+            return "icmp sle"
+        case 10:
+            return "icmp sgt"
+        case 11:
+            return "icmp sge"
+    return ""
