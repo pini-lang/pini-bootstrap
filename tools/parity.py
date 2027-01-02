@@ -154,9 +154,13 @@ def self_commands():
     marks = []
     offset = 0
     match_indent = None
+    # 前导段取到首个分派 match 之前：全局选项解析可拆进独立前置函数，仍计入每条正文。
+    dispatch_at = None
     for line in text.splitlines(keepends=True):
         mm = re.match(r'^(\s*)match args\[0\]:\s*$', line)
         if mm:
+            if dispatch_at is None:
+                dispatch_at = offset
             match_indent = len(mm.group(1))
         elif match_indent is not None:
             cur = len(line) - len(line.lstrip())
@@ -170,7 +174,10 @@ def self_commands():
             marks.append((offset + hit.start(), offset + hit.end(), hit.group(1)))
         offset += len(line)
     marks.sort()
-    preamble = text[: marks[0][0]] if marks else ""
+    if dispatch_at is not None:
+        preamble = text[:dispatch_at]
+    else:
+        preamble = text[: marks[0][0]] if marks else ""
     table = {}
     for index, (_, end_pos, name) in enumerate(marks):
         end = marks[index + 1][0] if index + 1 < len(marks) else len(text)
