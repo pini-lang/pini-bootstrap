@@ -42,43 +42,10 @@ handleIncomingBody::func(_server: LspServer, _body: String,) -> (Array<String>,)
         return out.append(invalidRequestBody("null"))
     let methodName: String = support.jsonTextOf(doc, methodNode)
     let paramsNode: I32 = support.jsonMemberValueOf(doc, root, "params")
-    match methodName:
-        case "initialize":
-            if hasId:
-                let encoding: I32 = negotiateEncoding(doc, paramsNode)
-                _server.positionEncoding = encoding
-                _server.initialized = true
-                _server.locale = memberString(doc, paramsNode, "locale")
-                _server.workspaceRoots = extractWorkspaceRoots(doc, paramsNode)
-                _server.cacheLoaded = false
-                _server.cacheState = CachedIndex()
-                _server.snippetSupport = extractSnippetSupport(doc, paramsNode)
-                _server.clientConfigSupported = clientSupportsConfig(doc, paramsNode)
-                _server.clientWatchDynamic = clientSupportsWatchDynamic(doc, paramsNode)
-                _server.clientApplyEdit = clientSupportsApplyEdit(doc, paramsNode)
-                _server.clientWorkDone = extractWorkDoneSupport(doc, paramsNode)
-                markWorkspaceDirty(_server)
-                let result: String = initializeResultText(encoding, package.piniVersion())
-                out = out.append(rpcResultBody(idText, result))
-            return out
-        case "$/cancelRequest":
-            if _server.initialized:
-                let cancelParams: I32 = support.jsonMemberValueOf(doc, root, "params")
-                let targetId: I32 = support.jsonMemberValueOf(doc, cancelParams, "id")
-                if targetId >= 0:
-                    let key: String = idRawText(doc, targetId)
-                    if !hasTextItem(_server.cancelledIds, key):
-                        _server.cancelledIds = _server.cancelledIds.append(key)
-                    if _server.indexActive && len(_server.indexResponseId) > 0 && _server.indexResponseId == key:
-                        _server.indexCancelRequested = true
-            return out
-        case "exit":
-            _server.exitRequested = true
-            if _server.shutdownRequested:
-                _server.exitCode = 0
-            else:
-                _server.exitCode = 1
-            return out
+    let control = handleControlMessage(server = _server, doc = doc, root = root, paramsNode = paramsNode, methodName = methodName, hasId = hasId, idText = idText, out = out)
+    out = control.0
+    if control.1:
+        return out
     if !_server.initialized:
         if hasId:
             return out.append(serverNotInitializedBody(idText))
@@ -100,197 +67,281 @@ handleIncomingBody::func(_server: LspServer, _body: String,) -> (Array<String>,)
         let reqUri: String = uriFromParams(doc, paramsNode)
         if len(reqUri) > 0:
             let ensured: Bool = onDemandRequestForUri(_server, reqUri)
+    let documentOutcome = handleDocumentMessage(server = _server, doc = doc, paramsNode = paramsNode, idText = idText, hasId = hasId, out = out, methodName = methodName)
+    out = documentOutcome.0
+    if documentOutcome.1:
+        return out
+    let workspaceOutcome = handleWorkspaceMessage(server = _server, doc = doc, paramsNode = paramsNode, idText = idText, hasId = hasId, out = out, methodName = methodName)
+    out = workspaceOutcome.0
+    if workspaceOutcome.1:
+        return out
+    if hasId:
+        out = out.append(methodNotFoundBody(idText))
+    return out
+
+
+handleControlMessage::func(
+    server: LspServer,
+    doc: support.JsonDocument,
+    root: I32,
+    paramsNode: I32,
+    methodName: String,
+    hasId: Bool,
+    idText: String,
+    out: Array<String>,
+) -> (Array<String>, Bool,):
+    var acc: Array<String> = out
+    match methodName:
+        case "initialize":
+            if hasId:
+                let encoding: I32 = negotiateEncoding(doc, paramsNode)
+                server.positionEncoding = encoding
+                server.initialized = true
+                server.locale = memberString(doc, paramsNode, "locale")
+                server.workspaceRoots = extractWorkspaceRoots(doc, paramsNode)
+                server.cacheLoaded = false
+                server.cacheState = CachedIndex()
+                server.snippetSupport = extractSnippetSupport(doc, paramsNode)
+                server.clientConfigSupported = clientSupportsConfig(doc, paramsNode)
+                server.clientWatchDynamic = clientSupportsWatchDynamic(doc, paramsNode)
+                server.clientApplyEdit = clientSupportsApplyEdit(doc, paramsNode)
+                server.clientWorkDone = extractWorkDoneSupport(doc, paramsNode)
+                markWorkspaceDirty(server)
+                let result: String = initializeResultText(encoding, package.piniVersion())
+                acc = acc.append(rpcResultBody(idText, result))
+            return (acc, true,)
+        case "$/cancelRequest":
+            if server.initialized:
+                let cancelParams: I32 = support.jsonMemberValueOf(doc, root, "params")
+                let targetId: I32 = support.jsonMemberValueOf(doc, cancelParams, "id")
+                if targetId >= 0:
+                    let key: String = idRawText(doc, targetId)
+                    if !hasTextItem(server.cancelledIds, key):
+                        server.cancelledIds = server.cancelledIds.append(key)
+                    if server.indexActive && len(server.indexResponseId) > 0 && server.indexResponseId == key:
+                        server.indexCancelRequested = true
+            return (acc, true,)
+        case "exit":
+            server.exitRequested = true
+            if server.shutdownRequested:
+                server.exitCode = 0
+            else:
+                server.exitCode = 1
+            return (acc, true,)
+    return (acc, false,)
+
+handleDocumentMessage::func(
+    server: LspServer,
+    doc: support.JsonDocument,
+    paramsNode: I32,
+    idText: String,
+    hasId: Bool,
+    out: Array<String>,
+    methodName: String,
+) -> (Array<String>, Bool,):
+    var acc: Array<String> = out
     match methodName:
         case "textDocument/didOpen":
-            handleDidOpen(_server, doc, paramsNode)
-            markWorkspaceDirty(_server)
-            out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
-            return out
+            handleDidOpen(server, doc, paramsNode)
+            markWorkspaceDirty(server)
+            acc = appendDocumentDiagnostics(acc, server, uriFromParams(doc, paramsNode))
+            return (acc, true,)
         case "textDocument/didChange":
-            handleDidChange(_server, doc, paramsNode)
-            markWorkspaceDirty(_server)
-            out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
-            return out
+            handleDidChange(server, doc, paramsNode)
+            markWorkspaceDirty(server)
+            acc = appendDocumentDiagnostics(acc, server, uriFromParams(doc, paramsNode))
+            return (acc, true,)
         case "textDocument/didSave":
-            handleDidSave(_server, doc, paramsNode)
-            markWorkspaceDirty(_server)
-            out = appendDocumentDiagnostics(out, _server, uriFromParams(doc, paramsNode))
-            return out
+            handleDidSave(server, doc, paramsNode)
+            markWorkspaceDirty(server)
+            acc = appendDocumentDiagnostics(acc, server, uriFromParams(doc, paramsNode))
+            return (acc, true,)
         case "textDocument/didClose":
-            handleDidClose(_server, doc, paramsNode)
-            markWorkspaceDirty(_server)
+            handleDidClose(server, doc, paramsNode)
+            markWorkspaceDirty(server)
             let closedUri: String = uriFromParams(doc, paramsNode)
             if len(closedUri) > 0:
-                out = out.append(emptyDiagnosticsBody(closedUri))
-            return out
+                acc = acc.append(emptyDiagnosticsBody(closedUri))
+            return (acc, true,)
         case "textDocument/hover":
             if hasId:
-                out = out.append(rpcResultBody(idText, hoverResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, hoverResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/definition":
             if hasId:
-                out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 0)))
-            return out
+                acc = acc.append(rpcResultBody(idText, navResponse(server, doc, paramsNode, 0)))
+            return (acc, true,)
         case "textDocument/declaration":
             if hasId:
-                out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 0)))
-            return out
+                acc = acc.append(rpcResultBody(idText, navResponse(server, doc, paramsNode, 0)))
+            return (acc, true,)
         case "textDocument/typeDefinition":
             if hasId:
-                out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 1)))
-            return out
+                acc = acc.append(rpcResultBody(idText, navResponse(server, doc, paramsNode, 1)))
+            return (acc, true,)
         case "textDocument/implementation":
             if hasId:
-                out = out.append(rpcResultBody(idText, navResponse(_server, doc, paramsNode, 2)))
-            return out
+                acc = acc.append(rpcResultBody(idText, navResponse(server, doc, paramsNode, 2)))
+            return (acc, true,)
         case "textDocument/references":
             if hasId:
-                out = out.append(rpcResultBody(idText, referencesResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, referencesResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/prepareRename":
             if hasId:
-                out = out.append(rpcResultBody(idText, prepareRenameResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, prepareRenameResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/rename":
             if hasId:
-                let renamed: String = renameResponse(_server, doc, paramsNode, idText)
+                let renamed: String = renameResponse(server, doc, paramsNode, idText)
                 if hasTextPrefix(renamed, "{\"jsonrpc\""):
-                    out = out.append(renamed)
+                    acc = acc.append(renamed)
                 else:
-                    out = out.append(rpcResultBody(idText, renamed))
-            return out
+                    acc = acc.append(rpcResultBody(idText, renamed))
+            return (acc, true,)
         case "textDocument/completion":
             if hasId:
-                out = out.append(rpcResultBody(idText, completionResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, completionResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "completionItem/resolve":
             if hasId:
-                out = out.append(rpcResultBody(idText, completionResolveResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, completionResolveResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/signatureHelp":
             if hasId:
-                out = out.append(rpcResultBody(idText, signatureHelpResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, signatureHelpResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/inlayHint":
             if hasId:
-                out = out.append(rpcResultBody(idText, inlayHintResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, inlayHintResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/codeLens":
             if hasId:
-                out = out.append(rpcResultBody(idText, codeLensResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, codeLensResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "workspace/symbol":
             if hasId:
-                out = out.append(rpcResultBody(idText, workspaceSymbolResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, workspaceSymbolResponse(server, doc, paramsNode)))
+            return (acc, true,)
+    return (acc, false,)
+
+handleWorkspaceMessage::func(
+    server: LspServer,
+    doc: support.JsonDocument,
+    paramsNode: I32,
+    idText: String,
+    hasId: Bool,
+    out: Array<String>,
+    methodName: String,
+) -> (Array<String>, Bool,):
+    var acc: Array<String> = out
+    match methodName:
         case "textDocument/formatting":
             if hasId:
-                out = out.append(rpcResultBody(idText, formattingResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, formattingResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/rangeFormatting":
             if hasId:
-                out = out.append(rpcResultBody(idText, rangeFormattingResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, rangeFormattingResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/onTypeFormatting":
             if hasId:
-                out = out.append(rpcResultBody(idText, onTypeFormattingResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, onTypeFormattingResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/codeAction":
             if hasId:
-                out = out.append(rpcResultBody(idText, codeActionResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, codeActionResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/diagnostic":
             if hasId:
-                out = out.append(rpcResultBody(idText, documentDiagnosticResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, documentDiagnosticResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "workspace/diagnostic":
             if hasId:
                 let partialToken: String = partialTokenRaw(doc, paramsNode)
                 if len(partialToken) > 0:
-                    let frames: Array<String> = workspaceDiagnosticPartialFrames(_server, doc, paramsNode, partialToken)
+                    let frames: Array<String> = workspaceDiagnosticPartialFrames(server, doc, paramsNode, partialToken)
                     var fi: I32 = 0
                     while fi < len(frames):
-                        out = out.append(frames[fi])
+                        acc = acc.append(frames[fi])
                         fi = fi + 1
-                    out = out.append(rpcResultBody(idText, "{\"items\":[]}"))
+                    acc = acc.append(rpcResultBody(idText, "{\"items\":[]}"))
                 else:
-                    out = out.append(rpcResultBody(idText, workspaceDiagnosticResponse(_server, doc, paramsNode)))
-            return out
+                    acc = acc.append(rpcResultBody(idText, workspaceDiagnosticResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "workspace/willCreateFiles":
             if hasId:
-                out = out.append(rpcResultBody(idText, "null"))
-            return out
+                acc = acc.append(rpcResultBody(idText, "null"))
+            return (acc, true,)
         case "workspace/willRenameFiles":
             if hasId:
-                out = out.append(rpcResultBody(idText, willRenameFilesResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, willRenameFilesResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "workspace/willDeleteFiles":
             if hasId:
-                out = out.append(rpcResultBody(idText, "null"))
-            return out
+                acc = acc.append(rpcResultBody(idText, "null"))
+            return (acc, true,)
         case "workspace/executeCommand":
             if hasId:
-                let reply: CommandReply = executeCommandReply(_server, doc, paramsNode, idText)
+                let reply: CommandReply = executeCommandReply(server, doc, paramsNode, idText)
                 if reply.deferred:
-                    return out
+                    return (acc, true,)
                 if reply.isError:
-                    out = out.append(rpcErrorBody(idText, -32602, "Unknown command"))
+                    acc = acc.append(rpcErrorBody(idText, -32602, "Unknown command"))
                 else:
-                    out = out.append(rpcResultBody(idText, reply.resultJson))
+                    acc = acc.append(rpcResultBody(idText, reply.resultJson))
                 var reqIndex: I32 = 0
                 while reqIndex < len(reply.requests):
-                    out = out.append(reply.requests[reqIndex])
+                    acc = acc.append(reply.requests[reqIndex])
                     reqIndex = reqIndex + 1
                 var noteIndex: I32 = 0
                 while noteIndex < len(reply.notes):
-                    out = out.append(reply.notes[noteIndex])
+                    acc = acc.append(reply.notes[noteIndex])
                     noteIndex = noteIndex + 1
-            return out
+            return (acc, true,)
         case "workspace/didChangeConfiguration":
-            handleDidChangeConfiguration(_server, doc, paramsNode)
-            return out
+            handleDidChangeConfiguration(server, doc, paramsNode)
+            return (acc, true,)
         case "workspace/didChangeWorkspaceFolders":
-            handleDidChangeWorkspaceFolders(_server, doc, paramsNode)
-            return out
+            handleDidChangeWorkspaceFolders(server, doc, paramsNode)
+            return (acc, true,)
         case "workspace/didChangeWatchedFiles":
-            handleDidChangeWatchedFiles(_server, doc, paramsNode)
-            return out
+            handleDidChangeWatchedFiles(server, doc, paramsNode)
+            return (acc, true,)
         case "workspace/didCreateFiles":
-            handleDidCreateFiles(_server, doc, paramsNode)
-            return out
+            handleDidCreateFiles(server, doc, paramsNode)
+            return (acc, true,)
         case "workspace/didRenameFiles":
-            handleDidRenameFiles(_server, doc, paramsNode)
-            return out
+            handleDidRenameFiles(server, doc, paramsNode)
+            return (acc, true,)
         case "workspace/didDeleteFiles":
-            handleDidDeleteFiles(_server, doc, paramsNode)
-            return out
+            handleDidDeleteFiles(server, doc, paramsNode)
+            return (acc, true,)
         case "textDocument/documentSymbol":
             if hasId:
-                out = out.append(rpcResultBody(idText, documentSymbolsResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, documentSymbolsResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/semanticTokens/full":
             if hasId:
-                out = out.append(rpcResultBody(idText, semanticTokensFullResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, semanticTokensFullResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/semanticTokens/range":
             if hasId:
-                out = out.append(rpcResultBody(idText, semanticTokensRangeResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, semanticTokensRangeResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/foldingRange":
             if hasId:
-                out = out.append(rpcResultBody(idText, foldingRangeResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, foldingRangeResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/documentLink":
             if hasId:
-                out = out.append(rpcResultBody(idText, documentLinkResponse(_server, doc, paramsNode)))
-            return out
+                acc = acc.append(rpcResultBody(idText, documentLinkResponse(server, doc, paramsNode)))
+            return (acc, true,)
         case "textDocument/selectionRange":
             if hasId:
-                out = out.append(rpcResultBody(idText, selectionRangeResponse(_server, doc, paramsNode)))
-            return out
-    if hasId:
-        out = out.append(methodNotFoundBody(idText))
-    return out
+                acc = acc.append(rpcResultBody(idText, selectionRangeResponse(server, doc, paramsNode)))
+            return (acc, true,)
+    return (acc, false,)
 
 ; 取请求文档 URI：从 textDocument 成员取 uri，缺省答空串。
 uriFromParams::func(_doc: support.JsonDocument, _params: I32,) -> (String,):

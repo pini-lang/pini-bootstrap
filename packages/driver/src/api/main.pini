@@ -13,6 +13,72 @@ diagnosticsModule = "../../../diagnostics"
 ; check 跑完整检查，build 落构建计划，plan 打印计划，lower 走降载，dump 出结构转储，emit 出 LLVM 文本。
 ; cases 只列裸名用例位置；降载前先填表达式类型表并把池换成填表后的池；`--no-stdlib` 与 `--stdlib` 先摘出去。
 main::func() -> ():
+    var state: MainState = parseMainState()
+    let primary = runPrimaryCommands(state = state)
+    state = primary.0
+    if primary.1:
+        return
+    let args: Array<String> = state.args
+    if len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-v"):
+        print("Pini " + package.piniVersion())
+        return
+    let tool = runToolCommands(state = state)
+    state = tool.0
+    if tool.1:
+        return
+    let modes = runModeCommands(state = state)
+    state = modes.0
+    if modes.1:
+        return
+    if len(args) > 0 && args[0] == "compile":
+        var compilePath: String = ""
+        var cc: I32 = 1
+        while cc < len(args):
+            compilePath = args[cc]
+            cc = cc + 1
+        if len(compilePath) == 0:
+            print("Error: compile command requires a file path")
+            assert(false, "compile 缺路径")
+            return
+        runCompile(path = entryPathOf(raw = compilePath), stdlib = state.stdlib, language = state.language)
+        return
+    let extra = runExtraCommands(state = state)
+    state = extra.0
+    if extra.1:
+        return
+    let plan: BuildPlan = package.planEntry(state.root)
+    if plan.isOK():
+        print("workspace-ok", plan.packageCount(), true)
+        return
+    print("workspace-plan-failed", plan.errorCount())
+    var failure: I32 = 0
+    while failure < len(plan.errors):
+        print("计划错误", package.manifestErrorKindName(plan.errors[failure].kind), plan.errors[failure].path, plan.errors[failure].detail)
+        failure = failure + 1
+    return
+
+; 主程序状态：参数解析一次成形，各命令段只读入并交回更新后的这份。
+(MainState)
+args: Array<String> = []
+stdlib: module_loader.StdlibOption = module_loader.StdlibOption()
+language: diagnosticsModule.Language = diagnosticsModule.languageOf("")
+root: String = ""
+fullMode: Bool = false
+structured: Bool = false
+strict: Bool = false
+lowerMode: Bool = false
+stage: I32 = 0
+dumpMode: Bool = false
+emitMode: Bool = false
+splitPackages: Bool = false
+singlePackage: String = ""
+cacheDir: String = ""
+backendName: String = "llvm"
+emitOutput: String = ""
+emitClosure: String = ""
+
+
+parseMainState::func() -> (MainState,):
     var args: Array<String> = []
     var stdlib: StdlibOption = module_loader.StdlibOption()
     var languageName: String = ""
@@ -60,254 +126,283 @@ main::func() -> ():
     var backendName: String = "llvm"
     var emitOutput: String = ""
     var emitClosure: String = ""
+    var st: MainState = MainState()
+    st.args = args
+    st.stdlib = stdlib
+    st.language = language
+    st.root = root
+    st.fullMode = fullMode
+    st.structured = structured
+    st.strict = strict
+    st.lowerMode = lowerMode
+    st.stage = stage
+    st.dumpMode = dumpMode
+    st.emitMode = emitMode
+    st.splitPackages = splitPackages
+    st.singlePackage = singlePackage
+    st.cacheDir = cacheDir
+    st.backendName = backendName
+    st.emitOutput = emitOutput
+    st.emitClosure = emitClosure
+    return st
+
+runPrimaryCommands::func(state: MainState,) -> (MainState, Bool,):
+    var st: MainState = state
+    let args: Array<String> = st.args
     if len(args) > 0:
         match args[0]:
             case "check":
-                fullMode = true
+                st.fullMode = true
                 var c: I32 = 1
-                while c < len(args):
-                    let a: String = args[c]
+                while c < len(st.args):
+                    let a: String = st.args[c]
                     if a == "--diagnostics-tsv":
-                        structured = true
+                        st.structured = true
                     elif a == "--strict-types":
-                        strict = true
+                        st.strict = true
                     else:
-                        root = entryPathOf(raw = a)
+                        st.root = entryPathOf(raw = a)
                     c = c + 1
             case "lower":
-                lowerMode = true
-                if len(args) > 1:
-                    root = entryPathOf(raw = args[1])
-                if len(args) > 2 && args[2].indexOf("--stage=") == 0:
-                    let stageText: String = args[2].slice(8, len(args[2]))
+                st.lowerMode = true
+                if len(st.args) > 1:
+                    st.root = entryPathOf(raw = st.args[1])
+                if len(st.args) > 2 && st.args[2].indexOf("--stage=") == 0:
+                    let stageText: String = st.args[2].slice(8, len(st.args[2]))
                     if len(stageText) > 0:
-                        stage = ord(stageText[0]) - 48
+                        st.stage = ord(stageText[0]) - 48
             case "dump":
-                dumpMode = true
-                if len(args) > 1:
-                    root = entryPathOf(raw = args[1])
+                st.dumpMode = true
+                if len(st.args) > 1:
+                    st.root = entryPathOf(raw = st.args[1])
             case "emit":
-                emitMode = true
+                st.emitMode = true
                 var e: I32 = 1
-                while e < len(args):
-                    let one: String = args[e]
+                while e < len(st.args):
+                    let one: String = st.args[e]
                     if one == "--packages":
-                        splitPackages = true
+                        st.splitPackages = true
                     elif len(one) > 10 && one.indexOf("--package=") == 0:
-                        singlePackage = one.slice(10, len(one))
+                        st.singlePackage = one.slice(10, len(one))
                     elif len(one) > 10 && one.indexOf("--closure=") == 0:
-                        emitClosure = one.slice(10, len(one))
+                        st.emitClosure = one.slice(10, len(one))
                     elif len(one) > 12 && one.indexOf("--cache-dir=") == 0:
-                        cacheDir = one.slice(12, len(one))
+                        st.cacheDir = one.slice(12, len(one))
                     elif len(one) > 10 && one.indexOf("--backend=") == 0:
-                        backendName = one.slice(10, len(one))
-                    elif one == "--backend" && e + 1 < len(args):
-                        backendName = args[e + 1]
+                        st.backendName = one.slice(10, len(one))
+                    elif one == "--backend" && e + 1 < len(st.args):
+                        st.backendName = st.args[e + 1]
                         e = e + 1
-                    elif one == "-o" && e + 1 < len(args):
-                        emitOutput = args[e + 1]
+                    elif one == "-o" && e + 1 < len(st.args):
+                        st.emitOutput = st.args[e + 1]
                         e = e + 1
                     else:
-                        root = entryPathOf(raw = one)
+                        st.root = entryPathOf(raw = one)
                     e = e + 1
             case "test":
-                let invocation: TestInvocation = parseTestArgs(args = args, fallbackRoot = workspaceRootOf(start = moduleRoot()))
-                runTest(root = invocation.root, anchor = invocation.anchor, filter = invocation.filter, skips = invocation.skips, targetPackages = invocation.targetPackages, backend = invocation.backend, listOnly = invocation.listOnly, stdlib = stdlib, language = language)
-                return
+                let invocation: TestInvocation = parseTestArgs(args = st.args, fallbackRoot = workspaceRootOf(start = moduleRoot()))
+                runTest(root = invocation.root, anchor = invocation.anchor, filter = invocation.filter, skips = invocation.skips, targetPackages = invocation.targetPackages, backend = invocation.backend, listOnly = invocation.listOnly, stdlib = st.stdlib, language = st.language)
+                return (st, true,)
             case "debug":
                 var debugRoot: String = workspaceRootOf(start = moduleRoot())
                 var d: I32 = 1
-                while d < len(args):
-                    debugRoot = entryPathOf(raw = args[d])
+                while d < len(st.args):
+                    debugRoot = entryPathOf(raw = st.args[d])
                     d = d + 1
-                runDebug(root = debugRoot, stdlib = stdlib, language = language)
-                return
+                runDebug(root = debugRoot, stdlib = st.stdlib, language = st.language)
+                return (st, true,)
             case "test-llvm":
-                let invocation: TestInvocation = parseTestArgs(args = args, fallbackRoot = workspaceRootOf(start = moduleRoot()))
+                let invocation: TestInvocation = parseTestArgs(args = st.args, fallbackRoot = workspaceRootOf(start = moduleRoot()))
                 if invocation.listOnly:
-                    runTest(root = invocation.root, anchor = invocation.anchor, filter = invocation.filter, skips = invocation.skips, targetPackages = invocation.targetPackages, backend = invocation.backend, listOnly = true, stdlib = stdlib, language = language)
+                    runTest(root = invocation.root, anchor = invocation.anchor, filter = invocation.filter, skips = invocation.skips, targetPackages = invocation.targetPackages, backend = invocation.backend, listOnly = true, stdlib = st.stdlib, language = st.language)
                 else:
-                    runTestNative(root = invocation.root, anchor = invocation.anchor, filter = invocation.filter, skips = invocation.skips, targetPackages = invocation.targetPackages, stdlib = stdlib, language = language)
-                return
+                    runTestNative(root = invocation.root, anchor = invocation.anchor, filter = invocation.filter, skips = invocation.skips, targetPackages = invocation.targetPackages, stdlib = st.stdlib, language = st.language)
+                return (st, true,)
             case "cases":
-                if len(args) > 1:
-                    root = entryPathOf(raw = args[1])
-                var plan: BuildPlan = package.planEntry(root)
+                if len(st.args) > 1:
+                    st.root = entryPathOf(raw = st.args[1])
+                var plan: BuildPlan = package.planEntry(st.root)
                 if !plan.isOK():
                     print("workspace-plan-failed", plan.errorCount())
-                    return
+                    return (st, true,)
                 plan.includeTests = true
-                let ws: WorkspaceUnits = module_loader.loadWorkspaceGrouped(plan, stdlib = stdlib)
+                let ws: WorkspaceUnits = module_loader.loadWorkspaceGrouped(plan, stdlib = st.stdlib)
                 let done: semantics.WorkspaceElaboration = semantics.elaborateWorkspace(ws = ws)
                 let units: Array<CompilationUnit> = collectWorkspaceUnits(done.ws)
                 let build: EnvBuild = buildEnv(units = units, packages = done.ws.packages)
                 printBareCases(units = units, env = build.env)
-                return
+                return (st, true,)
             case "interfaces":
                 var reading: Bool = false
                 var graphing: Bool = false
                 var icursor: I32 = 1
-                while icursor < len(args):
-                    let one: String = args[icursor]
+                while icursor < len(st.args):
+                    let one: String = st.args[icursor]
                     if one == "--read":
                         reading = true
                     elif one == "--graph":
                         graphing = true
                     else:
-                        root = entryPathOf(raw = one)
+                        st.root = entryPathOf(raw = one)
                     icursor = icursor + 1
                 if graphing:
-                    printInterfaceGraph(root = root)
-                    return
+                    printInterfaceGraph(root = st.root)
+                    return (st, true,)
                 if reading:
-                    printInterfaceLedger(root = root)
-                    return
-                let done: InterfacesWrite = writeInterfaces(root = root, stdlib = stdlib)
+                    printInterfaceLedger(root = st.root)
+                    return (st, true,)
+                let done: InterfacesWrite = writeInterfaces(root = st.root, stdlib = st.stdlib)
                 if done.ok:
                     print("interfaces-ok", done.packages, done.changed, done.reused)
                 else:
                     assert(false, "接口缓存未写入")
-                return
+                return (st, true,)
             case "help":
                 runHelp()
-                return
-    if len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-v"):
-        print("Pini " + package.piniVersion())
-        return
+                return (st, true,)
+    return (st, false,)
+
+runToolCommands::func(state: MainState,) -> (MainState, Bool,):
+    var st: MainState = state
+    let args: Array<String> = st.args
     if len(args) > 0:
         match args[0]:
             case "tokens":
-                if len(args) < 2:
+                if len(st.args) < 2:
                     print("Error: tokens command requires a file path")
                     assert(false, "记号清单缺路径")
-                    return
-                runTokens(path = entryPathOf(raw = args[1]))
-                return
+                    return (st, true,)
+                runTokens(path = entryPathOf(raw = st.args[1]))
+                return (st, true,)
             case "fmt":
                 var write: Bool = false
                 var check: Bool = false
                 var fill: Bool = false
                 var paths: Array<String> = []
                 var c: I32 = 1
-                while c < len(args):
-                    if args[c] == "-w" || args[c] == "--write":
+                while c < len(st.args):
+                    if st.args[c] == "-w" || st.args[c] == "--write":
                         write = true
-                    elif args[c] == "--check":
+                    elif st.args[c] == "--check":
                         check = true
-                    elif args[c] == "--fill-types":
+                    elif st.args[c] == "--fill-types":
                         fill = true
                     else:
-                        paths = paths.append(entryPathOf(raw = args[c]))
+                        paths = paths.append(entryPathOf(raw = st.args[c]))
                     c = c + 1
                 if len(paths) == 0:
                     print("Error: fmt 需要至少一个路径")
                     assert(false, "格式化缺路径")
-                    return
+                    return (st, true,)
                 if fill:
                     ; 补类型与查缺省是两件事，混在一个开关里读者分不清；两者同时给就拒绝。
                     if check:
                         print("Error: --fill-types 与 --check 不能同时给；补类型用 --fill-types，查缺省用 --check")
                         assert(false, "补类型与查缺省混用")
-                        return
+                        return (st, true,)
                     if len(paths) > 1:
                         print("Error: --fill-types 一次只接一个入口（工作区目录或单文件）")
                         assert(false, "补类型多入口")
-                        return
-                    runFmtFill(root = paths[0], write = write, stdlib = stdlib, language = language)
-                    return
+                        return (st, true,)
+                    runFmtFill(root = paths[0], write = write, stdlib = st.stdlib, language = st.language)
+                    return (st, true,)
                 runFmt(paths = paths, write = write, check = check)
-                return
+                return (st, true,)
             case "expand":
-                if len(args) == 2 && (args[1] == "-h" || args[1] == "--help"):
+                if len(st.args) == 2 && (st.args[1] == "-h" || st.args[1] == "--help"):
                     print("用法: pini expand <file.pini>")
                     print("  检查通过后打印展开后的源码（unroll 已摊开、@ 内建已消去）；注释不进产物，可直接喂给 pini run")
-                    return
-                if len(args) != 2:
+                    return (st, true,)
+                if len(st.args) != 2:
                     print("Error: expand 要且只要一个 .pini 路径")
                     print("用法: pini expand <file.pini>")
                     print("  检查通过后打印展开后的源码（unroll 已摊开、@ 内建已消去）；注释不进产物，可直接喂给 pini run")
                     assert(false, "展开参数不合规")
-                    return
-                runExpand(path = entryPathOf(raw = args[1]), language = language)
-                return
+                    return (st, true,)
+                runExpand(path = entryPathOf(raw = st.args[1]), language = st.language)
+                return (st, true,)
             case "parse":
                 var target: String = ""
                 var c: I32 = 1
-                while c < len(args):
-                    if args[c] != "--sig":
-                        target = args[c]
+                while c < len(st.args):
+                    if st.args[c] != "--sig":
+                        target = st.args[c]
                     c = c + 1
                 if len(target) == 0:
                     print("Error: parse command requires a file path")
                     assert(false, "结构签名缺路径")
-                    return
+                    return (st, true,)
                 runParse(path = entryPathOf(raw = target))
-                return
+                return (st, true,)
             case "backends":
                 var tsv: Bool = false
                 var b: I32 = 1
-                while b < len(args):
-                    if args[b] == "--tsv":
+                while b < len(st.args):
+                    if st.args[b] == "--tsv":
                         tsv = true
                     b = b + 1
                 printBackendMatrix(tsv = tsv)
-                return
+                return (st, true,)
             case "build":
                 var showPlan: Bool = false
                 var shared: Bool = false
                 var outputPath: String = ""
                 var structured: Bool = false
                 var bc: I32 = 1
-                while bc < len(args):
-                    let one: String = args[bc]
+                while bc < len(st.args):
+                    let one: String = st.args[bc]
                     if one == "--print-plan":
                         showPlan = true
                     elif one == "--shared":
                         shared = true
                     elif one == "--diagnostics-tsv":
                         structured = true
-                    elif one == "-o" && bc + 1 < len(args):
-                        outputPath = args[bc + 1]
+                    elif one == "-o" && bc + 1 < len(st.args):
+                        outputPath = st.args[bc + 1]
                         bc = bc + 1
                     else:
-                        root = entryPathOf(raw = one)
+                        st.root = entryPathOf(raw = one)
                     bc = bc + 1
                 if showPlan && shared:
                     print("Error: --print-plan 只用于普通构建，不与 --shared 同用")
                     assert(false, "开关互斥")
-                    return
+                    return (st, true,)
                 if shared:
-                    runBuildShared(path = root, outputPath = outputPath, stdlib = stdlib, language = language)
+                    runBuildShared(path = st.root, outputPath = outputPath, stdlib = st.stdlib, language = st.language)
                 elif showPlan:
-                    printBuildPlan(path = root)
+                    printBuildPlan(path = st.root)
                 else:
-                    runBuild(root = root, stdlib = stdlib, structured = structured, language = language)
-                return
+                    runBuild(root = st.root, stdlib = st.stdlib, structured = structured, language = st.language)
+                return (st, true,)
             case "plan":
                 var waves: Bool = false
                 var pc: I32 = 1
-                while pc < len(args):
-                    if args[pc] == "--waves":
+                while pc < len(st.args):
+                    if st.args[pc] == "--waves":
                         waves = true
                     else:
-                        root = entryPathOf(raw = args[pc])
+                        st.root = entryPathOf(raw = st.args[pc])
                     pc = pc + 1
-                let planned: BuildPlan = package.planEntry(root)
+                let planned: BuildPlan = package.planEntry(st.root)
                 if waves:
                     printPlanWaves(planned)
                 else:
                     print(package.planText(planned))
-                return
-    if fullMode:
-        let report: WorkspaceReport = checkWorkspace(root = root, stdlib = stdlib, strict = strict, language = language)
-        if structured:
+                return (st, true,)
+    return (st, false,)
+
+runModeCommands::func(state: MainState,) -> (MainState, Bool,):
+    var st: MainState = state
+    if st.fullMode:
+        let report: WorkspaceReport = checkWorkspace(root = st.root, stdlib = st.stdlib, strict = st.strict, language = st.language)
+        if st.structured:
             if len(report.tsv) > 0:
                 print(report.tsv)
         elif len(report.text) > 0:
             print(report.text)
         ; 严格模式多打一条读数：缺口按位与成因分组，末尾是总计；默认模式一行都不多。
-        if strict:
-            var lines: Array<String> = gapSummaryLines(gaps = report.gaps, language = language)
+        if st.strict:
+            var lines: Array<String> = gapSummaryLines(gaps = report.gaps, language = st.language)
             var g: I32 = 0
             while g < len(lines):
                 print(lines[g])
@@ -316,20 +411,20 @@ main::func() -> ():
         if report.errorCount > 0 || report.exitCode != 0:
             print("workspace-check-failed", report.errorCount)
             assert(false, "工作区检查未通过")
-            return
+            return (st, true,)
         print("workspace-ok", report.packages, true)
-        return
-    if lowerMode:
+        return (st, true,)
+    if st.lowerMode:
         var lowered: LowerOutcome = LowerOutcome()
-        if stage > 0:
-            lowered = assembleWorkspaceTo(root = root, stage = stage, stdlib = stdlib, includeTests = false)
+        if st.stage > 0:
+            lowered = assembleWorkspaceTo(root = st.root, stage = st.stage, stdlib = st.stdlib, includeTests = false)
             ; 分段读数只出到所指阶段：未走完的链不给全量读数，免得被当成通过。
-            if stage < 8:
-                return
+            if st.stage < 8:
+                return (st, true,)
         else:
-            lowered = assembleWorkspace(root = root, stdlib = stdlib, includeTests = false)
+            lowered = assembleWorkspace(root = st.root, stdlib = st.stdlib, includeTests = false)
         if lowered.packages == 0:
-            return
+            return (st, true,)
         let module: IrModule = lowered.module
         print("types-ok", lowered.typed)
         print("lower-ok", len(module.functions), len(module.errors), ir.emptyBodyCount(module = module), len(module.typeErrors))
@@ -338,159 +433,143 @@ main::func() -> ():
         var v: I32 = 0
         while v < len(lowered.check.errors):
             let one: LowerError = lowered.check.errors[v]
-            print("结构违约", ir.lowerErrorCode(one.kind), one.file, one.offset, ir.lowerErrorText(error = one, language = language))
+            print("结构违约", ir.lowerErrorCode(one.kind), one.file, one.offset, ir.lowerErrorText(error = one, language = st.language))
             v = v + 1
-        printGapSummary(module = module, language = language)
-        printTypeErrors(module = module, language = language)
-        return
-    if dumpMode:
-        dumpWorkspace(root = root, stdlib = stdlib, language = language)
-        return
-    if emitMode:
-        if splitPackages:
-            if len(emitOutput) > 0 || backendName != "llvm":
+        printGapSummary(module = module, language = st.language)
+        printTypeErrors(module = module, language = st.language)
+        return (st, true,)
+    if st.dumpMode:
+        dumpWorkspace(root = st.root, stdlib = st.stdlib, language = st.language)
+        return (st, true,)
+    if st.emitMode:
+        if st.splitPackages:
+            if len(st.emitOutput) > 0 || st.backendName != "llvm":
                 print("Error: --packages 不与 -o / --backend 同用")
                 assert(false, "开关互斥")
-                return
-            let written: ArtifactWrite = writeArtifacts(root = root, stdlib = stdlib, onlyName = singlePackage, cacheDir = cacheDir, language = language)
+                return (st, true,)
+            let written: ArtifactWrite = writeArtifacts(root = st.root, stdlib = st.stdlib, onlyName = st.singlePackage, cacheDir = st.cacheDir, language = st.language)
             if written.ok:
                 print("emit-packages-ok", written.packages, written.emitted, written.reused, written.bytes)
             else:
                 assert(false, "逐包产物未写成")
-            return
-        if len(emitClosure) > 0 && (!package.hasWorkspace(root) || package.closurePlan(workspace = root, entryName = emitClosure).packageCount() == 0):
-            print("Error: unknown closure '" + emitClosure + "'")
+            return (st, true,)
+        if len(st.emitClosure) > 0 && (!package.hasWorkspace(st.root) || package.closurePlan(workspace = st.root, entryName = st.emitClosure).packageCount() == 0):
+            print("Error: unknown closure '" + st.emitClosure + "'")
             assert(false, "未知闭包")
-            return
-        let lowered: LowerOutcome = assembleWorkspaceClosure(root = root, stdlib = stdlib, includeTests = false, closureName = emitClosure)
+            return (st, true,)
+        let lowered: LowerOutcome = assembleWorkspaceClosure(root = st.root, stdlib = st.stdlib, includeTests = false, closureName = st.emitClosure)
         if lowered.packages == 0:
-            return
+            return (st, true,)
         if len(lowered.check.errors) > 0:
             print("emit-blocked", len(lowered.check.errors))
-            return
-        if !requireNoLowerGaps(module = lowered.module, language = language):
+            return (st, true,)
+        if !requireNoLowerGaps(module = lowered.module, language = st.language):
             print("emit-gaps", len(lowered.module.errors))
-            return
-        let entry: BackendEntry = backendEntryFor(backendName)
+            return (st, true,)
+        let entry: BackendEntry = backendEntryFor(st.backendName)
         if len(entry.name) == 0:
-            print("Error: unknown backend '" + backendName + "'. Available: llvm, c, json, dump")
+            print("Error: unknown backend '" + st.backendName + "'. Available: llvm, c, json, dump")
             assert(false, "未知后端")
-            return
+            return (st, true,)
         let emitted: EmitResult = emitByBackend(entry = entry, module = lowered.module)
         if emitted.failed:
-            print("emit-gaps", backend_kit.emitGapCount(result = emitted), diagnosticsModule.renderText(text = emitted.detailText, language = language))
+            print("emit-gaps", backend_kit.emitGapCount(result = emitted), diagnosticsModule.renderText(text = emitted.detailText, language = st.language))
             var g: I32 = 0
             while g < len(emitted.gaps):
-                print("缺口", diagnosticsModule.renderText(text = emitted.gaps[g], language = language))
+                print("缺口", diagnosticsModule.renderText(text = emitted.gaps[g], language = st.language))
                 g = g + 1
-            return
-        if len(emitOutput) > 0:
-            writeFile(emitOutput, emitted.text)
-            return
+            return (st, true,)
+        if len(st.emitOutput) > 0:
+            writeFile(st.emitOutput, emitted.text)
+            return (st, true,)
         print("emit-ok", lowered.packages, emitted.lines, len(emitted.text))
         print("emit-backend", entry.name, backend_kit.backendOutputName(entry.output), len(entry.families))
         print(emitted.text)
-        return
-    if len(args) > 0 && args[0] == "compile":
-        var compilePath: String = ""
-        var cc: I32 = 1
-        while cc < len(args):
-            compilePath = args[cc]
-            cc = cc + 1
-        if len(compilePath) == 0:
-            print("Error: compile command requires a file path")
-            assert(false, "compile 缺路径")
-            return
-        runCompile(path = entryPathOf(raw = compilePath), stdlib = stdlib, language = language)
-        return
+        return (st, true,)
+    return (st, false,)
+
+runExtraCommands::func(state: MainState,) -> (MainState, Bool,):
+    var st: MainState = state
     ; 即时执行在本版没有登记后端：报一句话并非零退出，不落到未知命令的兜底路径。
-    if len(args) > 0 && isWithheldCommand(name = args[0]):
-        print("Error: 本版不提供 '" + args[0] + "'，开发期请用宿主 pini")
+    if len(st.args) > 0 && isWithheldCommand(name = st.args[0]):
+        print("Error: 本版不提供 '" + st.args[0] + "'，开发期请用宿主 pini")
         assert(false, "")
-        return
+        return (st, true,)
+    let args: Array<String> = st.args
     if len(args) > 0:
         match args[0]:
             case "run-llvm":
                 var runPath: String = ""
                 var rc: I32 = 1
-                while rc < len(args):
-                    runPath = args[rc]
+                while rc < len(st.args):
+                    runPath = st.args[rc]
                     rc = rc + 1
                 if len(runPath) == 0:
                     print("Error: run-llvm command requires a file path")
                     assert(false, "run-llvm 缺路径")
-                    return
-                runLLI(path = entryPathOf(raw = runPath), stdlib = stdlib, language = language)
-                return
+                    return (st, true,)
+                runLLI(path = entryPathOf(raw = runPath), stdlib = st.stdlib, language = st.language)
+                return (st, true,)
             case "bind":
                 var options: BindOptions = BindOptions()
                 var argBroken: Bool = false
                 var bc: I32 = 1
-                while bc < len(args):
-                    let one: String = args[bc]
+                while bc < len(st.args):
+                    let one: String = st.args[bc]
                     if one == "-I" || one == "--include":
-                        if bc + 1 >= len(args):
+                        if bc + 1 >= len(st.args):
                             argBroken = true
-                            bc = len(args)
+                            bc = len(st.args)
                         else:
-                            options.includePaths = options.includePaths.append(args[bc + 1])
+                            options.includePaths = options.includePaths.append(st.args[bc + 1])
                             bc = bc + 2
                     elif one == "-D" || one == "--define":
-                        if bc + 1 >= len(args):
+                        if bc + 1 >= len(st.args):
                             argBroken = true
-                            bc = len(args)
+                            bc = len(st.args)
                         else:
-                            options.defines = options.defines.append(args[bc + 1])
+                            options.defines = options.defines.append(st.args[bc + 1])
                             bc = bc + 2
                     elif one == "--block":
-                        if bc + 1 >= len(args):
+                        if bc + 1 >= len(st.args):
                             argBroken = true
-                            bc = len(args)
+                            bc = len(st.args)
                         else:
-                            options.blockName = args[bc + 1]
+                            options.blockName = st.args[bc + 1]
                             bc = bc + 2
                     elif one == "-o" || one == "--output":
-                        if bc + 1 >= len(args):
+                        if bc + 1 >= len(st.args):
                             argBroken = true
-                            bc = len(args)
+                            bc = len(st.args)
                         else:
-                            options.outputPath = args[bc + 1]
+                            options.outputPath = st.args[bc + 1]
                             bc = bc + 2
                     elif one == "-h" || one == "--help":
                         print(bindUsageLine())
-                        return
+                        return (st, true,)
                     elif bindStartsWith(one, "-"):
                         argBroken = true
-                        bc = len(args)
+                        bc = len(st.args)
                     elif len(options.header) > 0:
                         argBroken = true
-                        bc = len(args)
+                        bc = len(st.args)
                     else:
                         options.header = one
                         bc = bc + 1
                 if argBroken || len(options.header) == 0:
                     print(bindUsageLine())
                     assert(false, "bind 参数不合规")
-                    return
-                runBind(options, language = language)
-                return
+                    return (st, true,)
+                runBind(options, language = st.language)
+                return (st, true,)
             case "mod":
-                runMod(args)
-                return
-    if len(args) > 0 && !isKnownCommand(name = args[0]):
-        print("Error: Unknown command '" + args[0] + "'")
+                runMod(st.args)
+                return (st, true,)
+    if len(st.args) > 0 && !isKnownCommand(name = st.args[0]):
+        print("Error: Unknown command '" + st.args[0] + "'")
         assert(false, "未知命令")
-        return
-    let plan: BuildPlan = package.planEntry(root)
-    if plan.isOK():
-        print("workspace-ok", plan.packageCount(), true)
-        return
-    print("workspace-plan-failed", plan.errorCount())
-    var failure: I32 = 0
-    while failure < len(plan.errors):
-        print("计划错误", package.manifestErrorKindName(plan.errors[failure].kind), plan.errors[failure].path, plan.errors[failure].detail)
-        failure = failure + 1
-    return
+        return (st, true,)
+    return (st, false,)
 
 ; 类型缺口：建映射表时就判掉的类型，不绑函数，逐条打出，供能力表对照。
 printTypeErrors::func(module: ir.IrModule, language: diagnosticsModule.Language,) -> ():

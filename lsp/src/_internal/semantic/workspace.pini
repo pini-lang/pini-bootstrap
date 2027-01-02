@@ -818,6 +818,7 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     let prof: WorkspaceProfile = freshProfile(input.profileEnabled)
     let totalStart: I64 = nowMillis()
     let releaseStart: I64 = totalStart
+    let loadStart: I64 = nowMillis()
     var cache: module_loader.FileUnitCache = module_loader.FileUnitCache()
     cache.capacity = input.cacheCapacity
     cache.identity = input.cacheIdentity
@@ -845,9 +846,74 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     let prevBuildErrors: Array<diagnosticsModule.Diagnostic> = input.prevBuildErrors
     let prevStableSymbols: Array<String> = input.prevStableSymbols
     let prevStableImports: Array<String> = input.prevStableImports
-    var reusedBase: Bool = false
     profileSetPhase(prof, "释放", profileElapsed(releaseStart))
-    let loadStart: I64 = nowMillis()
+    let loaded = workspaceLoadPhase(state = state, input = input, prof = prof, cache = cache, prevUnits = prevUnits, prevRoot = prevRoot, prevInvalidated = prevInvalidated, totalStart = totalStart, loadStart = loadStart)
+    var ws: module_loader.WorkspaceUnits = loaded.0
+    var wsParseMs: I32 = loaded.1
+    var usedPlan: Bool = loaded.2
+    var planFailed: Bool = loaded.3
+    var reusedBase: Bool = loaded.4
+    if loaded.5:
+        return state
+    let overlaid = workspaceOverlayPhase(state = state, input = input, cache = cache, ws = ws)
+    var updated: module_loader.WorkspaceUnits = overlaid.0
+    let overlayMs: I32 = overlaid.1
+    let elaborated = workspaceElaboratePhase(state = state, input = input, prof = prof, updated = updated, wsParseMs = wsParseMs, overlayMs = overlayMs, loadStart = loadStart)
+    updated = elaborated.0
+    let units: Array<module_loader.CompilationUnit> = elaborated.1
+    if elaborated.2:
+        return state
+    if workspaceTryFastReuse(state = state, input = input, prof = prof, cache = cache, units = units, ws = ws, reusedBase = reusedBase, prevUnits = prevUnits, prevBuildErrors = prevBuildErrors, prevRootEntries = prevRootEntries, prevEnv = prevEnv, prevTypes = prevTypes, prevAssembly = prevAssembly, prevDiagnosticsRows = prevDiagnosticsRows, prevGlobalDiagnostics = prevGlobalDiagnostics, prevGlobalDiagKey = prevGlobalDiagKey, prevStableSymbols = prevStableSymbols, prevStableImports = prevStableImports, prevOccurrences = prevOccurrences, prevDiagnostics = prevDiagnostics, prevUnitDiagnostics = prevUnitDiagnostics, loadStart = loadStart, totalStart = totalStart, overlayMs = overlayMs):
+        return state
+    bgReport(input = input, stage = 3, percent = 40, status = 0)
+    let assembled = workspaceAssemblePhase(state = state, input = input, prof = prof, units = units, updated = updated, prevAssembly = prevAssembly)
+    let env: semantics.MemberEnv = assembled.0
+    let types: semantics.ExprTypes = assembled.1
+    let assembly: semantics.AssemblyState = assembled.2
+    let usedParallel: Bool = assembled.3
+    if assembled.4:
+        return state
+    state.units = units
+    state.env = env
+    state.types = types
+    state.assembly = assembly
+    state.ready = true
+    buildWorkspaceStableIds(state)
+    state.fileCache = cache
+    publishMemberSnapshotEarly(state = state, input = input, units = units, usedParallel = usedParallel, prevDiagnosticsRows = prevDiagnosticsRows, prevGlobalDiagnostics = prevGlobalDiagnostics, prevGlobalDiagKey = prevGlobalDiagKey, prevOccurrences = prevOccurrences, prevDiagnostics = prevDiagnostics, prevUnitDiagnostics = prevUnitDiagnostics)
+    bgReport(input = input, stage = 4, percent = 75, status = 0)
+    if bgCancelled():
+        bgReport(input = input, stage = 4, percent = 75, status = 2)
+        return state
+    if workspaceDiagnosticsPhase(state = state, input = input, updated = updated, prof = prof, units = units, planFailed = planFailed, usedParallel = usedParallel, prevDiagnostics = prevDiagnostics, prevUnitDiagnostics = prevUnitDiagnostics, prevGlobalDiagnostics = prevGlobalDiagnostics, prevGlobalDiagKey = prevGlobalDiagKey, prevOccurrences = prevOccurrences):
+        return state
+    fillProfilePackages(prof = prof, state = state, input = input)
+    state.revision = state.revision + 1
+    state.memberReadyRevision = state.revision
+    state.diagnosticReadyRevision = state.revision
+    state.occurrenceReadyRevision = state.revision
+    prof.totalMs = profileElapsed(totalStart)
+    prof.cachedUnits = ws.cachedUnits
+    prof.revision = state.revision
+    state.profile = prof
+    state.fileCache = cache
+    if input.publishOnComplete && input.publishJob > 0 && len(input.onDemandPackage) > 0:
+        publishMemberState(input = input, member = state)
+    bgReport(input = input, stage = 6, percent = 99, status = 0)
+    return state
+
+workspaceLoadPhase::func(
+    state: WorkspaceState,
+    input: WorkspaceBuildInput,
+    prof: WorkspaceProfile,
+    cache: module_loader.FileUnitCache,
+    prevUnits: Array<module_loader.CompilationUnit>,
+    prevRoot: String,
+    prevInvalidated: Array<String>,
+    totalStart: I64,
+    loadStart: I64,
+) -> (module_loader.WorkspaceUnits, I32, Bool, Bool, Bool, Bool,):
+    var reusedBase: Bool = false
     var roots: Array<String> = []
     var ri: I32 = 0
     while ri < len(input.roots):
@@ -942,7 +1008,7 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         wsParseMs = profileElapsed(standaloneStart)
     if bgCancelled():
         bgReport(input = input, stage = 1, percent = 10, status = 2)
-        return state
+        return (ws, wsParseMs, usedPlan, planFailed, reusedBase, true,)
     bgReport(input = input, stage = 1, percent = 10, status = 0)
     if len(ws.packages) == 0 && len(state.buildErrors) == 0 && len(root) == 0:
         state.units = []
@@ -955,7 +1021,10 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         prof.cachedUnits = ws.cachedUnits
         prof.revision = state.revision
         state.profile = prof
-        return state
+        return (ws, wsParseMs, usedPlan, planFailed, reusedBase, true,)
+    return (ws, wsParseMs, usedPlan, planFailed, reusedBase, false,)
+
+workspaceOverlayPhase::func(state: WorkspaceState, input: WorkspaceBuildInput, cache: module_loader.FileUnitCache, ws: module_loader.WorkspaceUnits,) -> (module_loader.WorkspaceUnits, I32,):
     ; 覆盖：逐包逐单元换文本，打开的文档若不在图中则追加独立单元。
     let overlayStart: I64 = nowMillis()
     var updated: module_loader.WorkspaceUnits = ws
@@ -1002,13 +1071,25 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
                 updated.packages = updated.packages.append(group)
         d = d + 1
     let overlayMs: I32 = profileElapsed(overlayStart)
-    let elab: semantics.WorkspaceElaboration = semantics.elaborateWorkspace(ws = updated)
-    updated = elab.ws
+    return (updated, overlayMs,)
+
+workspaceElaboratePhase::func(
+    state: WorkspaceState,
+    input: WorkspaceBuildInput,
+    prof: WorkspaceProfile,
+    updated: module_loader.WorkspaceUnits,
+    wsParseMs: I32,
+    overlayMs: I32,
+    loadStart: I64,
+) -> (module_loader.WorkspaceUnits, Array<module_loader.CompilationUnit>, Bool,):
+    var curUpdated: module_loader.WorkspaceUnits = updated
+    let elab: semantics.WorkspaceElaboration = semantics.elaborateWorkspace(ws = curUpdated)
+    curUpdated = elab.ws
     var ef: I32 = 0
     while ef < len(elab.diagnostics):
         state.buildErrors = state.buildErrors.append(elab.diagnostics[ef])
         ef = ef + 1
-    let units: Array<module_loader.CompilationUnit> = collectUnits(updated)
+    let units: Array<module_loader.CompilationUnit> = collectUnits(curUpdated)
     let syntaxMs: I32 = wsParseMs + overlayMs
     let loadElapsed: I32 = profileElapsed(loadStart)
     if loadElapsed > syntaxMs:
@@ -1019,8 +1100,36 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
     bgReport(input = input, stage = 2, percent = 30, status = 0)
     if bgCancelled():
         bgReport(input = input, stage = 2, percent = 30, status = 2)
-        return state
+        return (curUpdated, units, true,)
     ; 注释或空白改写若未改 AST 与词法报告，整份语义快照直接复用，只换文本与旁路记号。
+    return (curUpdated, units, false,)
+
+workspaceTryFastReuse::func(
+    state: WorkspaceState,
+    input: WorkspaceBuildInput,
+    prof: WorkspaceProfile,
+    cache: module_loader.FileUnitCache,
+    units: Array<module_loader.CompilationUnit>,
+    ws: module_loader.WorkspaceUnits,
+    reusedBase: Bool,
+    prevUnits: Array<module_loader.CompilationUnit>,
+    prevBuildErrors: Array<diagnosticsModule.Diagnostic>,
+    prevRootEntries: Array<RootEntry>,
+    prevEnv: semantics.MemberEnv,
+    prevTypes: semantics.ExprTypes,
+    prevAssembly: semantics.AssemblyState,
+    prevDiagnosticsRows: Array<diagnosticsModule.Diagnostic>,
+    prevGlobalDiagnostics: Array<diagnosticsModule.Diagnostic>,
+    prevGlobalDiagKey: String,
+    prevStableSymbols: Array<String>,
+    prevStableImports: Array<String>,
+    prevOccurrences: Array<PackageOccurrenceSlice>,
+    prevDiagnostics: Array<PackageDiagnosticSlice>,
+    prevUnitDiagnostics: Array<UnitDiagnosticSlice>,
+    loadStart: I64,
+    totalStart: I64,
+    overlayMs: I32,
+) -> (Bool,):
     var fastReason: String = "condition"
     if reusedBase && len(prevUnits) > 0 && len(state.buildErrors) == 0 && len(prevBuildErrors) == 0:
         fastReason = unitsSemanticallySameReason(fresh = units, previous = prevUnits)
@@ -1068,8 +1177,17 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         prof.revision = state.revision
         state.profile = prof
         bgReport(input = input, stage = 3, percent = 100, status = 0)
-        return state
-    bgReport(input = input, stage = 3, percent = 40, status = 0)
+        return true
+    return false
+
+workspaceAssemblePhase::func(
+    state: WorkspaceState,
+    input: WorkspaceBuildInput,
+    prof: WorkspaceProfile,
+    units: Array<module_loader.CompilationUnit>,
+    updated: module_loader.WorkspaceUnits,
+    prevAssembly: semantics.AssemblyState,
+) -> (semantics.MemberEnv, semantics.ExprTypes, semantics.AssemblyState, Bool, Bool,):
     ; 环境装配：冷启动多包走包段并行通道，其余走分段复用通道；失败回退串行。
     var env: semantics.MemberEnv = semantics.MemberEnv()
     var types: semantics.ExprTypes = semantics.ExprTypes()
@@ -1080,7 +1198,7 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
             let pout: ParallelBuildOut = parallelBuildWorkspaceWithCache(groups = updated.packages, ws = updated, units = units, previous = prevAssembly, prof = prof, seedMode = 0, cacheManifest = input.cacheRestoreManifest)
             if pout.cancelled:
                 bgReport(input = input, stage = 3, percent = 40, status = 2)
-                return state
+                return (env, types, assembly, usedParallel, true,)
             if !pout.fallback:
                 usedParallel = true
                 assembly = pout.assembly
@@ -1120,13 +1238,20 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
             profileSetPhase(prof, "泛型实例", assembly.genericMs)
             env = assembly.env
             types = assembly.exprTypes
-    state.units = units
-    state.env = env
-    state.types = types
-    state.assembly = assembly
-    state.ready = true
-    buildWorkspaceStableIds(state)
-    state.fileCache = cache
+    return (env, types, assembly, usedParallel, false,)
+
+publishMemberSnapshotEarly::func(
+    state: WorkspaceState,
+    input: WorkspaceBuildInput,
+    units: Array<module_loader.CompilationUnit>,
+    usedParallel: Bool,
+    prevDiagnosticsRows: Array<diagnosticsModule.Diagnostic>,
+    prevGlobalDiagnostics: Array<diagnosticsModule.Diagnostic>,
+    prevGlobalDiagKey: String,
+    prevOccurrences: Array<PackageOccurrenceSlice>,
+    prevDiagnostics: Array<PackageDiagnosticSlice>,
+    prevUnitDiagnostics: Array<UnitDiagnosticSlice>,
+) -> ():
     ; 成员面就绪即发布：补全等成员面能力先服务；诊断与出现表沿用上一版，整快照到达再替换。
     if !usedParallel && input.publishJob > 0 && !unitsHaveSyntaxIssues(units = units):
         var member: WorkspaceState = WorkspaceState()
@@ -1152,10 +1277,21 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         member.packageDiagnostics = prevDiagnostics
         member.unitDiagnostics = prevUnitDiagnostics
         publishMemberState(input = input, member = member)
-    bgReport(input = input, stage = 4, percent = 75, status = 0)
-    if bgCancelled():
-        bgReport(input = input, stage = 4, percent = 75, status = 2)
-        return state
+
+workspaceDiagnosticsPhase::func(
+    state: WorkspaceState,
+    input: WorkspaceBuildInput,
+    updated: module_loader.WorkspaceUnits,
+    prof: WorkspaceProfile,
+    units: Array<module_loader.CompilationUnit>,
+    planFailed: Bool,
+    usedParallel: Bool,
+    prevDiagnostics: Array<PackageDiagnosticSlice>,
+    prevUnitDiagnostics: Array<UnitDiagnosticSlice>,
+    prevGlobalDiagnostics: Array<diagnosticsModule.Diagnostic>,
+    prevGlobalDiagKey: String,
+    prevOccurrences: Array<PackageOccurrenceSlice>,
+) -> (Bool,):
     if !usedParallel:
         if planFailed && len(state.buildErrors) > 0 && len(units) == 0:
             state.diagnostics = state.buildErrors
@@ -1169,10 +1305,13 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         bgReport(input = input, stage = 5, percent = 90, status = 0)
         if bgCancelled():
             bgReport(input = input, stage = 5, percent = 90, status = 2)
-            return state
+            return true
         let tOccurrence: I64 = nowMillis()
         rebuildOccurrenceIndex(state, prevOccurrences)
         profileSetPhase(prof, "出现表索引", profileElapsed(tOccurrence))
+    return false
+
+fillProfilePackages::func(prof: WorkspaceProfile, state: WorkspaceState, input: WorkspaceBuildInput,) -> ():
     if prof.enabled:
         var pkgRows: Array<PackageTiming> = []
         var totalResident: I32 = 0
@@ -1200,19 +1339,6 @@ buildWorkspaceSnapshot::func(input: WorkspaceBuildInput,) -> (WorkspaceState,):
         if input.memoryBudgetMb > 0:
             prof.budgetBytes = input.memoryBudgetMb * 1024 * 1024
         prof.overBudget = prof.budgetBytes > 0 && prof.processRssKb > 0 && prof.processRssKb * 1024 > prof.budgetBytes
-    state.revision = state.revision + 1
-    state.memberReadyRevision = state.revision
-    state.diagnosticReadyRevision = state.revision
-    state.occurrenceReadyRevision = state.revision
-    prof.totalMs = profileElapsed(totalStart)
-    prof.cachedUnits = ws.cachedUnits
-    prof.revision = state.revision
-    state.profile = prof
-    state.fileCache = cache
-    if input.publishOnComplete && input.publishJob > 0 && len(input.onDemandPackage) > 0:
-        publishMemberState(input = input, member = state)
-    bgReport(input = input, stage = 6, percent = 99, status = 0)
-    return state
 
 ; 语法健康判定：任一单元带语法诊断或词法问题时成员面快照暂不发布，等整快照带诊断一起发。
 unitsHaveSyntaxIssues::func(units: Array<module_loader.CompilationUnit>,) -> (Bool,):

@@ -1,0 +1,878 @@
+[stmtflow::import]
+syntax = "../../../syntax"
+semantics = "../../../semantics"
+module_loader = "../../../module-loader"
+diagnosticsModule = "../../../diagnostics"
+
+; 分支：kids 交替是「条件、块」，末尾可能有孤立 else 块；elif 链按嵌套 if 收成一条语句。
+; 先按源序降条件与块，再从末段往前搭节点 —— 节点序不参与发射次序，块序保持不变。
+lowerIfStmt::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    stmtId: I32,
+) -> (LowerStmt,):
+    let kids: Array<I32> = unit.ast.stmts[stmtId].kids
+    if len(kids) < 2:
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("缺体的分支"))
+    var done: LowerStmt = out
+    var conds: Array<I32> = []
+    var blockIds: Array<I32> = []
+    var blockStart: Array<I32> = []
+    var blockLen: Array<I32> = []
+    var elseIds: Array<I32> = []
+    var i: I32 = 0
+    while i + 1 < len(kids):
+        let cond: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = kids[i])
+        done.pool = cond.pool
+        done.texts = cond.texts
+        done.frame = cond.frame
+        if cond.failed:
+            return takeStmtFailure(out = done, detailText = cond.detailText, offset = cond.offset)
+        conds = conds.append(cond.id)
+        let part: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = kids[i + 1])
+        done = part
+        if done.failed:
+            return done
+        blockStart = blockStart.append(len(blockIds))
+        blockLen = blockLen.append(len(part.ids))
+        var b: I32 = 0
+        while b < len(part.ids):
+            blockIds = blockIds.append(part.ids[b])
+            b = b + 1
+        i = i + 2
+    if i < len(kids):
+        let part: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = kids[i])
+        done = part
+        if done.failed:
+            return done
+        elseIds = part.ids
+    var ids: Array<I32> = elseIds
+    var k: I32 = len(conds) - 1
+    while k >= 0:
+        var nodes: Array<I32> = [conds[k]]
+        var b: I32 = 0
+        while b < blockLen[k]:
+            nodes = nodes.append(blockIds[blockStart[k] + b])
+            b = b + 1
+        let tail: I32 = len(nodes)
+        var e: I32 = 0
+        while e < len(ids):
+            nodes = nodes.append(ids[e])
+            e = e + 1
+        var node: IrNode = irMakeNode(kind = irStmtTag(.irIfStmt), typeId = -1)
+        node.kids = nodes
+        node.tail = tail
+        let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+        done.pool = inserted.pool
+        done.positions = recordPosition(positions = done.positions, node = inserted.id, offset = unit.ast.stmts[stmtId].start)
+        ids = [inserted.id]
+        k = k - 1
+    done.ids = ids
+    return done
+
+; 循环：条件与体，可选 step 块接在体后；`tail` 切出体段与 step 段。
+lowerWhileStmt::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    stmtId: I32,
+) -> (LowerStmt,):
+    let stmt: StmtNode = unit.ast.stmtAt(stmtId)
+    let kids: Array<I32> = stmt.kids
+    if len(kids) < 2:
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("缺体的循环"))
+    var done: LowerStmt = out
+    let cond: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = kids[0])
+    done.pool = cond.pool
+    done.texts = cond.texts
+    done.frame = cond.frame
+    if cond.failed:
+        return takeStmtFailure(out = done, detailText = cond.detailText, offset = cond.offset)
+    let outerLoops: Array<String> = done.loops
+    done = enterLoop(out = done, bytes = bytes, stmt = stmt)
+    let bodyPart: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = kids[1])
+    done = bodyPart
+    if done.failed:
+        return done
+    var stepIds: Array<I32> = []
+    if len(kids) > 2 && kids[2] >= 0:
+        let stepPart: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = kids[2])
+        done = stepPart
+        if done.failed:
+            return done
+        stepIds = stepPart.ids
+    done.loops = outerLoops
+    var nodes: Array<I32> = [cond.id]
+    var i: I32 = 0
+    while i < len(bodyPart.ids):
+        nodes = nodes.append(bodyPart.ids[i])
+        i = i + 1
+    let tail: I32 = len(nodes)
+    var k: I32 = 0
+    while k < len(stepIds):
+        nodes = nodes.append(stepIds[k])
+        k = k + 1
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irWhileStmt), typeId = -1)
+    node.kids = nodes
+    node.tail = tail
+    let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+    done.pool = inserted.pool
+    done.ids = [inserted.id]
+    done.positions = recordPosition(positions = done.positions, node = inserted.id, offset = unit.ast.stmts[stmtId].start)
+    return done
+
+; 遍历语句：模式名逐项声明为局部，元素类型按迭代目标的种类取。
+; 种类码：一数组、二字典、三集合；字典的两个槽按模式字段序给，槽号写进节点。
+lowerForStmt::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    stmtId: I32,
+) -> (LowerStmt,):
+    let stmt: StmtNode = unit.ast.stmtAt(stmtId)
+    if len(stmt.kids) < 3:
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("遍历缺模式或目标"))
+    let pattern: I32 = stmt.kids[0]
+    if pattern < 0:
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("遍历缺模式"))
+    var done: LowerStmt = out
+    let iter: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = stmt.kids[1])
+    done.pool = iter.pool
+    done.texts = iter.texts
+    done.frame = iter.frame
+    if iter.failed:
+        return takeStmtFailure(out = done, detailText = iter.detailText, offset = iter.offset)
+    var iterNodeId: I32 = iter.id
+    var iterType: I32 = irNodeAt(pool = done.pool, id = iterNodeId).typeId
+    if iterType < 0 || iterType >= irTypeCount(map.pool):
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("遍历目标类型未定"))
+    var entry: IrTypeEntry = irTypeAt(pool = map.pool, id = iterType)
+    var tag: I32 = irTypeTag(entry.kind)
+    var names: Array<I32> = []
+    if unit.ast.isTupleExpr(pattern):
+        names = unit.ast.exprs[pattern].kids
+    else:
+        names = [pattern]
+    let singlePattern: Bool = len(names) == 1
+    let semIter: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = stmt.kids[1])
+    ; 字串遍历按字素数组走，字典单字段遍历先物化成键值元组数组。
+    if tag == irTypeTag(.irTypeString):
+        let semPool: semantics.TypePool = done.frame.env.types.pool
+        let charSem: I32 = semantics.findScalarTypeId(pool = semPool, name = "Char")
+        let arraySem: I32 = semantics.findArrayTypeFor(pool = semPool, elem = charSem)
+        let arrayIr: I32 = irIdOf(map = map, semanticId = arraySem)
+        if arrayIr < 0:
+            return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("字串遍历缺字符数组类型"))
+        let placed: TextInsert = internText(texts = done.texts, value = "chars")
+        var call: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = arrayIr)
+        call.text = placed.id
+        call.kids = [iterNodeId]
+        let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = call)
+        done.pool = inserted.pool
+        done.texts = placed.texts
+        iterNodeId = inserted.id
+        iterType = arrayIr
+        entry = irTypeAt(pool = map.pool, id = iterType)
+        tag = irTypeTag(entry.kind)
+    elif tag == irTypeTag(.irTypeDict) && singlePattern && semIter >= 0 && semIter < len(done.frame.env.types.pool.entries):
+        let semPool: semantics.TypePool = done.frame.env.types.pool
+        let dictEntry: semantics.TypeEntry = semPool.entries[semIter]
+        if len(dictEntry.kids) == 2:
+            let pairSem: I32 = semantics.findPairType(pool = semPool, first = dictEntry.kids[0], second = dictEntry.kids[1])
+            let arraySem: I32 = semantics.findArrayTypeFor(pool = semPool, elem = pairSem)
+            let arrayIr: I32 = irIdOf(map = map, semanticId = arraySem)
+            if pairSem < 0 || arrayIr < 0:
+                return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("字典遍历缺键值数组类型"))
+            let placed: TextInsert = internText(texts = done.texts, value = "Dictionary.toArray")
+            var call: IrNode = irMakeNode(kind = irExprTag(.irCall), typeId = arrayIr)
+            call.text = placed.id
+            call.kids = [iterNodeId]
+            let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = call)
+            done.pool = inserted.pool
+            done.texts = placed.texts
+            iterNodeId = inserted.id
+            iterType = arrayIr
+            entry = irTypeAt(pool = map.pool, id = iterType)
+            tag = irTypeTag(entry.kind)
+    var kind: I32 = 0
+    var firstType: I32 = -1
+    var secondType: I32 = -1
+    if tag == irTypeTag(.irTypeArray) || tag == irTypeTag(.irTypeSlice) || tag == irTypeTag(.irTypeSet):
+        if tag == irTypeTag(.irTypeArray) || tag == irTypeTag(.irTypeSlice):
+            kind = 1
+        else:
+            kind = 3
+        if len(entry.kids) > 0:
+            firstType = entry.kids[0]
+    elif tag == irTypeTag(.irTypeDict):
+        kind = 2
+        if len(entry.kids) > 1:
+            firstType = entry.kids[0]
+            secondType = entry.kids[1]
+    else:
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("遍历目标不是容器"))
+    if firstType < 0 || kind == 2 && secondType < 0:
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("遍历元素类型未定"))
+    if kind == 2 && len(names) != 2:
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("字典遍历模式须两字段"))
+    if kind != 2 && len(names) != 1:
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("遍历模式字段数不符"))
+    var slots: Array<I32> = []
+    var n: I32 = 0
+    while n < len(names):
+        var name: String = "_"
+        if names[n] >= 0:
+            let bound: ExprNode = unit.ast.exprAt(names[n])
+            if bound.nameEnd > bound.nameStart:
+                name = semantics.decodeSpelling(bytes = bytes, start = bound.nameStart, end = bound.nameEnd)
+        var boundType: I32 = firstType
+        if n == 1:
+            boundType = secondType
+        let declared: LowerFrame = declareIrLocal(frame = done.frame, name = name, typeId = boundType, mutable = false)
+        done.frame = declared
+        slots = slots.append(declared.locals[len(declared.locals) - 1].slot)
+        n = n + 1
+    let outerLoops: Array<String> = done.loops
+    done = enterLoop(out = done, bytes = bytes, stmt = stmt)
+    let bodyPart: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = stmt.kids[2])
+    done = bodyPart
+    if done.failed:
+        return done
+    var stepIds: Array<I32> = []
+    if len(stmt.kids) > 3 && stmt.kids[3] >= 0:
+        let stepPart: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = stmt.kids[3])
+        done = stepPart
+        if done.failed:
+            return done
+        stepIds = stepPart.ids
+    done.loops = outerLoops
+    var nodes: Array<I32> = [iterNodeId]
+    var i: I32 = 0
+    while i < len(bodyPart.ids):
+        nodes = nodes.append(bodyPart.ids[i])
+        i = i + 1
+    let tail: I32 = len(nodes)
+    var k: I32 = 0
+    while k < len(stepIds):
+        nodes = nodes.append(stepIds[k])
+        k = k + 1
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irForInStmt), typeId = -1)
+    node.kids = nodes
+    node.tail = tail
+    node.op = kind
+    node.intValue = slots[0]
+    if len(slots) > 1:
+        node.adopt = slots[1]
+    return appendStmtNode(out = done, node = node, offset = stmt.start)
+
+; 延迟语句：体展开成语句序列，执行时机与作用域退出由发射面管。
+lowerDeferStmt::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    stmtId: I32,
+) -> (LowerStmt,):
+    let stmt: StmtNode = unit.ast.stmtAt(stmtId)
+    if len(stmt.kids) < 1 || stmt.kids[0] < 0:
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("延迟语句缺体"))
+    let part: LowerStmt = lowerBlockOf(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = stmt.kids[0])
+    if part.failed:
+        return part
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irDeferStmt), typeId = -1)
+    node.kids = part.ids
+    return appendStmtNode(out = part, node = node, offset = stmt.start)
+
+; 错误处理（语句位）：操作数一条，处理器接在其后；错误变量占一个 i64 槽。
+; 解包糖 `^x` 的处理器是合成的，本层不造，留缺口。
+lowerTryStmt::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    stmtId: I32,
+) -> (LowerStmt,):
+    let stmt: StmtNode = unit.ast.stmtAt(stmtId)
+    if len(stmt.kids) < 1:
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("错误处理缺语句"))
+    return lowerTryCore(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, exprId = stmt.kids[0], targetSlot = -1, failStmtId = stmtId)
+
+; 内核：语句位传 −1 丢弃结果，表达式位传刚发的槽；诊断位置一律回落到所在语句。
+lowerTryCore::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    exprId: I32,
+    targetSlot: I32,
+    failStmtId: I32,
+) -> (LowerStmt,):
+    let expr: ExprNode = unit.ast.exprAt(exprId)
+    if len(expr.kids) < 1:
+        return missStmt(out = out, unit = unit, stmtId = failStmtId, what = diagnosticsModule.textKey("错误处理缺操作数"))
+    if expr.body < 0:
+        return missStmt(out = out, unit = unit, stmtId = failStmtId, what = diagnosticsModule.textKey("解包糖的处理器尚未降载"))
+    var done: LowerStmt = out
+    let operand: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = expr.kids[0])
+    done.pool = operand.pool
+    done.texts = operand.texts
+    done.frame = operand.frame
+    if operand.failed:
+        return takeStmtFailure(out = done, detailText = operand.detailText, offset = operand.offset)
+    let operandType: I32 = irNodeAt(pool = done.pool, id = operand.id).typeId
+    if operandType < 0 || operandType >= irTypeCount(map.pool):
+        return missStmt(out = done, unit = unit, stmtId = failStmtId, what = diagnosticsModule.textKey("错误处理操作数类型未定"))
+    if irTypeTag(irTypeAt(pool = map.pool, id = operandType).kind) != irTypeTag(.irTypeResult):
+        return missStmt(out = done, unit = unit, stmtId = failStmtId, what = diagnosticsModule.textKey("错误处理操作数不是结果值"))
+    var name: String = "_"
+    if expr.nameEnd > expr.nameStart:
+        name = semantics.decodeSpelling(bytes = bytes, start = expr.nameStart, end = expr.nameEnd)
+    ; 绑定槽按结果值的 err 半定型，不再无条件按 I64：错误值虽是句柄载体，类型标注仍取名义类型。
+    var errHalf: I32 = map.i64Id
+    if len(irTypeAt(pool = map.pool, id = operandType).kids) > 1:
+        errHalf = irTypeAt(pool = map.pool, id = operandType).kids[1]
+    let declared: LowerFrame = declareIrLocal(frame = done.frame, name = name, typeId = errHalf, mutable = false)
+    done.frame = declared
+    let errSlot: I32 = declared.locals[len(declared.locals) - 1].slot
+    let handlerPart: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = expr.body)
+    done = handlerPart
+    if done.failed:
+        return done
+    var nodes: Array<I32> = [operand.id]
+    var i: I32 = 0
+    while i < len(handlerPart.ids):
+        nodes = nodes.append(handlerPart.ids[i])
+        i = i + 1
+    var node: IrNode = irMakeNode(kind = irStmtTag(.irTryStmt), typeId = -1)
+    node.kids = nodes
+    node.tail = 1
+    node.intValue = targetSlot
+    node.adopt = errSlot
+    return appendStmtNode(out = done, node = node, offset = unit.ast.stmts[failStmtId].start)
+
+; 块：进块记边界，逐条降载，退块只收回名字。
+lowerBlockOf::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    blockId: I32,
+) -> (LowerStmt,):
+    var done: LowerStmt = out
+    if blockId < 0 || blockId >= unit.ast.stmtCount():
+        return missStmt(out = done, unit = unit, stmtId = blockId, what = diagnosticsModule.textKey("块下标越界"))
+    let kids: Array<I32> = unit.ast.stmts[blockId].kids
+    let mark: I32 = frameMark(frame = done.frame)
+    var ids: Array<I32> = []
+    var i: I32 = 0
+    while i < len(kids):
+        let one: LowerStmt = lowerStmt(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = kids[i])
+        done.pool = one.pool
+        done.texts = one.texts
+        done.frame = one.frame
+        done.positions = one.positions
+        if one.failed:
+            done.failed = true
+            done.detailText = one.detailText
+            done.offset = one.offset
+            done.ids = ids
+            return done
+        var k: I32 = 0
+        while k < len(one.ids):
+            ids = ids.append(one.ids[k])
+            k = k + 1
+        i = i + 1
+    done.ids = ids
+    done.frame = closeBlock(frame = done.frame, mark = mark)
+    return done
+
+; 匹配族：按主体类型分派读法；0 为裸值，1 枚举，2 可选，3 结果。
+matchFamilyOf::func(map: TypeMap, typeId: I32,) -> (I32,):
+    if typeId < 0 || typeId >= irTypeCount(map.pool):
+        return 0
+    let entry: IrTypeEntry = irTypeAt(pool = map.pool, id = typeId)
+    let tag: I32 = irTypeTag(entry.kind)
+    if tag == irTypeTag(.irTypeEnumeration):
+        return 1
+    if tag == irTypeTag(.irTypeOptional):
+        return 2
+    if tag == irTypeTag(.irTypeResult):
+        return 3
+    return 0
+
+; 固定标签：可选的 some / none 与结果的 ok / err 由语义定死；枚举按声明序另算，其余答 -1。
+matchCaseTagOf::func(family: I32, caseName: String,) -> (I32,):
+    if family == 2:
+        if caseName == "some":
+            return 0
+        if caseName == "none":
+            return 1
+        return -1
+    if family == 3:
+        if caseName == "ok":
+            return 0
+        if caseName == "err":
+            return 1
+        return -1
+    return -1
+
+; 枚举载荷的 IR 下标：按用例声明序找第 index 个载荷的标注，再经映射表取像。
+enumPayloadIrType::func(frame: LowerFrame, map: TypeMap, owner: String, caseName: String, index: I32,) -> (I32,):
+    let symbol: I32 = semantics.lookupTopByName(index = frame.env.symbols, name = owner)
+    let ref: DeclRef = semantics.symbolDecl(env = frame.env, symbol = symbol)
+    if ref.unit < 0:
+        return -1
+    let unit: CompilationUnit = frame.env.units[ref.unit]
+    let decl: DeclNode = unit.ast.decls[ref.decl]
+    let bytes: Array<U8> = module_loader.unitBytes(unit)
+    var i: I32 = 0
+    while i < len(decl.kids):
+        let child: DeclNode = unit.ast.decls[decl.kids[i]]
+        if syntax.isVariantDeclCode(child.kind):
+            let name: String = semantics.decodeSpelling(bytes = bytes, start = child.nameStart, end = child.nameEnd)
+            if name == caseName:
+                if index < 0 || index >= len(child.kids):
+                    return -1
+                let param: DeclNode = unit.ast.decls[child.kids[index]]
+                let resolved: TypeInsert = semantics.annotationType(env = frame.env, unit = unit, node = param.typeId, pool = frame.env.types.pool)
+                return irIdOf(map = map, semanticId = resolved.id)
+        i = i + 1
+    return -1
+
+; 绑定类型：枚举查声明，可选取包装分量，结果按用例取 ok 载荷或错误侧 `E`。
+matchBindingIrType::func(
+    frame: LowerFrame,
+    map: TypeMap,
+    family: I32,
+    subjectType: I32,
+    owner: String,
+    caseName: String,
+    index: I32,
+) -> (I32,):
+    let kids: Array<I32> = irTypeKids(pool = map.pool, id = subjectType)
+    match family:
+        case 1:
+            return enumPayloadIrType(frame = frame, map = map, owner = owner, caseName = caseName, index = index)
+        case 2:
+            if index == 0 && len(kids) > 0:
+                return kids[0]
+            return -1
+        case 3:
+            if caseName == "ok":
+                if index == 0 && len(kids) > 0:
+                    return kids[0]
+                return -1
+            if caseName == "err" && index == 0:
+                if len(kids) > 1:
+                    return kids[1]
+                return map.i64Id
+            return -1
+    return -1
+
+; 匹配：主体只求值一次并存进临时局部，各分支链成 if / else。
+; 带标签值按标签比较，裸值按字面量比较；未命中时枚举 / 可选 / 结果补陷阱，裸值静默落到之后。
+lowerMatchStmt::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    stmtId: I32,
+) -> (LowerStmt,):
+    let kids: Array<I32> = unit.ast.stmts[stmtId].kids
+    if len(kids) < 3:
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("缺分支的匹配"))
+    var done: LowerStmt = out
+    let subject: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = kids[0])
+    done.pool = subject.pool
+    done.texts = subject.texts
+    done.frame = subject.frame
+    if subject.failed:
+        return takeStmtFailure(out = done, detailText = subject.detailText, offset = subject.offset)
+    let subjectType: I32 = irNodeAt(pool = done.pool, id = subject.id).typeId
+    if subjectType < 0:
+        return missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("匹配主体类型未定"))
+    let family: I32 = matchFamilyOf(map = map, typeId = subjectType)
+    var owner: String = ""
+    if subjectType < irTypeCount(map.pool):
+        owner = irTypeAt(pool = map.pool, id = subjectType).name
+    var constantOwner: String = ""
+    let subjectSemantic: I32 = semantics.exprTypeAt(table = types, unit = unitIndex, node = kids[0])
+    if subjectSemantic >= 0 && subjectSemantic < len(done.frame.env.types.pool.entries):
+        let subjectEntry: TypeEntry = done.frame.env.types.pool.entries[subjectSemantic]
+        if semantics.isTypeClass(kind = subjectEntry.kind, expected = .typeClassEnum):
+            let probeInfo: semantics.ConstantEnumInfo = semantics.findConstantEnum(entries = done.frame.env.constantEnums, name = subjectEntry.name)
+            if len(probeInfo.underlying) > 0:
+                constantOwner = subjectEntry.name
+    let intType: I32 = map.i32Id
+    let tempName: String = "$match" + semantics.countText(stmtId)
+    let placedTemp: TextInsert = internText(texts = done.texts, value = tempName)
+    let subjectSlot: I32 = done.frame.nextSlot
+    var anchor: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = subjectType)
+    anchor.text = placedTemp.id
+    anchor.intValue = done.frame.nextSlot
+    anchor.kids = [subject.id]
+    ; 主语先落槽再逐支复读：接收动作照存储点同一套填，别名才不会与槽共用一份。
+    anchor = fillStore(node = anchor, pool = map.pool, nodes = done.pool, targetTypeId = subjectType, valueId = subject.id, sharingStructs = false, covers = false)
+    let insertedAnchor: IrNodeInsert = irAppendNode(pool = done.pool, node = anchor)
+    done.texts = placedTemp.texts
+    done.pool = insertedAnchor.pool
+    done.positions = recordPosition(positions = done.positions, node = insertedAnchor.id, offset = unit.ast.stmts[stmtId].start)
+    done.frame = declareIrLocal(frame = done.frame, name = tempName, typeId = subjectType, mutable = false)
+    let reload: IrLoadNode = makeLoadNode(pool = done.pool, texts = done.texts, name = tempName, typeId = subjectType, slot = done.frame.nextSlot - 1)
+    done.pool = reload.pool
+    done.texts = reload.texts
+    var conds: Array<I32> = []
+    var blockIds: Array<I32> = []
+    var blockStart: Array<I32> = []
+    var blockLen: Array<I32> = []
+    var elseIds: Array<I32> = []
+    var hasDefault: Bool = false
+    var i: I32 = 1
+    while i + 1 < len(kids):
+        let armCondition = lowerMatchArmCondition(out = done, unit = unit, patternNode = kids[i], reloadNode = reload.id, constantOwner = constantOwner, stmtId = stmtId, subjectType = subjectType, map = map, types = types, unitIndex = unitIndex, bytes = bytes, family = family, owner = owner, intType = intType)
+        done = armCondition.0
+        if done.failed:
+            return done
+        let info: PatternInfo = armCondition.1
+        let condId: I32 = armCondition.2
+        let caseName: String = armCondition.3
+        let armBindings = lowerMatchArmBindings(out = done, unit = unit, stmtId = stmtId, info = info, family = family, subjectType = subjectType, owner = owner, caseName = caseName, map = map, reloadNode = reload.id)
+        done = armBindings.0
+        if done.failed:
+            return done
+        let mark: I32 = armBindings.1
+        var armIds: Array<I32> = armBindings.2
+        var bindSlots: Array<I32> = armBindings.3
+        var bindTypes: Array<I32> = armBindings.4
+        let body: LowerStmt = lowerBlockOf(out = done, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = kids[i + 1])
+        done.pool = body.pool
+        done.texts = body.texts
+        done.frame = body.frame
+        done.positions = body.positions
+        if body.failed:
+            return takeStmtFailure(out = done, detailText = body.detailText, offset = body.offset)
+        var k: I32 = 0
+        while k < len(body.ids):
+            armIds = armIds.append(body.ids[k])
+            k = k + 1
+        ; 绑定槽随分支结束归还：拖到函数出口会让弱引用读到已该销毁的对象。
+        var q: I32 = len(bindSlots) - 1
+        while q >= 0:
+            var dropBind: IrNode = irMakeNode(kind = irStmtTag(.irReleaseVar), typeId = bindTypes[q])
+            dropBind.intValue = bindSlots[q]
+            let insertedBindDrop: IrNodeInsert = irAppendNode(pool = done.pool, node = dropBind)
+            done.pool = insertedBindDrop.pool
+            done.positions = recordPosition(positions = done.positions, node = insertedBindDrop.id, offset = unit.ast.stmts[stmtId].start)
+            armIds = armIds.append(insertedBindDrop.id)
+            q = q - 1
+        done.frame = closeBlock(frame = done.frame, mark = mark)
+        if condId < 0:
+            hasDefault = true
+            elseIds = armIds
+        else:
+            conds = conds.append(condId)
+            blockStart = blockStart.append(len(blockIds))
+            blockLen = blockLen.append(len(armIds))
+            k = 0
+            while k < len(armIds):
+                blockIds = blockIds.append(armIds[k])
+                k = k + 1
+        i = i + 2
+    return lowerMatchFinish(out = done, unit = unit, stmtId = stmtId, family = family, hasDefault = hasDefault, elseIds = elseIds, conds = conds, blockIds = blockIds, blockStart = blockStart, blockLen = blockLen, anchorId = insertedAnchor.id, subjectType = subjectType, subjectSlot = subjectSlot)
+
+
+
+lowerMatchFinish::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    stmtId: I32,
+    family: I32,
+    hasDefault: Bool,
+    elseIds: Array<I32>,
+    conds: Array<I32>,
+    blockIds: Array<I32>,
+    blockStart: Array<I32>,
+    blockLen: Array<I32>,
+    anchorId: I32,
+    subjectType: I32,
+    subjectSlot: I32,
+) -> (LowerStmt,):
+    var done: LowerStmt = out
+    var tailIds: Array<I32> = elseIds
+    if family != 0 && !hasDefault:
+        let placedMsg: TextInsert = internText(texts = done.texts, value = "Pini runtime error: match value matched no case")
+        var trap: IrNode = irMakeNode(kind = irStmtTag(.irPanicStmt), typeId = -1)
+        trap.text = placedMsg.id
+        let insertedTrap: IrNodeInsert = irAppendNode(pool = done.pool, node = trap)
+        done.texts = placedMsg.texts
+        done.pool = insertedTrap.pool
+        done.positions = recordPosition(positions = done.positions, node = insertedTrap.id, offset = unit.ast.stmts[stmtId].start)
+        tailIds = [insertedTrap.id]
+    var ids: Array<I32> = tailIds
+    var n: I32 = len(conds) - 1
+    while n >= 0:
+        var nodes: Array<I32> = [conds[n]]
+        var e: I32 = 0
+        while e < blockLen[n]:
+            nodes = nodes.append(blockIds[blockStart[n] + e])
+            e = e + 1
+        let tail: I32 = len(nodes)
+        var f: I32 = 0
+        while f < len(ids):
+            nodes = nodes.append(ids[f])
+            f = f + 1
+        var node: IrNode = irMakeNode(kind = irStmtTag(.irIfStmt), typeId = -1)
+        node.kids = nodes
+        node.tail = tail
+        let inserted: IrNodeInsert = irAppendNode(pool = done.pool, node = node)
+        done.pool = inserted.pool
+        done.positions = recordPosition(positions = done.positions, node = inserted.id, offset = unit.ast.stmts[stmtId].start)
+        ids = [inserted.id]
+        n = n - 1
+    var allIds: Array<I32> = [anchorId]
+    var m: I32 = 0
+    while m < len(ids):
+        allIds = allIds.append(ids[m])
+        m = m + 1
+    ; 主语槽用完即弃：否则可选 / 结果里的计数载荷会拖到函数出口，弱引用读到已该销毁的对象。
+    var drop: IrNode = irMakeNode(kind = irStmtTag(.irReleaseVar), typeId = subjectType)
+    drop.intValue = subjectSlot
+    let insertedDrop: IrNodeInsert = irAppendNode(pool = done.pool, node = drop)
+    done.pool = insertedDrop.pool
+    done.positions = recordPosition(positions = done.positions, node = insertedDrop.id, offset = unit.ast.stmts[stmtId].start)
+    allIds = allIds.append(insertedDrop.id)
+    done.ids = allIds
+    return done
+
+lowerMatchArmCondition::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    patternNode: I32,
+    reloadNode: I32,
+    constantOwner: String,
+    stmtId: I32,
+    subjectType: I32,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    bytes: Array<U8>,
+    family: I32,
+    owner: String,
+    intType: I32,
+) -> (LowerStmt, PatternInfo, I32, String,):
+    var done: LowerStmt = out
+    let info: PatternInfo = semantics.classifyPattern(unit = unit, node = patternNode)
+    var caseName: String = info.name
+    if caseName == "nil":
+        caseName = "none"
+    var condId: I32 = -1
+    if caseName != "_":
+        if len(constantOwner) > 0:
+            ; 常量枚举按底层标量比较常量值：用例名对到常量表，直接出字面量判等。
+            let constantInfo: semantics.ConstantEnumInfo = semantics.findConstantEnum(entries = done.frame.env.constantEnums, name = constantOwner)
+            let looked: semantics.ConstantCaseResult = semantics.constantCaseOf(info = constantInfo, caseName = caseName)
+            if !looked.found:
+                return (missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textOf("用例 {0} 不在常量枚举 {1} 的声明里", [diagnosticsModule.textRaw(caseName), diagnosticsModule.textRaw(constantOwner)])), info, -1, caseName,)
+            var holder: LowerExpr = LowerExpr()
+            holder.pool = done.pool
+            holder.texts = done.texts
+            holder.frame = done.frame
+            let lit: LowerExpr = makeConstantLiteral(out = holder, typeId = subjectType, value = looked.value)
+            done.pool = lit.pool
+            done.texts = lit.texts
+            done.frame = lit.frame
+            let cmp: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irBinary), typeId = map.booleanId, op = irBinaryTag(.irEqual), kids = [reloadNode, lit.id])
+            done.pool = cmp.pool
+            condId = cmp.id
+        elif family == 0:
+            let one: LowerExpr = lowerExpr(pool = done.pool, texts = done.texts, map = map, types = types, unit = unit, unitIndex = unitIndex, bytes = bytes, frame = done.frame, id = patternNode)
+            done.pool = one.pool
+            done.texts = one.texts
+            done.frame = one.frame
+            if one.failed:
+                return (takeStmtFailure(out = done, detailText = one.detailText, offset = one.offset), info, -1, caseName,)
+            let cmp: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irBinary), typeId = map.booleanId, op = irBinaryTag(.irEqual), kids = [reloadNode, one.id])
+            done.pool = cmp.pool
+            condId = cmp.id
+        else:
+            var tag: I32 = matchCaseTagOf(family = family, caseName = caseName)
+            if family == 1:
+                tag = enumCaseTag(frame = done.frame, owner = owner, caseName = caseName)
+            if tag < 0:
+                return (missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textOf("用例 {0} 不在 {1} 的声明序里", [diagnosticsModule.textRaw(caseName), diagnosticsModule.textRaw(owner)])), info, -1, caseName,)
+            let tagRead: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irEnumTagGet), typeId = intType, op = 0, kids = [reloadNode])
+            done.pool = tagRead.pool
+            var literal: IrNode = irMakeNode(kind = irExprTag(.irIntConst), typeId = intType)
+            literal.intValue = tag
+            let insertedLiteral: IrNodeInsert = irAppendNode(pool = done.pool, node = literal)
+            done.pool = insertedLiteral.pool
+            let cmp: IrNodeInsert = addIrNode(pool = done.pool, kind = irExprTag(.irBinary), typeId = map.booleanId, op = irBinaryTag(.irEqual), kids = [tagRead.id, insertedLiteral.id])
+            done.pool = cmp.pool
+            condId = cmp.id
+    return (done, info, condId, caseName,)
+
+lowerMatchArmBindings::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    stmtId: I32,
+    info: PatternInfo,
+    family: I32,
+    subjectType: I32,
+    owner: String,
+    caseName: String,
+    map: TypeMap,
+    reloadNode: I32,
+) -> (LowerStmt, I32, Array<I32>, Array<I32>, Array<I32>,):
+    var done: LowerStmt = out
+    let mark: I32 = frameMark(frame = done.frame)
+    var armIds: Array<I32> = []
+    var bindSlots: Array<I32> = []
+    var bindTypes: Array<I32> = []
+    if family != 0:
+        var b: I32 = 0
+        while b < len(info.bindings):
+            let name: String = info.bindings[b]
+            if name != "_":
+                let typeId: I32 = matchBindingIrType(frame = done.frame, map = map, family = family, subjectType = subjectType, owner = owner, caseName = caseName, index = b)
+                if typeId < 0:
+                    return (missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textOf("绑定 {0} 的载荷类型未定", [diagnosticsModule.textRaw(name)])), 0, armIds, bindSlots, bindTypes,)
+                let placedCase: TextInsert = internText(texts = done.texts, value = caseName)
+                var read: IrNode = irMakeNode(kind = irExprTag(.irEnumPayloadGet), typeId = typeId)
+                read.op = b
+                read.text = placedCase.id
+                read.kids = [reloadNode]
+                let insertedRead: IrNodeInsert = irAppendNode(pool = done.pool, node = read)
+                done.pool = insertedRead.pool
+                done.texts = placedCase.texts
+                let placedName: TextInsert = internText(texts = done.texts, value = name)
+                var local: IrNode = irMakeNode(kind = irStmtTag(.irAllocVar), typeId = typeId)
+                local.text = placedName.id
+                local.intValue = done.frame.nextSlot
+                local.kids = [insertedRead.id]
+                let insertedLocal: IrNodeInsert = irAppendNode(pool = done.pool, node = local)
+                done.pool = insertedLocal.pool
+                done.positions = recordPosition(positions = done.positions, node = insertedLocal.id, offset = unit.ast.stmts[stmtId].start)
+                var bound: IrNode = irNodeAt(pool = done.pool, id = insertedLocal.id)
+                bound = fillStore(node = bound, pool = map.pool, nodes = done.pool, targetTypeId = typeId, valueId = insertedRead.id, sharingStructs = false, covers = false)
+                var boundPool: IrNodePool = done.pool
+                boundPool.nodes[insertedLocal.id] = bound
+                done.pool = boundPool
+                done.frame = declareIrLocal(frame = done.frame, name = name, typeId = typeId, mutable = false)
+                if caseName == "err":
+                    done.frame = markErrorSlot(frame = done.frame, slot = done.frame.nextSlot - 1)
+                armIds = armIds.append(insertedLocal.id)
+                bindSlots = bindSlots.append(done.frame.nextSlot - 1)
+                bindTypes = bindTypes.append(typeId)
+            b = b + 1
+    elif len(info.bindings) > 0:
+        return (missStmt(out = done, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("裸值匹配的绑定")), 0, armIds, bindSlots, bindTypes,)
+    return (done, mark, armIds, bindSlots, bindTypes,)
+
+; 标签换算：从栈尾往前找最近的同名层，答帧深（一即最内层）；没有同名层答负一。
+; 无标签的跳出不走这里 —— 调用点直接取一，不必扫栈。
+loopDepthOf::func(out: LowerStmt, bytes: Array<U8>, start: I32, end: I32,) -> (I32,):
+    if start < 0 || end <= start:
+        return 1
+    let name: String = semantics.decodeSpelling(bytes = bytes, start = start, end = end)
+    var i: I32 = len(out.loops) - 1
+    while i >= 0:
+        if out.loops[i] == name:
+            return len(out.loops) - i
+        i = i - 1
+    return -1
+
+; 进循环：把本层标签压进栈，无标签压空串；出循环时调用点把栈换回进入前那份。
+enterLoop::func(out: LowerStmt, bytes: Array<U8>, stmt: syntax.StmtNode,) -> (LowerStmt,):
+    var done: LowerStmt = out
+    var name: String = ""
+    if stmt.nameEnd > stmt.nameStart:
+        name = semantics.decodeSpelling(bytes = bytes, start = stmt.nameStart, end = stmt.nameEnd)
+    done.loops = done.loops.append(name)
+    return done
+
+; 跳出与继续：`op` 记帧深，从一数，一即最内层循环。无标签取一，带标签按栈换算。
+; 跳出不携带值，故不求值子节点；同名层缺失在此报缺口，越界由后端 emitJump 兜底。
+lowerJumpStmt::func(out: LowerStmt, unit: module_loader.CompilationUnit, bytes: Array<U8>, stmtId: I32, kind: IrStmtKind,) -> (LowerStmt,):
+    let stmt: StmtNode = unit.ast.stmtAt(stmtId)
+    var depth: I32 = 1
+    if stmt.nameEnd > stmt.nameStart:
+        depth = loopDepthOf(out = out, bytes = bytes, start = stmt.nameStart, end = stmt.nameEnd)
+        if depth < 0:
+            return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("跳出的标签不在循环上"))
+    var node: IrNode = irMakeNode(kind = irStmtTag(kind), typeId = -1)
+    node.op = depth
+    return appendStmtNode(out = out, node = node, offset = stmt.start)
+
+; 单条语句：按类别分派；`pass` 不产节点，其余未知类别报缺口。
+lowerStmt::func(
+    out: LowerStmt,
+    unit: module_loader.CompilationUnit,
+    bytes: Array<U8>,
+    map: TypeMap,
+    types: semantics.ExprTypes,
+    unitIndex: I32,
+    stmtId: I32,
+) -> (LowerStmt,):
+    if stmtId < 0 || stmtId >= unit.ast.stmtCount():
+        var bad: LowerStmt = out
+        bad.failed = true
+        bad.detailText = diagnosticsModule.textKey("语句下标越界")
+        return bad
+    if unit.ast.isBlockStmt(stmtId):
+        return lowerBlockOf(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, blockId = stmtId)
+    if unit.ast.isVariableStmt(stmtId):
+        return lowerVariableStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isAssignStmt(stmtId):
+        return lowerAssignStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isExpressionStmt(stmtId):
+        let stmt: StmtNode = unit.ast.stmtAt(stmtId)
+        if len(stmt.kids) > 0 && unit.ast.isTryExpr(stmt.kids[0]):
+            return lowerTryStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+        return lowerExprStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isReturnStmt(stmtId):
+        return lowerReturnStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isIfStmt(stmtId):
+        return lowerIfStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isWhileStmt(stmtId):
+        return lowerWhileStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isForStmt(stmtId):
+        return lowerForStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isDeferStmt(stmtId):
+        return lowerDeferStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isMatchStmt(stmtId):
+        return lowerMatchStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isBreakStmt(stmtId):
+        return lowerJumpStmt(out = out, unit = unit, bytes = bytes, stmtId = stmtId, kind = .irBreakStmt)
+    if unit.ast.isContinueStmt(stmtId):
+        return lowerJumpStmt(out = out, unit = unit, bytes = bytes, stmtId = stmtId, kind = .irContinueStmt)
+    if unit.ast.isDetachStmt(stmtId):
+        return lowerDetachStmt(out = out, unit = unit, bytes = bytes, map = map, types = types, unitIndex = unitIndex, stmtId = stmtId)
+    if unit.ast.isPassStmt(stmtId):
+        return out
+    ; 捕获声明只在语义层生效：降载按首次使用登记捕获，声明行不产节点。
+    if unit.ast.isCaptureStmt(stmtId):
+        return out
+    ; 编译期展开残留在语义层就应消去；到达这里是内部错误，不静默吞掉。
+    if unit.ast.isUnrollStmt(stmtId):
+        return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textOf("{0} 尚未降载", [diagnosticsModule.textRaw("unroll")]))
+    return missStmt(out = out, unit = unit, stmtId = stmtId, what = diagnosticsModule.textKey("该语句类别尚未降载"))

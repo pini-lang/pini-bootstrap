@@ -1,0 +1,874 @@
+; 通道、条件变量、指针、间接调用与闭包及三类引用构造的发射。
+[bodieschan::import]
+semantics = "../../../semantics"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
+diagnosticsModule = "../../../diagnostics"
+
+; 通道构造：`Chan<T>()` 无界、`Chan<T>(capacity = n)` 有界；元素宽度与标签录入句柄。
+; 聚合元素在首次写入前登记成员钩子，与数组同规。
+emitChanNew::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if node.typeId < 0 || node.typeId >= ir.irTypeCount(module.types):
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道构造缺类型"))
+        return out
+    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    if len(entry.kids) != 1:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道构造缺元素类型"))
+        return out
+    let elemType: I32 = entry.kids[0]
+    let widthText: String = elementWidthText(pool = module.types, typeId = elemType, pointerBytes = out.ctx.pointerBytes)
+    let tag: I32 = arrayElementTag(pool = module.types, typeId = elemType)
+    if len(widthText) == 0 || tag < 0:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("通道元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = elemType)))]))
+        return out
+    var capText: String = "0"
+    if len(node.kids) == 1:
+        let cap: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+        out.ctx = cap.ctx
+        capText = cap.text
+        out.ctx = guardPositiveCapacity(ctx = out.ctx, capacity = capText)
+    useExtern(use = out.ctx.externs, name = "pini_chan_create")
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let handle: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + handle + " = call ptr @pini_chan_create(i32 " + widthText + ", i32 " + semantics.countText(tag) + ", i32 " + capText + ")")
+    if aggElement(module = module, typeId = elemType):
+        useExtern(use = out.ctx.externs, name = "pini_chan_set_element_hooks")
+        let hooks: String = "ptr @" + aggRetainName(typeId = elemType) + ", ptr @" + aggReleaseName(typeId = elemType)
+        appendLine(sink = out.ctx.lines, text = "  call void @pini_chan_set_element_hooks(ptr " + handle + ", " + hooks + ")")
+    out.text = handle
+    return out
+
+; 通道成员：接收者为首子节点；发送按「成功才接管份额、失败归还」，接收按「成功交出一份」。
+; 结果与可选按槽位拼装，错误槽由运行时写错误值指针。
+emitChanMember::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if len(node.kids) < 1:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道成员缺接收者"))
+        return out
+    let recvType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    if recvType < 0 || recvType >= ir.irTypeCount(module.types):
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道成员接收者类型缺失"))
+        return out
+    let recvEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = recvType)
+    if len(recvEntry.kids) != 1:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("通道成员缺元素类型"))
+        return out
+    let elemType: I32 = recvEntry.kids[0]
+    let member: String = name.substring(5, len(name))
+    let spelling: String = llvmTypeName(pool = module.types, typeId = elemType)
+    let tag: I32 = arrayElementTag(pool = module.types, typeId = elemType)
+    let chanOut: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+    out.ctx = chanOut.ctx
+    let chan: String = chanOut.text
+    if member == "send" || member == "sendWithin" || member == "trySend":
+        return emitChanSendMember(out = out, module = module, node = node, member = member, elemType = elemType, spelling = spelling, tag = tag, chan = chan)
+    if member == "recv" || member == "recvWithin" || member == "tryRecv":
+        return emitChanRecvMember(out = out, module = module, node = node, member = member, elemType = elemType, spelling = spelling, chan = chan)
+    match member:
+        case "close":
+            useExtern(use = out.ctx.externs, name = "pini_chan_close")
+            appendLine(sink = out.ctx.lines, text = "  call void @pini_chan_close(ptr " + chan + ")")
+            out.text = ""
+            return out
+        case "isClosed":
+            useExtern(use = out.ctx.externs, name = "pini_chan_is_closed")
+            let rawId: I32 = out.ctx.temp
+            out.ctx.temp = rawId + 1
+            let raw: String = tempName(index = rawId)
+            appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_is_closed(ptr " + chan + ")")
+            let flagId: I32 = out.ctx.temp
+            out.ctx.temp = flagId + 1
+            let flag: String = tempName(index = flagId)
+            appendLine(sink = out.ctx.lines, text = "  " + flag + " = icmp ne i32 " + raw + ", 0")
+            out.text = flag
+            return out
+        case "len":
+            useExtern(use = out.ctx.externs, name = "pini_chan_len")
+            let rawId: I32 = out.ctx.temp
+            out.ctx.temp = rawId + 1
+            let raw: String = tempName(index = rawId)
+            appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_len(ptr " + chan + ")")
+            out.text = raw
+            return out
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("通道成员 {0}", [diagnosticsModule.textRaw(member)]))
+    return out
+
+
+emitChanSendMember::func(
+    out: ExprOut,
+    module: ir.IrModule,
+    node: ir.IrNode,
+    member: String,
+    elemType: I32,
+    spelling: String,
+    tag: I32,
+    chan: String,
+) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 2:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("通道发送缺元素"))
+        return done
+    let boxSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = spelling)
+    done.ctx = boxSlot.ctx
+    let value: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = value.ctx
+    appendLine(sink = done.ctx.lines, text = "  store " + spelling + " " + value.text + ", ptr " + boxSlot.text + ", align 8")
+    done.ctx = adoptValue(ctx = done.ctx, module = module, name = value.text, typeId = elemType, adopt = 1)
+    let errSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i64")
+    done.ctx = errSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i64 0, ptr " + errSlot.text)
+    let rawId: I32 = done.ctx.temp
+    done.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    if member == "send":
+        useExtern(use = done.ctx.externs, name = "pini_chan_send")
+        appendLine(sink = done.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_send(ptr " + chan + ", ptr " + boxSlot.text + ", i32 " + semantics.countText(tag) + ", ptr " + errSlot.text + ")")
+    elif member == "sendWithin":
+        let ms: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[2])
+        done.ctx = ms.ctx
+        useExtern(use = done.ctx.externs, name = "pini_chan_send_within")
+        appendLine(sink = done.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_send_within(ptr " + chan + ", ptr " + boxSlot.text + ", i32 " + semantics.countText(tag) + ", i32 " + ms.text + ", ptr " + errSlot.text + ")")
+    else:
+        useExtern(use = done.ctx.externs, name = "pini_chan_try_send")
+        appendLine(sink = done.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_try_send(ptr " + chan + ", ptr " + boxSlot.text + ", i32 " + semantics.countText(tag) + ")")
+    let failedId: I32 = done.ctx.temp
+    done.ctx.temp = failedId + 1
+    let failed: String = tempName(index = failedId)
+    appendLine(sink = done.ctx.lines, text = "  " + failed + " = icmp ne i32 " + raw + ", 0")
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let failLabel: String = labelName(prefix = "chan.send.fail.", index = at)
+    let joinLabel: String = labelName(prefix = "chan.send.join.", index = at)
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + failed + ", label %" + failLabel + ", label %" + joinLabel)
+    appendLine(sink = done.ctx.lines, text = failLabel + ":")
+    done.ctx = releaseValue(ctx = done.ctx, module = module, name = value.text, typeId = elemType)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + joinLabel)
+    appendLine(sink = done.ctx.lines, text = joinLabel + ":")
+    let okId: I32 = done.ctx.temp
+    done.ctx.temp = okId + 1
+    let ok: String = tempName(index = okId)
+    appendLine(sink = done.ctx.lines, text = "  " + ok + " = icmp eq i32 " + raw + ", 0")
+    if member == "trySend":
+        done.text = ok
+        return done
+    let agg: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let tagWordId: I32 = done.ctx.temp
+    done.ctx.temp = tagWordId + 1
+    let tagWord: String = tempName(index = tagWordId)
+    appendLine(sink = done.ctx.lines, text = "  " + tagWord + " = select i1 " + ok + ", i64 0, i64 1")
+    let withTagId: I32 = done.ctx.temp
+    done.ctx.temp = withTagId + 1
+    let withTag: String = tempName(index = withTagId)
+    appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + agg + " zeroinitializer, i64 " + tagWord + ", 0")
+    let errBitsId: I32 = done.ctx.temp
+    done.ctx.temp = errBitsId + 1
+    let errBits: String = tempName(index = errBitsId)
+    appendLine(sink = done.ctx.lines, text = "  " + errBits + " = load i64, ptr " + errSlot.text)
+    let errPtrId: I32 = done.ctx.temp
+    done.ctx.temp = errPtrId + 1
+    let errPtr: String = tempName(index = errPtrId)
+    appendLine(sink = done.ctx.lines, text = "  " + errPtr + " = inttoptr i64 " + errBits + " to ptr")
+    let filledId: I32 = done.ctx.temp
+    done.ctx.temp = filledId + 1
+    let filled: String = tempName(index = filledId)
+    appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + agg + " " + withTag + ", ptr " + errPtr + ", 2")
+    done.text = filled
+    return done
+
+emitChanRecvMember::func(
+    out: ExprOut,
+    module: ir.IrModule,
+    node: ir.IrNode,
+    member: String,
+    elemType: I32,
+    spelling: String,
+    chan: String,
+) -> (ExprOut,):
+    var done: ExprOut = out
+    let buffer: ExprOut = allocSlot(ctx = done.ctx, typeName = spelling)
+    done.ctx = buffer.ctx
+    appendLine(sink = done.ctx.lines, text = "  store " + spelling + " zeroinitializer, ptr " + buffer.text)
+    if member == "tryRecv":
+        useExtern(use = done.ctx.externs, name = "pini_chan_try_recv")
+        let rawId: I32 = done.ctx.temp
+        done.ctx.temp = rawId + 1
+        let raw: String = tempName(index = rawId)
+        appendLine(sink = done.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_try_recv(ptr " + chan + ", ptr " + buffer.text + ")")
+        let gotId: I32 = done.ctx.temp
+        done.ctx.temp = gotId + 1
+        let got: String = tempName(index = gotId)
+        appendLine(sink = done.ctx.lines, text = "  " + got + " = icmp eq i32 " + raw + ", 0")
+        let tagWordId: I32 = done.ctx.temp
+        done.ctx.temp = tagWordId + 1
+        let tagWord: String = tempName(index = tagWordId)
+        appendLine(sink = done.ctx.lines, text = "  " + tagWord + " = select i1 " + got + ", i64 0, i64 1")
+        let loadedId: I32 = done.ctx.temp
+        done.ctx.temp = loadedId + 1
+        let loaded: String = tempName(index = loadedId)
+        appendLine(sink = done.ctx.lines, text = "  " + loaded + " = load " + spelling + ", ptr " + buffer.text)
+        let optAgg: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+        let withTagId: I32 = done.ctx.temp
+        done.ctx.temp = withTagId + 1
+        let withTag: String = tempName(index = withTagId)
+        appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + optAgg + " zeroinitializer, i64 " + tagWord + ", 0")
+        let fullId: I32 = done.ctx.temp
+        done.ctx.temp = fullId + 1
+        let full: String = tempName(index = fullId)
+        appendLine(sink = done.ctx.lines, text = "  " + full + " = insertvalue " + optAgg + " " + withTag + ", " + spelling + " " + loaded + ", 1")
+        done.text = full
+        return done
+    let errSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i64")
+    done.ctx = errSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i64 0, ptr " + errSlot.text)
+    let rawId: I32 = done.ctx.temp
+    done.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    if member == "recv":
+        useExtern(use = done.ctx.externs, name = "pini_chan_recv")
+        appendLine(sink = done.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_recv(ptr " + chan + ", ptr " + buffer.text + ", ptr " + errSlot.text + ")")
+    else:
+        let ms: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+        done.ctx = ms.ctx
+        useExtern(use = done.ctx.externs, name = "pini_chan_recv_within")
+        appendLine(sink = done.ctx.lines, text = "  " + raw + " = call i32 @pini_chan_recv_within(ptr " + chan + ", ptr " + buffer.text + ", i32 " + ms.text + ", ptr " + errSlot.text + ")")
+    let okId: I32 = done.ctx.temp
+    done.ctx.temp = okId + 1
+    let ok: String = tempName(index = okId)
+    appendLine(sink = done.ctx.lines, text = "  " + ok + " = icmp eq i32 " + raw + ", 0")
+    let tagWordId: I32 = done.ctx.temp
+    done.ctx.temp = tagWordId + 1
+    let tagWord: String = tempName(index = tagWordId)
+    appendLine(sink = done.ctx.lines, text = "  " + tagWord + " = select i1 " + ok + ", i64 0, i64 1")
+    let agg: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let withTagId: I32 = done.ctx.temp
+    done.ctx.temp = withTagId + 1
+    let withTag: String = tempName(index = withTagId)
+    appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + agg + " zeroinitializer, i64 " + tagWord + ", 0")
+    let loadedId: I32 = done.ctx.temp
+    done.ctx.temp = loadedId + 1
+    let loaded: String = tempName(index = loadedId)
+    appendLine(sink = done.ctx.lines, text = "  " + loaded + " = load " + spelling + ", ptr " + buffer.text)
+    let withOkId: I32 = done.ctx.temp
+    done.ctx.temp = withOkId + 1
+    let withOk: String = tempName(index = withOkId)
+    appendLine(sink = done.ctx.lines, text = "  " + withOk + " = insertvalue " + agg + " " + withTag + ", " + spelling + " " + loaded + ", 1")
+    let errBitsId: I32 = done.ctx.temp
+    done.ctx.temp = errBitsId + 1
+    let errBits: String = tempName(index = errBitsId)
+    appendLine(sink = done.ctx.lines, text = "  " + errBits + " = load i64, ptr " + errSlot.text)
+    let errPtrId: I32 = done.ctx.temp
+    done.ctx.temp = errPtrId + 1
+    let errPtr: String = tempName(index = errPtrId)
+    appendLine(sink = done.ctx.lines, text = "  " + errPtr + " = inttoptr i64 " + errBits + " to ptr")
+    let filledId: I32 = done.ctx.temp
+    done.ctx.temp = filledId + 1
+    let filled: String = tempName(index = filledId)
+    appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + agg + " " + withOk + ", ptr " + errPtr + ", 2")
+    done.text = filled
+    return done
+
+; 句柄字：把 ptr 句柄转成运行时收的 i64 字，带回更新后的上下文与临时名。
+(HandleWord)
+ctx: BodyCtx = BodyCtx()
+text: String = ""
+
+; 句柄转运行时字：锁与条件变量族按 i64 收，IR 侧句柄是 ptr。
+emitHandleWord::func(ctx: BodyCtx, text: String,) -> (HandleWord,):
+    var out: HandleWord = HandleWord()
+    out.ctx = ctx
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = ptrtoint ptr " + text + " to i64")
+    out.text = name
+    return out
+
+; 条件变量成员：句柄在运行时是 i64；等待一律传锁句柄，定时等待答零即被唤醒。
+emitCondvarMember::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, name: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if len(node.kids) < 1:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("条件变量成员缺接收者"))
+        return out
+    let member: String = name.substring(8, len(name))
+    let recv: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+    out.ctx = recv.ctx
+    let condWord: HandleWord = emitHandleWord(ctx = out.ctx, text = recv.text)
+    out.ctx = condWord.ctx
+    if member == "wait" || member == "waitWithin":
+        if len(node.kids) < 2:
+            out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("条件变量等待缺锁"))
+            return out
+        let mutex: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+        out.ctx = mutex.ctx
+        let mutexWord: HandleWord = emitHandleWord(ctx = out.ctx, text = mutex.text)
+        out.ctx = mutexWord.ctx
+        if member == "wait":
+            useExtern(use = out.ctx.externs, name = "pini_cond_wait")
+            appendLine(sink = out.ctx.lines, text = "  call i32 @pini_cond_wait(i64 " + condWord.text + ", i64 " + mutexWord.text + ")")
+            out.text = ""
+            return out
+        let ms: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[2])
+        out.ctx = ms.ctx
+        useExtern(use = out.ctx.externs, name = "pini_cond_timedwait")
+        let rawId: I32 = out.ctx.temp
+        out.ctx.temp = rawId + 1
+        let raw: String = tempName(index = rawId)
+        appendLine(sink = out.ctx.lines, text = "  " + raw + " = call i32 @pini_cond_timedwait(i64 " + condWord.text + ", i64 " + mutexWord.text + ", i32 " + ms.text + ")")
+        let flagId: I32 = out.ctx.temp
+        out.ctx.temp = flagId + 1
+        let flag: String = tempName(index = flagId)
+        appendLine(sink = out.ctx.lines, text = "  " + flag + " = icmp eq i32 " + raw + ", 0")
+        out.text = flag
+        return out
+    if member == "notify":
+        useExtern(use = out.ctx.externs, name = "pini_cond_signal")
+        appendLine(sink = out.ctx.lines, text = "  call void @pini_cond_signal(i64 " + condWord.text + ")")
+        out.text = ""
+        return out
+    if member == "notifyAll":
+        useExtern(use = out.ctx.externs, name = "pini_cond_broadcast")
+        appendLine(sink = out.ctx.lines, text = "  call void @pini_cond_broadcast(i64 " + condWord.text + ")")
+        out.text = ""
+        return out
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("条件变量成员 {0}", [diagnosticsModule.textRaw(member)]))
+    return out
+
+; 多路等待：先排通道句柄区，再等运行时交付下标、有无值与元素字节；结果按可选与元组装。
+emitChanSelect::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if len(node.kids) < 2:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 缺实参"))
+        return out
+    if node.typeId < 0 || node.typeId >= ir.irTypeCount(module.types):
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 缺结果类型"))
+        return out
+    let resultEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    if len(resultEntry.kids) < 1:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 结果缺元组"))
+        return out
+    let pairType: I32 = resultEntry.kids[0]
+    let pairEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = pairType)
+    if len(pairEntry.kids) != 2:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 结果缺下标与可选"))
+        return out
+    let optType: I32 = pairEntry.kids[1]
+    let optEntry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = optType)
+    if len(optEntry.kids) != 1:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("select 可选缺元素类型"))
+        return out
+    let elemType: I32 = optEntry.kids[0]
+    let handleOut = emitChanSelectHandles(out = out, module = module, node = node)
+    out = handleOut.0
+    var handles: String = handleOut.1
+    var count: String = handleOut.2
+    return emitChanSelectBuildResult(out = out, module = module, node = node, elemType = elemType, optType = optType, pairType = pairType, handles = handles, count = count)
+
+emitChanSelectHandles::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut, String, String,):
+    var done: ExprOut = out
+    var handles: String = ""
+    var count: String = "0"
+    let channels: IrNode = ir.irNodeAt(pool = module.nodes, id = node.kids[0])
+    if channels.kind == ir.irExprTag(.irArrayLiteral) && len(channels.kids) > 0:
+        let countId: I32 = done.ctx.temp
+        done.ctx.temp = countId + 1
+        let buffer: String = tempName(index = countId)
+        done.ctx.head = done.ctx.head.append("  " + buffer + " = alloca [" + semantics.countText(len(channels.kids)) + " x ptr]")
+        var i: I32 = 0
+        while i < len(channels.kids):
+            let one: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = channels.kids[i])
+            done.ctx = one.ctx
+            let atId: I32 = done.ctx.temp
+            done.ctx.temp = atId + 1
+            let at: String = tempName(index = atId)
+            appendLine(sink = done.ctx.lines, text = "  " + at + " = getelementptr inbounds [" + semantics.countText(len(channels.kids)) + " x ptr], ptr " + buffer + ", i64 0, i64 " + semantics.countText(i))
+            appendLine(sink = done.ctx.lines, text = "  store ptr " + one.text + ", ptr " + at)
+            i = i + 1
+        handles = buffer
+        count = semantics.countText(len(channels.kids))
+    else:
+        let arrayOut: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+        done.ctx = arrayOut.ctx
+        useExtern(use = done.ctx.externs, name = "pini_array_len")
+        let lenId: I32 = done.ctx.temp
+        done.ctx.temp = lenId + 1
+        let n: String = tempName(index = lenId)
+        appendLine(sink = done.ctx.lines, text = "  " + n + " = call i32 @pini_array_len(ptr " + arrayOut.text + ")")
+        let bufId: I32 = done.ctx.temp
+        done.ctx.temp = bufId + 1
+        let buffer: String = tempName(index = bufId)
+        appendLine(sink = done.ctx.lines, text = "  " + buffer + " = alloca ptr, i32 " + n)
+        let idxSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i32")
+        done.ctx = idxSlot.ctx
+        appendLine(sink = done.ctx.lines, text = "  store i32 0, ptr " + idxSlot.text)
+        let at: I32 = done.ctx.label
+        done.ctx.label = at + 1
+        let loopLabel: String = labelName(prefix = "select.loop.", index = at)
+        let bodyLabel: String = labelName(prefix = "select.fill.", index = at)
+        let doneLabel: String = labelName(prefix = "select.done.", index = at)
+        appendLine(sink = done.ctx.lines, text = "  br label %" + loopLabel)
+        appendLine(sink = done.ctx.lines, text = loopLabel + ":")
+        let curId: I32 = done.ctx.temp
+        done.ctx.temp = curId + 1
+        let cur: String = tempName(index = curId)
+        appendLine(sink = done.ctx.lines, text = "  " + cur + " = load i32, ptr " + idxSlot.text)
+        let cmpId: I32 = done.ctx.temp
+        done.ctx.temp = cmpId + 1
+        let cmp: String = tempName(index = cmpId)
+        appendLine(sink = done.ctx.lines, text = "  " + cmp + " = icmp slt i32 " + cur + ", " + n)
+        appendLine(sink = done.ctx.lines, text = "  br i1 " + cmp + ", label %" + bodyLabel + ", label %" + doneLabel)
+        appendLine(sink = done.ctx.lines, text = bodyLabel + ":")
+        useExtern(use = done.ctx.externs, name = "pini_array_get")
+        let cellId: I32 = done.ctx.temp
+        done.ctx.temp = cellId + 1
+        let cell: String = tempName(index = cellId)
+        appendLine(sink = done.ctx.lines, text = "  " + cell + " = call ptr @pini_array_get(ptr " + arrayOut.text + ", i32 " + cur + ")")
+        let itemId: I32 = done.ctx.temp
+        done.ctx.temp = itemId + 1
+        let item: String = tempName(index = itemId)
+        appendLine(sink = done.ctx.lines, text = "  " + item + " = load ptr, ptr " + cell)
+        let dstId: I32 = done.ctx.temp
+        done.ctx.temp = dstId + 1
+        let dst: String = tempName(index = dstId)
+        appendLine(sink = done.ctx.lines, text = "  " + dst + " = getelementptr ptr, ptr " + buffer + ", i32 " + cur)
+        appendLine(sink = done.ctx.lines, text = "  store ptr " + item + ", ptr " + dst)
+        let nextId: I32 = done.ctx.temp
+        done.ctx.temp = nextId + 1
+        let next: String = tempName(index = nextId)
+        appendLine(sink = done.ctx.lines, text = "  " + next + " = add i32 " + cur + ", 1")
+        appendLine(sink = done.ctx.lines, text = "  store i32 " + next + ", ptr " + idxSlot.text)
+        appendLine(sink = done.ctx.lines, text = "  br label %" + loopLabel)
+        appendLine(sink = done.ctx.lines, text = doneLabel + ":")
+        handles = buffer
+        count = n
+    return (done, handles, count,)
+
+emitChanSelectBuildResult::func(
+    out: ExprOut,
+    module: ir.IrModule,
+    node: ir.IrNode,
+    elemType: I32,
+    optType: I32,
+    pairType: I32,
+    handles: String,
+    count: String,
+) -> (ExprOut,):
+    var done: ExprOut = out
+    let timeout: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = timeout.ctx
+    let indexSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i32")
+    done.ctx = indexSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i32 0, ptr " + indexSlot.text)
+    let presentSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i32")
+    done.ctx = presentSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i32 0, ptr " + presentSlot.text)
+    let spelling: String = llvmTypeName(pool = module.types, typeId = elemType)
+    let bytesSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = spelling)
+    done.ctx = bytesSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store " + spelling + " zeroinitializer, ptr " + bytesSlot.text)
+    let errSlot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i64")
+    done.ctx = errSlot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i64 0, ptr " + errSlot.text)
+    useExtern(use = done.ctx.externs, name = "pini_chan_select")
+    let statusId: I32 = done.ctx.temp
+    done.ctx.temp = statusId + 1
+    let status: String = tempName(index = statusId)
+    appendLine(sink = done.ctx.lines, text = "  " + status + " = call i32 @pini_chan_select(ptr " + handles + ", i32 " + count + ", i32 " + timeout.text + ", ptr " + indexSlot.text + ", ptr " + presentSlot.text + ", ptr " + bytesSlot.text + ", ptr " + errSlot.text + ")")
+    let okId: I32 = done.ctx.temp
+    done.ctx.temp = okId + 1
+    let ok: String = tempName(index = okId)
+    appendLine(sink = done.ctx.lines, text = "  " + ok + " = icmp eq i32 " + status + ", 0")
+    let tagWordId: I32 = done.ctx.temp
+    done.ctx.temp = tagWordId + 1
+    let tagWord: String = tempName(index = tagWordId)
+    appendLine(sink = done.ctx.lines, text = "  " + tagWord + " = select i1 " + ok + ", i64 0, i64 1")
+    let presentId: I32 = done.ctx.temp
+    done.ctx.temp = presentId + 1
+    let present: String = tempName(index = presentId)
+    appendLine(sink = done.ctx.lines, text = "  " + present + " = load i32, ptr " + presentSlot.text)
+    let hasValId: I32 = done.ctx.temp
+    done.ctx.temp = hasValId + 1
+    let hasVal: String = tempName(index = hasValId)
+    appendLine(sink = done.ctx.lines, text = "  " + hasVal + " = icmp eq i32 " + present + ", 1")
+    let optTagId: I32 = done.ctx.temp
+    done.ctx.temp = optTagId + 1
+    let optTag: String = tempName(index = optTagId)
+    appendLine(sink = done.ctx.lines, text = "  " + optTag + " = select i1 " + hasVal + ", i64 0, i64 1")
+    let elemValId: I32 = done.ctx.temp
+    done.ctx.temp = elemValId + 1
+    let elemVal: String = tempName(index = elemValId)
+    appendLine(sink = done.ctx.lines, text = "  " + elemVal + " = load " + spelling + ", ptr " + bytesSlot.text)
+    let optSpelling: String = llvmTypeName(pool = module.types, typeId = optType)
+    let optTaggedId: I32 = done.ctx.temp
+    done.ctx.temp = optTaggedId + 1
+    let optTagged: String = tempName(index = optTaggedId)
+    appendLine(sink = done.ctx.lines, text = "  " + optTagged + " = insertvalue " + optSpelling + " zeroinitializer, i64 " + optTag + ", 0")
+    let optionalId: I32 = done.ctx.temp
+    done.ctx.temp = optionalId + 1
+    let optional: String = tempName(index = optionalId)
+    appendLine(sink = done.ctx.lines, text = "  " + optional + " = insertvalue " + optSpelling + " " + optTagged + ", " + spelling + " " + elemVal + ", 1")
+    let indexValId: I32 = done.ctx.temp
+    done.ctx.temp = indexValId + 1
+    let indexVal: String = tempName(index = indexValId)
+    appendLine(sink = done.ctx.lines, text = "  " + indexVal + " = load i32, ptr " + indexSlot.text)
+    let pairSpelling: String = llvmTypeName(pool = module.types, typeId = pairType)
+    let pairTaggedId: I32 = done.ctx.temp
+    done.ctx.temp = pairTaggedId + 1
+    let pairTagged: String = tempName(index = pairTaggedId)
+    appendLine(sink = done.ctx.lines, text = "  " + pairTagged + " = insertvalue " + pairSpelling + " zeroinitializer, i32 " + indexVal + ", 0")
+    let pairValueId: I32 = done.ctx.temp
+    done.ctx.temp = pairValueId + 1
+    let pairValue: String = tempName(index = pairValueId)
+    appendLine(sink = done.ctx.lines, text = "  " + pairValue + " = insertvalue " + pairSpelling + " " + pairTagged + ", " + optSpelling + " " + optional + ", 1")
+    let resultSpelling: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let withTagId: I32 = done.ctx.temp
+    done.ctx.temp = withTagId + 1
+    let withTag: String = tempName(index = withTagId)
+    appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + resultSpelling + " zeroinitializer, i64 " + tagWord + ", 0")
+    let withOkId: I32 = done.ctx.temp
+    done.ctx.temp = withOkId + 1
+    let withOk: String = tempName(index = withOkId)
+    appendLine(sink = done.ctx.lines, text = "  " + withOk + " = insertvalue " + resultSpelling + " " + withTag + ", " + pairSpelling + " " + pairValue + ", 1")
+    let errBitsId: I32 = done.ctx.temp
+    done.ctx.temp = errBitsId + 1
+    let errBits: String = tempName(index = errBitsId)
+    appendLine(sink = done.ctx.lines, text = "  " + errBits + " = load i64, ptr " + errSlot.text)
+    let errPtrId: I32 = done.ctx.temp
+    done.ctx.temp = errPtrId + 1
+    let errPtr: String = tempName(index = errPtrId)
+    appendLine(sink = done.ctx.lines, text = "  " + errPtr + " = inttoptr i64 " + errBits + " to ptr")
+    let filledId: I32 = done.ctx.temp
+    done.ctx.temp = filledId + 1
+    let filled: String = tempName(index = filledId)
+    appendLine(sink = done.ctx.lines, text = "  " + filled + " = insertvalue " + resultSpelling + " " + withOk + ", ptr " + errPtr + ", 2")
+    done.text = filled
+    return done
+
+; 谓词：运行时答 i32，本层收成 i1；布尔在 IR 上是 i1，不能把 i32 直接当条件跳。
+; 实参按自身类型传：句柄与擦除字都走这一条。
+emitPredicateCall::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let arg: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = arg.ctx
+    useExtern(use = out.ctx.externs, name = symbol)
+    let argType: String = llvmTypeName(pool = module.types, typeId = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId)
+    let hitId: I32 = out.ctx.temp
+    out.ctx.temp = hitId + 1
+    let hit: String = tempName(index = hitId)
+    appendLine(sink = out.ctx.lines, text = "  " + hit + " = call i32 @" + symbol + "(" + argType + " " + arg.text + ")")
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = icmp ne i32 " + hit + ", 0")
+    out.text = name
+    return out
+
+; 结果读取：错误字走调用方给的出参槽，内容非空即 ok；两路拼回结果聚合，位置按契约三槽。
+emitTryReadCall::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    let arg: ExprOut = emitExpr(ctx = ctx, module = module, nodeId = node.kids[0])
+    out.ctx = arg.ctx
+    let slot: ExprOut = allocSlot(ctx = out.ctx, typeName = "i64")
+    out.ctx = slot.ctx
+    appendLine(sink = out.ctx.lines, text = "  store i64 0, ptr " + slot.text)
+    useExtern(use = out.ctx.externs, name = symbol)
+    let contentId: I32 = out.ctx.temp
+    out.ctx.temp = contentId + 1
+    let content: String = tempName(index = contentId)
+    appendLine(sink = out.ctx.lines, text = "  " + content + " = call ptr @" + symbol + "(ptr " + arg.text + ", ptr " + slot.text + ")")
+    let okId: I32 = out.ctx.temp
+    out.ctx.temp = okId + 1
+    let ok: String = tempName(index = okId)
+    appendLine(sink = out.ctx.lines, text = "  " + ok + " = icmp ne ptr " + content + ", null")
+    let tagId: I32 = out.ctx.temp
+    out.ctx.temp = tagId + 1
+    let tag: String = tempName(index = tagId)
+    appendLine(sink = out.ctx.lines, text = "  " + tag + " = select i1 " + ok + ", i64 0, i64 1")
+    let agg: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let taggedId: I32 = out.ctx.temp
+    out.ctx.temp = taggedId + 1
+    let tagged: String = tempName(index = taggedId)
+    appendLine(sink = out.ctx.lines, text = "  " + tagged + " = insertvalue " + agg + " zeroinitializer, i64 " + tag + ", 0")
+    let filledId: I32 = out.ctx.temp
+    out.ctx.temp = filledId + 1
+    let filled: String = tempName(index = filledId)
+    appendLine(sink = out.ctx.lines, text = "  " + filled + " = insertvalue " + agg + " " + tagged + ", ptr " + content + ", 1")
+    let wordId: I32 = out.ctx.temp
+    out.ctx.temp = wordId + 1
+    let word: String = tempName(index = wordId)
+    appendLine(sink = out.ctx.lines, text = "  " + word + " = load i64, ptr " + slot.text)
+    let errPtrId: I32 = out.ctx.temp
+    out.ctx.temp = errPtrId + 1
+    let errPtr: String = tempName(index = errPtrId)
+    appendLine(sink = out.ctx.lines, text = "  " + errPtr + " = inttoptr i64 " + word + " to ptr")
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = insertvalue " + agg + " " + filled + ", ptr " + errPtr + ", 2")
+    out.text = name
+    return out
+
+; 指针读：指令直出，不经运行时段；节点类型即元素类型。
+emitPointerLoad::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) == 0:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("指针读缺操作数"))
+        return done
+    let pointer: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = pointer.ctx
+    let element: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let loaded: String = tempName(index = id)
+    appendLine(sink = done.ctx.lines, text = "  " + loaded + " = load " + element + ", ptr " + pointer.text)
+    done.text = loaded
+    return done
+
+; 指针写：值先降到元素类型（窄元素截断），再 store；写本身不产出值。
+; 元素类型取自指针操作数的类型，取值自身的类型会让 `store(&x, 1)` 把 i32 写进 i64 槽。
+emitPointerStore::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 2:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("指针写缺操作数"))
+        return done
+    var element: I32 = -1
+    let pointerType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+    if pointerType >= 0 && pointerType < ir.irTypeCount(module.types):
+        let target: IrTypeEntry = ir.irTypeAt(pool = module.types, id = pointerType)
+        if ir.irTypeTag(target.kind) == 21 && len(target.kids) > 0:
+            element = target.kids[0]
+    if element < 0:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("指针写缺元素类型"))
+        return done
+    let pointer: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = pointer.ctx
+    let value: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = value.ctx
+    let shaped: ExprOut = storeValue(ctx = done.ctx, module = module, text = value.text, fromType = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId, toType = element)
+    done.ctx = shaped.ctx
+    appendLine(sink = done.ctx.lines, text = "  store " + llvmTypeName(pool = module.types, typeId = element) + " " + shaped.text + ", ptr " + pointer.text)
+    done.text = ""
+    return done
+
+; 间接调用：取函数值的 code 与 env，按统一协议 `code(ptr env, 实参…)` 调用。
+; 形参按签名定型并把份额交给被调方，与具名调用的归属规则一致。
+emitIndirectCall::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let calleeValue: IrNode = ir.irNodeAt(pool = module.nodes, id = node.kids[0])
+    let signature: IrTypeEntry = ir.irTypeAt(pool = module.types, id = calleeValue.typeId)
+    let closure: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = closure.ctx
+    let codeAt: I32 = done.ctx.temp
+    done.ctx.temp = codeAt + 1
+    let code: String = tempName(index = codeAt)
+    appendLine(sink = done.ctx.lines, text = "  " + code + " = extractvalue { ptr, ptr } " + closure.text + ", 0")
+    let envAt: I32 = done.ctx.temp
+    done.ctx.temp = envAt + 1
+    let env: String = tempName(index = envAt)
+    appendLine(sink = done.ctx.lines, text = "  " + env + " = extractvalue { ptr, ptr } " + closure.text + ", 1")
+    var args: String = "ptr " + env
+    var i: I32 = 1
+    while i < len(node.kids):
+        let one: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[i])
+        done.ctx = one.ctx
+        var argType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId
+        if i - 1 < len(signature.kids):
+            argType = signature.kids[i - 1]
+        let shaped: ExprOut = storeValue(ctx = done.ctx, module = module, text = one.text, fromType = ir.irNodeAt(pool = module.nodes, id = node.kids[i]).typeId, toType = argType)
+        done.ctx = shaped.ctx
+        done.ctx = adoptValue(ctx = done.ctx, module = module, name = shaped.text, typeId = argType, adopt = 1)
+        args = args + ", " + llvmTypeName(pool = module.types, typeId = argType) + " " + shaped.text
+        i = i + 1
+    let retType: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    if retType == "void":
+        appendLine(sink = done.ctx.lines, text = "  call void " + code + "(" + args + ")")
+        done.text = ""
+        return done
+    let at: I32 = done.ctx.temp
+    done.ctx.temp = at + 1
+    let value: String = tempName(index = at)
+    appendLine(sink = done.ctx.lines, text = "  " + value + " = call " + retType + " " + code + "(" + args + ")")
+    done.text = value
+    return done
+
+; 函数值：`{ ptr code, ptr null }`；具名函数没有捕获，环境槽恒为空。
+; 符号按 IR 名编码，与同名函数定义处的符号同源。
+emitFunctionValue::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let name: String = ir.textAt(module = module, id = node.text)
+    let symbol: String = ir.mangleName(name = name)
+    let at: I32 = done.ctx.temp
+    done.ctx.temp = at + 1
+    let code: String = tempName(index = at)
+    appendLine(sink = done.ctx.lines, text = "  " + code + " = insertvalue { ptr, ptr } { ptr @" + symbol + ", ptr null }, ptr @" + symbol + ", 0")
+    done.text = code
+    return done
+
+; 闭包值：`{ ptr code, ptr env }`；有捕获才分配 env，字段按捕获序存外层槽地址。
+; 定义由同名函数条目发射，这里只造值，不重复出体。
+emitClosureLiteral::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let name: String = ir.textAt(module = module, id = node.text)
+    var env: String = "null"
+    if len(node.captureSlots) > 0:
+        useExtern(use = done.ctx.externs, name = "malloc")
+        let bufAt: I32 = done.ctx.temp
+        done.ctx.temp = bufAt + 1
+        let buf: String = tempName(index = bufAt)
+        appendLine(sink = done.ctx.lines, text = "  " + buf + " = call ptr @malloc(i64 " + semantics.countText(len(node.captureSlots) * 8) + ")")
+        let envType: String = "%__closure_env_" + semantics.countText(node.intValue as I32)
+        var i: I32 = 0
+        while i < len(node.captureSlots):
+            let at: I32 = done.ctx.temp
+            done.ctx.temp = at + 1
+            let field: String = tempName(index = at)
+            appendLine(sink = done.ctx.lines, text = "  " + field + " = getelementptr " + envType + ", ptr " + buf + ", i32 0, i32 " + semantics.countText(i))
+            var cellAddr: String = slotNameOf(ctx = done.ctx, slot = node.captureSlots[i])
+            if capturedFormedSlot(ctx = done.ctx, slot = node.captureSlots[i]):
+                let cAt: I32 = done.ctx.temp
+                done.ctx.temp = cAt + 1
+                let cv: String = tempName(index = cAt)
+                appendLine(sink = done.ctx.lines, text = "  " + cv + " = load ptr, ptr " + cellAddr)
+                cellAddr = cv
+            appendLine(sink = done.ctx.lines, text = "  store ptr " + cellAddr + ", ptr " + field)
+            i = i + 1
+        env = buf
+    let codeAt: I32 = done.ctx.temp
+    done.ctx.temp = codeAt + 1
+    let code: String = tempName(index = codeAt)
+    let symbol: String = ir.mangleName(name = name)
+    appendLine(sink = done.ctx.lines, text = "  " + code + " = insertvalue { ptr, ptr } { ptr @" + symbol + ", ptr null }, ptr @" + symbol + ", 0")
+    let closureAt: I32 = done.ctx.temp
+    done.ctx.temp = closureAt + 1
+    let closure: String = tempName(index = closureAt)
+    appendLine(sink = done.ctx.lines, text = "  " + closure + " = insertvalue { ptr, ptr } " + code + ", ptr " + env + ", 1")
+    done.text = closure
+    return done
+
+; 惰性引用构造：取闭包的 code/env，按元素 ABI 交给运行时段；句柄按 ptr 交回。
+emitLazyRefConstruct::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let closure: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = closure.ctx
+    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    if len(entry.kids) != 1:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("惰性引用缺元素类型"))
+        return done
+    let element: I32 = entry.kids[0]
+    let bytes: I32 = lazyRefBytes(pool = module.types, id = element)
+    if bytes < 0:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("惰性引用元素不支持装箱"))
+        return done
+    let wrapper: String = ensureLazyRefWrapper(defs = done.ctx.lazyDefs, pool = module.types, element = element)
+    let codeAt: I32 = done.ctx.temp
+    done.ctx.temp = codeAt + 1
+    let code: String = tempName(index = codeAt)
+    appendLine(sink = done.ctx.lines, text = "  " + code + " = extractvalue { ptr, ptr } " + closure.text + ", 0")
+    let envAt: I32 = done.ctx.temp
+    done.ctx.temp = envAt + 1
+    let env: String = tempName(index = envAt)
+    appendLine(sink = done.ctx.lines, text = "  " + env + " = extractvalue { ptr, ptr } " + closure.text + ", 1")
+    useExtern(use = done.ctx.externs, name = "pini_lazyref_create")
+    let handleAt: I32 = done.ctx.temp
+    done.ctx.temp = handleAt + 1
+    let handle: String = tempName(index = handleAt)
+    appendLine(sink = done.ctx.lines, text = "  " + handle + " = call ptr @pini_lazyref_create(ptr @" + wrapper + ", ptr " + code + ", ptr " + env + ", i32 " + semantics.countText(bytes) + ", i32 " + semantics.countText(lazyRefTag(pool = module.types, id = element)) + ")")
+    done.text = handle
+    return done
+
+; 惰性引用取值：运行时回元素盒，按元素拼写读一格；首次读取的求值由运行时承担。
+emitLazyRefValue::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let handle: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = handle.ctx
+    useExtern(use = done.ctx.externs, name = "pini_lazyref_value")
+    let boxAt: I32 = done.ctx.temp
+    done.ctx.temp = boxAt + 1
+    let box: String = tempName(index = boxAt)
+    appendLine(sink = done.ctx.lines, text = "  " + box + " = call ptr @pini_lazyref_value(ptr " + handle.text + ")")
+    let valueAt: I32 = done.ctx.temp
+    done.ctx.temp = valueAt + 1
+    let value: String = tempName(index = valueAt)
+    let spelling: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    appendLine(sink = done.ctx.lines, text = "  " + value + " = load " + spelling + ", ptr " + box)
+    done.text = value
+    return done
+
+; 弱引用构造：目标指针进运行时旁表，返回不透明句柄；不碰目标的强计数。
+emitWeakRefConstruct::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let target: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = target.ctx
+    useExtern(use = done.ctx.externs, name = "pini_weak_create")
+    let handleAt: I32 = done.ctx.temp
+    done.ctx.temp = handleAt + 1
+    let handle: String = tempName(index = handleAt)
+    appendLine(sink = done.ctx.lines, text = "  " + handle + " = call ptr @pini_weak_create(ptr " + target.text + ")")
+    done.text = handle
+    return done
+
+; 弱引用取值：存活时留一份计数并包成 `some`，已销毁包成 `none`；载荷槽恒写具体值，不留 undef。
+emitWeakRefValue::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let handle: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = handle.ctx
+    useExtern(use = done.ctx.externs, name = "pini_weak_value")
+    let objectAt: I32 = done.ctx.temp
+    done.ctx.temp = objectAt + 1
+    let targetPtr: String = tempName(index = objectAt)
+    appendLine(sink = done.ctx.lines, text = "  " + targetPtr + " = call ptr @pini_weak_value(ptr " + handle.text + ")")
+    useExtern(use = done.ctx.externs, name = "pini_nominal_retain")
+    appendLine(sink = done.ctx.lines, text = "  call void @pini_nominal_retain(ptr " + targetPtr + ")")
+    let missingAt: I32 = done.ctx.temp
+    done.ctx.temp = missingAt + 1
+    let missing: String = tempName(index = missingAt)
+    appendLine(sink = done.ctx.lines, text = "  " + missing + " = icmp eq ptr " + targetPtr + ", null")
+    let tagAt: I32 = done.ctx.temp
+    done.ctx.temp = tagAt + 1
+    let tag: String = tempName(index = tagAt)
+    appendLine(sink = done.ctx.lines, text = "  " + tag + " = select i1 " + missing + ", i64 1, i64 0")
+    let spelling: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let withTagAt: I32 = done.ctx.temp
+    done.ctx.temp = withTagAt + 1
+    let withTag: String = tempName(index = withTagAt)
+    appendLine(sink = done.ctx.lines, text = "  " + withTag + " = insertvalue " + spelling + " undef, i64 " + tag + ", 0")
+    let withPayloadAt: I32 = done.ctx.temp
+    done.ctx.temp = withPayloadAt + 1
+    let withPayload: String = tempName(index = withPayloadAt)
+    appendLine(sink = done.ctx.lines, text = "  " + withPayload + " = insertvalue " + spelling + " " + withTag + ", ptr " + targetPtr + ", 1")
+    done.text = withPayload
+    return done
+
+; 元素字节数：按 IR 类别给装箱宽度；未登记答 -1，调用点据此报缺口。
+lazyRefBytes::func(pool: ir.IrTypePool, id: I32,) -> (I32,):
+    if id < 0 || id >= ir.irTypeCount(pool):
+        return -1
+    let tag: I32 = ir.irTypeTag(ir.irTypeAt(pool = pool, id = id).kind)
+    if tag == 1 || tag == 4:
+        return 4
+    if tag == 5 || tag == 7:
+        return 1
+    if tag == 2 || tag == 3 || tag == 6 || tag == 9:
+        return 8
+    if tag == 8:
+        return 8
+    return -1
+
+; 元素装箱标签：0 按值、1 浮点、2 布尔、4 字符串裸指针；与运行时段同号。
+lazyRefTag::func(pool: ir.IrTypePool, id: I32,) -> (I32,):
+    if id < 0 || id >= ir.irTypeCount(pool):
+        return 0
+    let tag: I32 = ir.irTypeTag(ir.irTypeAt(pool = pool, id = id).kind)
+    match tag:
+        case 6:
+            return 1
+        case 7:
+            return 2
+        case 8:
+            return 4
+    return 0

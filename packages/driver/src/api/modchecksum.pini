@@ -1,0 +1,851 @@
+[modchecksum::import]
+package = "../../../package"
+module_loader = "../../../module-loader"
+semantics = "../../../semantics"
+hostproc = "../../../hostproc"
+
+; 单文件摘要：读不出即陷阱，校验和只覆盖可读文本。
+sha256OfFile::func(_path: String,) -> (String,):
+    if !exists(_path):
+        return package.sha256Hex("")
+    return package.sha256Hex(readFile(_path))
+
+; 内容树摘要：收集、排序、按「路径 0x00 字节」拼流后取 SHA-256。
+sha256Tree::func(_root: String,) -> (String,):
+    var entries: Array<SumEntry> = []
+    if isDir(_root):
+        entries = collectSumEntries(_root, "", entries)
+    entries = sortSumEntries(entries)
+    var buffer: Array<U8> = []
+    var i: I32 = 0
+    while i < len(entries):
+        let relBytes: Array<U8> = tempUtf8Bytes(entries[i].rel)
+        var b: I32 = 0
+        while b < len(relBytes):
+            buffer = buffer.append(relBytes[b])
+            b = b + 1
+        buffer = buffer.append(tempIntToByte(0))
+        let data: Array<U8> = entries[i].data
+        var d: I32 = 0
+        while d < len(data):
+            buffer = buffer.append(data[d])
+            d = d + 1
+        i = i + 1
+    return package.sha256HexOfBytes(buffer)
+
+; 收集：点目录与非文本件照收，按宿主排除 .git / .build / 锁文件 / .DS_Store。
+collectSumEntries::func(_dir: String, _rel: String, _out: Array<SumEntry>,) -> (Array<SumEntry>,):
+    var result: Array<SumEntry> = _out
+    let names: Array<String> = listDir(_dir)
+    var i: I32 = 0
+    while i < len(names):
+        let name: String = names[i]
+        let childAbs: String = _dir + "/" + name
+        let childRel: String = joinRelText(_rel, name)
+        if !isSkippedSumPath(childRel):
+            if isDir(childAbs):
+                result = collectSumEntries(childAbs, childRel, result)
+            else:
+                var entry: SumEntry = SumEntry()
+                entry.rel = childRel
+                entry.data = tempUtf8Bytes(readFile(childAbs))
+                result = result.append(entry)
+        i = i + 1
+    return result
+
+; 排除判定：任一段为 .git 或 .build，或整名就是锁文件 / .DS_Store。
+isSkippedSumPath::func(_rel: String,) -> (Bool,):
+    if _rel == "pini-summary.toml" || _rel == ".DS_Store":
+        return true
+    let parts: Array<String> = _rel.split("/")
+    var i: I32 = 0
+    while i < len(parts):
+        if parts[i] == ".git" || parts[i] == ".build":
+            return true
+        i = i + 1
+    return false
+
+; 摘要条目排序：相对路径按 UTF-8 字节升序插入。
+sortSumEntries::func(_items: Array<SumEntry>,) -> (Array<SumEntry>,):
+    var out: Array<SumEntry> = []
+    var i: I32 = 0
+    while i < len(_items):
+        out = insertSumEntry(out, _items[i])
+        i = i + 1
+    return out
+
+; 插入一条摘要条目：同路径只留先出现的一条。
+insertSumEntry::func(_items: Array<SumEntry>, _value: SumEntry,) -> (Array<SumEntry>,):
+    var out: Array<SumEntry> = []
+    var placed: Bool = false
+    var i: I32 = 0
+    while i < len(_items):
+        if !placed:
+            let order: I32 = compareUtf8(_value.rel, _items[i].rel)
+            if order == 0:
+                return _items
+            if order < 0:
+                out = out.append(_value)
+                placed = true
+        out = out.append(_items[i])
+        i = i + 1
+    if !placed:
+        out = out.append(_value)
+    return out
+
+; UTF-8 字节序比较：小于 / 等于 / 大于答 -1 / 0 / 1。
+compareUtf8::func(_first: String, _second: String,) -> (I32,):
+    let a: Array<U8> = tempUtf8Bytes(_first)
+    let b: Array<U8> = tempUtf8Bytes(_second)
+    var count: I32 = len(a)
+    if len(b) < count:
+        count = len(b)
+    var i: I32 = 0
+    while i < count:
+        if a[i] < b[i]:
+            return -1
+        if a[i] > b[i]:
+            return 1
+        i = i + 1
+    if len(a) < len(b):
+        return -1
+    if len(a) > len(b):
+        return 1
+    return 0
+
+; 文本命中：锁文件字段与图结点的小集合查重，按值逐个比。
+modHasText::func(_items: Array<String>, _text: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(_items):
+        if _items[i] == _text:
+            return true
+        i = i + 1
+    return false
+
+; 文本集插入排序：去重靠比较为 0 时原样返回。
+insertText::func(_items: Array<String>, _value: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var placed: Bool = false
+    var i: I32 = 0
+    while i < len(_items):
+        if !placed:
+            let order: I32 = compareUtf8(_value, _items[i])
+            if order == 0:
+                return _items
+            if order < 0:
+                out = out.append(_value)
+                placed = true
+        out = out.append(_items[i])
+        i = i + 1
+    if !placed:
+        out = out.append(_value)
+    return out
+
+; 摘要前缀：锁文件里带 `sha256:`，比对时剥掉。
+stripShaPrefix::func(_text: String,) -> (String,):
+    if package.startsWith(text = _text, prefix = "sha256:"):
+        return _text.substring(7, len(_text))
+    return _text
+
+; 字符定位：找最后一个指定码点，找不到答 -1。
+lastIndexChar::func(_text: String, _code: I32,) -> (I32,):
+    var i: I32 = len(_text) - 1
+    while i >= 0:
+        if ord(_text[i]) == _code:
+            return i
+        i = i - 1
+    return -1
+
+; 占位符展开：`<name>` 逐处替换为依赖名，其余字节原样。
+expandNameToken::func(_text: String, _name: String,) -> (String,):
+    var out: String = ""
+    var i: I32 = 0
+    while i < len(_text):
+        if i + 6 <= len(_text) && _text.substring(i, i + 6) == "<name>":
+            out = out + _name
+            i = i + 6
+        else:
+            out = out + "${_text[i]}"
+            i = i + 1
+    return out
+
+; tap 源展开：github: 拼 org 与仓库名，git: 原样，file: 只解析不落地。
+expandTap::func(_spec: String, _name: String,) -> (TapSource,):
+    var out: TapSource = TapSource()
+    let text: String = package.trimSpace(_spec)
+    if package.startsWith(text = text, prefix = "github:"):
+        let org: String = expandNameToken(text.substring(7, len(text)), _name)
+        if len(org) == 0:
+            out.failure = "tap 源 '" + _spec + "' 缺少 org（G52 D11）：github: 后必须显式书写 org，禁止从全局配置或环境变量推断"
+            return out
+        out.ok = true
+        out.scheme = "github"
+        out.url = "https://github.com/" + org + "/" + _name + ".git"
+        out.display = out.url
+        return out
+    if package.startsWith(text = text, prefix = "git:"):
+        var rest: String = expandNameToken(text.substring(4, len(text)), _name)
+        if len(rest) == 0:
+            out.failure = "tap 源 '" + _spec + "' 缺少 URL"
+            return out
+        if len(rest) > 1 && package.endsWith(text = rest, suffix = "/"):
+            rest = rest.substring(0, len(rest) - 1)
+        out.ok = true
+        out.scheme = "git"
+        out.url = rest
+        out.display = rest
+        return out
+    if package.startsWith(text = text, prefix = "file:"):
+        out.ok = true
+        out.scheme = "file"
+        out.url = expandNameToken(text.substring(5, len(text)), _name)
+        out.display = "file:" + out.url
+        return out
+    out.failure = "无法识别的 tap 源 '" + _spec + "'：仅支持 github:<org> / git:<url> / file:<path>"
+    return out
+
+; git 调用：关掉交互式凭据提示，远端不可达立刻失败而不是挂住等输入。
+gitRun::func(_args: Array<String>,) -> (hostproc.ProcessOutcome,):
+    var out: ProcessOutcome = hostproc.ProcessOutcome()
+    if !exists("/usr/bin/git"):
+        out.code = 127
+        out.stderrText = "未找到可执行的 git（/usr/bin/git）——远端 tap 依赖 git 抓取"
+        return out
+    var argv: Array<String> = ["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/true", "/usr/bin/git"]
+    var i: I32 = 0
+    while i < len(_args):
+        argv = argv.append(_args[i])
+        i = i + 1
+    return hostproc.runProcess(argv = argv, keepOutput = true)
+
+; 会话定位：未记录答 -1；版本为空串表示「取默认分支 HEAD」这一有效选择。
+sessionIndexOf::func(_session: FetchSession, _name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(_session.names):
+        if _session.names[i] == _name:
+            return i
+        i = i + 1
+    return -1
+
+; 记录选择：首次见到也算变化，与「已存在但无需改动」区分。
+recordSession::func(_session: FetchSession, _name: String, _version: String, _commit: String, _source: String,) -> (FetchSession,):
+    var out: FetchSession = _session
+    let at: I32 = sessionIndexOf(out, _name)
+    if at >= 0:
+        if out.versions[at] != _version:
+            out.changed = true
+        out.versions[at] = _version
+        out.commits[at] = _commit
+        out.sources[at] = _source
+        return out
+    out.changed = true
+    out.names = out.names.append(_name)
+    out.versions = out.versions.append(_version)
+    out.commits = out.commits.append(_commit)
+    out.sources = out.sources.append(_source)
+    return out
+
+; 候选版本：`git ls-remote --tags` 的 tag 剥前缀后去重；file: 源没有版本图，答空表。
+availableVersionsFor::func(_name: String, _spec: String,) -> (VersionList,):
+    var out: VersionList = VersionList()
+    let source: TapSource = expandTap(_spec, _name)
+    if !source.ok:
+        out.ok = false
+        out.failure = source.failure
+        return out
+    if source.scheme == "file":
+        return out
+    let run: ProcessOutcome = gitRun(["-C", ".", "ls-remote", "--tags", source.url])
+    if run.code != 0:
+        out.ok = false
+        out.failure = "git ls-remote --tags " + source.url + " 失败（退出码 ${run.code}）：" + hostproc.stripTrailingNewline(text = run.stderrText)
+        return out
+    let lines: Array<String> = run.stdoutText.split("\n")
+    var i: I32 = 0
+    while i < len(lines):
+        let cols: Array<String> = lines[i].split("\t")
+        if len(cols) == 2 && package.startsWith(text = cols[1], prefix = "refs/tags/"):
+            var tag: String = cols[1].substring(10, len(cols[1]))
+            if !package.endsWith(text = tag, suffix = "^{}"):
+                tag = package.stripVersionPrefix(tag)
+                if len(package.versionParts(tag)) > 0 && !modHasText(out.items, tag):
+                    out.items = out.items.append(tag)
+        i = i + 1
+    return out
+
+; 落地：首次 clone，已有 .git 则 fetch 后 checkout；版本为空表示取默认分支。
+materializeTap::func(_name: String, _spec: String, _version: String, _dir: String,) -> (Materialize,):
+    var out: Materialize = Materialize()
+    let source: TapSource = expandTap(_spec, _name)
+    if !source.ok:
+        out.ok = false
+        out.failure = source.failure
+        return out
+    if source.scheme == "file":
+        out.ok = false
+        out.failure = "file: 源 '" + source.url + "' 不由 refresh 落地：依赖用 git submodule 或手工拷贝，" + "本地替换用 [replace] 的 file: 形态"
+        return out
+    if exists(_dir):
+        if !exists(_dir + "/.git"):
+            out.ok = false
+            out.failure = "'" + _dir + "' 已存在且不是 git 检出——工具不会代为删除，请手工处理后再重试"
+            return out
+        let fetched: ProcessOutcome = gitRun(["-C", _dir, "fetch", "--tags", "--quiet"])
+        if fetched.code != 0:
+            out.ok = false
+            out.failure = "git fetch 失败（" + _dir + "）：" + hostproc.stripTrailingNewline(text = fetched.stderrText)
+            return out
+    else:
+        let cloned: ProcessOutcome = gitRun(["clone", "--quiet", source.url, _dir])
+        if cloned.code != 0:
+            out.ok = false
+            out.failure = "git clone " + source.url + " 失败：" + hostproc.stripTrailingNewline(text = cloned.stderrText)
+            return out
+    if len(_version) > 0:
+        let tagged: Materialize = checkoutTag(_dir, _version)
+        if !tagged.ok:
+            out.ok = false
+            out.failure = tagged.failure
+            return out
+    let head: ProcessOutcome = gitRun(["-C", _dir, "rev-parse", "HEAD"])
+    if head.code != 0:
+        out.ok = false
+        out.failure = "git rev-parse HEAD 失败（" + _dir + "）：" + hostproc.stripTrailingNewline(text = head.stderrText)
+        return out
+    out.commit = hostproc.stripTrailingNewline(text = head.stdoutText)
+    return out
+
+; 检出 tag：`v` 前缀有与无各试一次，都不在才报错。
+checkoutTag::func(_dir: String, _version: String,) -> (Materialize,):
+    var out: Materialize = Materialize()
+    let withV: ProcessOutcome = gitRun(["-C", _dir, "rev-parse", "--verify", "--quiet", "refs/tags/v" + _version])
+    if withV.code == 0:
+        let done: ProcessOutcome = gitRun(["-C", _dir, "checkout", "--quiet", "refs/tags/v" + _version])
+        if done.code != 0:
+            out.ok = false
+            out.failure = "git checkout v" + _version + " 失败：" + hostproc.stripTrailingNewline(text = done.stderrText)
+        return out
+    let plain: ProcessOutcome = gitRun(["-C", _dir, "rev-parse", "--verify", "--quiet", "refs/tags/" + _version])
+    if plain.code == 0:
+        let done: ProcessOutcome = gitRun(["-C", _dir, "checkout", "--quiet", "refs/tags/" + _version])
+        if done.code != 0:
+            out.ok = false
+            out.failure = "git checkout " + _version + " 失败：" + hostproc.stripTrailingNewline(text = done.stderrText)
+        return out
+    out.ok = false
+    out.failure = "源 '" + _dir + "' 上找不到版本 " + _version + " 对应的 tag"
+    return out
+
+; 首抓：只看当时已知的约束；已选过的不再抓，交给约束齐全后的复核。
+ensureMaterialized::func(_name: String, _spec: String, _dir: String, _constraints: Array<String>, _session: FetchSession,) -> (FetchState,):
+    var out: FetchState = FetchState()
+    out.session = _session
+    if package.startsWith(text = _spec, prefix = "file:"):
+        return out
+    if sessionIndexOf(out.session, _name) >= 0:
+        return out
+    let list: VersionList = availableVersionsFor(_name, _spec)
+    if !list.ok:
+        out.ok = false
+        out.failure = list.failure
+        return out
+    var picked: String = ""
+    if len(list.items) > 0:
+        let pick: VersionPick = package.selectVersion(candidates = list.items, constraints = _constraints)
+        if !pick.ok:
+            out.ok = false
+            out.failure = "依赖 '" + _name + "' 可用版本 " + joinWith(list.items, ", ") + " 不满足约束：" + joinWith(_constraints, "；")
+            return out
+        picked = pick.version
+    let done: Materialize = materializeTap(_name, _spec, picked, _dir)
+    if !done.ok:
+        out.ok = false
+        out.failure = done.failure
+        return out
+    out.session = recordSession(out.session, _name, picked, done.commit, expandTap(_spec, _name).display)
+    return out
+
+; 复核：约束齐全后按完整约束集重选一次；选择未变即不动，变了才抓。
+reconcileSelection::func(_name: String, _spec: String, _dir: String, _constraints: Array<String>, _session: FetchSession,) -> (FetchState,):
+    var out: FetchState = FetchState()
+    out.session = _session
+    if package.startsWith(text = _spec, prefix = "file:"):
+        return out
+    let list: VersionList = availableVersionsFor(_name, _spec)
+    if !list.ok:
+        out.ok = false
+        out.failure = list.failure
+        return out
+    if len(list.items) == 0:
+        return out
+    let pick: VersionPick = package.selectVersion(candidates = list.items, constraints = _constraints)
+    if !pick.ok:
+        out.ok = false
+        out.failure = "依赖 '" + _name + "' 可用版本 " + joinWith(list.items, ", ") + " 不满足约束：" + joinWith(_constraints, "；")
+        return out
+    let at: I32 = sessionIndexOf(out.session, _name)
+    if at >= 0 && out.session.versions[at] == pick.version:
+        return out
+    let done: Materialize = materializeTap(_name, _spec, pick.version, _dir)
+    if !done.ok:
+        out.ok = false
+        out.failure = done.failure
+        return out
+    out.session = recordSession(out.session, _name, pick.version, done.commit, expandTap(_spec, _name).display)
+    return out
+
+; 模块工具命令：tidy 对齐集合、refresh 写锁文件、verify 比校验和、graph 出依赖树。
+; 求解与抓取在上一段；这一段只管读盘、改写与文本，退出码一律由断言落地。
+
+; 单元装载结局：单元与失败原因。
+(UnitLoadOutcome)
+units: Array<module_loader.CompilationUnit> = []
+ok: Bool = true
+failure: String = ""
+
+; 装载整目录：不按 target 切，与宿主 `loadDirectory` 同范围；清单错误先拦下。
+loadModuleUnits::func(_root: String,) -> (UnitLoadOutcome,):
+    var out: UnitLoadOutcome = UnitLoadOutcome()
+    let path: String = _root + "/pini.toml"
+    let parse: PackageParse = package.parsePackageManifest(text = readFile(path), rootPath = ".", path = path)
+    let plan: BuildPlan = package.planFromPackage(entry = _root, parse = parse)
+    if !plan.isOK():
+        out.ok = false
+        out.failure = package.planText(plan)
+        return out
+    let set: SourceSet = module_loader.collectDirectory(packageAbs = _root, packageRel = ".", excludes = plan.packages[0].excludes)
+    var i: I32 = 0
+    while i < len(set.files):
+        let loaded: UnitLoad = module_loader.loadUnitFile(absPath = set.files[i].absPath, unitPath = set.files[i].unitPath)
+        if loaded.failed:
+            out.ok = false
+            out.failure = loaded.error.path + "：" + module_loader.loadErrorName(loaded.error.kind)
+            return out
+        out.units = out.units.append(loaded.unit)
+        i = i + 1
+    return out
+
+; 一次 import 的事实：别名、目标模块名、目标目录与所在文件。
+(ImportFact)
+alias: String = ""
+depName: String = ""
+targetDir: String = ""
+sourceFile: String = ""
+
+; 导入扫描结局：事实表与失败原因。
+(ImportScan)
+facts: Array<ImportFact> = []
+ok: Bool = true
+failure: String = ""
+
+; 收集导入：按文件位置折叠路径，读目标清单取模块名；同名依赖只留一条。
+; 目标根没有 pini.toml 即报错——那类数据应写进 [resources]，不该被 import。
+collectImportFacts::func(_units: Array<module_loader.CompilationUnit>, _root: String,) -> (ImportScan,):
+    var out: ImportScan = ImportScan()
+    var i: I32 = 0
+    while i < len(_units):
+        let unit: CompilationUnit = _units[i]
+        let refs: Array<ImportRef> = semantics.listUnitImports(unit)
+        var k: I32 = 0
+        while k < len(refs):
+            let target: String = semantics.normalizeImport(unitPath = unit.path, target = refs[k].path)
+            let dir: String = _root + "/" + target
+            let path: String = dir + "/pini.toml"
+            if !exists(path):
+                out.ok = false
+                out.failure = unit.path + "：import 目标 '" + refs[k].path + "' 的根缺 pini.toml——不是 Pini 模块，" + "不可 import（R7 双向强制）；若是语料/数据等资源，请改写到 [resources]"
+                return out
+            let parse: ModuleParse = package.parseModuleManifest(text = readFile(path), path = path)
+            if len(parse.errors) > 0:
+                out.ok = false
+                out.failure = package.manifestErrorText(parse.errors[0])
+                return out
+            if !hasFact(out.facts, parse.manifest.name):
+                var fact: ImportFact = ImportFact()
+                fact.alias = refs[k].alias
+                fact.depName = parse.manifest.name
+                fact.targetDir = dir
+                fact.sourceFile = unit.path
+                out.facts = out.facts.append(fact)
+            k = k + 1
+        i = i + 1
+    return out
+
+; 已收进来过的依赖名。
+hasFact::func(_facts: Array<ImportFact>, _name: String,) -> (Bool,):
+    var i: I32 = 0
+    while i < len(_facts):
+        if _facts[i].depName == _name:
+            return true
+        i = i + 1
+    return false
+
+; 依赖名去重升序：tidy 的新增表按它排。
+factNames::func(_facts: Array<ImportFact>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(_facts):
+        out = insertText(out, _facts[i].depName)
+        i = i + 1
+    return out
+
+; 一条 require 条目：名字、约束与所属 tap（平表记空串）。
+(TidyEntry)
+name: String = ""
+constraint: String = "*"
+tap: String = ""
+
+; tidy 结果：增删名单、保留条数与是否落盘。
+(TidyOutcome)
+ok: Bool = true
+failure: String = ""
+added: Array<String> = []
+removed: Array<String> = []
+kept: I32 = 0
+wrote: Bool = false
+
+; tidy：让 [require] 的集合与代码 import 一致；新增条目约束写 `*`，既有约束与 tap 位置原样保留。
+tidyModule::func(_root: String,) -> (TidyOutcome,):
+    var out: TidyOutcome = TidyOutcome()
+    let path: String = _root + "/pini.toml"
+    let parse: ModuleParse = package.parseModuleManifest(text = readFile(path), path = path)
+    if len(parse.errors) > 0:
+        out.ok = false
+        out.failure = package.manifestErrorText(parse.errors[0])
+        return out
+    let load: UnitLoadOutcome = loadModuleUnits(_root)
+    if !load.ok:
+        out.ok = false
+        out.failure = load.failure
+        return out
+    let scan: ImportScan = collectImportFacts(load.units, _root)
+    if !scan.ok:
+        out.ok = false
+        out.failure = scan.failure
+        return out
+    let desired: Array<String> = factNames(scan.facts)
+    let existing: Array<TidyEntry> = tidyEntries(parse.manifest)
+    var added: Array<String> = []
+    var removed: Array<String> = []
+    var i: I32 = 0
+    while i < len(desired):
+        if findTidyEntry(existing, desired[i]) < 0:
+            added = added.append(desired[i])
+        i = i + 1
+    var k: I32 = 0
+    while k < len(existing):
+        if !modHasText(desired, existing[k].name):
+            removed = removed.append(existing[k].name)
+        k = k + 1
+    out.added = added
+    out.removed = removed
+    out.kept = len(existing) - len(removed)
+    if len(added) == 0 && len(removed) == 0:
+        return out
+    var next: Array<TidyEntry> = []
+    var e: I32 = 0
+    while e < len(existing):
+        if !modHasText(removed, existing[e].name):
+            next = next.append(existing[e])
+        e = e + 1
+    var a: I32 = 0
+    while a < len(added):
+        var entry: TidyEntry = TidyEntry()
+        entry.name = added[a]
+        next = next.append(entry)
+        a = a + 1
+    let updated: String = tidyManifestText(readFile(path), next)
+    writeFile(path, updated)
+    out.wrote = true
+    return out
+
+; 既有条目：平表在前、具名子表按解析顺序在后。
+tidyEntries::func(_manifest: package.PackageManifest,) -> (Array<TidyEntry>,):
+    var out: Array<TidyEntry> = []
+    var i: I32 = 0
+    while i < len(_manifest.dependencies):
+        var entry: TidyEntry = TidyEntry()
+        entry.name = _manifest.dependencies[i].name
+        entry.constraint = _manifest.dependencies[i].constraint
+        entry.tap = _manifest.dependencies[i].tap
+        out = out.append(entry)
+        i = i + 1
+    return out
+
+; 条目定位：线性查，require 只有几条。
+findTidyEntry::func(_items: Array<TidyEntry>, _name: String,) -> (I32,):
+    var i: I32 = 0
+    while i < len(_items):
+        if _items[i].name == _name:
+            return i
+        i = i + 1
+    return -1
+
+; 改写 require 区段：整个区段重写后按名字排在文末，其余区段的文本一字不动。
+tidyManifestText::func(_text: String, _entries: Array<TidyEntry>,) -> (String,):
+    let lines: Array<String> = splitKeepingEmpty(_text)
+    var kept: Array<String> = []
+    var i: I32 = 0
+    while i < len(lines):
+        let trimmed: String = package.trimSpace(lines[i])
+        if trimmed == "[require]" || package.startsWith(text = trimmed, prefix = "[require."):
+            i = i + 1
+            while i < len(lines):
+                if package.startsWith(text = package.trimSpace(lines[i]), prefix = "["):
+                    break
+                i = i + 1
+        else:
+            kept = kept.append(lines[i])
+            i = i + 1
+    var tail: Array<String> = kept
+    if len(_entries) > 0 && len(tail) > 0 && len(tail[len(tail) - 1]) > 0:
+        tail = tail.append("")
+    var plain: Array<String> = []
+    var p: I32 = 0
+    while p < len(_entries):
+        if len(_entries[p].tap) == 0:
+            plain = insertText(plain, _entries[p].name + " = \"" + _entries[p].constraint + "\"")
+        p = p + 1
+    if len(plain) > 0:
+        tail = tail.append("[require]")
+        var q: I32 = 0
+        while q < len(plain):
+            tail = tail.append(plain[q])
+            q = q + 1
+        tail = tail.append("")
+    let taps: Array<String> = entryTaps(_entries)
+    var t: I32 = 0
+    while t < len(taps):
+        tail = tail.append("[require." + taps[t] + "]")
+        var rows: Array<String> = []
+        var r: I32 = 0
+        while r < len(_entries):
+            if _entries[r].tap == taps[t]:
+                rows = insertText(rows, _entries[r].name + " = \"" + _entries[r].constraint + "\"")
+            r = r + 1
+        var m: I32 = 0
+        while m < len(rows):
+            tail = tail.append(rows[m])
+            m = m + 1
+        tail = tail.append("")
+        t = t + 1
+    while len(tail) > 1 && tail[len(tail) - 1] == "" && tail[len(tail) - 2] == "":
+        tail = takeLines(tail, len(tail) - 1)
+    return joinWith(tail, "\n")
+
+; 按换行切且保留空段：清单里的空行是排版，丢了会把整段挤在一起。
+; `split` 会略去空子串，改写清单不能用它。
+splitKeepingEmpty::func(_text: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var start: I32 = 0
+    var i: I32 = 0
+    while i < len(_text):
+        if ord(_text[i]) == 10:
+            out = out.append(_text.substring(start, i))
+            start = i + 1
+        i = i + 1
+    out = out.append(_text.substring(start, len(_text)))
+    return out
+
+; 具名 tap 名单：去重升序。
+entryTaps::func(_entries: Array<TidyEntry>,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(_entries):
+        if len(_entries[i].tap) > 0:
+            out = insertText(out, _entries[i].tap)
+        i = i + 1
+    return out
+
+; 取前 n 行：数组没有删除原语，重建一段。
+takeLines::func(_items: Array<String>, _count: I32,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < _count && i < len(_items):
+        out = out.append(_items[i])
+        i = i + 1
+    return out
+
+; refresh：写锁文件；工具链串与时间戳由调用方给，抓取在这里发生。
+runModRefresh::func(_root: String,) -> ():
+    let stamp: ProcessOutcome = hostproc.runProcess(argv = ["/bin/date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], keepOutput = true)
+    let toolchain: String = "pini " + package.piniVersion() + " (spec 0.1)"
+    let report: RefreshReport = refreshSummary(root = _root, toolchain = toolchain, generated = hostproc.stripTrailingNewline(text = stamp.stdoutText))
+    if !report.ok:
+        print("Error: " + report.failure)
+        assert(false, "模块求解失败")
+        return
+    print("refresh：pini-summary.toml 已生成（${report.lines} 行）。须提交进版本库（G52 R3）")
+    return
+
+; verify：只读比对；不符逐条列出，任一不符即非零退出。
+runModVerify::func(_root: String,) -> ():
+    let report: VerifyReport = verifySummary(_root)
+    if len(report.mismatches) == 0:
+        print("verify：${report.checked} 项校验和全部匹配")
+        return
+    print("verify：发现 ${len(report.mismatches)} 处不符：")
+    var i: I32 = 0
+    while i < len(report.mismatches):
+        print(" - " + report.mismatches[i])
+        i = i + 1
+    assert(false, "校验和不符")
+    return
+
+; 依赖树的一支：先打本行，再按名字升序下降；connector 只在深度大于零时出现。
+graphLines::func(_modules: Array<ResolvedModule>, _name: String, _prefix: String, _isLast: Bool, _depth: I32,) -> (Array<String>,):
+    var out: Array<String> = []
+    var connector: String = ""
+    if _depth > 0:
+        if _isLast:
+            connector = "└─ "
+        else:
+            connector = "├─ "
+    out = out.append(_prefix + connector + _name + moduleVersion(_modules, _name))
+    let children: Array<String> = childrenOf(_modules, _name)
+    var i: I32 = 0
+    while i < len(children):
+        var childPrefix: String = ""
+        if _depth > 0:
+            if _isLast:
+                childPrefix = _prefix + "   "
+            else:
+                childPrefix = _prefix + "│  "
+        let sub: Array<String> = graphLines(_modules, children[i], childPrefix, i == len(children) - 1, _depth + 1)
+        var s: I32 = 0
+        while s < len(sub):
+            out = out.append(sub[s])
+            s = s + 1
+        i = i + 1
+    return out
+
+; 谁直接引入它：去重升序。
+childrenOf::func(_modules: Array<ResolvedModule>, _name: String,) -> (Array<String>,):
+    var out: Array<String> = []
+    var i: I32 = 0
+    while i < len(_modules):
+        var k: I32 = 0
+        while k < len(_modules[i].importedBy):
+            if _modules[i].importedBy[k] == _name:
+                out = insertText(out, _modules[i].name)
+            k = k + 1
+        i = i + 1
+    return out
+
+; 版本后缀：前缀留一个空格，未知版本不留。
+moduleVersion::func(_modules: Array<ResolvedModule>, _name: String,) -> (String,):
+    var i: I32 = 0
+    while i < len(_modules):
+        if _modules[i].name == _name:
+            return " " + _modules[i].version
+        i = i + 1
+    return ""
+
+; graph：默认出树与环形摘要；`--cycles` 只答环。环在求解期就被拦下，故成功解析即无环。
+runModGraph::func(_root: String, _manifest: package.PackageManifest, _cycles: Bool,) -> ():
+    let resolution: Resolution = resolveModule(root = _root, fetching = false)
+    if !resolution.ok:
+        print("Error: " + resolution.failure)
+        assert(false, "依赖解析失败")
+        return
+    if _cycles:
+        print("无环（require 图为 DAG）")
+        return
+    var roots: Array<String> = []
+    var i: I32 = 0
+    while i < len(resolution.modules):
+        var k: I32 = 0
+        while k < len(resolution.modules[i].importedBy):
+            if resolution.modules[i].importedBy[k] == "<root>":
+                roots = insertText(roots, resolution.modules[i].name)
+            k = k + 1
+        i = i + 1
+    if len(roots) == 0:
+        print("（无依赖）")
+    else:
+        var r: I32 = 0
+        while r < len(roots):
+            let lines: Array<String> = graphLines(resolution.modules, roots[r], "", r == len(roots) - 1, 0)
+            var l: I32 = 0
+            while l < len(lines):
+                print(lines[l])
+                l = l + 1
+            r = r + 1
+    print("---")
+    print("环：无")
+    return
+
+; 模块根定位：从进程目录向上找第一份清单，最多八层；找不到答空串。
+locateModuleRoot::func() -> (String,):
+    var prefix: String = "."
+    var depth: I32 = 0
+    while depth < 8:
+        if exists(prefix + "/pini.toml"):
+            return prefix
+        prefix = prefix + "/.."
+        depth = depth + 1
+    return ""
+
+; 入口：`mod` 后第一段是子命令，`--cycles` 只对 graph 有意义，其余位置参数当模块根。
+runMod::func(_args: Array<String>,) -> ():
+    if len(_args) < 2:
+        print("用法: pini mod {tidy|refresh|verify|graph} [--cycles] [模块根]")
+        assert(false, "缺子命令")
+        return
+    let sub: String = _args[1]
+    var cycles: Bool = false
+    var rootArg: String = ""
+    var i: I32 = 2
+    while i < len(_args):
+        if _args[i] == "--cycles":
+            cycles = true
+        elif !package.startsWith(text = _args[i], prefix = "--"):
+            rootArg = _args[i]
+        i = i + 1
+    var root: String = ""
+    if len(rootArg) > 0:
+        root = entryPathOf(raw = rootArg)
+    else:
+        root = locateModuleRoot()
+        if len(root) == 0:
+            print("Error: 不属于任何模块（向上未找到清单）；请在模块内运行或显式指定模块根")
+            assert(false, "缺模块根")
+            return
+    let path: String = root + "/pini.toml"
+    if !exists(path):
+        print("Error: " + root + " 不含 pini.toml")
+        assert(false, "模块根缺清单")
+        return
+    let parse: ModuleParse = package.parseModuleManifest(text = readFile(path), path = path)
+    if len(parse.errors) > 0:
+        print("Error: " + package.manifestErrorText(parse.errors[0]))
+        assert(false, "清单不可用")
+        return
+    match sub:
+        case "tidy":
+            let report: TidyOutcome = tidyModule(root)
+            if !report.ok:
+                print("Error: " + report.failure)
+                assert(false, "tidy 未完成")
+                return
+            if !report.wrote:
+                print("tidy：[require] 已与 import 对齐（${report.kept} 条），无改动")
+                return
+            if len(report.added) > 0:
+                print("tidy：新增 " + joinWith(report.added, ", ") + "（约束 *，由 refresh 回填）")
+            if len(report.removed) > 0:
+                print("tidy：移除 " + joinWith(report.removed, ", ") + "（代码中已无 import）")
+            print("tidy：保留 ${report.kept} 条既有约束。下一步：pini mod refresh")
+            return
+        case "refresh":
+            runModRefresh(root)
+            return
+        case "verify":
+            runModVerify(root)
+            return
+        case "graph":
+            runModGraph(root, parse.manifest, cycles)
+            return
+    print("用法: pini mod {tidy|refresh|verify|graph} [--cycles] [模块根]")
+    assert(false, "未知子命令")
+    return

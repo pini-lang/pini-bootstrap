@@ -1,0 +1,865 @@
+; 容器读写与字符串面：下标、切片、插值、长度与延迟体发射。
+[bodiescontainer::import]
+semantics = "../../../semantics"
+ir = "../../../ir"
+backend_kit = "../../../backend-kit"
+diagnosticsModule = "../../../diagnostics"
+
+; 宽容读：界内取值、界外 none；负索引按尾计数，数组与字串共用一个形状。
+; 结果先按 none 写进临时槽，命中分支覆写为 some，合流处再读回。
+emitOptionalGet::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 2:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("宽容读缺操作数"))
+        return done
+    let container: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = container.ctx
+    let index: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = index.ctx
+    let containerTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+    var lenSymbol: String = ""
+    if containerTag == 12:
+        lenSymbol = "pini_array_len"
+    elif containerTag == 8:
+        lenSymbol = "pini_string_count"
+    else:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textOf("宽容读容器 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(containerTag))]))
+        return done
+    let agg: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = node.typeId)
+    var payloadType: I32 = -1
+    if len(entry.kids) > 0:
+        payloadType = entry.kids[0]
+    var payloadName: String = "i64"
+    if payloadType >= 0:
+        payloadName = llvmTypeName(pool = module.types, typeId = payloadType)
+    let slot: ExprOut = allocSlot(ctx = done.ctx, typeName = agg)
+    done.ctx = slot.ctx
+    let noneId: I32 = done.ctx.temp
+    done.ctx.temp = noneId + 1
+    let noneName: String = tempName(index = noneId)
+    appendLine(sink = done.ctx.lines, text = "  " + noneName + " = insertvalue " + agg + " zeroinitializer, i64 1, 0")
+    appendLine(sink = done.ctx.lines, text = "  store " + agg + " " + noneName + ", ptr " + slot.text)
+    useExtern(use = done.ctx.externs, name = lenSymbol)
+    let lenId: I32 = done.ctx.temp
+    done.ctx.temp = lenId + 1
+    let lenName: String = tempName(index = lenId)
+    appendLine(sink = done.ctx.lines, text = "  " + lenName + " = call i32 @" + lenSymbol + "(ptr " + container.text + ")")
+    let tail: ExprOut = tailAdjust(ctx = done.ctx, lenText = lenName, indexText = index.text)
+    done.ctx = tail.ctx
+    let lowId: I32 = done.ctx.temp
+    done.ctx.temp = lowId + 1
+    let lowName: String = tempName(index = lowId)
+    appendLine(sink = done.ctx.lines, text = "  " + lowName + " = icmp sge i32 " + tail.text + ", 0")
+    let highId: I32 = done.ctx.temp
+    done.ctx.temp = highId + 1
+    let highName: String = tempName(index = highId)
+    appendLine(sink = done.ctx.lines, text = "  " + highName + " = icmp slt i32 " + tail.text + ", " + lenName)
+    let inId: I32 = done.ctx.temp
+    done.ctx.temp = inId + 1
+    let inName: String = tempName(index = inId)
+    appendLine(sink = done.ctx.lines, text = "  " + inName + " = and i1 " + lowName + ", " + highName)
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let hitLabel: String = labelName(prefix = "opt.hit.", index = at)
+    let endLabel: String = labelName(prefix = "opt.end.", index = at)
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + inName + ", label %" + hitLabel + ", label %" + endLabel)
+    appendLine(sink = done.ctx.lines, text = hitLabel + ":")
+    let valueId: I32 = done.ctx.temp
+    done.ctx.temp = valueId + 1
+    let payloadText: String = tempName(index = valueId)
+    if containerTag == 12:
+        useExtern(use = done.ctx.externs, name = "pini_array_get")
+        let boxId: I32 = done.ctx.temp
+        done.ctx.temp = boxId + 1
+        let boxName: String = tempName(index = boxId)
+        appendLine(sink = done.ctx.lines, text = "  " + boxName + " = call ptr @pini_array_get(ptr " + container.text + ", i32 " + tail.text + ")")
+        appendLine(sink = done.ctx.lines, text = "  " + payloadText + " = load " + payloadName + ", ptr " + boxName)
+    else:
+        useExtern(use = done.ctx.externs, name = "pini_string_char_at")
+        appendLine(sink = done.ctx.lines, text = "  " + payloadText + " = call i64 @pini_string_char_at(ptr " + container.text + ", i32 " + tail.text + ")")
+    let someId: I32 = done.ctx.temp
+    done.ctx.temp = someId + 1
+    let someName: String = tempName(index = someId)
+    appendLine(sink = done.ctx.lines, text = "  " + someName + " = insertvalue " + agg + " zeroinitializer, i64 0, 0")
+    let fullId: I32 = done.ctx.temp
+    done.ctx.temp = fullId + 1
+    let fullName: String = tempName(index = fullId)
+    appendLine(sink = done.ctx.lines, text = "  " + fullName + " = insertvalue " + agg + " " + someName + ", " + payloadName + " " + payloadText + ", 1")
+    appendLine(sink = done.ctx.lines, text = "  store " + agg + " " + fullName + ", ptr " + slot.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + endLabel)
+    appendLine(sink = done.ctx.lines, text = endLabel + ":")
+    let outId: I32 = done.ctx.temp
+    done.ctx.temp = outId + 1
+    let outName: String = tempName(index = outId)
+    appendLine(sink = done.ctx.lines, text = "  " + outName + " = load " + agg + ", ptr " + slot.text)
+    done.text = outName
+    return done
+
+; 负下标尾计数：长度由调用方取好，这里只做加减与选择。
+tailAdjust::func(ctx: BodyCtx, lenText: String, indexText: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let negId: I32 = out.ctx.temp
+    out.ctx.temp = negId + 1
+    let negName: String = tempName(index = negId)
+    appendLine(sink = out.ctx.lines, text = "  " + negName + " = icmp slt i32 " + indexText + ", 0")
+    let adjId: I32 = out.ctx.temp
+    out.ctx.temp = adjId + 1
+    let adjName: String = tempName(index = adjId)
+    appendLine(sink = out.ctx.lines, text = "  " + adjName + " = add i32 " + lenText + ", " + indexText)
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = select i1 " + negName + ", i32 " + adjName + ", i32 " + indexText)
+    out.text = name
+    return out
+
+; 负下标尾计数：取长度后加上下标，从尾部数；越界由运行时陷阱，本层不夹界。
+tailIndex::func(ctx: BodyCtx, containerText: String, indexText: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    useExtern(use = out.ctx.externs, name = "pini_array_len")
+    let lenId: I32 = out.ctx.temp
+    out.ctx.temp = lenId + 1
+    let lenName: String = tempName(index = lenId)
+    appendLine(sink = out.ctx.lines, text = "  " + lenName + " = call i32 @pini_array_len(ptr " + containerText + ")")
+    let negId: I32 = out.ctx.temp
+    out.ctx.temp = negId + 1
+    let negName: String = tempName(index = negId)
+    appendLine(sink = out.ctx.lines, text = "  " + negName + " = icmp slt i32 " + indexText + ", 0")
+    let adjId: I32 = out.ctx.temp
+    out.ctx.temp = adjId + 1
+    let adjName: String = tempName(index = adjId)
+    appendLine(sink = out.ctx.lines, text = "  " + adjName + " = add i32 " + lenName + ", " + indexText)
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = select i1 " + negName + ", i32 " + adjName + ", i32 " + indexText)
+    out.text = name
+    return out
+
+; 下标读：按容器类别分派；数组负值尾计数，字串走字素通道，字典按键取。
+emitSubscriptGet::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 2:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("下标读缺操作数"))
+        return done
+    let container: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = container.ctx
+    let index: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = index.ctx
+    let containerTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+    if containerTag == 8:
+        useExtern(use = done.ctx.externs, name = "pini_string_char_at")
+        let id: I32 = done.ctx.temp
+        done.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        let args: String = "ptr " + container.text + ", i32 " + index.text
+        appendLine(sink = done.ctx.lines, text = "  " + name + " = call i64 @pini_string_char_at(" + args + ")")
+        done.text = name
+        return done
+    if containerTag == 16:
+        return emitDictGet(ctx = done.ctx, module = module, node = node, containerText = container.text, keyText = index.text)
+    let eff: ExprOut = tailIndex(ctx = done.ctx, containerText = container.text, indexText = index.text)
+    done.ctx = eff.ctx
+    useExtern(use = done.ctx.externs, name = "pini_array_get")
+    let boxId: I32 = done.ctx.temp
+    done.ctx.temp = boxId + 1
+    let box: String = tempName(index = boxId)
+    appendLine(sink = done.ctx.lines, text = "  " + box + " = call ptr @pini_array_get(ptr " + container.text + ", i32 " + eff.text + ")")
+    let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = load " + typeName + ", ptr " + box)
+    done.text = name
+    return done
+
+; 字典读：键先按自身宽度与标签装箱，再交给运行时；取回的是元素地址，按值类型读。
+emitDictGet::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode, containerText: String, keyText: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let keyType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+    let width: I32 = elementWidth(pool = module.types, typeId = keyType, pointerBytes = out.ctx.pointerBytes)
+    let keyTag: I32 = elementTag(pool = module.types, typeId = keyType)
+    if width == 0 || keyTag < 0:
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("字典键装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = keyType)))]))
+        return out
+    let keyName: String = llvmTypeName(pool = module.types, typeId = keyType)
+    let box: ExprOut = allocSlot(ctx = out.ctx, typeName = keyName)
+    out.ctx = box.ctx
+    appendLine(sink = out.ctx.lines, text = "  store " + keyName + " " + keyText + ", ptr " + box.text)
+    useExtern(use = out.ctx.externs, name = "pini_dict_get")
+    let rawId: I32 = out.ctx.temp
+    out.ctx.temp = rawId + 1
+    let raw: String = tempName(index = rawId)
+    let args: String = "ptr " + containerText + ", ptr " + box.text + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(keyTag)
+    appendLine(sink = out.ctx.lines, text = "  " + raw + " = call ptr @pini_dict_get(" + args + ")")
+    let valueName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = load " + valueName + ", ptr " + raw)
+    out.text = name
+    return out
+
+; 独占化：写容器前把父句柄拆成独占，逐层取独占的子句柄；内层改名由运行时就地落进父槽。
+;  不变量  返回的句柄只被本写点持有；变量与字段两层还要把拆出的句柄写回原处。
+uniqueContainer::func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        return out
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    match node.kind:
+        case 5:
+            let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+            out.ctx = value.ctx
+            useExtern(use = out.ctx.externs, name = "pini_handle_ensure_unique")
+            let id: I32 = out.ctx.temp
+            out.ctx.temp = id + 1
+            let name: String = tempName(index = id)
+            appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_handle_ensure_unique(ptr " + value.text + ")")
+            appendLine(sink = out.ctx.lines, text = "  store ptr " + name + ", ptr " + slotNameOf(ctx = out.ctx, slot = node.intValue as I32))
+            out.text = name
+            return out
+        case 28:
+            let baseType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+            let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
+            if len(agg) > 0:
+                let base: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[0])
+                out.ctx = base.ctx
+                let at: ExprOut = slotPtr(ctx = out.ctx, agg = agg, base = base.text, slot = ir.fieldSlotIndex(table = module.slots, fieldIndex = node.op))
+                out.ctx = at.ctx
+                let fieldName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+                let loadAt: I32 = out.ctx.temp
+                out.ctx.temp = loadAt + 1
+                let loaded: String = tempName(index = loadAt)
+                appendLine(sink = out.ctx.lines, text = "  " + loaded + " = load " + fieldName + ", ptr " + at.text)
+                useExtern(use = out.ctx.externs, name = "pini_handle_ensure_unique")
+                let uniqueAt: I32 = out.ctx.temp
+                out.ctx.temp = uniqueAt + 1
+                let unique: String = tempName(index = uniqueAt)
+                appendLine(sink = out.ctx.lines, text = "  " + unique + " = call ptr @pini_handle_ensure_unique(ptr " + loaded + ")")
+                appendLine(sink = out.ctx.lines, text = "  store ptr " + unique + ", ptr " + at.text)
+                out.text = unique
+                return out
+            let plain: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+            return plain
+        case 21:
+            let inner: ExprOut = uniqueContainer(ctx = out.ctx, module = module, nodeId = node.kids[0])
+            out.ctx = inner.ctx
+            let parentTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+            var keyTag: I32 = -1
+            var keyWidth: I32 = 0
+            var keyName: String = ""
+            if parentTag == 16:
+                let keyType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+                keyWidth = elementWidth(pool = module.types, typeId = keyType, pointerBytes = out.ctx.pointerBytes)
+                keyTag = elementTag(pool = module.types, typeId = keyType)
+                keyName = llvmTypeName(pool = module.types, typeId = keyType)
+                if keyWidth == 0 || keyTag < 0:
+                    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("独占化键装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = keyType)))]))
+                    return out
+            let subscript: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = node.kids[1])
+            out.ctx = subscript.ctx
+            let at: I32 = out.ctx.temp
+            out.ctx.temp = at + 1
+            let child: String = tempName(index = at)
+            if parentTag == 16:
+                let keyBox: ExprOut = allocSlot(ctx = out.ctx, typeName = keyName)
+                out.ctx = keyBox.ctx
+                appendLine(sink = out.ctx.lines, text = "  store " + keyName + " " + subscript.text + ", ptr " + keyBox.text)
+                useExtern(use = out.ctx.externs, name = "pini_dict_ensure_unique_at")
+                let args: String = "ptr " + inner.text + ", ptr " + keyBox.text + ", i32 " + semantics.countText(keyWidth) + ", i32 " + semantics.countText(keyTag)
+                appendLine(sink = out.ctx.lines, text = "  " + child + " = call ptr @pini_dict_ensure_unique_at(" + args + ")")
+            else:
+                useExtern(use = out.ctx.externs, name = "pini_array_ensure_unique_at")
+                appendLine(sink = out.ctx.lines, text = "  " + child + " = call ptr @pini_array_ensure_unique_at(ptr " + inner.text + ", i32 " + subscript.text + ")")
+            out.text = child
+            return out
+    let plain: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+    return plain
+
+; 下标写：容器先独占化，值再装箱交给运行时写元素；变量与字段两层接住换出的句柄。
+emitSubscriptStore::func(ctx: BodyCtx, module: ir.IrModule, node: ir.IrNode,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    if len(node.kids) < 3:
+        return addGap(ctx = out, gap = diagnosticsModule.textKey("下标写缺操作数"))
+    let container: ExprOut = uniqueContainer(ctx = out, module = module, nodeId = node.kids[0])
+    out = container.ctx
+    let index: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[1])
+    out = index.ctx
+    let value: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[2])
+    out = value.ctx
+    let width: I32 = elementWidth(pool = module.types, typeId = node.typeId, pointerBytes = out.pointerBytes)
+    var widthText: String = elementWidthText(pool = module.types, typeId = node.typeId, pointerBytes = out.pointerBytes)
+    let containerTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+    var elemTag: I32 = arrayElementTag(pool = module.types, typeId = node.typeId)
+    if containerTag == 16:
+        elemTag = elementTag(pool = module.types, typeId = node.typeId)
+        widthText = semantics.countText(width)
+    if len(widthText) == 0 || elemTag < 0:
+        return addGap(ctx = out, gap = diagnosticsModule.textOf("下标写元素装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = node.typeId)))]))
+    let typeName: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    let box: ExprOut = allocSlot(ctx = out, typeName = typeName)
+    out = box.ctx
+    let shaped: ExprOut = storeValue(ctx = out, module = module, text = value.text, fromType = ir.irNodeAt(pool = module.nodes, id = node.kids[2]).typeId, toType = node.typeId)
+    out = shaped.ctx
+    ; 元素份额由写入口消费，故这里把账上那一份交出去，语句收尾不再归还。
+    out = adoptValue(ctx = out, module = module, name = shaped.text, typeId = node.typeId, adopt = 1)
+    appendLine(sink = out.lines, text = "  store " + typeName + " " + shaped.text + ", ptr " + box.text)
+    if containerTag == 16:
+        return emitDictStore(ctx = out, module = module, node = node, containerText = container.text, keyText = index.text, box = box.text, width = width, tag = elemTag)
+    useExtern(use = out.externs, name = "pini_array_set")
+    let nextId: I32 = out.temp
+    out.temp = nextId + 1
+    let next: String = tempName(index = nextId)
+    let args: String = "ptr " + container.text + ", i32 " + index.text + ", ptr " + box.text + ", i32 " + widthText + ", i32 " + semantics.countText(elemTag)
+    appendLine(sink = out.lines, text = "  " + next + " = call ptr @pini_array_set(" + args + ")")
+    return storeHandleBack(ctx = out, module = module, containerId = node.kids[0], text = next)
+
+; 字典写：键与值各装一箱，返回的新句柄同样写回容器所在位置。
+emitDictStore::func(
+    ctx: BodyCtx,
+    module: ir.IrModule,
+    node: ir.IrNode,
+    containerText: String,
+    keyText: String,
+    box: String,
+    width: I32,
+    tag: I32,
+) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let keyType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[1]).typeId
+    let keyWidth: I32 = elementWidth(pool = module.types, typeId = keyType, pointerBytes = out.pointerBytes)
+    let keyTag: I32 = elementTag(pool = module.types, typeId = keyType)
+    if keyWidth == 0 || keyTag < 0:
+        return addGap(ctx = out, gap = diagnosticsModule.textOf("字典写键装箱 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(typeTagAt(module = module, typeId = keyType)))]))
+    let keyName: String = llvmTypeName(pool = module.types, typeId = keyType)
+    let keyBox: ExprOut = allocSlot(ctx = out, typeName = keyName)
+    out = keyBox.ctx
+    appendLine(sink = out.lines, text = "  store " + keyName + " " + keyText + ", ptr " + keyBox.text)
+    useExtern(use = out.externs, name = "pini_dict_set")
+    let nextId: I32 = out.temp
+    out.temp = nextId + 1
+    let next: String = tempName(index = nextId)
+    var args: String = "ptr " + containerText + ", ptr " + keyBox.text + ", i32 " + semantics.countText(keyWidth) + ", i32 " + semantics.countText(keyTag)
+    args = args + ", ptr " + box + ", i32 " + semantics.countText(width) + ", i32 " + semantics.countText(tag)
+    appendLine(sink = out.lines, text = "  " + next + " = call ptr @pini_dict_set(" + args + ")")
+    return storeHandleBack(ctx = out, module = module, containerId = node.kids[0], text = next)
+
+; 句柄写回：写容器换出的新句柄必须被槽或字段接住，否则那次写只落在旧箱上。
+storeHandleBack::func(ctx: BodyCtx, module: ir.IrModule, containerId: I32, text: String,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = containerId)
+    if node.kind == ir.irExprTag(.irLoad):
+        appendLine(sink = out.lines, text = "  store ptr " + text + ", ptr " + slotNameOf(ctx = out, slot = node.intValue as I32))
+        return out
+    if node.kind == ir.irExprTag(.irFieldGet):
+        let baseType: I32 = ir.irNodeAt(pool = module.nodes, id = node.kids[0]).typeId
+        let agg: String = llvmAggregateName(pool = module.types, typeId = baseType)
+        if len(agg) > 0:
+            let base: ExprOut = emitExpr(ctx = out, module = module, nodeId = node.kids[0])
+            out = base.ctx
+            let at: ExprOut = slotPtr(ctx = out, agg = agg, base = base.text, slot = ir.fieldSlotIndex(table = module.slots, fieldIndex = node.op))
+            out = at.ctx
+            appendLine(sink = out.lines, text = "  store ptr " + text + ", ptr " + at.text)
+    return out
+
+; 切片：字串交给运行时段按字素切；数组与切片走单条 pini_array_slice 共享视图。
+; 开放边界由 sliceBound 拆成标志位与值；零复制，写时分离在运行时段完成。
+emitSliceCall::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 3:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("切片缺操作数"))
+        return done
+    let container: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = container.ctx
+    let start: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = start.ctx
+    let startBound: ExprOut = sliceBound(ctx = done.ctx, module = module, nodeId = node.kids[1], text = start.text)
+    done.ctx = startBound.ctx
+    let end: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[2])
+    done.ctx = end.ctx
+    let endBound: ExprOut = sliceBound(ctx = done.ctx, module = module, nodeId = node.kids[2], text = end.text)
+    done.ctx = endBound.ctx
+    let containerTag: I32 = typeTagOf(module = module, nodeId = node.kids[0])
+    if containerTag == 8:
+        useExtern(use = done.ctx.externs, name = "pini_string_slice")
+        let id: I32 = done.ctx.temp
+        done.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        var args: String = "ptr " + container.text + ", i32 " + startBound.flag + ", i32 " + startBound.text
+        args = args + ", i32 " + endBound.flag + ", i32 " + endBound.text
+        appendLine(sink = done.ctx.lines, text = "  " + name + " = call ptr @pini_string_slice(" + args + ")")
+        done.text = name
+        return done
+    useExtern(use = done.ctx.externs, name = "pini_array_slice")
+    let slicedId: I32 = done.ctx.temp
+    done.ctx.temp = slicedId + 1
+    let sliced: String = tempName(index = slicedId)
+    var args: String = "ptr " + container.text + ", i32 " + startBound.flag + ", i32 " + startBound.text
+    args = args + ", i32 " + endBound.flag + ", i32 " + endBound.text
+    appendLine(sink = done.ctx.lines, text = "  " + sliced + " = call ptr @pini_array_slice(" + args + ")")
+    var elementType: I32 = -1
+    if node.typeId >= 0 && node.typeId < ir.irTypeCount(module.types):
+        let kids: Array<I32> = ir.irTypeAt(pool = module.types, id = node.typeId).kids
+        if len(kids) > 0:
+            elementType = kids[0]
+    if elementType >= 0:
+        done.ctx = registerAggHooks(ctx = done.ctx, module = module, handle = sliced, elementType = elementType)
+    done.text = sliced
+    return done
+
+; 切片边界：实参是可选时拆成「有无」与「值」，裸值恒有；有无按 i32 落 flag，值落 text。
+sliceBound::func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32, text: String,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    out.text = text
+    out.flag = "1"
+    if typeTagOf(module = module, nodeId = nodeId) != 13:
+        return out
+    let typeId: I32 = ir.irNodeAt(pool = module.nodes, id = nodeId).typeId
+    let aggregate: String = llvmTypeName(pool = module.types, typeId = typeId)
+    let tagId: I32 = out.ctx.temp
+    out.ctx.temp = tagId + 1
+    let tagName: String = tempName(index = tagId)
+    appendLine(sink = out.ctx.lines, text = "  " + tagName + " = extractvalue " + aggregate + " " + text + ", 0")
+    let hasId: I32 = out.ctx.temp
+    out.ctx.temp = hasId + 1
+    let hasText: String = tempName(index = hasId)
+    appendLine(sink = out.ctx.lines, text = "  " + hasText + " = icmp eq i64 " + tagName + ", 0")
+    let wideId: I32 = out.ctx.temp
+    out.ctx.temp = wideId + 1
+    let wideText: String = tempName(index = wideId)
+    appendLine(sink = out.ctx.lines, text = "  " + wideText + " = zext i1 " + hasText + " to i32")
+    let valueId: I32 = out.ctx.temp
+    out.ctx.temp = valueId + 1
+    let valueName: String = tempName(index = valueId)
+    appendLine(sink = out.ctx.lines, text = "  " + valueName + " = extractvalue " + aggregate + " " + text + ", 1")
+    out.text = valueName
+    out.flag = wideText
+    return out
+
+; 短路：先求左侧，结果已定就不求值右侧；两侧都汇到同一出口，右侧块只被条件边进入。
+emitShortCircuit::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let lhs: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = lhs.ctx
+    let slot: ExprOut = allocSlot(ctx = done.ctx, typeName = "i1")
+    done.ctx = slot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i1 " + lhs.text + ", ptr " + slot.text)
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let rhsLabel: String = labelName(prefix = "sc.rhs.", index = at)
+    let endLabel: String = labelName(prefix = "sc.end.", index = at)
+    if node.op == 2:
+        appendLine(sink = done.ctx.lines, text = "  br i1 " + lhs.text + ", label %" + endLabel + ", label %" + rhsLabel)
+    else:
+        appendLine(sink = done.ctx.lines, text = "  br i1 " + lhs.text + ", label %" + rhsLabel + ", label %" + endLabel)
+    appendLine(sink = done.ctx.lines, text = rhsLabel + ":")
+    let keep: I32 = len(done.ctx.held)
+    let rhs: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = rhs.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i1 " + rhs.text + ", ptr " + slot.text)
+    done.ctx = flushHeldFrom(ctx = done.ctx, module = module, keep = keep)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + endLabel)
+    appendLine(sink = done.ctx.lines, text = endLabel + ":")
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = load i1, ptr " + slot.text)
+    done.text = name
+    return done
+
+; 一元字符串调用：接收者求值一次后交给运行时段，upper/lower 与左右修剪共用这一形状。
+emitStringUnaryCall::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, symbol: String,) -> (ExprOut,):
+    var done: ExprOut = out
+    if len(node.kids) < 1:
+        done.ctx = addGap(ctx = done.ctx, gap = diagnosticsModule.textKey("字串一元成员缺接收者"))
+        return done
+    let receiver: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = receiver.ctx
+    useExtern(use = done.ctx.externs, name = symbol)
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = call ptr @" + symbol + "(ptr " + receiver.text + ")")
+    done.text = name
+    return done
+
+; 双参字符串调用：接收者与实参各求值一次；判据收 i32 再收成 i1，切分与查位按节点类型回值。
+emitStringPairCall::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode, symbol: String, asBool: Bool,) -> (ExprOut,):
+    var done: ExprOut = out
+    let receiver: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = receiver.ctx
+    let arg: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = arg.ctx
+    useExtern(use = done.ctx.externs, name = symbol)
+    let hitId: I32 = done.ctx.temp
+    done.ctx.temp = hitId + 1
+    let hit: String = tempName(index = hitId)
+    var retType: String = llvmTypeName(pool = module.types, typeId = node.typeId)
+    if asBool:
+        retType = "i32"
+    appendLine(sink = done.ctx.lines, text = "  " + hit + " = call " + retType + " @" + symbol + "(ptr " + receiver.text + ", ptr " + arg.text + ")")
+    if asBool:
+        let id: I32 = done.ctx.temp
+        done.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = done.ctx.lines, text = "  " + name + " = icmp ne i32 " + hit + ", 0")
+        done.text = name
+        return done
+    done.text = hit
+    return done
+
+; 子串：两界原样交给运行时段，负值尾计数与夹界都在那一侧，调用点不重复实现。
+emitStringSubstring::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let receiver: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = receiver.ctx
+    let start: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = start.ctx
+    let end: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[2])
+    done.ctx = end.ctx
+    useExtern(use = done.ctx.externs, name = "pini_substring")
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    var args: String = "ptr " + receiver.text + ", i32 " + start.text + ", i32 " + end.text
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = call ptr @pini_substring(" + args + ")")
+    done.text = name
+    return done
+
+; 追加一段：把指针交给运行时拼接，句柄槽接住新句柄；空槽由运行时按零长度起步。
+; `release` 为真表示这一段是一次性堆串，追加完当场归还。
+appendToBuffer::func(ctx: BodyCtx, slot: String, piece: String, release: Bool,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    useExtern(use = out.externs, name = "pini_str_append_cstr")
+    let curId: I32 = out.temp
+    out.temp = curId + 1
+    let cur: String = tempName(index = curId)
+    appendLine(sink = out.lines, text = "  " + cur + " = load ptr, ptr " + slot)
+    let nextId: I32 = out.temp
+    out.temp = nextId + 1
+    let next: String = tempName(index = nextId)
+    appendLine(sink = out.lines, text = "  " + next + " = call ptr @pini_str_append_cstr(ptr " + cur + ", ptr " + piece + ", i32 1)")
+    appendLine(sink = out.lines, text = "  store ptr " + next + ", ptr " + slot)
+    if release:
+        useExtern(use = out.externs, name = "pini_str_release")
+        appendLine(sink = out.lines, text = "  call void @pini_str_release(ptr " + piece + ")")
+    return out
+
+; 插值段：先求值成节点值，再按类型渲染成 C 串；越界节点只报缺口，不猜类型。
+emitPiece::func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    if nodeId < 0 || nodeId >= ir.irNodeCount(module.nodes):
+        out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textKey("悬空插值段"))
+        return out
+    let node: IrNode = ir.irNodeAt(pool = module.nodes, id = nodeId)
+    let value: ExprOut = emitExpr(ctx = out.ctx, module = module, nodeId = nodeId)
+    return renderValue(ctx = value.ctx, module = module, text = value.text, typeId = node.typeId)
+
+; 值渲染：串直接借出，布尔与标量就地格式化，数组递归逐元素展开。
+; 未认类别报缺口并留空串，调用方据空串停止拼接，不拿占位文本充数。
+renderValue::func(ctx: BodyCtx, module: ir.IrModule, text: String, typeId: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    let tag: I32 = typeTagAt(module = module, typeId = typeId)
+    if tag == 8:
+        out.text = text
+        return out
+    if tag == 7:
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let sel: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + sel + " = select i1 " + text + ", ptr @fmt_bool_true, ptr @fmt_bool_false")
+        out.text = sel
+        return out
+    if tag == 6:
+        useExtern(use = out.ctx.externs, name = "pini_double_to_string")
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_double_to_string(double " + text + ")")
+        out.text = name
+        out.owned = true
+        return out
+    if tag == 9:
+        useExtern(use = out.ctx.externs, name = "pini_char_to_heap_string")
+        let id: I32 = out.ctx.temp
+        out.ctx.temp = id + 1
+        let name: String = tempName(index = id)
+        appendLine(sink = out.ctx.lines, text = "  " + name + " = call ptr @pini_char_to_heap_string(i64 " + text + ")")
+        out.text = name
+        out.owned = true
+        return out
+    if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 5:
+        var wide: String = text
+        if tag == 2 || tag == 3:
+            let wideId: I32 = out.ctx.temp
+            out.ctx.temp = wideId + 1
+            let name: String = tempName(index = wideId)
+            appendLine(sink = out.ctx.lines, text = "  " + name + " = trunc i64 " + text + " to i32")
+            wide = name
+        if tag == 4 || tag == 5:
+            let smallId: I32 = out.ctx.temp
+            out.ctx.temp = smallId + 1
+            let small: String = tempName(index = smallId)
+            appendLine(sink = out.ctx.lines, text = "  " + small + " = sext i8 " + text + " to i32")
+            wide = small
+        let buf: ExprOut = allocSlot(ctx = out.ctx, typeName = "[32 x i8]")
+        out.ctx = buf.ctx
+        useExtern(use = out.ctx.externs, name = "snprintf")
+        let args: String = "ptr " + buf.text + ", i64 32, ptr @fmt_int, i32 " + wide
+        appendLine(sink = out.ctx.lines, text = "  call i32 (ptr, i64, ptr, ...) @snprintf(" + args + ")")
+        out.text = buf.text
+        return out
+    if tag == 12 || tag == 30:
+        return renderArray(ctx = out.ctx, module = module, text = text, typeId = typeId)
+    out.ctx = addGap(ctx = out.ctx, gap = diagnosticsModule.textOf("插值段 类别码 {0}", [diagnosticsModule.textRaw(semantics.countText(tag))]))
+    return out
+
+; 数组渲染：`[` 加逐元素递归再加 `]`，首个元素前不补分隔符，空数组得 `[]`。
+; 元素串由拼接按所有权接管，循环内不再单独归还；元素类别未接时沿用同一张缺口表。
+renderArray::func(ctx: BodyCtx, module: ir.IrModule, text: String, typeId: I32,) -> (ExprOut,):
+    var out: ExprOut = ExprOut()
+    out.ctx = ctx
+    var elemType: I32 = -1
+    if typeId >= 0 && typeId < ir.irTypeCount(module.types):
+        let entry: IrTypeEntry = ir.irTypeAt(pool = module.types, id = typeId)
+        if len(entry.kids) > 0:
+            elemType = entry.kids[0]
+    let spelling: String = llvmTypeName(pool = module.types, typeId = elemType)
+    useExtern(use = out.ctx.externs, name = "pini_array_len")
+    useExtern(use = out.ctx.externs, name = "pini_array_get")
+    let slot: ExprOut = allocSlot(ctx = out.ctx, typeName = "ptr")
+    out.ctx = slot.ctx
+    appendLine(sink = out.ctx.lines, text = "  store ptr null, ptr " + slot.text)
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_lbracket", release = false)
+    let countId: I32 = out.ctx.temp
+    out.ctx.temp = countId + 1
+    let count: String = tempName(index = countId)
+    appendLine(sink = out.ctx.lines, text = "  " + count + " = call i32 @pini_array_len(ptr " + text + ")")
+    let cursor: ExprOut = allocSlot(ctx = out.ctx, typeName = "i32")
+    out.ctx = cursor.ctx
+    appendLine(sink = out.ctx.lines, text = "  store i32 0, ptr " + cursor.text)
+    let at: I32 = out.ctx.label
+    out.ctx.label = at + 1
+    let condLabel: String = labelName(prefix = "arr.cond.", index = at)
+    let bodyLabel: String = labelName(prefix = "arr.body.", index = at)
+    let sepLabel: String = labelName(prefix = "arr.sep.", index = at)
+    let elemLabel: String = labelName(prefix = "arr.elem.", index = at)
+    let incLabel: String = labelName(prefix = "arr.inc.", index = at)
+    let endLabel: String = labelName(prefix = "arr.end.", index = at)
+    appendLine(sink = out.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = out.ctx.lines, text = condLabel + ":")
+    let kId: I32 = out.ctx.temp
+    out.ctx.temp = kId + 1
+    let k: String = tempName(index = kId)
+    appendLine(sink = out.ctx.lines, text = "  " + k + " = load i32, ptr " + cursor.text)
+    let inId: I32 = out.ctx.temp
+    out.ctx.temp = inId + 1
+    let inside: String = tempName(index = inId)
+    appendLine(sink = out.ctx.lines, text = "  " + inside + " = icmp slt i32 " + k + ", " + count)
+    appendLine(sink = out.ctx.lines, text = "  br i1 " + inside + ", label %" + bodyLabel + ", label %" + endLabel)
+    appendLine(sink = out.ctx.lines, text = bodyLabel + ":")
+    let firstId: I32 = out.ctx.temp
+    out.ctx.temp = firstId + 1
+    let first: String = tempName(index = firstId)
+    appendLine(sink = out.ctx.lines, text = "  " + first + " = icmp eq i32 " + k + ", 0")
+    appendLine(sink = out.ctx.lines, text = "  br i1 " + first + ", label %" + elemLabel + ", label %" + sepLabel)
+    appendLine(sink = out.ctx.lines, text = sepLabel + ":")
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_comma", release = false)
+    appendLine(sink = out.ctx.lines, text = "  br label %" + elemLabel)
+    appendLine(sink = out.ctx.lines, text = elemLabel + ":")
+    let boxId: I32 = out.ctx.temp
+    out.ctx.temp = boxId + 1
+    let box: String = tempName(index = boxId)
+    appendLine(sink = out.ctx.lines, text = "  " + box + " = call ptr @pini_array_get(ptr " + text + ", i32 " + k + ")")
+    let elemId: I32 = out.ctx.temp
+    out.ctx.temp = elemId + 1
+    let elem: String = tempName(index = elemId)
+    appendLine(sink = out.ctx.lines, text = "  " + elem + " = load " + spelling + ", ptr " + box)
+    let piece: ExprOut = renderValue(ctx = out.ctx, module = module, text = elem, typeId = elemType)
+    out.ctx = piece.ctx
+    if len(piece.text) == 0:
+        return out
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = piece.text, release = piece.owned)
+    appendLine(sink = out.ctx.lines, text = "  br label %" + incLabel)
+    appendLine(sink = out.ctx.lines, text = incLabel + ":")
+    let stepId: I32 = out.ctx.temp
+    out.ctx.temp = stepId + 1
+    let moved: String = tempName(index = stepId)
+    appendLine(sink = out.ctx.lines, text = "  " + moved + " = load i32, ptr " + cursor.text)
+    let bumpedId: I32 = out.ctx.temp
+    out.ctx.temp = bumpedId + 1
+    let bumped: String = tempName(index = bumpedId)
+    appendLine(sink = out.ctx.lines, text = "  " + bumped + " = add i32 " + moved + ", 1")
+    appendLine(sink = out.ctx.lines, text = "  store i32 " + bumped + ", ptr " + cursor.text)
+    appendLine(sink = out.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = out.ctx.lines, text = endLabel + ":")
+    out.ctx = appendToBuffer(ctx = out.ctx, slot = slot.text, piece = "@fmt_rbracket", release = false)
+    let id: I32 = out.ctx.temp
+    out.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = out.ctx.lines, text = "  " + name + " = load ptr, ptr " + slot.text)
+    out.text = name
+    return out
+
+; 插值串：逐段追加进同一条句柄，段间不再各造一次常量；结果按节点类型是串。
+emitInterp::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let slot: ExprOut = allocSlot(ctx = done.ctx, typeName = "ptr")
+    done.ctx = slot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store ptr null, ptr " + slot.text)
+    var i: I32 = 0
+    while i < len(node.kids):
+        let piece: ExprOut = emitPiece(ctx = done.ctx, module = module, nodeId = node.kids[i])
+        done.ctx = piece.ctx
+        if len(piece.text) == 0:
+            return done
+        done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = piece.text, release = piece.owned)
+        i = i + 1
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = load ptr, ptr " + slot.text)
+    done.text = name
+    return done
+
+; 数组连接：首个元素前不加分隔符，其余逐个先补分隔符再追加；空数组得空串。
+emitArrayJoin::func(out: ExprOut, module: ir.IrModule, node: ir.IrNode,) -> (ExprOut,):
+    var done: ExprOut = out
+    let array: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[0])
+    done.ctx = array.ctx
+    let separator: ExprOut = emitExpr(ctx = done.ctx, module = module, nodeId = node.kids[1])
+    done.ctx = separator.ctx
+    useExtern(use = done.ctx.externs, name = "pini_array_len")
+    let countId: I32 = done.ctx.temp
+    done.ctx.temp = countId + 1
+    let count: String = tempName(index = countId)
+    appendLine(sink = done.ctx.lines, text = "  " + count + " = call i32 @pini_array_len(ptr " + array.text + ")")
+    let slot: ExprOut = allocSlot(ctx = done.ctx, typeName = "ptr")
+    done.ctx = slot.ctx
+    appendLine(sink = done.ctx.lines, text = "  store ptr null, ptr " + slot.text)
+    let cursor: ExprOut = allocSlot(ctx = done.ctx, typeName = "i32")
+    done.ctx = cursor.ctx
+    appendLine(sink = done.ctx.lines, text = "  store i32 0, ptr " + cursor.text)
+    let at: I32 = done.ctx.label
+    done.ctx.label = at + 1
+    let condLabel: String = labelName(prefix = "join.cond.", index = at)
+    let bodyLabel: String = labelName(prefix = "join.body.", index = at)
+    let sepLabel: String = labelName(prefix = "join.sep.", index = at)
+    let elemLabel: String = labelName(prefix = "join.elem.", index = at)
+    let incLabel: String = labelName(prefix = "join.inc.", index = at)
+    let endLabel: String = labelName(prefix = "join.end.", index = at)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = done.ctx.lines, text = condLabel + ":")
+    let kId: I32 = done.ctx.temp
+    done.ctx.temp = kId + 1
+    let k: String = tempName(index = kId)
+    appendLine(sink = done.ctx.lines, text = "  " + k + " = load i32, ptr " + cursor.text)
+    let inId: I32 = done.ctx.temp
+    done.ctx.temp = inId + 1
+    let inside: String = tempName(index = inId)
+    appendLine(sink = done.ctx.lines, text = "  " + inside + " = icmp slt i32 " + k + ", " + count)
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + inside + ", label %" + bodyLabel + ", label %" + endLabel)
+    appendLine(sink = done.ctx.lines, text = bodyLabel + ":")
+    let firstId: I32 = done.ctx.temp
+    done.ctx.temp = firstId + 1
+    let first: String = tempName(index = firstId)
+    appendLine(sink = done.ctx.lines, text = "  " + first + " = icmp eq i32 " + k + ", 0")
+    appendLine(sink = done.ctx.lines, text = "  br i1 " + first + ", label %" + elemLabel + ", label %" + sepLabel)
+    appendLine(sink = done.ctx.lines, text = sepLabel + ":")
+    done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = separator.text, release = false)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + elemLabel)
+    appendLine(sink = done.ctx.lines, text = elemLabel + ":")
+    useExtern(use = done.ctx.externs, name = "pini_array_get")
+    let boxId: I32 = done.ctx.temp
+    done.ctx.temp = boxId + 1
+    let box: String = tempName(index = boxId)
+    appendLine(sink = done.ctx.lines, text = "  " + box + " = call ptr @pini_array_get(ptr " + array.text + ", i32 " + k + ")")
+    let elemId: I32 = done.ctx.temp
+    done.ctx.temp = elemId + 1
+    let elem: String = tempName(index = elemId)
+    appendLine(sink = done.ctx.lines, text = "  " + elem + " = load ptr, ptr " + box)
+    done.ctx = appendToBuffer(ctx = done.ctx, slot = slot.text, piece = elem, release = false)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + incLabel)
+    appendLine(sink = done.ctx.lines, text = incLabel + ":")
+    let stepId: I32 = done.ctx.temp
+    done.ctx.temp = stepId + 1
+    let moved: String = tempName(index = stepId)
+    appendLine(sink = done.ctx.lines, text = "  " + moved + " = load i32, ptr " + cursor.text)
+    let bumpedId: I32 = done.ctx.temp
+    done.ctx.temp = bumpedId + 1
+    let bumped: String = tempName(index = bumpedId)
+    appendLine(sink = done.ctx.lines, text = "  " + bumped + " = add i32 " + moved + ", 1")
+    appendLine(sink = done.ctx.lines, text = "  store i32 " + bumped + ", ptr " + cursor.text)
+    appendLine(sink = done.ctx.lines, text = "  br label %" + condLabel)
+    appendLine(sink = done.ctx.lines, text = endLabel + ":")
+    let id: I32 = done.ctx.temp
+    done.ctx.temp = id + 1
+    let name: String = tempName(index = id)
+    appendLine(sink = done.ctx.lines, text = "  " + name + " = load ptr, ptr " + slot.text)
+    done.text = name
+    return done
+
+; 语句序列：逐条发射；块已由返回收口时，后续语句不再发，免出不可达指令。
+; 登记延迟体：只记节点与当前循环层数，不发射。
+addDefer::func(ctx: BodyCtx, nodeId: I32,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    out.deferIds = out.deferIds.append(nodeId)
+    out.deferOwners = out.deferOwners.append(len(out.loopEnds))
+    return out
+
+; 摘除一条：体发射前先摘，体里的 return 才不会把同一条再跑一遍。
+removeDefer::func(ctx: BodyCtx, index: I32,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    var ids: Array<I32> = []
+    var owners: Array<I32> = []
+    var i: I32 = 0
+    while i < len(out.deferIds):
+        if i != index:
+            ids = ids.append(out.deferIds[i])
+            owners = owners.append(out.deferOwners[i])
+        i = i + 1
+    out.deferIds = ids
+    out.deferOwners = owners
+    return out
+
+; 跑延迟体：倒序发射下标不小于 mark、且所属循环深于 floor 的条目。
+; 块尾用 floor = -1 收本层全部；break / continue 用目标循环下标收内层。
+runDefers::func(ctx: BodyCtx, module: ir.IrModule, floor: I32, mark: I32,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    var k: I32 = len(out.deferIds) - 1
+    while k >= 0:
+        if k >= mark && out.deferOwners[k] > floor:
+            let node: IrNode = ir.irNodeAt(pool = module.nodes, id = out.deferIds[k])
+            out = removeDefer(ctx = out, index = k)
+            out = emitStmts(ctx = out, module = module, ids = node.kids)
+        k = k - 1
+    return out
+
+; 语句序列：逐句发射直到出口收口；本层增的延迟体按 mark 截回，出口收尾归发射那一侧。
+emitStmts::func(ctx: BodyCtx, module: ir.IrModule, ids: Array<I32>,) -> (BodyCtx,):
+    var out: BodyCtx = ctx
+    let mark: I32 = len(out.deferIds)
+    var i: I32 = 0
+    while i < len(ids) && !out.closed:
+        out = emitStmt(ctx = out, module = module, nodeId = ids[i])
+        i = i + 1
+    if out.closed:
+        ; 出口已由 return / break / continue 收过延迟体，这里只截断本层登记。
+        while len(out.deferIds) > mark:
+            out = removeDefer(ctx = out, index = len(out.deferIds) - 1)
+        return out
+    return runDefers(ctx = out, module = module, floor = -1, mark = mark)
+
+; 单条语句：发完本句后清账，没被接收点取走的份额在这里归还。
+; 账按句清算，是因为临时值的寿命止于本句：跨句只经槽与字段，那两处已经留了一份。
+emitStmt::func(ctx: BodyCtx, module: ir.IrModule, nodeId: I32,) -> (BodyCtx,):
+    return flushHeld(ctx = emitStmtCore(ctx = ctx, module = module, nodeId = nodeId), module = module)
