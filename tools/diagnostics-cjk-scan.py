@@ -56,7 +56,7 @@ def source_files():
 
 
 def strip_comment(line):
-    """去掉字符串外的 `;` 注释；返回 (代码段, 字符串字面量列表)。"""
+    """去掉字符串外的 `;` 与 `#` 注释；返回 (代码段, 字符串字面量列表)。"""
     out = []
     lits = []
     i = 0
@@ -76,7 +76,7 @@ def strip_comment(line):
             out.append(line[i : j + 1])
             i = j + 1
             continue
-        if c == ";":
+        if c == ";" or c == "#":
             break
         out.append(c)
         i += 1
